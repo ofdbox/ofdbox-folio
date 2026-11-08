@@ -27,15 +27,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let args: Vec<String> = std::env::args().collect();
-    let path = args.get(1).expect("usage: hayro_large_doc <file.pdf>");
-    let bytes = std::fs::read(path)?;
+    let path = args
+        .get(1)
+        .expect("usage: hayro_large_doc <file.pdf> [--mmap]");
+    let use_mmap = args.iter().any(|argument| argument == "--mmap");
     println!("pid: {}", std::process::id());
-    println!("file_mb: {:.1}", bytes.len() as f64 / (1024.0 * 1024.0));
-    phase("loaded-bytes");
-
-    let start = Instant::now();
-    let mut document = HayroPdfDocument::open_bytes(bytes)?;
-    let open_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let (mut document, open_ms) = if use_mmap {
+        println!("mode: mmap");
+        let start = Instant::now();
+        let document = HayroPdfDocument::open_mmap(path)?;
+        (document, start.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        println!("mode: vec");
+        let bytes = std::fs::read(path)?;
+        println!("file_mb: {:.1}", bytes.len() as f64 / (1024.0 * 1024.0));
+        phase("loaded-bytes");
+        let start = Instant::now();
+        let document = HayroPdfDocument::open_bytes(bytes)?;
+        (document, start.elapsed().as_secs_f64() * 1000.0)
+    };
     let page_count = document.info().page_count;
     println!("open_ms: {open_ms:.2}");
     println!("pages: {page_count}");

@@ -55,8 +55,26 @@ impl HayroPdfDocument {
         bytes: Vec<u8>,
         _font_provider: Option<Box<dyn FontProvider>>,
     ) -> Result<Self, PdfError> {
-        let pdf = Pdf::new(Arc::new(bytes))
-            .map_err(|error| PdfError::Parse(format!("hayro-syntax: {error:?}")))?;
+        Self::from_pdf(Arc::new(bytes))
+    }
+
+    /// Opens a PDF by memory-mapping the file.
+    ///
+    /// The mapping is read-only; the OS faults in only the pages that the lazy
+    /// parser touches, so the whole file does not become private process memory.
+    #[allow(unsafe_code)]
+    pub fn open_mmap(path: impl AsRef<std::path::Path>) -> Result<Self, PdfError> {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: the mapping is read-only and the file is kept open for the map
+        // lifetime. The document contract requires the file not to be mutated
+        // while it is open; all PDF readers assume stable input bytes anyway.
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        Self::from_pdf(Arc::new(mmap))
+    }
+
+    fn from_pdf<T: AsRef<[u8]> + Send + Sync + 'static>(data: Arc<T>) -> Result<Self, PdfError> {
+        let pdf =
+            Pdf::new(data).map_err(|error| PdfError::Parse(format!("hayro-syntax: {error:?}")))?;
         let info = DocumentInfo {
             format: SourceFormat::Pdf,
             metadata: Metadata::default(),
@@ -1365,6 +1383,16 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opens_a_memory_mapped_text_page() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/hayro-simple-text.pdf");
+        let mut document = HayroPdfDocument::open_mmap(path).expect("open mmap");
+        assert_eq!(document.info().page_count, 1);
+        let page = document.load_page(0).expect("page");
+        assert!(page.text.plain_text().contains("Hello"));
+    }
 
     #[test]
     fn opens_and_builds_a_text_page() {
