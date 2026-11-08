@@ -104,9 +104,13 @@ impl DocumentSource for HayroPdfDocument {
         let crop = page.intersected_crop_box();
         let (render_width, render_height) = page.render_dimensions();
         let initial = page.initial_transform(true).as_coeffs();
-        let root = Matrix::scale(PT_TO_MM, PT_TO_MM).then(Matrix::new(
+        // `initial_transform` maps PDF points to display points; apply it first,
+        // then convert to millimetres. Scaling before the transform would leave
+        // the page translation in points (e.g. 3.84mm instead of 1.35mm).
+        let root = Matrix::new(
             initial[0], initial[1], initial[2], initial[3], initial[4], initial[5],
-        ));
+        )
+        .then(Matrix::scale(PT_TO_MM, PT_TO_MM));
         let mut scene = Scene {
             size: Size::new(
                 f64::from(render_width) * PT_TO_MM,
