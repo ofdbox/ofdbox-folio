@@ -1596,6 +1596,7 @@ dependencies = [
  "kurbo",
  "lopdf",
  "ofdbox-folio-ir",
+ "ofdbox-folio-render",
  "png 0.18.1",
  "thiserror 2.0.21",
  "ttf-parser",

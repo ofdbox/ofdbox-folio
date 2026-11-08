@@ -33,6 +33,7 @@ flate2.workspace = true
 lopdf.workspace = true
 png.workspace = true
 ttf-parser.workspace = true
+ofdbox-folio-render.workspace = true
 
 [lints]
 workspace = true
