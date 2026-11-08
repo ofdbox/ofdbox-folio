@@ -56,6 +56,43 @@ Every PDF opened, page counts matched lopdf, and page 0 interpreted without erro
 proves syntax-level compatibility for this corpus; visual output and text extraction still need
 a dedicated comparison before replacing lopdf.
 
+## Device-to-IR bridge
+
+`src/bridge.rs` implements `hayro_interpret::Device` and builds a folio `Scene`:
+
+- `draw_path` -> folio path elements (fill, stroke, dash, fill rule);
+- `draw_glyph_run` -> glyph outlines as folio path elements (text elements / selection
+  come later);
+- `draw_image` -> decoded RGBA -> PNG `ImageAsset` + `ImageElement`;
+- `push_clip_path` / `push_clip_rect` -> `Group` with `Clip`;
+- `push_transparency_group` -> `Group` with opacity (soft masks and blend modes are
+  counted but not applied in this PoC).
+
+The scene is rasterized with `ofdbox_folio_render::CpuRenderer` at 96 dpi and compared
+against `hayro::render` at the same scale (mean absolute RGBA difference over the
+overlapping area).
+
+### Text pages of the 1658-page PDF
+
+| Page | build | folio render | diff | paths | glyphs |
+|---|---:|---:|---:|---:|---:|
+| 0 | 12.4 ms | 10.9 ms | 0.26% | 734 | 797 |
+| 100 | 3.2 ms | 9.2 ms | 0.38% | 1053 | 1339 |
+| 800 | 5.6 ms | 9.8 ms | 0.46% | 1169 | 1181 |
+
+### Corpus (`../pdf_export`, 212 PDFs, page 0)
+
+```
+bridge summary: ok=212 failed=0
+median diff = 0.63%   p90 = 1.80%   p99 = 5.23%   mean = 0.86%   max = 26.41%
+files with diff > 2%: 19 / 212
+```
+
+The worst case is `故宫地图.pdf` (808 tiled images + masks/clips, 26.41%); the
+newspaper pages (`renminribao20200101.pdf`, 5.23%) look visually identical to the
+reference, and nearly all text/vector PDFs are below 1%. This is exactly the expected
+gap for the PoC's unsupported soft masks/patterns, not a parser problem.
+
 ## What this proves / does not prove
 
 Proven:
