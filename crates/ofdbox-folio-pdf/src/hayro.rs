@@ -787,6 +787,36 @@ fn image_to_rgba(
     Some(rgba)
 }
 
+fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
+    let dict = stream.dict();
+    let width = dict
+        .get::<Object<'_>>(b"Width")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    let height = dict
+        .get::<Object<'_>>(b"Height")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bits = dict
+        .get::<Object<'_>>(b"BitsPerComponent")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(8.0) as u32;
+    let data = stream.decoded_data().ok()?;
+    let space = image_color_space(dict).unwrap_or(ImageColorSpace::Gray);
+    let decode = image_decode(dict);
+    let rgba = image_to_rgba(&data, width, height, bits, &space, &decode)?;
+    let encoded = encode_png_rgba(width, height, &rgba);
+    Some(ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(encoded),
+        width,
+        height,
+    ))
+}
+
 fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
     let dict = stream.dict();
     let width = dict
@@ -811,9 +841,6 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
             _ => None,
         })
         .unwrap_or(false);
-    if dict.get::<Object<'_>>(b"SMask").is_some() {
-        return;
-    }
     let filters = stream.filters();
     let filter = filters.first();
     let asset = match filter {
@@ -869,6 +896,14 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
                 ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
             }
         }
+    };
+    let asset = if let Some(mask_stream) = dict.get::<Stream<'_>>(b"SMask") {
+        match soft_mask_asset(&mask_stream) {
+            Some(mask) => asset.with_mask(Arc::new(mask)),
+            None => asset,
+        }
+    } else {
+        asset
     };
     let local = Matrix::scale(1.0 / f64::from(width), 1.0 / f64::from(height))
         .then(Matrix::scale(1.0, -1.0))
