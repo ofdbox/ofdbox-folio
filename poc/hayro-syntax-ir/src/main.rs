@@ -10,8 +10,9 @@ use std::time::Instant;
 
 use hayro_syntax::Filter;
 use hayro_syntax::Pdf;
+use hayro_syntax::content::UntypedIter;
 use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
-use hayro_syntax::page::Page;
+use hayro_syntax::page::{Page, Resources};
 use ofdbox_folio_ir::{
     Cluster, Element, FillRule, FontAsset, Glyph, GlyphRun, Group, ImageAsset, ImageElement,
     ImageFormat, Matrix, Paint, Path, PathElement, Point, Rect, Rgba, Scene, Size, StrokePaint,
@@ -549,7 +550,23 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, stats: &mut 
     stats.images += 1;
 }
 
-fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
+fn array_matrix(array: &Array<'_>) -> Option<Matrix> {
+    let values: Vec<f64> = array
+        .iter::<Object<'_>>()
+        .filter_map(|object| match object {
+            Object::Number(number) => Some(number.as_f64()),
+            _ => None,
+        })
+        .collect();
+    if values.len() < 6 {
+        return None;
+    }
+    Some(Matrix::new(
+        values[0], values[1], values[2], values[3], values[4], values[5],
+    ))
+}
+
+fn build_scene<'a>(page: &'a Page<'a>, stats: &mut Stats) -> Scene {
     let crop = page.intersected_crop_box();
     let width = f64::from(crop.x1 - crop.x0) * PT_TO_MM;
     let height = f64::from(crop.y1 - crop.y0) * PT_TO_MM;
@@ -562,14 +579,39 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
         root: Group::new(page_transform),
         diagnostics: Vec::new(),
     };
-    let resources = page.resources();
-    let fonts = &resources.fonts;
-    let mut font_cache: HashMap<Vec<u8>, Arc<LoadedFont>> = HashMap::new();
     let mut state = State::default();
+    let mut font_cache: HashMap<Vec<u8>, Arc<LoadedFont>> = HashMap::new();
+    let data = page.page_stream().unwrap_or(&[]);
+    execute_content(
+        data,
+        page.resources(),
+        &mut state,
+        &mut scene,
+        stats,
+        &mut font_cache,
+        0,
+    );
+    scene
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_content<'a>(
+    data: &[u8],
+    resources: &Resources<'a>,
+    state: &mut State,
+    scene: &mut Scene,
+    stats: &mut Stats,
+    font_cache: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    depth: usize,
+) {
+    if depth > 8 {
+        stats.skipped_ops += 1;
+        return;
+    }
     let mut stack: Vec<State> = Vec::new();
     let mut path = Path::new();
     let mut current = Point::default();
-    let mut operations = page.operations();
+    let mut operations = UntypedIter::new(data);
     while let Some(instruction) = operations.next() {
         let operator = &**instruction.operator;
         let operands: Vec<&Object<'_>> = instruction.operands().collect();
@@ -577,7 +619,7 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
             b"q" => stack.push(clone_state(&state)),
             b"Q" => {
                 if let Some(previous) = stack.pop() {
-                    state = previous;
+                    *state = previous;
                 }
             }
             b"cm" => {
@@ -603,7 +645,7 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
                     let key = font_name.as_ref().to_vec();
                     if let Some(loaded) = font_cache.get(&key) {
                         state.font = Some(Arc::clone(loaded));
-                    } else if let Some(loaded) = load_font(&fonts, &font_name) {
+                    } else if let Some(loaded) = load_font(&resources.fonts, &font_name) {
                         let loaded = Arc::new(loaded);
                         font_cache.insert(key, Arc::clone(&loaded));
                         state.font = Some(loaded);
@@ -684,14 +726,14 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
             }
             b"Tj" => {
                 if let Some(Object::String(string)) = operands.first().copied() {
-                    show_text(string.as_bytes(), &mut state, &mut scene, stats);
+                    show_text(string.as_bytes(), state, scene, stats);
                 }
             }
             b"'" => {
                 state.line_matrix = Matrix::translate(0.0, -state.leading).then(state.line_matrix);
                 state.text_matrix = state.line_matrix;
                 if let Some(Object::String(string)) = operands.first().copied() {
-                    show_text(string.as_bytes(), &mut state, &mut scene, stats);
+                    show_text(string.as_bytes(), state, scene, stats);
                 }
             }
             b"\"" => {
@@ -705,7 +747,7 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
                 state.line_matrix = Matrix::translate(0.0, -state.leading).then(state.line_matrix);
                 state.text_matrix = state.line_matrix;
                 if let Some(Object::String(string)) = operands.get(2).copied() {
-                    show_text(string.as_bytes(), &mut state, &mut scene, stats);
+                    show_text(string.as_bytes(), state, scene, stats);
                 }
             }
             b"TJ" => {
@@ -721,7 +763,7 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
                                     Matrix::translate(amount, 0.0).then(state.text_matrix);
                             }
                             Object::String(string) => {
-                                show_text(string.as_bytes(), &mut state, &mut scene, stats);
+                                show_text(string.as_bytes(), state, scene, stats);
                             }
                             _ => {}
                         }
@@ -789,8 +831,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
             }
             b"f" | b"F" => flush_path(
                 &mut path,
-                &state,
-                &mut scene,
+                state,
+                scene,
                 stats,
                 FillRule::NonZero,
                 true,
@@ -798,8 +840,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
             ),
             b"f*" => flush_path(
                 &mut path,
-                &state,
-                &mut scene,
+                state,
+                scene,
                 stats,
                 FillRule::EvenOdd,
                 true,
@@ -807,8 +849,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
             ),
             b"S" => flush_path(
                 &mut path,
-                &state,
-                &mut scene,
+                state,
+                scene,
                 stats,
                 FillRule::NonZero,
                 false,
@@ -818,8 +860,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
                 path.close();
                 flush_path(
                     &mut path,
-                    &state,
-                    &mut scene,
+                    state,
+                    scene,
                     stats,
                     FillRule::NonZero,
                     false,
@@ -828,8 +870,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
             }
             b"B" => flush_path(
                 &mut path,
-                &state,
-                &mut scene,
+                state,
+                scene,
                 stats,
                 FillRule::NonZero,
                 true,
@@ -837,8 +879,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
             ),
             b"B*" => flush_path(
                 &mut path,
-                &state,
-                &mut scene,
+                state,
+                scene,
                 stats,
                 FillRule::EvenOdd,
                 true,
@@ -848,8 +890,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
                 path.close();
                 flush_path(
                     &mut path,
-                    &state,
-                    &mut scene,
+                    state,
+                    scene,
                     stats,
                     FillRule::NonZero,
                     true,
@@ -860,8 +902,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
                 path.close();
                 flush_path(
                     &mut path,
-                    &state,
-                    &mut scene,
+                    state,
+                    scene,
                     stats,
                     FillRule::EvenOdd,
                     true,
@@ -897,14 +939,52 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
             b"Do" => {
                 if let Some(Object::Name(name)) = operands.first().copied() {
                     if let Some(stream) = resources.x_objects.get::<Stream<'_>>(name.as_ref()) {
-                        pdf_image(&stream, &state, &mut scene, stats);
+                        let subtype = stream.dict().get::<Name<'_>>(b"Subtype");
+                        if subtype
+                            .as_ref()
+                            .is_some_and(|name| name.as_ref() == b"Form")
+                        {
+                            let form_resources = stream
+                                .dict()
+                                .get::<Dict<'_>>(b"Resources")
+                                .map(|dict| Resources::new(dict))
+                                .unwrap_or_else(|| resources.clone());
+                            let form_matrix = stream
+                                .dict()
+                                .get::<Array<'_>>(b"Matrix")
+                                .and_then(|array| array_matrix(&array))
+                                .unwrap_or(Matrix::IDENTITY);
+                            let saved = clone_state(&state);
+                            state.ctm = form_matrix.then(state.ctm);
+                            if let Ok(data) = stream.decoded_data() {
+                                execute_content(
+                                    &data,
+                                    &form_resources,
+                                    state,
+                                    scene,
+                                    stats,
+                                    font_cache,
+                                    depth + 1,
+                                );
+                            }
+                            *state = saved;
+                        } else {
+                            pdf_image(&stream, state, scene, stats);
+                        }
                     }
+                }
+            }
+            b"BI" => {
+                if let Some(stream) = operands.iter().find_map(|object| match object {
+                    Object::Stream(stream) => Some(stream.clone()),
+                    _ => None,
+                }) {
+                    pdf_image(&stream, state, scene, stats);
                 }
             }
             _ => stats.skipped_ops += 1,
         }
     }
-    scene
 }
 
 fn write_png(

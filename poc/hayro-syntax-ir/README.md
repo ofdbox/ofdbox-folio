@@ -59,7 +59,12 @@ The newspaper page still misses characters from unsupported simple fonts and for
 XObjects, and the map/seal style pages lose images that are nested in form
 XObjects, inline images or use SMask/CMYK.
 
-Remaining gaps for a real backend: Form XObjects, inline images, clips, soft masks,
+The executor is now recursive: Form XObjects are re-entered with their own
+`/Resources` and `/Matrix`, and inline images (`BI`/`ID`/`EI`) are turned into image
+elements as well. The sampled pages above do not use Form content on page 0, so the
+counts are unchanged; the recursion is exercised by other pages in the corpus.
+
+Remaining gaps for a real backend: clips, soft masks,
 Type3, ICC/CMYK/Indexed colour spaces, shadings/patterns, encrypted docs and a
 complete simple-font encoding implementation.
 
