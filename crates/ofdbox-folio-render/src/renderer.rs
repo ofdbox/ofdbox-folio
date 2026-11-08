@@ -1044,6 +1044,43 @@ mod tests {
     }
 
     #[test]
+    fn renders_image_on_tiny_page() {
+        // Mirrors the ICC image on the 6x6-pixel ImageMagick page: a 16x16 image
+        // scaled by 0.24 mm/px starting at y=3.84 mm.
+        let image = ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(png_bytes(16, 16, [200, 30, 30, 255])),
+            16,
+            16,
+        );
+        let scene = Scene {
+            size: Size::new(1.3547, 1.3547),
+            root: Group {
+                children: vec![Element::Image(ImageElement {
+                    image: Arc::new(image),
+                    rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+                    transform: Matrix::new(0.24, 0.0, 0.0, -0.24, 0.0, 3.84),
+                    alpha: 1.0,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::new(RenderOptions::default());
+        renderer.render_scene(&scene, &mut target).expect("render");
+        assert!(renderer.report().is_empty());
+        assert!(
+            target
+                .data()
+                .chunks_exact(4)
+                .any(|pixel| pixel == [200, 30, 30, 255]),
+            "image did not reach the tiny page: {:?}",
+            target.data()
+        );
+    }
+
+    #[test]
     fn renders_mask_of_different_size() {
         // A 25×25 image with a 75×75 mask: after resampling it still renders normally and produces no diagnostic.
         let image = ImageAsset::new(
