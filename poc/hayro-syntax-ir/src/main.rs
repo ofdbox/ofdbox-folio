@@ -277,15 +277,49 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene, stats: &mut Sta
     let mut text = String::new();
     let mut clusters = Vec::new();
     let mut x = 0.0;
-    for pair in bytes.chunks_exact(2) {
-        let code = u32::from(u16::from_be_bytes([pair[0], pair[1]]));
-        let glyph_id = font.glyph_id(code);
+    let codes: Vec<u32> = if font.identity {
+        bytes
+            .chunks_exact(2)
+            .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
+            .collect()
+    } else {
+        bytes.iter().map(|byte| u32::from(*byte)).collect()
+    };
+    for code in codes {
+        let mut glyph_id = if font.identity {
+            font.glyph_id(code)
+        } else {
+            font.face
+                .glyph_index(
+                    font.to_unicode
+                        .get(&code)
+                        .copied()
+                        .or_else(|| char::from_u32(code))
+                        .unwrap_or('\u{FFFD}'),
+                )
+                .map(|glyph| u32::from(glyph.0))
+                .unwrap_or(code)
+        };
         let character = font
             .to_unicode
             .get(&code)
             .copied()
-            .or_else(|| char::from_u32(code))
+            .or_else(|| font.identity.then(|| char::from_u32(code)).flatten())
+            .or_else(|| (!font.identity).then(|| char::from_u32(code)).flatten())
             .unwrap_or('\u{FFFD}');
+        // Prefer the font's own Unicode cmap: PDF CIDToGIDMaps are often stale
+        // or use CIDs that are not glyph ids. Fall back to the PDF mapping only
+        // when the font has no cmap entry for this character.
+        if let Some(mapped) = font.face.glyph_index(character) {
+            if mapped.0 != 0 {
+                glyph_id = u32::from(mapped.0);
+            }
+        }
+        if glyph_id == 0 || glyph_id >= u32::from(font.face.number_of_glyphs()) {
+            if let Some(fallback) = font.face.glyph_index(character) {
+                glyph_id = u32::from(fallback.0);
+            }
+        }
         let units = f64::from(font.face.units_per_em());
         let advance_units = font
             .face
