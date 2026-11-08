@@ -359,14 +359,41 @@ impl Document {
                 font_provider,
             )?),
             #[cfg(feature = "pdf")]
-            SourceFormat::Pdf => Box::new(ofdbox_folio_pdf::PdfDocument::open_bytes_with_fonts(
-                bytes,
-                ofdbox_folio_pdf::PdfReadOptions {
-                    password,
-                    ..ofdbox_folio_pdf::PdfReadOptions::default()
-                },
-                font_provider,
-            )?),
+            SourceFormat::Pdf => {
+                #[cfg(feature = "hayro-syntax")]
+                {
+                    if std::env::var("OFDBOX_PDF_BACKEND")
+                        .is_ok_and(|value| value.eq_ignore_ascii_case("hayro"))
+                    {
+                        Box::new(
+                            ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts(
+                                bytes,
+                                font_provider,
+                            )?,
+                        )
+                    } else {
+                        Box::new(ofdbox_folio_pdf::PdfDocument::open_bytes_with_fonts(
+                            bytes,
+                            ofdbox_folio_pdf::PdfReadOptions {
+                                password,
+                                ..ofdbox_folio_pdf::PdfReadOptions::default()
+                            },
+                            font_provider,
+                        )?)
+                    }
+                }
+                #[cfg(not(feature = "hayro-syntax"))]
+                {
+                    Box::new(ofdbox_folio_pdf::PdfDocument::open_bytes_with_fonts(
+                        bytes,
+                        ofdbox_folio_pdf::PdfReadOptions {
+                            password,
+                            ..ofdbox_folio_pdf::PdfReadOptions::default()
+                        },
+                        font_provider,
+                    )?)
+                }
+            }
             #[cfg(not(feature = "pdf"))]
             SourceFormat::Pdf => {
                 return Err(Error::UnsupportedFormat(

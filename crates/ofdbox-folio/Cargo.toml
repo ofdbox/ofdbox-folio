@@ -26,6 +26,7 @@ zip.workspace = true
 default = ["ofd", "pdf", "docx", "markdown", "layout", "cpu"]
 ofd = ["dep:ofdbox-folio-ofd"]
 pdf = ["dep:ofdbox-folio-pdf"]
+hayro-syntax = ["pdf", "ofdbox-folio-pdf/hayro-syntax"]
 docx = ["dep:ofdbox-folio-docx"]
 markdown = ["dep:ofdbox-folio-markdown"]
 layout = ["dep:ofdbox-folio-layout"]
