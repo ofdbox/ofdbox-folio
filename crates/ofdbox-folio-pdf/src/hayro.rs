@@ -5,6 +5,7 @@
 //! incrementally. Images, Form XObjects, clipping and basic transparency are ported;
 //! soft masks, shadings, patterns and complex colour spaces are not built yet.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use ofdbox_folio_ir::{
     Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, Rgba, Rotation,
     Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
+use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
 use crate::error::PdfError;
 
@@ -39,6 +41,7 @@ fn rotation_of(rotation: HayroRotation) -> Rotation {
 pub struct HayroPdfDocument {
     pdf: Pdf,
     info: DocumentInfo,
+    font_cache: RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
 }
 
 impl HayroPdfDocument {
@@ -61,7 +64,11 @@ impl HayroPdfDocument {
             outline: Vec::new(),
             attachments: Vec::new(),
         };
-        Ok(Self { pdf, info })
+        Ok(Self {
+            pdf,
+            info,
+            font_cache: RefCell::new(HashMap::new()),
+        })
     }
 
     fn page(&self, index: usize) -> Result<&Page<'_>, PdfError> {
@@ -128,6 +135,7 @@ impl DocumentSource for HayroPdfDocument {
                 &mut state,
                 &mut scene,
                 &mut fonts,
+                &self.font_cache,
                 0,
             );
         }
@@ -164,6 +172,7 @@ impl DocumentSource for HayroPdfDocument {
 struct LoadedFont {
     asset: Arc<FontAsset>,
     data: Arc<[u8]>,
+    face: OwnedFace,
     identity: bool,
     cid_to_gid: Option<Vec<u16>>,
     to_unicode: HashMap<u32, char>,
@@ -252,7 +261,11 @@ fn point_of(operands: &[&Object<'_>], index: usize) -> Option<Point> {
     ))
 }
 
-fn load_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<LoadedFont>> {
+fn load_font(
+    fonts: &Dict<'_>,
+    name: &Name<'_>,
+    cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+) -> Option<Arc<LoadedFont>> {
     let font = fonts.get::<Dict<'_>>(name.as_ref())?;
     let subtype = font.get::<Name<'_>>(b"Subtype")?;
     let identity = subtype.as_ref() == b"Type0";
@@ -269,7 +282,13 @@ fn load_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<LoadedFont>> {
     let stream = descriptor
         .get::<Stream<'_>>(b"FontFile2")
         .or_else(|| descriptor.get::<Stream<'_>>(b"FontFile3"))?;
+    let id = stream.obj_id();
+    let key = (id.obj_number, id.gen_number);
+    if let Some(font) = cache.borrow().get(&key) {
+        return Some(Arc::clone(font));
+    }
     let data: Arc<[u8]> = Arc::from(stream.decoded_data().ok()?.into_owned());
+    let face = OwnedFace::from_vec(data.to_vec(), 0).ok()?;
     let cid_to_gid = match descendant.get::<Object<'_>>(b"CIDToGIDMap") {
         Some(Object::Name(name)) if name.as_ref() == b"Identity" => None,
         Some(Object::Stream(stream)) => {
@@ -295,13 +314,16 @@ fn load_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<LoadedFont>> {
     if let Some(base_font) = base_font {
         asset = asset.with_postscript_name(base_font);
     }
-    Some(Arc::new(LoadedFont {
+    let font = Arc::new(LoadedFont {
         asset: Arc::new(asset),
         data,
+        face,
         identity,
         cid_to_gid,
         to_unicode,
-    }))
+    });
+    cache.borrow_mut().insert(key, Arc::clone(&font));
+    Some(font)
 }
 
 fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, char> {
@@ -375,9 +397,7 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
     let Some(font) = state.font.clone() else {
         return;
     };
-    let Some(face) = ttf_parser::Face::parse(&font.data, 0).ok() else {
-        return;
-    };
+    let face = font.face.as_face_ref();
     let mut glyphs = Vec::new();
     let mut text = String::new();
     let mut clusters = Vec::new();
@@ -1000,6 +1020,7 @@ fn execute(
     state: &mut State,
     scene: &mut Scene,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    font_cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
     depth: usize,
 ) {
     if depth > 8 {
@@ -1037,7 +1058,7 @@ fn execute(
                     let key = name.as_ref().to_vec();
                     if let Some(font) = fonts.get(&key) {
                         state.font = Some(Arc::clone(font));
-                    } else if let Some(font) = load_font(&resources.fonts, &name) {
+                    } else if let Some(font) = load_font(&resources.fonts, &name, font_cache) {
                         fonts.insert(key, Arc::clone(&font));
                         state.font = Some(font);
                     }
@@ -1311,7 +1332,15 @@ fn execute(
                             let saved = state.clone();
                             state.ctm = form_matrix.then(state.ctm);
                             if let Ok(data) = stream.decoded_data() {
-                                execute(&data, &form_resources, state, scene, fonts, depth + 1);
+                                execute(
+                                    &data,
+                                    &form_resources,
+                                    state,
+                                    scene,
+                                    fonts,
+                                    font_cache,
+                                    depth + 1,
+                                );
                             }
                             *state = saved;
                         } else {

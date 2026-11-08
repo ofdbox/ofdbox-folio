@@ -24,9 +24,10 @@ png.workspace = true
 thiserror.workspace = true
 ttf-parser.workspace = true
 hayro-syntax = { version = "0.9", optional = true }
+owned_ttf_parser = { workspace = true, optional = true }
 
 [features]
-hayro-syntax = ["dep:hayro-syntax"]
+hayro-syntax = ["dep:hayro-syntax", "dep:owned_ttf_parser"]
 
 [dev-dependencies]
 flate2.workspace = true
