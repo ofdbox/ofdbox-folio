@@ -23,6 +23,10 @@ lopdf.workspace = true
 png.workspace = true
 thiserror.workspace = true
 ttf-parser.workspace = true
+hayro-syntax = { version = "0.9", optional = true }
+
+[features]
+hayro-syntax = ["dep:hayro-syntax"]
 
 [dev-dependencies]
 flate2.workspace = true

@@ -13,6 +13,8 @@ mod error;
 mod frontend;
 mod glyph_names;
 mod glyph_names_data;
+#[cfg(feature = "hayro-syntax")]
+pub mod hayro;
 
 use std::collections::HashMap;
 use std::sync::Arc;

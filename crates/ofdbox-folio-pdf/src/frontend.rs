@@ -208,7 +208,7 @@ pub(crate) fn build_page(
     Ok(page)
 }
 
-fn build_text_layer(scene: &Scene, index: usize) -> TextLayer {
+pub(crate) fn build_text_layer(scene: &Scene, index: usize) -> TextLayer {
     let mut items = Vec::new();
     let mut lines = Vec::new();
     collect_text(&scene.root, Matrix::IDENTITY, &mut items, &mut lines);

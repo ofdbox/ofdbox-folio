@@ -1,0 +1,722 @@
+//! Feature-gated hayro-syntax based PDF source.
+//!
+//! This is the first migration step: it builds Fixed IR text and path content with
+//! `hayro-syntax` alone (no `lopdf`), so the frontend migration can be validated
+//! incrementally. Images, forms, clipping, masks and shadings are not built yet.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use hayro_syntax::Pdf;
+use hayro_syntax::content::UntypedIter;
+use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
+use hayro_syntax::page::Page;
+use ofdbox_folio_ir::{
+    AttachmentId, Cluster, DocumentInfo, DocumentSource, Element, FillRule, FontAsset,
+    FontProvider, Glyph, GlyphRun, Group, Matrix, Metadata, Page as FixedPage, PageError, PageInfo,
+    Paint, Path, PathElement, Point, Rect, Rgba, Rotation, Scene, Size, SourceFormat, StrokePaint,
+    StrokeStyle, TextElement,
+};
+
+use crate::error::PdfError;
+
+const PT_TO_MM: f64 = 25.4 / 72.0;
+
+/// A PDF source backed by hayro-syntax.
+pub struct HayroPdfDocument {
+    pdf: Pdf,
+    info: DocumentInfo,
+}
+
+impl HayroPdfDocument {
+    /// Opens a PDF from in-memory bytes.
+    pub fn open_bytes(bytes: Vec<u8>) -> Result<Self, PdfError> {
+        Self::open_bytes_with_fonts(bytes, None)
+    }
+
+    /// Opens a PDF from in-memory bytes with an optional fallback font provider.
+    pub fn open_bytes_with_fonts(
+        bytes: Vec<u8>,
+        _font_provider: Option<Box<dyn FontProvider>>,
+    ) -> Result<Self, PdfError> {
+        let pdf = Pdf::new(Arc::new(bytes))
+            .map_err(|error| PdfError::Parse(format!("hayro-syntax: {error:?}")))?;
+        let info = DocumentInfo {
+            format: SourceFormat::Pdf,
+            metadata: Metadata::default(),
+            page_count: pdf.pages().len(),
+            outline: Vec::new(),
+            attachments: Vec::new(),
+        };
+        Ok(Self { pdf, info })
+    }
+
+    fn page(&self, index: usize) -> Result<&Page<'_>, PdfError> {
+        self.pdf
+            .pages()
+            .get(index)
+            .ok_or(PdfError::InvalidPage(index))
+    }
+}
+
+impl DocumentSource for HayroPdfDocument {
+    fn info(&self) -> &DocumentInfo {
+        &self.info
+    }
+
+    fn page_info(&self, index: usize) -> Result<PageInfo, PageError> {
+        let page = self.page(index)?;
+        let crop = page.intersected_crop_box();
+        let media = page.media_box();
+        Ok(PageInfo {
+            media_box: Rect::new(
+                f64::from(media.x0) * PT_TO_MM,
+                f64::from(media.y0) * PT_TO_MM,
+                f64::from(media.x1 - media.x0) * PT_TO_MM,
+                f64::from(media.y1 - media.y0) * PT_TO_MM,
+            ),
+            crop_box: Rect::new(
+                f64::from(crop.x0) * PT_TO_MM,
+                f64::from(crop.y0) * PT_TO_MM,
+                f64::from(crop.x1 - crop.x0) * PT_TO_MM,
+                f64::from(crop.y1 - crop.y0) * PT_TO_MM,
+            ),
+            rotation: Rotation::None,
+            label: None,
+        })
+    }
+
+    fn load_page(&mut self, index: usize) -> Result<FixedPage, PageError> {
+        let page = self.page(index)?;
+        let crop = page.intersected_crop_box();
+        let mut scene = Scene {
+            size: Size::new(
+                f64::from(crop.x1 - crop.x0) * PT_TO_MM,
+                f64::from(crop.y1 - crop.y0) * PT_TO_MM,
+            ),
+            root: Group::new(Matrix::scale(PT_TO_MM, -PT_TO_MM).then(Matrix::translate(
+                -f64::from(crop.x0) * PT_TO_MM,
+                f64::from(crop.y0) * PT_TO_MM + f64::from(crop.y1 - crop.y0) * PT_TO_MM,
+            ))),
+            diagnostics: Vec::new(),
+        };
+        let mut state = State::default();
+        let mut fonts = HashMap::new();
+        if let Some(data) = page.page_stream() {
+            execute(
+                data,
+                page.resources(),
+                &mut state,
+                &mut scene,
+                &mut fonts,
+                0,
+            );
+        }
+        let media = page.media_box();
+        let info = PageInfo {
+            media_box: Rect::new(
+                f64::from(media.x0) * PT_TO_MM,
+                f64::from(media.y0) * PT_TO_MM,
+                f64::from(media.x1 - media.x0) * PT_TO_MM,
+                f64::from(media.y1 - media.y0) * PT_TO_MM,
+            ),
+            crop_box: Rect::new(
+                f64::from(crop.x0) * PT_TO_MM,
+                f64::from(crop.y0) * PT_TO_MM,
+                f64::from(crop.x1 - crop.x0) * PT_TO_MM,
+                f64::from(crop.y1 - crop.y0) * PT_TO_MM,
+            ),
+            rotation: Rotation::None,
+            label: None,
+        };
+        let text = crate::frontend::build_text_layer(&scene, index);
+        let mut page = FixedPage::new(info, scene);
+        page.text = text;
+        Ok(page)
+    }
+
+    fn load_attachment(&mut self, _id: AttachmentId) -> Result<Arc<[u8]>, PageError> {
+        Err(PageError::Unsupported(
+            "hayro-syntax backend has no attachments yet".to_owned(),
+        ))
+    }
+}
+
+struct LoadedFont {
+    asset: Arc<FontAsset>,
+    data: Arc<[u8]>,
+    identity: bool,
+    cid_to_gid: Option<Vec<u16>>,
+    to_unicode: HashMap<u32, char>,
+}
+
+impl LoadedFont {
+    fn glyph_id(&self, code: u32) -> u32 {
+        if self.identity {
+            self.cid_to_gid
+                .as_ref()
+                .and_then(|map| map.get(code as usize).copied())
+                .map(u32::from)
+                .unwrap_or(code)
+        } else {
+            code
+        }
+    }
+}
+
+#[derive(Clone)]
+struct State {
+    ctm: Matrix,
+    font: Option<Arc<LoadedFont>>,
+    font_size: f64,
+    horizontal_scale: f64,
+    leading: f64,
+    char_spacing: f64,
+    word_spacing: f64,
+    text_matrix: Matrix,
+    line_matrix: Matrix,
+    fill: Rgba,
+    stroke: Rgba,
+    line_width: f64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            ctm: Matrix::IDENTITY,
+            font: None,
+            font_size: 0.0,
+            horizontal_scale: 1.0,
+            leading: 0.0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            text_matrix: Matrix::IDENTITY,
+            line_matrix: Matrix::IDENTITY,
+            fill: Rgba::BLACK,
+            stroke: Rgba::BLACK,
+            line_width: 1.0,
+        }
+    }
+}
+
+fn number_of(object: &Object<'_>) -> Option<f64> {
+    match object {
+        Object::Number(value) => Some(value.as_f64()),
+        _ => None,
+    }
+}
+
+fn matrix_of(operands: &[&Object<'_>]) -> Option<Matrix> {
+    if operands.len() < 6 {
+        return None;
+    }
+    Some(Matrix::new(
+        number_of(operands[0])?,
+        number_of(operands[1])?,
+        number_of(operands[2])?,
+        number_of(operands[3])?,
+        number_of(operands[4])?,
+        number_of(operands[5])?,
+    ))
+}
+
+fn point_of(operands: &[&Object<'_>], index: usize) -> Option<Point> {
+    Some(Point::new(
+        number_of(operands.get(index)?)?,
+        number_of(operands.get(index + 1)?)?,
+    ))
+}
+
+fn load_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<LoadedFont>> {
+    let font = fonts.get::<Dict<'_>>(name.as_ref())?;
+    let subtype = font.get::<Name<'_>>(b"Subtype")?;
+    let identity = subtype.as_ref() == b"Type0";
+    let descendant = if identity {
+        font.get::<Array<'_>>(b"DescendantFonts")?
+            .iter::<Dict<'_>>()
+            .next()?
+    } else {
+        font.clone()
+    };
+    let descriptor = descendant
+        .get::<Dict<'_>>(b"FontDescriptor")
+        .or_else(|| font.get::<Dict<'_>>(b"FontDescriptor"))?;
+    let stream = descriptor
+        .get::<Stream<'_>>(b"FontFile2")
+        .or_else(|| descriptor.get::<Stream<'_>>(b"FontFile3"))?;
+    let data: Arc<[u8]> = Arc::from(stream.decoded_data().ok()?.into_owned());
+    let cid_to_gid = match descendant.get::<Object<'_>>(b"CIDToGIDMap") {
+        Some(Object::Name(name)) if name.as_ref() == b"Identity" => None,
+        Some(Object::Stream(stream)) => {
+            let bytes = stream.decoded_data().ok()?.into_owned();
+            Some(
+                bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                    .collect(),
+            )
+        }
+        _ => None,
+    };
+    let to_unicode = font
+        .get::<Stream<'_>>(b"ToUnicode")
+        .and_then(|stream| stream.decoded_data().ok())
+        .map(|bytes| parse_to_unicode(&bytes))
+        .unwrap_or_default();
+    let base_font = font
+        .get::<Name<'_>>(b"BaseFont")
+        .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
+    let mut asset = FontAsset::new(Arc::clone(&data), 0);
+    if let Some(base_font) = base_font {
+        asset = asset.with_postscript_name(base_font);
+    }
+    Some(Arc::new(LoadedFont {
+        asset: Arc::new(asset),
+        data,
+        identity,
+        cid_to_gid,
+        to_unicode,
+    }))
+}
+
+fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, char> {
+    let text = String::from_utf8_lossy(bytes);
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut map = HashMap::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        match tokens[index] {
+            "beginbfchar" => {
+                index += 1;
+                while index + 1 < tokens.len() && tokens[index] != "endbfchar" {
+                    if let (Some(source), Some(destination)) =
+                        (hex_token(tokens[index]), hex_token(tokens[index + 1]))
+                        && let (Some(code), Some(value)) = (source.first(), destination.first())
+                        && let Some(character) = char::from_u32(u32::from(*value))
+                    {
+                        map.insert(u32::from(*code), character);
+                    }
+                    index += 2;
+                }
+            }
+            "beginbfrange" => {
+                index += 1;
+                while index + 2 < tokens.len() && tokens[index] != "endbfrange" {
+                    if let (Some(start), Some(end)) =
+                        (hex_token(tokens[index]), hex_token(tokens[index + 1]))
+                        && let (Some(start), Some(end)) =
+                            (start.first().copied(), end.first().copied())
+                    {
+                        if let Some(base) = hex_token(tokens[index + 2])
+                            && let Some(base) = base.first()
+                        {
+                            for code in start..=end {
+                                let value = u32::from(*base) + u32::from(code - start);
+                                if let Some(character) = char::from_u32(value) {
+                                    map.insert(u32::from(code), character);
+                                }
+                            }
+                        }
+                    }
+                    index += 3;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    map
+}
+
+fn hex_token(token: &str) -> Option<Vec<u16>> {
+    let token = token.trim().strip_prefix('<')?.strip_suffix('>')?;
+    let digits: String = token
+        .chars()
+        .filter(|character| character.is_ascii_hexdigit())
+        .collect();
+    if digits.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        digits
+            .as_bytes()
+            .chunks(4)
+            .filter_map(|chunk| std::str::from_utf8(chunk).ok())
+            .filter_map(|chunk| u16::from_str_radix(chunk, 16).ok())
+            .collect(),
+    )
+}
+
+fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
+    let Some(font) = state.font.clone() else {
+        return;
+    };
+    let Some(face) = ttf_parser::Face::parse(&font.data, 0).ok() else {
+        return;
+    };
+    let mut glyphs = Vec::new();
+    let mut text = String::new();
+    let mut clusters = Vec::new();
+    let mut x = 0.0;
+    let codes: Vec<u32> = if font.identity {
+        bytes
+            .chunks_exact(2)
+            .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
+            .collect()
+    } else {
+        bytes.iter().map(|byte| u32::from(*byte)).collect()
+    };
+    for code in codes {
+        let character = font
+            .to_unicode
+            .get(&code)
+            .copied()
+            .or_else(|| char::from_u32(code))
+            .unwrap_or('\u{FFFD}');
+        let mut glyph_id = font.glyph_id(code);
+        if glyph_id == 0 || glyph_id >= u32::from(face.number_of_glyphs()) {
+            if let Some(mapped) = face.glyph_index(character) {
+                glyph_id = u32::from(mapped.0);
+            }
+        }
+        let units = f64::from(face.units_per_em());
+        let advance = f64::from(
+            face.glyph_hor_advance(ttf_parser::GlyphId(u16::try_from(glyph_id).unwrap_or(0)))
+                .unwrap_or(0),
+        ) * state.font_size
+            / units
+            + state.char_spacing
+            + if character == ' ' {
+                state.word_spacing
+            } else {
+                0.0
+            };
+        let index = text.chars().count() as u32;
+        text.push(character);
+        clusters.push(Cluster {
+            text_start: index,
+            text_end: index + 1,
+            glyph_start: glyphs.len() as u32,
+            glyph_end: glyphs.len() as u32 + 1,
+        });
+        glyphs.push(Glyph {
+            id: glyph_id,
+            x,
+            y: 0.0,
+            advance,
+        });
+        x += advance;
+    }
+    if glyphs.is_empty() {
+        return;
+    }
+    let run = Arc::new(GlyphRun::new(text, glyphs, clusters));
+    let transform = Matrix::scale(state.horizontal_scale, 1.0)
+        .then(Matrix::scale(1.0, -1.0))
+        .then(state.text_matrix)
+        .then(state.ctm);
+    let element = TextElement {
+        font: Arc::clone(&font.asset),
+        font_size: state.font_size,
+        transform,
+        run,
+        fill: Some(Paint::Color(state.fill)),
+        stroke: None,
+    };
+    scene.root.children.push(Element::Text(element));
+    state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
+}
+
+fn flush_path(
+    path: &mut Path,
+    state: &State,
+    scene: &mut Scene,
+    rule: FillRule,
+    fill: bool,
+    stroke: bool,
+) {
+    if path.is_empty() {
+        return;
+    }
+    let fill_paint = fill.then_some(Paint::Color(state.fill));
+    let stroke_paint = stroke.then_some(StrokePaint {
+        paint: Paint::Color(state.stroke),
+        style: StrokeStyle {
+            width: state.line_width * PT_TO_MM,
+            ..StrokeStyle::default()
+        },
+    });
+    scene.root.children.push(Element::Group(Group {
+        transform: state.ctm,
+        children: vec![Element::Path(PathElement {
+            path: Arc::new(std::mem::take(path)),
+            transform: Matrix::IDENTITY,
+            fill: fill_paint,
+            stroke: stroke_paint,
+            rule,
+        })],
+        ..Group::default()
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    data: &[u8],
+    resources: &hayro_syntax::page::Resources<'_>,
+    state: &mut State,
+    scene: &mut Scene,
+    fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let mut operations = UntypedIter::new(data);
+    let mut stack: Vec<State> = Vec::new();
+    let mut path = Path::new();
+    let mut current = Point::default();
+    while let Some(instruction) = operations.next() {
+        let operator = &**instruction.operator;
+        let operands: Vec<&Object<'_>> = instruction.operands().collect();
+        match operator {
+            b"q" => stack.push(state.clone()),
+            b"Q" => {
+                if let Some(previous) = stack.pop() {
+                    *state = previous;
+                }
+            }
+            b"cm" => {
+                if let Some(value) = matrix_of(&operands) {
+                    state.ctm = value.then(state.ctm);
+                }
+            }
+            b"BT" => {
+                state.text_matrix = Matrix::IDENTITY;
+                state.line_matrix = Matrix::IDENTITY;
+            }
+            b"ET" => {}
+            b"Tf" => {
+                if let Some(size) = operands.get(1).and_then(|object| number_of(object)) {
+                    state.font_size = size;
+                }
+                if let Some(Object::Name(name)) = operands.first().copied() {
+                    let key = name.as_ref().to_vec();
+                    if let Some(font) = fonts.get(&key) {
+                        state.font = Some(Arc::clone(font));
+                    } else if let Some(font) = load_font(&resources.fonts, &name) {
+                        fonts.insert(key, Arc::clone(&font));
+                        state.font = Some(font);
+                    }
+                }
+            }
+            b"Tm" => {
+                if let Some(value) = matrix_of(&operands) {
+                    state.text_matrix = value;
+                    state.line_matrix = value;
+                }
+            }
+            b"Td" => {
+                if let (Some(tx), Some(ty)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                ) {
+                    state.line_matrix = Matrix::translate(tx, ty).then(state.line_matrix);
+                    state.text_matrix = state.line_matrix;
+                }
+            }
+            b"TD" => {
+                if let (Some(tx), Some(ty)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                ) {
+                    state.leading = -ty;
+                    state.line_matrix = Matrix::translate(tx, ty).then(state.line_matrix);
+                    state.text_matrix = state.line_matrix;
+                }
+            }
+            b"T*" => {
+                state.line_matrix = Matrix::translate(0.0, -state.leading).then(state.line_matrix);
+                state.text_matrix = state.line_matrix;
+            }
+            b"TL" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.leading = value;
+                }
+            }
+            b"Tc" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.char_spacing = value;
+                }
+            }
+            b"Tw" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.word_spacing = value;
+                }
+            }
+            b"Tz" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.horizontal_scale = value / 100.0;
+                }
+            }
+            b"rg" => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                    operands.get(2).and_then(|object| number_of(object)),
+                ) {
+                    state.fill = Rgba::new(
+                        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+                        255,
+                    );
+                }
+            }
+            b"g" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    let value = (value * 255.0).round().clamp(0.0, 255.0) as u8;
+                    state.fill = Rgba::new(value, value, value, 255);
+                }
+            }
+            b"RG" => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                    operands.get(2).and_then(|object| number_of(object)),
+                ) {
+                    state.stroke = Rgba::new(
+                        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+                        255,
+                    );
+                }
+            }
+            b"G" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    let value = (value * 255.0).round().clamp(0.0, 255.0) as u8;
+                    state.stroke = Rgba::new(value, value, value, 255);
+                }
+            }
+            b"Tj" => {
+                if let Some(Object::String(string)) = operands.first().copied() {
+                    show_text(string.as_bytes(), state, scene);
+                }
+            }
+            b"'" => {
+                state.line_matrix = Matrix::translate(0.0, -state.leading).then(state.line_matrix);
+                state.text_matrix = state.line_matrix;
+                if let Some(Object::String(string)) = operands.first().copied() {
+                    show_text(string.as_bytes(), state, scene);
+                }
+            }
+            b"TJ" => {
+                if let Some(Object::Array(array)) = operands.first().copied() {
+                    let mut iter = array.flex_iter();
+                    while let Some(object) = iter.next::<Object<'_>>() {
+                        match object {
+                            Object::Number(adjust) => {
+                                let amount = -adjust.as_f64() / 1000.0
+                                    * state.font_size
+                                    * state.horizontal_scale;
+                                state.text_matrix =
+                                    Matrix::translate(amount, 0.0).then(state.text_matrix);
+                            }
+                            Object::String(string) => {
+                                show_text(string.as_bytes(), state, scene);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            b"m" => {
+                if let Some(point) = point_of(&operands, 0) {
+                    current = point;
+                    path.move_to(point);
+                }
+            }
+            b"l" => {
+                if let Some(point) = point_of(&operands, 0) {
+                    current = point;
+                    path.line_to(point);
+                }
+            }
+            b"c" => {
+                if let (Some(c1), Some(c2), Some(end)) = (
+                    point_of(&operands, 0),
+                    point_of(&operands, 2),
+                    point_of(&operands, 4),
+                ) {
+                    path.cubic_to(c1, c2, end);
+                    current = end;
+                }
+            }
+            b"h" => path.close(),
+            b"re" => {
+                let x = operands
+                    .first()
+                    .and_then(|object| number_of(object))
+                    .unwrap_or(0.0);
+                let y = operands
+                    .get(1)
+                    .and_then(|object| number_of(object))
+                    .unwrap_or(0.0);
+                let width = operands
+                    .get(2)
+                    .and_then(|object| number_of(object))
+                    .unwrap_or(0.0);
+                let height = operands
+                    .get(3)
+                    .and_then(|object| number_of(object))
+                    .unwrap_or(0.0);
+                path.move_to(Point::new(x, y));
+                path.line_to(Point::new(x + width, y));
+                path.line_to(Point::new(x + width, y + height));
+                path.line_to(Point::new(x, y + height));
+                path.close();
+                current = Point::new(x, y);
+            }
+            b"f" | b"F" => flush_path(&mut path, state, scene, FillRule::NonZero, true, false),
+            b"f*" => flush_path(&mut path, state, scene, FillRule::EvenOdd, true, false),
+            b"S" => flush_path(&mut path, state, scene, FillRule::NonZero, false, true),
+            b"s" => {
+                path.close();
+                flush_path(&mut path, state, scene, FillRule::NonZero, false, true);
+            }
+            b"B" => flush_path(&mut path, state, scene, FillRule::NonZero, true, true),
+            b"B*" => flush_path(&mut path, state, scene, FillRule::EvenOdd, true, true),
+            b"b" => {
+                path.close();
+                flush_path(&mut path, state, scene, FillRule::NonZero, true, true);
+            }
+            b"b*" => {
+                path.close();
+                flush_path(&mut path, state, scene, FillRule::EvenOdd, true, true);
+            }
+            b"n" => path = Path::new(),
+            b"w" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.line_width = value;
+                }
+            }
+            b"W" | b"W*" | b"gs" | b"Do" | b"BI" | b"sh" => {}
+            _ => {}
+        }
+    }
+    let _ = current;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_and_builds_a_text_page() {
+        let bytes = include_bytes!("../tests/fixtures/hayro-simple-text.pdf").to_vec();
+        let mut document = HayroPdfDocument::open_bytes(bytes).expect("open");
+        assert_eq!(document.info().page_count, 1);
+        let page = document.load_page(0).expect("page");
+        let text = page.text.plain_text();
+        assert!(text.contains("Hello"), "extracted text: {text:?}");
+    }
+}
