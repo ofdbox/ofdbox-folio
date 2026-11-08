@@ -59,3 +59,7 @@ required-features = ["gpu30"]
 
 [lints]
 workspace = true
+
+[[example]]
+name = "hayro_path"
+required-features = ["hayro-syntax"]

@@ -441,8 +441,48 @@ impl Document {
     /// Opens a document from a file.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, Error> {
-        let bytes = std::fs::read(path)?;
-        Self::open_bytes(bytes, options)
+        #[cfg(all(feature = "pdf", feature = "hayro-syntax"))]
+        {
+            use std::io::Read;
+
+            let path = path.as_ref();
+            let OpenOptions {
+                format,
+                cache,
+                font_provider,
+                password,
+            } = options;
+            let mut header = [0_u8; 1024];
+            let mut file = std::fs::File::open(path)?;
+            let read = file.read(&mut header)?;
+            drop(file);
+            let detected = format.or_else(|| detect_format(&header[..read]).ok());
+            let use_hayro = std::env::var("OFDBOX_PDF_BACKEND")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("hayro"));
+            let use_mmap = std::env::var("OFDBOX_PDF_MMAP").map_or(true, |value| value != "0");
+            if detected == Some(SourceFormat::Pdf) && use_hayro && use_mmap {
+                let document = ofdbox_folio_pdf::hayro::HayroPdfDocument::open_mmap(path)?;
+                return Ok(Self::from_source(
+                    Box::new(document),
+                    ReaderOptions { cache },
+                ));
+            }
+            let bytes = std::fs::read(path)?;
+            return Self::open_bytes(
+                bytes,
+                OpenOptions {
+                    format: detected,
+                    cache,
+                    font_provider,
+                    password,
+                },
+            );
+        }
+        #[cfg(not(all(feature = "pdf", feature = "hayro-syntax")))]
+        {
+            let bytes = std::fs::read(path)?;
+            Self::open_bytes(bytes, options)
+        }
     }
 
     /// Document-level information.
