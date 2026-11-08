@@ -1,0 +1,19 @@
+[package]
+name = "hayro-lazy-poc"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace so the PoC is not picked up by the folio workspace or its CI.
+[workspace]
+
+[dependencies]
+hayro-syntax = "0.9"
+hayro-interpret = "0.9"
+hayro = "0.9"
+kurbo = "0.13"
+lopdf = "0.45"
+memmap2 = "0.9"
+
+[profile.release]
+debug = false
