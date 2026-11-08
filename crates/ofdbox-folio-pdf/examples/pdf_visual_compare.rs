@@ -96,8 +96,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(output)?;
     }
     let mut files = Vec::new();
-    collect(Path::new(directory), &mut files);
-    files.sort();
+    let root = Path::new(directory);
+    if root.is_file() {
+        files.push(root.to_path_buf());
+    } else {
+        collect(root, &mut files);
+        files.sort();
+    }
     println!("file\tpage\tlopdf_px\thayro_px\tmean_diff\tchanged_pct\tstatus");
     let mut ok = 0usize;
     let mut failed = 0usize;
