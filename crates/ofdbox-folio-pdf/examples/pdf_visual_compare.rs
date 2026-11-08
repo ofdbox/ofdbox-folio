@@ -1,6 +1,10 @@
 //! Renders each PDF page with both backends and compares the resulting pixels.
 //!
 //! cargo run -p ofdbox-folio-pdf --features hayro-syntax --example pdf_visual_compare -- <dir> [pages|all] [out-dir]
+//!
+//! The lopdf backend is only a baseline, not ground truth: it renders some
+//! Indexed/grayscale images blank, so a large difference can be a lopdf bug
+//! rather than a hayro-syntax bug. Verify outliers against a reference viewer.
 
 #[cfg(feature = "hayro-syntax")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
