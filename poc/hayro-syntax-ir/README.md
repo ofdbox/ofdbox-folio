@@ -42,6 +42,27 @@ text item: "Second line with numbers 12345."
 
 The rendered output is visually identical to the source PDF at 96 dpi.
 
+## Real corpus pages
+
+After adding path/image operators and simple-font loading, the spike was run on real
+PDFs from `../pdf_export`:
+
+| PDF | text runs | paths | images | scene build | render |
+|---|---:|---:|---:|---:|---:|
+| `测试.ofd.pdf` page 0 | 560 | 24 | 0 | 1.7 ms | 12.3 ms |
+| `ReaderManual.pdf` page 0 | 51 | 0 | 0 | 1.2 ms | 5.6 ms |
+| `renminribao20200101.pdf` page 0 | 3502 | 7 | 3 | 10.2 ms | 54.6 ms |
+
+Type0/Identity-H text is extracted and positioned correctly (e.g. `保函编号`,
+`数科OFD文档处理软件`); path fills/strokes and basic image XObjects are painted.
+The newspaper page still misses characters from unsupported simple fonts and form
+XObjects, and the map/seal style pages lose images that are nested in form
+XObjects, inline images or use SMask/CMYK.
+
+Remaining gaps for a real backend: Form XObjects, inline images, clips, soft masks,
+Type3, ICC/CMYK/Indexed colour spaces, shadings/patterns, encrypted docs and a
+complete simple-font encoding implementation.
+
 ## Important API finding
 
 `hayro_syntax::content::TypedInstruction` is **private** in hayro-syntax 0.9.

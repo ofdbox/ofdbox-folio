@@ -8,12 +8,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use hayro_syntax::Filter;
 use hayro_syntax::Pdf;
 use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use hayro_syntax::page::Page;
 use ofdbox_folio_ir::{
-    Cluster, Element, FontAsset, Glyph, GlyphRun, Group, Matrix, Paint, Rgba, Scene, Size,
-    TextElement,
+    Cluster, Element, FillRule, FontAsset, Glyph, GlyphRun, Group, ImageAsset, ImageElement,
+    ImageFormat, Matrix, Paint, Path, PathElement, Point, Rect, Rgba, Scene, Size, StrokePaint,
+    StrokeStyle, TextElement,
 };
 use ofdbox_folio_render::{CpuRenderer, RasterTarget};
 
@@ -23,6 +25,8 @@ const PT_TO_MM: f64 = 25.4 / 72.0;
 struct Stats {
     text_runs: usize,
     glyphs: usize,
+    paths: usize,
+    images: usize,
     skipped_ops: usize,
     missing_glyphs: usize,
 }
@@ -216,6 +220,8 @@ struct State {
     text_matrix: Matrix,
     line_matrix: Matrix,
     fill: Rgba,
+    stroke: Rgba,
+    line_width: f64,
 }
 
 impl Default for State {
@@ -231,6 +237,8 @@ impl Default for State {
             text_matrix: Matrix::IDENTITY,
             line_matrix: Matrix::IDENTITY,
             fill: Rgba::BLACK,
+            stroke: Rgba::BLACK,
+            line_width: 1.0,
         }
     }
 }
@@ -355,7 +363,190 @@ fn clone_state(state: &State) -> State {
         text_matrix: state.text_matrix,
         line_matrix: state.line_matrix,
         fill: state.fill,
+        stroke: state.stroke,
+        line_width: state.line_width,
     }
+}
+
+fn flush_path(
+    path: &mut Path,
+    state: &State,
+    scene: &mut Scene,
+    stats: &mut Stats,
+    fill_rule: FillRule,
+    fill: bool,
+    stroke: bool,
+) {
+    if path.is_empty() {
+        return;
+    }
+    if fill || stroke {
+        let fill_paint = fill.then_some(Paint::Color(state.fill));
+        let stroke_paint = stroke.then_some(StrokePaint {
+            paint: Paint::Color(state.stroke),
+            style: StrokeStyle {
+                width: state.line_width,
+                ..StrokeStyle::default()
+            },
+        });
+        scene.root.children.push(Element::Group(Group {
+            transform: state.ctm,
+            children: vec![Element::Path(PathElement {
+                path: Arc::new(std::mem::take(path)),
+                transform: Matrix::IDENTITY,
+                fill: fill_paint,
+                stroke: stroke_paint,
+                rule: fill_rule,
+            })],
+            ..Group::default()
+        }));
+        stats.paths += 1;
+    }
+    *path = Path::new();
+}
+
+fn point_of(objects: &[&Object<'_>], index: usize) -> Option<Point> {
+    let x = number_of(objects.get(index)?)?;
+    let y = number_of(objects.get(index + 1)?)?;
+    Some(Point::new(x, y))
+}
+
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(rgba).expect("png data");
+    }
+    out
+}
+
+fn image_color_space(dict: &Dict<'_>) -> Option<Vec<u8>> {
+    let object = dict.get::<Object<'_>>(b"ColorSpace")?;
+    let name = match object {
+        Object::Name(name) => name,
+        Object::Array(array) => array.iter::<Name<'_>>().next()?,
+        _ => return None,
+    };
+    Some(name.as_ref().to_vec())
+}
+
+fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, stats: &mut Stats) {
+    let dict = stream.dict();
+    let width = dict
+        .get::<Object<'_>>(b"Width")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    let height = dict
+        .get::<Object<'_>>(b"Height")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let bits = dict
+        .get::<Object<'_>>(b"BitsPerComponent")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(8.0) as u32;
+    let image_mask = dict
+        .get::<Object<'_>>(b"ImageMask")
+        .and_then(|object| match object {
+            Object::Boolean(value) => Some(value),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if dict.get::<Object<'_>>(b"SMask").is_some() {
+        stats.skipped_ops += 1;
+        return;
+    }
+    let filters = stream.filters();
+    let filter = filters.first();
+    let asset = match filter {
+        Some(Filter::DctDecode) => {
+            let data = stream.raw_data().into_owned();
+            ImageAsset::new(ImageFormat::Jpeg, Arc::from(data), width, height)
+        }
+        Some(Filter::Jbig2Decode) => {
+            let data = stream.raw_data().into_owned();
+            ImageAsset::new(ImageFormat::Jbig2, Arc::from(data), width, height)
+        }
+        Some(Filter::CcittFaxDecode) => {
+            let data = stream.raw_data().into_owned();
+            ImageAsset::new(ImageFormat::Ccitt, Arc::from(data), width, height)
+        }
+        Some(Filter::JpxDecode) => {
+            stats.skipped_ops += 1;
+            return;
+        }
+        _ => {
+            let Ok(data) = stream.decoded_data() else {
+                return;
+            };
+            let color_space = if image_mask {
+                Vec::new()
+            } else {
+                let Some(space) = image_color_space(dict) else {
+                    return;
+                };
+                space
+            };
+            if bits != 8 && !image_mask {
+                stats.skipped_ops += 1;
+                return;
+            }
+            let pixels = width as usize * height as usize;
+            let rgba = if image_mask {
+                if data.len() < pixels.div_ceil(8) * height as usize {
+                    return;
+                }
+                let mut rgba = vec![0u8; pixels * 4];
+                for y in 0..height as usize {
+                    for x in 0..width as usize {
+                        let byte = data[y * (width as usize).div_ceil(8) + x / 8];
+                        let value = (byte >> (7 - (x % 8))) & 1;
+                        if value == 0 {
+                            rgba[(y * width as usize + x) * 4..][..4]
+                                .copy_from_slice(&state.fill.to_array());
+                        }
+                    }
+                }
+                rgba
+            } else if color_space.as_slice() == b"DeviceRGB" && data.len() >= pixels * 3 {
+                let mut rgba = Vec::with_capacity(pixels * 4);
+                for pixel in data.chunks_exact(3).take(pixels) {
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                }
+                rgba
+            } else if color_space.as_slice() == b"DeviceGray" && data.len() >= pixels {
+                let mut rgba = Vec::with_capacity(pixels * 4);
+                for &value in data.iter().take(pixels) {
+                    rgba.extend_from_slice(&[value, value, value, 255]);
+                }
+                rgba
+            } else {
+                stats.skipped_ops += 1;
+                return;
+            };
+            let encoded = encode_png_rgba(width, height, &rgba);
+            ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
+        }
+    };
+    let local = Matrix::scale(1.0 / f64::from(width), 1.0 / f64::from(height))
+        .then(Matrix::scale(1.0, -1.0))
+        .then(Matrix::translate(0.0, 1.0));
+    scene.root.children.push(Element::Group(Group {
+        transform: state.ctm,
+        children: vec![Element::Image(ImageElement {
+            image: Arc::new(asset),
+            rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            transform: local,
+            alpha: 1.0,
+        })],
+        ..Group::default()
+    }));
+    stats.images += 1;
 }
 
 fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
@@ -376,6 +567,8 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
     let mut font_cache: HashMap<Vec<u8>, Arc<LoadedFont>> = HashMap::new();
     let mut state = State::default();
     let mut stack: Vec<State> = Vec::new();
+    let mut path = Path::new();
+    let mut current = Point::default();
     let mut operations = page.operations();
     while let Some(instruction) = operations.next() {
         let operator = &**instruction.operator;
@@ -535,6 +728,179 @@ fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
                     }
                 }
             }
+            b"m" => {
+                if let Some(point) = point_of(&operands, 0) {
+                    current = point;
+                    path.move_to(point);
+                }
+            }
+            b"l" => {
+                if let Some(point) = point_of(&operands, 0) {
+                    current = point;
+                    path.line_to(point);
+                }
+            }
+            b"c" => {
+                if let (Some(c1), Some(c2), Some(end)) = (
+                    point_of(&operands, 0),
+                    point_of(&operands, 2),
+                    point_of(&operands, 4),
+                ) {
+                    path.cubic_to(c1, c2, end);
+                    current = end;
+                }
+            }
+            b"v" => {
+                if let (Some(c2), Some(end)) = (point_of(&operands, 0), point_of(&operands, 2)) {
+                    path.cubic_to(current, c2, end);
+                    current = end;
+                }
+            }
+            b"y" => {
+                if let (Some(c1), Some(end)) = (point_of(&operands, 0), point_of(&operands, 2)) {
+                    path.cubic_to(c1, end, end);
+                    current = end;
+                }
+            }
+            b"h" => path.close(),
+            b"re" => {
+                let x = operands
+                    .first()
+                    .and_then(|object| number_of(object))
+                    .unwrap_or(0.0);
+                let y = operands
+                    .get(1)
+                    .and_then(|object| number_of(object))
+                    .unwrap_or(0.0);
+                let width = operands
+                    .get(2)
+                    .and_then(|object| number_of(object))
+                    .unwrap_or(0.0);
+                let height = operands
+                    .get(3)
+                    .and_then(|object| number_of(object))
+                    .unwrap_or(0.0);
+                path.move_to(Point::new(x, y));
+                path.line_to(Point::new(x + width, y));
+                path.line_to(Point::new(x + width, y + height));
+                path.line_to(Point::new(x, y + height));
+                path.close();
+                current = Point::new(x, y);
+            }
+            b"f" | b"F" => flush_path(
+                &mut path,
+                &state,
+                &mut scene,
+                stats,
+                FillRule::NonZero,
+                true,
+                false,
+            ),
+            b"f*" => flush_path(
+                &mut path,
+                &state,
+                &mut scene,
+                stats,
+                FillRule::EvenOdd,
+                true,
+                false,
+            ),
+            b"S" => flush_path(
+                &mut path,
+                &state,
+                &mut scene,
+                stats,
+                FillRule::NonZero,
+                false,
+                true,
+            ),
+            b"s" => {
+                path.close();
+                flush_path(
+                    &mut path,
+                    &state,
+                    &mut scene,
+                    stats,
+                    FillRule::NonZero,
+                    false,
+                    true,
+                );
+            }
+            b"B" => flush_path(
+                &mut path,
+                &state,
+                &mut scene,
+                stats,
+                FillRule::NonZero,
+                true,
+                true,
+            ),
+            b"B*" => flush_path(
+                &mut path,
+                &state,
+                &mut scene,
+                stats,
+                FillRule::EvenOdd,
+                true,
+                true,
+            ),
+            b"b" => {
+                path.close();
+                flush_path(
+                    &mut path,
+                    &state,
+                    &mut scene,
+                    stats,
+                    FillRule::NonZero,
+                    true,
+                    true,
+                );
+            }
+            b"b*" => {
+                path.close();
+                flush_path(
+                    &mut path,
+                    &state,
+                    &mut scene,
+                    stats,
+                    FillRule::EvenOdd,
+                    true,
+                    true,
+                );
+            }
+            b"n" => path = Path::new(),
+            b"w" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.line_width = value;
+                }
+            }
+            b"RG" => {
+                if let (Some(r), Some(g), Some(bl)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                    operands.get(2).and_then(|object| number_of(object)),
+                ) {
+                    state.stroke = Rgba::new(
+                        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (bl * 255.0).round().clamp(0.0, 255.0) as u8,
+                        255,
+                    );
+                }
+            }
+            b"G" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    let value = (value * 255.0).round().clamp(0.0, 255.0) as u8;
+                    state.stroke = Rgba::new(value, value, value, 255);
+                }
+            }
+            b"Do" => {
+                if let Some(Object::Name(name)) = operands.first().copied() {
+                    if let Some(stream) = resources.x_objects.get::<Stream<'_>>(name.as_ref()) {
+                        pdf_image(&stream, &state, &mut scene, stats);
+                    }
+                }
+            }
             _ => stats.skipped_ops += 1,
         }
     }
@@ -582,12 +948,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let scene = build_scene(page, &mut stats);
     println!(
-        "scene {:?}x{:?} in {:?}: text_runs={} glyphs={} skipped={}",
+        "scene {:?}x{:?} in {:?}: text_runs={} glyphs={} paths={} images={} skipped={}",
         scene.size.width,
         scene.size.height,
         start.elapsed(),
         stats.text_runs,
         stats.glyphs,
+        stats.paths,
+        stats.images,
         stats.skipped_ops
     );
     let mut target = RasterTarget::from_size(scene.size, 96.0)?;
