@@ -510,14 +510,277 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-fn image_color_space(dict: &Dict<'_>) -> Option<Vec<u8>> {
+#[derive(Clone, Debug)]
+enum ImageColorSpace {
+    Gray,
+    Rgb,
+    Cmyk,
+    Indexed {
+        base: Box<ImageColorSpace>,
+        hival: u32,
+        lookup: Arc<[u8]>,
+    },
+    Icc {
+        components: u32,
+    },
+}
+
+impl ImageColorSpace {
+    fn components(&self) -> u32 {
+        match self {
+            Self::Gray | Self::Indexed { .. } => 1,
+            Self::Rgb => 3,
+            Self::Cmyk => 4,
+            Self::Icc { components } => *components,
+        }
+    }
+}
+
+fn image_color_space(dict: &Dict<'_>) -> Option<ImageColorSpace> {
     let object = dict.get::<Object<'_>>(b"ColorSpace")?;
-    let name = match object {
-        Object::Name(name) => name,
-        Object::Array(array) => array.iter::<Name<'_>>().next()?,
-        _ => return None,
+    match object {
+        Object::Name(name) => color_space_from_name(name.as_ref()),
+        Object::Array(array) => color_space_from_array(&array),
+        _ => None,
+    }
+}
+
+fn color_space_from_name(name: &[u8]) -> Option<ImageColorSpace> {
+    match name {
+        b"DeviceGray" | b"CalGray" => Some(ImageColorSpace::Gray),
+        b"DeviceRGB" | b"CalRGB" => Some(ImageColorSpace::Rgb),
+        b"DeviceCMYK" => Some(ImageColorSpace::Cmyk),
+        _ => None,
+    }
+}
+
+fn color_space_from_array(array: &Array<'_>) -> Option<ImageColorSpace> {
+    let first = array.iter::<Name<'_>>().next()?;
+    match first.as_ref() {
+        b"Indexed" | b"I" => {
+            let base = array
+                .iter::<Object<'_>>()
+                .nth(1)
+                .and_then(|object| match object {
+                    Object::Name(name) => color_space_from_name(name.as_ref()),
+                    _ => None,
+                })
+                .unwrap_or(ImageColorSpace::Rgb);
+            let hival = array
+                .iter::<Object<'_>>()
+                .nth(2)
+                .and_then(|object| match object {
+                    Object::Number(number) => Some(number.as_f64() as u32),
+                    _ => None,
+                })
+                .unwrap_or(255);
+            let lookup = match array.iter::<Object<'_>>().nth(3)? {
+                Object::String(string) => Arc::from(string.as_bytes().to_vec()),
+                Object::Stream(stream) => Arc::from(stream.decoded_data().ok()?.into_owned()),
+                _ => return None,
+            };
+            Some(ImageColorSpace::Indexed {
+                base: Box::new(base),
+                hival,
+                lookup,
+            })
+        }
+        b"ICCBased" => {
+            let stream = array
+                .iter::<Object<'_>>()
+                .nth(1)
+                .and_then(|object| match object {
+                    Object::Stream(stream) => Some(stream),
+                    _ => None,
+                })?;
+            let components = stream
+                .dict()
+                .get::<Object<'_>>(b"N")
+                .and_then(|object| number_of(&object))
+                .unwrap_or(3.0) as u32;
+            Some(ImageColorSpace::Icc { components })
+        }
+        b"CalGray" => Some(ImageColorSpace::Gray),
+        b"CalRGB" => Some(ImageColorSpace::Rgb),
+        _ => color_space_from_name(first.as_ref()),
+    }
+}
+
+fn image_decode(dict: &Dict<'_>) -> Vec<f64> {
+    if let Some(array) = dict.get::<Array<'_>>(b"Decode") {
+        return array
+            .iter::<Object<'_>>()
+            .filter_map(|object| match object {
+                Object::Number(number) => Some(number.as_f64()),
+                _ => None,
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn decode_component(sample: u16, max: u16, decode: &[f64], index: usize) -> u8 {
+    let normalized = if max == 0 {
+        0.0
+    } else {
+        f64::from(sample) / f64::from(max)
     };
-    Some(name.as_ref().to_vec())
+    let mapped = if let Some(pair) = decode.get(index * 2..index * 2 + 2) {
+        pair[0] + normalized * (pair[1] - pair[0])
+    } else {
+        normalized
+    };
+    (mapped.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn unpack_samples(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    bits: u32,
+    components: usize,
+) -> Option<Vec<u16>> {
+    if !matches!(bits, 1 | 2 | 4 | 8 | 16) || components == 0 {
+        return None;
+    }
+    let max = ((1u32 << bits) - 1) as u16;
+    let row_bits = width * components * bits as usize;
+    let stride = row_bits.div_ceil(8);
+    if data.len() < stride * height {
+        return None;
+    }
+    let mut samples = Vec::with_capacity(width * height * components);
+    for row in 0..height {
+        let row_data = &data[row * stride..(row + 1) * stride];
+        for pixel in 0..width * components {
+            let bit_offset = pixel * bits as usize;
+            let byte = row_data[bit_offset / 8];
+            let shift = 8 - bits as usize - (bit_offset % 8);
+            let value = match bits {
+                1 => u16::from((byte >> shift) & 1),
+                2 => u16::from((byte >> shift) & 3),
+                4 => u16::from((byte >> shift) & 0xf),
+                8 => u16::from(row_data[bit_offset / 8]),
+                16 => {
+                    let high = row_data[bit_offset / 8];
+                    let low = row_data[bit_offset / 8 + 1];
+                    u16::from_be_bytes([high, low])
+                }
+                _ => return None,
+            };
+            samples.push(value.min(max));
+        }
+    }
+    Some(samples)
+}
+
+fn index_to_rgb(space: &ImageColorSpace, lookup: &[u8], index: usize) -> [u8; 4] {
+    match space {
+        ImageColorSpace::Gray => {
+            let value = lookup.get(index).copied().unwrap_or(0);
+            [value, value, value, 255]
+        }
+        ImageColorSpace::Rgb => {
+            let base = index * 3;
+            [
+                lookup.get(base).copied().unwrap_or(0),
+                lookup.get(base + 1).copied().unwrap_or(0),
+                lookup.get(base + 2).copied().unwrap_or(0),
+                255,
+            ]
+        }
+        ImageColorSpace::Cmyk => {
+            let base = index * 4;
+            let c = f64::from(lookup.get(base).copied().unwrap_or(0)) / 255.0;
+            let m = f64::from(lookup.get(base + 1).copied().unwrap_or(0)) / 255.0;
+            let y = f64::from(lookup.get(base + 2).copied().unwrap_or(0)) / 255.0;
+            let k = f64::from(lookup.get(base + 3).copied().unwrap_or(0)) / 255.0;
+            [
+                ((1.0 - c) * (1.0 - k) * 255.0).round() as u8,
+                ((1.0 - m) * (1.0 - k) * 255.0).round() as u8,
+                ((1.0 - y) * (1.0 - k) * 255.0).round() as u8,
+                255,
+            ]
+        }
+        ImageColorSpace::Indexed { .. } | ImageColorSpace::Icc { .. } => [0, 0, 0, 255],
+    }
+}
+
+fn image_to_rgba(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    bits: u32,
+    space: &ImageColorSpace,
+    decode: &[f64],
+) -> Option<Vec<u8>> {
+    let width = width as usize;
+    let height = height as usize;
+    let components = space.components();
+    let samples = unpack_samples(data, width, height, bits, components as usize)?;
+    let max = ((1u64 << bits.min(16)) - 1) as u16;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for (pixel, sample) in samples.chunks_exact(components as usize).enumerate() {
+        match space {
+            ImageColorSpace::Gray => {
+                let gray = decode_component(sample[0], max, decode, 0);
+                rgba.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+            ImageColorSpace::Rgb => {
+                let r = decode_component(sample[0], max, decode, 0);
+                let g = decode_component(sample[1], max, decode, 1);
+                let b = decode_component(sample[2], max, decode, 2);
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            ImageColorSpace::Cmyk => {
+                let c = f64::from(decode_component(sample[0], max, decode, 0)) / 255.0;
+                let m = f64::from(decode_component(sample[1], max, decode, 1)) / 255.0;
+                let y = f64::from(decode_component(sample[2], max, decode, 2)) / 255.0;
+                let k = f64::from(decode_component(sample[3], max, decode, 3)) / 255.0;
+                rgba.extend_from_slice(&[
+                    ((1.0 - c) * (1.0 - k) * 255.0).round() as u8,
+                    ((1.0 - m) * (1.0 - k) * 255.0).round() as u8,
+                    ((1.0 - y) * (1.0 - k) * 255.0).round() as u8,
+                    255,
+                ]);
+            }
+            ImageColorSpace::Indexed {
+                base,
+                hival,
+                lookup,
+            } => {
+                let index = usize::from(sample[0]).min(*hival as usize);
+                let rgb = index_to_rgb(base, lookup, index);
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            ImageColorSpace::Icc { components } => match components {
+                1 => {
+                    let gray = decode_component(sample[0], max, decode, 0);
+                    rgba.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+                4 => {
+                    let c = f64::from(decode_component(sample[0], max, decode, 0)) / 255.0;
+                    let m = f64::from(decode_component(sample[1], max, decode, 1)) / 255.0;
+                    let y = f64::from(decode_component(sample[2], max, decode, 2)) / 255.0;
+                    let k = f64::from(decode_component(sample[3], max, decode, 3)) / 255.0;
+                    rgba.extend_from_slice(&[
+                        ((1.0 - c) * (1.0 - k) * 255.0).round() as u8,
+                        ((1.0 - m) * (1.0 - k) * 255.0).round() as u8,
+                        ((1.0 - y) * (1.0 - k) * 255.0).round() as u8,
+                        255,
+                    ]);
+                }
+                _ => {
+                    let r = decode_component(sample[0], max, decode, 0);
+                    let g = decode_component(sample[1], max, decode, 1);
+                    let b = decode_component(sample[2], max, decode, 2);
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+            },
+        }
+        let _ = pixel;
+    }
+    Some(rgba)
 }
 
 fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
@@ -569,51 +832,38 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
             let Ok(data) = stream.decoded_data() else {
                 return;
             };
-            let color_space = if image_mask {
-                Vec::new()
-            } else {
-                let Some(space) = image_color_space(dict) else {
-                    return;
-                };
-                space
-            };
-            if bits != 8 && !image_mask {
-                return;
-            }
-            let pixels = width as usize * height as usize;
-            let rgba = if image_mask {
-                if data.len() < pixels.div_ceil(8) * height as usize {
+            if image_mask {
+                let pixels = width as usize * height as usize;
+                let stride = (width as usize).div_ceil(8);
+                if data.len() < stride * height as usize {
                     return;
                 }
                 let mut rgba = vec![0u8; pixels * 4];
+                let decode = image_decode(dict);
+                let invert = decode.first().is_some_and(|value| *value < 0.5);
                 for y in 0..height as usize {
                     for x in 0..width as usize {
-                        let byte = data[y * (width as usize).div_ceil(8) + x / 8];
+                        let byte = data[y * stride + x / 8];
                         let value = (byte >> (7 - (x % 8))) & 1;
-                        if value == 0 {
+                        if (value == 1) != invert {
                             rgba[(y * width as usize + x) * 4..][..4]
                                 .copy_from_slice(&state.fill.to_array());
                         }
                     }
                 }
-                rgba
-            } else if color_space.as_slice() == b"DeviceRGB" && data.len() >= pixels * 3 {
-                let mut rgba = Vec::with_capacity(pixels * 4);
-                for pixel in data.chunks_exact(3).take(pixels) {
-                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-                }
-                rgba
-            } else if color_space.as_slice() == b"DeviceGray" && data.len() >= pixels {
-                let mut rgba = Vec::with_capacity(pixels * 4);
-                for &value in data.iter().take(pixels) {
-                    rgba.extend_from_slice(&[value, value, value, 255]);
-                }
-                rgba
+                let encoded = encode_png_rgba(width, height, &rgba);
+                ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
             } else {
-                return;
-            };
-            let encoded = encode_png_rgba(width, height, &rgba);
-            ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
+                let Some(space) = image_color_space(dict) else {
+                    return;
+                };
+                let decode = image_decode(dict);
+                let Some(rgba) = image_to_rgba(&data, width, height, bits, &space, &decode) else {
+                    return;
+                };
+                let encoded = encode_png_rgba(width, height, &rgba);
+                ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
+            }
         }
     };
     let local = Matrix::scale(1.0 / f64::from(width), 1.0 / f64::from(height))

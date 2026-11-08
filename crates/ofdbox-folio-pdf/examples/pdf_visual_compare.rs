@@ -163,19 +163,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
             };
-            let lopdf_target = match render(&lopdf_page) {
-                Ok(target) => target,
-                Err(error) => {
+            let lopdf_target = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render(&lopdf_page)
+            })) {
+                Ok(Ok(target)) => target,
+                Ok(Err(error)) => {
                     failed += 1;
                     println!("{name}\t{page_index}\t-\t-\t-\t-\tlopdf render: {error}");
                     continue;
                 }
+                Err(_) => {
+                    failed += 1;
+                    println!("{name}\t{page_index}\t-\t-\t-\t-\tlopdf render panic");
+                    continue;
+                }
             };
-            let hayro_target = match render(&hayro_page) {
-                Ok(target) => target,
-                Err(error) => {
+            let hayro_target = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render(&hayro_page)
+            })) {
+                Ok(Ok(target)) => target,
+                Ok(Err(error)) => {
                     failed += 1;
                     println!("{name}\t{page_index}\t-\t-\t-\t-\thayro render: {error}");
+                    continue;
+                }
+                Err(_) => {
+                    failed += 1;
+                    println!("{name}\t{page_index}\t-\t-\t-\t-\thayro render panic");
                     continue;
                 }
             };
