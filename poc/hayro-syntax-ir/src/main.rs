@@ -1164,6 +1164,87 @@ fn execute_content<'a>(
     }
 }
 
+struct TextDumpRow {
+    text: String,
+    font: String,
+    font_size: f64,
+    fill: String,
+    alpha: u8,
+    transform: Matrix,
+    glyphs: Vec<(u32, f64, f64)>,
+}
+
+fn walk_text(group: &Group, parent: Matrix, rows: &mut Vec<TextDumpRow>) {
+    for element in &group.children {
+        match element {
+            Element::Group(child) => walk_text(child, child.transform.then(parent), rows),
+            Element::Text(text) => {
+                let fill = match &text.fill {
+                    Some(Paint::Color(color)) => {
+                        format!("{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+                    }
+                    _ => "none".to_owned(),
+                };
+                let alpha = match &text.fill {
+                    Some(Paint::Color(color)) => color.a,
+                    _ => 0,
+                };
+                rows.push(TextDumpRow {
+                    text: text.run.text.clone(),
+                    font: text
+                        .font
+                        .postscript_name
+                        .clone()
+                        .or_else(|| text.font.font_name.clone())
+                        .unwrap_or_default(),
+                    font_size: text.font_size,
+                    fill,
+                    alpha,
+                    transform: text.transform.then(parent),
+                    glyphs: text
+                        .run
+                        .glyphs
+                        .iter()
+                        .map(|glyph| (glyph.id, glyph.x, glyph.advance))
+                        .collect(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dump_text(scene: &Scene, path: &str) -> std::io::Result<()> {
+    let mut rows = Vec::new();
+    walk_text(&scene.root, scene.root.transform, &mut rows);
+    let mut out = String::from("text\tfont\tsize\tfill\talpha\ta\tb\tc\td\te\tf\tgids\n");
+    for row in rows {
+        let m = row.transform;
+        let gids = row
+            .glyphs
+            .iter()
+            .map(|(id, _, _)| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            row.text.replace('\t', " ").replace('\n', " "),
+            row.font,
+            row.font_size,
+            row.fill,
+            row.alpha,
+            m.a,
+            m.b,
+            m.c,
+            m.d,
+            m.e,
+            m.f,
+            gids
+        ));
+    }
+    std::fs::write(path, out)
+}
+
 fn write_png(
     path: &str,
     width: u32,
@@ -1227,6 +1308,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         u32::from(target.height()),
         target.data(),
     )?;
+    if let Some(dump) = args.get(4) {
+        dump_text(&scene, dump)?;
+        println!("wrote text dump {dump}");
+    }
     println!(
         "empty_glyphs={} samples={:?}",
         stats.empty_glyphs, stats.glyph_samples
