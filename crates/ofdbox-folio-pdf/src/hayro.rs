@@ -886,6 +886,33 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
     push_element(scene, state, element);
 }
 
+fn color_from_operands(operands: &[&Object<'_>]) -> Option<Rgba> {
+    let values: Vec<f64> = operands
+        .iter()
+        .filter_map(|object| number_of(object))
+        .collect();
+    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match values.as_slice() {
+        [gray] => {
+            let value = channel(*gray);
+            Some(Rgba::new(value, value, value, 255))
+        }
+        [red, green, blue] => Some(Rgba::new(
+            channel(*red),
+            channel(*green),
+            channel(*blue),
+            255,
+        )),
+        [cyan, magenta, yellow, black] => Some(Rgba::new(
+            channel((1.0 - cyan) * (1.0 - black)),
+            channel((1.0 - magenta) * (1.0 - black)),
+            channel((1.0 - yellow) * (1.0 - black)),
+            255,
+        )),
+        _ => None,
+    }
+}
+
 fn flush_path(
     path: &mut Path,
     state: &State,
@@ -1070,6 +1097,17 @@ fn execute(
                     state.stroke = Rgba::new(value, value, value, 255);
                 }
             }
+            b"scn" | b"sc" => {
+                if let Some(color) = color_from_operands(&operands) {
+                    state.fill = color;
+                }
+            }
+            b"SCN" | b"SC" => {
+                if let Some(color) = color_from_operands(&operands) {
+                    state.stroke = color;
+                }
+            }
+            b"cs" | b"CS" => {}
             b"Tj" => {
                 if let Some(Object::String(string)) = operands.first().copied() {
                     show_text(string.as_bytes(), state, scene);
