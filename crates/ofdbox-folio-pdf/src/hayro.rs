@@ -19,8 +19,8 @@ use hayro_syntax::page::Rotation as HayroRotation;
 use ofdbox_folio_ir::{
     AttachmentId, Clip, Cluster, DocumentInfo, DocumentSource, Element, FillRule, FontAsset,
     FontProvider, Glyph, GlyphRun, Group, ImageAsset, ImageElement, ImageFormat, Matrix, Metadata,
-    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, Rgba, Rotation,
-    Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
+    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, ResourceStore,
+    Rgba, Rotation, Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
 use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
@@ -41,6 +41,7 @@ fn rotation_of(rotation: HayroRotation) -> Rotation {
 pub struct HayroPdfDocument {
     pdf: Pdf,
     info: DocumentInfo,
+    resources: RefCell<ResourceStore>,
     font_cache: RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
 }
 
@@ -85,6 +86,7 @@ impl HayroPdfDocument {
         Ok(Self {
             pdf,
             info,
+            resources: RefCell::new(ResourceStore::new()),
             font_cache: RefCell::new(HashMap::new()),
         })
     }
@@ -153,6 +155,7 @@ impl DocumentSource for HayroPdfDocument {
                 &mut state,
                 &mut scene,
                 &mut fonts,
+                &self.resources,
                 &self.font_cache,
                 0,
             );
@@ -281,6 +284,7 @@ fn point_of(operands: &[&Object<'_>], index: usize) -> Option<Point> {
 fn load_font(
     fonts: &Dict<'_>,
     name: &Name<'_>,
+    resources: &RefCell<ResourceStore>,
     cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
 ) -> Option<Arc<LoadedFont>> {
     let font = fonts.get::<Dict<'_>>(name.as_ref())?;
@@ -331,8 +335,18 @@ fn load_font(
     if let Some(base_font) = base_font {
         asset = asset.with_postscript_name(base_font);
     }
+    // Fonts need a stable, unique asset id: the renderer's font cache is keyed
+    // by it, so leaving every font at the unassigned id would make the first
+    // font on a page leak into all later text.
+    let id = resources.borrow_mut().add_font_asset(asset);
+    let asset = Arc::clone(
+        resources
+            .borrow()
+            .font(id)
+            .expect("font added to the resource store"),
+    );
     let font = Arc::new(LoadedFont {
-        asset: Arc::new(asset),
+        asset,
         face,
         identity,
         cid_to_gid,
@@ -853,7 +867,12 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     ))
 }
 
-fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
+fn pdf_image(
+    stream: &Stream<'_>,
+    state: &State,
+    scene: &mut Scene,
+    resources: &RefCell<ResourceStore>,
+) {
     let dict = stream.dict();
     let width = dict
         .get::<Object<'_>>(b"Width")
@@ -941,13 +960,22 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
     } else {
         asset
     };
+    // The renderer caches decoded pixmaps by asset id; assign a unique id so
+    // different images on the same page do not share a cached pixmap.
+    let id = resources.borrow_mut().add_image(asset);
+    let asset = Arc::clone(
+        resources
+            .borrow()
+            .image(id)
+            .expect("image added to the resource store"),
+    );
     let local = Matrix::scale(1.0 / f64::from(width), 1.0 / f64::from(height))
         .then(Matrix::scale(1.0, -1.0))
         .then(Matrix::translate(0.0, 1.0));
     let element = Element::Group(Group {
         transform: state.ctm,
         children: vec![Element::Image(ImageElement {
-            image: Arc::new(asset),
+            image: asset,
             rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
             transform: local,
             alpha: state.fill_alpha,
@@ -1036,6 +1064,7 @@ fn execute(
     state: &mut State,
     scene: &mut Scene,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    resources_store: &RefCell<ResourceStore>,
     font_cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
     depth: usize,
 ) {
@@ -1074,7 +1103,9 @@ fn execute(
                     let key = name.as_ref().to_vec();
                     if let Some(font) = fonts.get(&key) {
                         state.font = Some(Arc::clone(font));
-                    } else if let Some(font) = load_font(&resources.fonts, &name, font_cache) {
+                    } else if let Some(font) =
+                        load_font(&resources.fonts, &name, resources_store, font_cache)
+                    {
                         fonts.insert(key, Arc::clone(&font));
                         state.font = Some(font);
                     }
@@ -1354,13 +1385,14 @@ fn execute(
                                     state,
                                     scene,
                                     fonts,
+                                    resources_store,
                                     font_cache,
                                     depth + 1,
                                 );
                             }
                             *state = saved;
                         } else {
-                            pdf_image(&stream, state, scene);
+                            pdf_image(&stream, state, scene, resources_store);
                         }
                     }
                 }
@@ -1370,7 +1402,7 @@ fn execute(
                     Object::Stream(stream) => Some(stream.clone()),
                     _ => None,
                 }) {
-                    pdf_image(&stream, state, scene);
+                    pdf_image(&stream, state, scene, resources_store);
                 }
             }
             b"sh" => {}
