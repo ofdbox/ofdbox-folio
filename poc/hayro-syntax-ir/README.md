@@ -69,6 +69,16 @@ skipped operators on the newspaper page dropped from 856 to 17 and on
 `测试.ofd.pdf` from 104 to 0. Soft masks and blend modes are counted but not
 applied yet.
 
+### Text extraction is complete, glyph rendering is not
+
+On `renminribao20200101.pdf` page 0 the extracted text is essentially complete
+(3551 chars vs 3724 in PyMuPDF; only whitespace/newlines and three private-use
+codepoints differ). All glyphs also have non-empty outlines (`empty_glyphs=0`),
+yet the rendered image still misses characters. This points at font mapping /
+glyph-id selection for subset CID fonts (CIDToGIDMap vs the font cmap vs
+ToUnicode), not at missing operators or empty outlines. The next step is to
+record per-font CID mapping mode and verify glyph ids against ToUnicode.
+
 Remaining gaps for a real backend: soft masks, Type3,
 ICC/CMYK/Indexed colour spaces, shadings/patterns, encrypted docs and a complete
 simple-font encoding implementation.

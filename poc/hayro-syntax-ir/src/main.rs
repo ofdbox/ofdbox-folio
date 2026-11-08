@@ -29,6 +29,8 @@ struct Stats {
     paths: usize,
     images: usize,
     clips: usize,
+    empty_glyphs: usize,
+    glyph_samples: Vec<String>,
     skipped_ops: usize,
     missing_glyphs: usize,
 }
@@ -39,6 +41,7 @@ struct LoadedFont {
     identity: bool,
     cid_to_gid: Option<Vec<u16>>,
     to_unicode: HashMap<u32, char>,
+    base_font: String,
 }
 
 impl LoadedFont {
@@ -198,6 +201,7 @@ fn load_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<LoadedFont> {
     let base_font = font
         .get::<Name<'_>>(b"BaseFont")
         .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
+    let base_font_name = base_font.clone().unwrap_or_else(|| "?".to_owned());
     let mut asset = FontAsset::new(Arc::from(data), 0);
     if let Some(base_font) = base_font {
         asset = asset.with_postscript_name(base_font);
@@ -208,6 +212,7 @@ fn load_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<LoadedFont> {
         identity: true,
         cid_to_gid,
         to_unicode,
+        base_font: base_font_name,
     })
 }
 
@@ -266,6 +271,24 @@ fn matrix(values: [hayro_syntax::object::Number; 6]) -> Matrix {
     )
 }
 
+struct NullOutline;
+
+impl ttf_parser::OutlineBuilder for NullOutline {
+    fn move_to(&mut self, _x: f32, _y: f32) {}
+    fn line_to(&mut self, _x: f32, _y: f32) {}
+    fn quad_to(&mut self, _x1: f32, _y1: f32, _x: f32, _y: f32) {}
+    fn curve_to(&mut self, _x1: f32, _y1: f32, _x2: f32, _y2: f32, _x: f32, _y: f32) {}
+    fn close(&mut self) {}
+}
+
+fn glyph_has_outline(face: &ttf_parser::Face<'_>, glyph_id: u32) -> bool {
+    let Ok(glyph_id) = u16::try_from(glyph_id) else {
+        return false;
+    };
+    face.outline_glyph(ttf_parser::GlyphId(glyph_id), &mut NullOutline)
+        .is_some()
+}
+
 fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene, stats: &mut Stats) {
     let Some(font) = state.font.clone() else {
         return;
@@ -318,6 +341,20 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene, stats: &mut Sta
         if glyph_id == 0 || glyph_id >= u32::from(font.face.number_of_glyphs()) {
             if let Some(fallback) = font.face.glyph_index(character) {
                 glyph_id = u32::from(fallback.0);
+            }
+        }
+        if !glyph_has_outline(&font.face, glyph_id) {
+            stats.empty_glyphs += 1;
+            if stats.glyph_samples.len() < 12 {
+                let cmap = font.face.glyph_index(character).map(|glyph| glyph.0);
+                stats.glyph_samples.push(format!(
+                    "{} code={code} gid={glyph_id} char={character:?} cmap={cmap:?} \
+                     font={} glyphs={} cidmap={}",
+                    if font.identity { "cid" } else { "simple" },
+                    font.base_font,
+                    font.face.number_of_glyphs(),
+                    font.cid_to_gid.is_some(),
+                ));
             }
         }
         let units = f64::from(font.face.units_per_em());
@@ -1190,6 +1227,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         u32::from(target.height()),
         target.data(),
     )?;
+    println!(
+        "empty_glyphs={} samples={:?}",
+        stats.empty_glyphs, stats.glyph_samples
+    );
     for item in scene_text(&scene) {
         println!("text item: {:?}", item);
     }
