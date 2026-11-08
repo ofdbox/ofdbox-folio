@@ -64,9 +64,14 @@ The executor is now recursive: Form XObjects are re-entered with their own
 elements as well. The sampled pages above do not use Form content on page 0, so the
 counts are unchanged; the recursion is exercised by other pages in the corpus.
 
-Remaining gaps for a real backend: clips, soft masks,
-Type3, ICC/CMYK/Indexed colour spaces, shadings/patterns, encrypted docs and a
-complete simple-font encoding implementation.
+`W`/`W*` clipping and ExtGState fill/stroke alpha (`/ca`, `/CA`) are implemented;
+skipped operators on the newspaper page dropped from 856 to 17 and on
+`测试.ofd.pdf` from 104 to 0. Soft masks and blend modes are counted but not
+applied yet.
+
+Remaining gaps for a real backend: soft masks, Type3,
+ICC/CMYK/Indexed colour spaces, shadings/patterns, encrypted docs and a complete
+simple-font encoding implementation.
 
 ## Important API finding
 
