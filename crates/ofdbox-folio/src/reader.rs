@@ -14,7 +14,7 @@ use ofdbox_folio_ir::{
     AttachmentId, AttachmentInfo, Diagnostic, DiagnosticCode, DocumentError, DocumentInfo,
     DocumentSource, FixedDocument, FixedDocumentSource, FlowDocument, FontProvider, Group,
     Metadata, OutlineItem, Page, PageInfo, Point, Scene, SearchHit, SearchQuery, Selection,
-    Severity, Size, SourceFormat, TextPosition, TextRange,
+    Severity, Size, SourceFormat, TextElement, TextPosition, TextRange,
 };
 
 #[cfg(any(
@@ -163,10 +163,39 @@ pub struct PageSelection {
     pub rects: Vec<ofdbox_folio_ir::Rect>,
 }
 
+fn collect_page_assets(page: &Page) -> Vec<(u64, usize)> {
+    fn walk(group: &Group, assets: &mut HashMap<u64, usize>) {
+        for element in &group.children {
+            match element {
+                ofdbox_folio_ir::Element::Group(child) => walk(child, assets),
+                ofdbox_folio_ir::Element::Text(TextElement { font, .. }) => {
+                    assets.entry(font.id().get()).or_insert(font.data().len());
+                }
+                ofdbox_folio_ir::Element::Image(image) => {
+                    assets
+                        .entry(image.image.id().get())
+                        .or_insert(image.image.encoded.len());
+                    if let Some(mask) = &image.image.mask {
+                        assets.entry(mask.id().get()).or_insert(mask.encoded.len());
+                    }
+                }
+                ofdbox_folio_ir::Element::Path(_) => {}
+                _ => {}
+            }
+        }
+    }
+    let mut assets = HashMap::new();
+    walk(&page.content.root, &mut assets);
+    assets.into_iter().collect()
+}
+
 struct CachedPage {
     page: Arc<Page>,
+    /// Cost of the page structure and text layer, excluding shared asset payloads.
     cost: usize,
     last_used: u64,
+    /// Asset ids referenced by this page, so asset bytes are freed with the last user.
+    assets: Vec<u64>,
 }
 
 struct PageCache {
@@ -177,6 +206,10 @@ struct PageCache {
     hits: u64,
     misses: u64,
     evictions: u64,
+    /// Encoded bytes of assets currently referenced by at least one cached page.
+    asset_bytes: HashMap<u64, usize>,
+    /// Number of cached pages referencing each asset.
+    asset_refs: HashMap<u64, usize>,
 }
 
 impl PageCache {
@@ -189,6 +222,8 @@ impl PageCache {
             hits: 0,
             misses: 0,
             evictions: 0,
+            asset_bytes: HashMap::new(),
+            asset_refs: HashMap::new(),
         }
     }
 
@@ -209,41 +244,92 @@ impl PageCache {
     }
 
     fn insert(&mut self, index: usize, page: Arc<Page>) {
-        let cost = page.estimated_bytes().max(1);
-        if self.max_bytes == 0 || cost > self.max_bytes {
+        if self.max_bytes == 0 {
             return;
         }
-        if let Some(previous) = self.entries.remove(&index) {
-            self.bytes = self.bytes.saturating_sub(previous.cost);
+        let page_cost = page.estimated_bytes().max(1);
+        if page_cost > self.max_bytes {
+            return;
         }
+        let assets = collect_page_assets(&page);
+        // Remove a previous copy first so its references do not keep asset bytes alive.
+        if self.entries.contains_key(&index) {
+            self.remove_entry(index);
+        }
+
+        let mut extra = 0usize;
+        for (id, size) in &assets {
+            let refs = self.asset_refs.entry(*id).or_insert(0);
+            if *refs == 0 {
+                self.asset_bytes.insert(*id, *size);
+                extra = extra.saturating_add(*size);
+            }
+            *refs += 1;
+        }
+        if page_cost.saturating_add(extra) > self.max_bytes {
+            for (id, _) in &assets {
+                self.release_asset(*id);
+            }
+            return;
+        }
+
         self.clock = self.clock.wrapping_add(1);
-        while self.bytes.saturating_add(cost) > self.max_bytes {
+        self.bytes = self.bytes.saturating_add(page_cost).saturating_add(extra);
+        self.entries.insert(
+            index,
+            CachedPage {
+                page,
+                cost: page_cost,
+                last_used: self.clock,
+                assets: assets.iter().map(|(id, _)| *id).collect(),
+            },
+        );
+
+        while self.bytes > self.max_bytes {
             let Some(oldest) = self
                 .entries
                 .iter()
+                .filter(|(candidate, _)| **candidate != index)
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(index, _)| *index)
             else {
                 break;
             };
-            if let Some(entry) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(entry.cost);
-                self.evictions += 1;
+            self.remove_entry(oldest);
+            self.evictions += 1;
+        }
+        if self.bytes > self.max_bytes {
+            self.remove_entry(index);
+        }
+    }
+
+    fn remove_entry(&mut self, index: usize) {
+        let Some(entry) = self.entries.remove(&index) else {
+            return;
+        };
+        self.bytes = self.bytes.saturating_sub(entry.cost);
+        for id in entry.assets {
+            self.release_asset(id);
+        }
+    }
+
+    fn release_asset(&mut self, id: u64) {
+        let Some(refs) = self.asset_refs.get_mut(&id) else {
+            return;
+        };
+        *refs = refs.saturating_sub(1);
+        if *refs == 0 {
+            self.asset_refs.remove(&id);
+            if let Some(bytes) = self.asset_bytes.remove(&id) {
+                self.bytes = self.bytes.saturating_sub(bytes);
             }
         }
-        self.bytes += cost;
-        self.entries.insert(
-            index,
-            CachedPage {
-                page,
-                cost,
-                last_used: self.clock,
-            },
-        );
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.asset_bytes.clear();
+        self.asset_refs.clear();
         self.clock = 0;
         self.bytes = 0;
         self.hits = 0;
