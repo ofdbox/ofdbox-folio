@@ -171,7 +171,6 @@ impl DocumentSource for HayroPdfDocument {
 
 struct LoadedFont {
     asset: Arc<FontAsset>,
-    data: Arc<[u8]>,
     face: OwnedFace,
     identity: bool,
     cid_to_gid: Option<Vec<u16>>,
@@ -316,7 +315,6 @@ fn load_font(
     }
     let font = Arc::new(LoadedFont {
         asset: Arc::new(asset),
-        data,
         face,
         identity,
         cid_to_gid,
