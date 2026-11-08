@@ -14,7 +14,7 @@ use hayro_syntax::content::UntypedIter;
 use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use hayro_syntax::page::{Page, Resources};
 use ofdbox_folio_ir::{
-    Cluster, Element, FillRule, FontAsset, Glyph, GlyphRun, Group, ImageAsset, ImageElement,
+    Clip, Cluster, Element, FillRule, FontAsset, Glyph, GlyphRun, Group, ImageAsset, ImageElement,
     ImageFormat, Matrix, Paint, Path, PathElement, Point, Rect, Rgba, Scene, Size, StrokePaint,
     StrokeStyle, TextElement,
 };
@@ -28,6 +28,7 @@ struct Stats {
     glyphs: usize,
     paths: usize,
     images: usize,
+    clips: usize,
     skipped_ops: usize,
     missing_glyphs: usize,
 }
@@ -223,6 +224,9 @@ struct State {
     fill: Rgba,
     stroke: Rgba,
     line_width: f64,
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    clip: Option<Arc<Clip>>,
 }
 
 impl Default for State {
@@ -240,6 +244,9 @@ impl Default for State {
             fill: Rgba::BLACK,
             stroke: Rgba::BLACK,
             line_width: 1.0,
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            clip: None,
         }
     }
 }
@@ -315,17 +322,21 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene, stats: &mut Sta
         .then(Matrix::scale(1.0, -1.0))
         .then(state.text_matrix)
         .then(state.ctm);
+    let fill = Rgba::new(
+        state.fill.r,
+        state.fill.g,
+        state.fill.b,
+        alpha_value(state.fill_alpha),
+    );
     let element = TextElement {
         font: Arc::clone(&font.asset),
         font_size: state.font_size,
         transform,
         run,
-        fill: Some(Paint::Color(state.fill)),
+        fill: Some(Paint::Color(fill)),
         stroke: None,
     };
-    let mut group = Group::new(Matrix::IDENTITY);
-    group.children.push(Element::Text(element));
-    scene.root.children.push(Element::Group(group));
+    push_element(scene, state, Element::Text(element));
     stats.text_runs += 1;
     stats.glyphs += bytes.len() / 2;
     state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
@@ -366,6 +377,9 @@ fn clone_state(state: &State) -> State {
         fill: state.fill,
         stroke: state.stroke,
         line_width: state.line_width,
+        fill_alpha: state.fill_alpha,
+        stroke_alpha: state.stroke_alpha,
+        clip: state.clip.clone(),
     }
 }
 
@@ -382,15 +396,27 @@ fn flush_path(
         return;
     }
     if fill || stroke {
-        let fill_paint = fill.then_some(Paint::Color(state.fill));
+        let fill_color = Rgba::new(
+            state.fill.r,
+            state.fill.g,
+            state.fill.b,
+            alpha_value(state.fill_alpha),
+        );
+        let stroke_color = Rgba::new(
+            state.stroke.r,
+            state.stroke.g,
+            state.stroke.b,
+            alpha_value(state.stroke_alpha),
+        );
+        let fill_paint = fill.then_some(Paint::Color(fill_color));
         let stroke_paint = stroke.then_some(StrokePaint {
-            paint: Paint::Color(state.stroke),
+            paint: Paint::Color(stroke_color),
             style: StrokeStyle {
                 width: state.line_width,
                 ..StrokeStyle::default()
             },
         });
-        scene.root.children.push(Element::Group(Group {
+        let element = Element::Group(Group {
             transform: state.ctm,
             children: vec![Element::Path(PathElement {
                 path: Arc::new(std::mem::take(path)),
@@ -400,7 +426,8 @@ fn flush_path(
                 rule: fill_rule,
             })],
             ..Group::default()
-        }));
+        });
+        push_element(scene, state, element);
         stats.paths += 1;
     }
     *path = Path::new();
@@ -537,16 +564,17 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, stats: &mut 
     let local = Matrix::scale(1.0 / f64::from(width), 1.0 / f64::from(height))
         .then(Matrix::scale(1.0, -1.0))
         .then(Matrix::translate(0.0, 1.0));
-    scene.root.children.push(Element::Group(Group {
+    let element = Element::Group(Group {
         transform: state.ctm,
         children: vec![Element::Image(ImageElement {
             image: Arc::new(asset),
             rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
             transform: local,
-            alpha: 1.0,
+            alpha: state.fill_alpha,
         })],
         ..Group::default()
-    }));
+    });
+    push_element(scene, state, element);
     stats.images += 1;
 }
 
@@ -564,6 +592,51 @@ fn array_matrix(array: &Array<'_>) -> Option<Matrix> {
     Some(Matrix::new(
         values[0], values[1], values[2], values[3], values[4], values[5],
     ))
+}
+
+fn transformed_path(path: &Path, matrix: Matrix) -> Path {
+    let mut out = Path::new();
+    let map = |point: Point| {
+        let point = matrix.transform_point(point);
+        Point::new(point.x, point.y)
+    };
+    for segment in path.segments() {
+        match *segment {
+            ofdbox_folio_ir::PathSegment::MoveTo(point) => out.move_to(map(point)),
+            ofdbox_folio_ir::PathSegment::LineTo(point) => out.line_to(map(point)),
+            ofdbox_folio_ir::PathSegment::QuadTo(control, point) => {
+                out.quadratic_to(map(control), map(point));
+            }
+            ofdbox_folio_ir::PathSegment::CubicTo(control_a, control_b, point) => {
+                out.cubic_to(map(control_a), map(control_b), map(point));
+            }
+            ofdbox_folio_ir::PathSegment::ArcTo { .. } | ofdbox_folio_ir::PathSegment::Close => {
+                // Arcs only come from our own builders; close is handled below.
+                if matches!(segment, ofdbox_folio_ir::PathSegment::Close) {
+                    out.close();
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_element(scene: &mut Scene, state: &State, element: Element) {
+    if let Some(clip) = &state.clip {
+        scene.root.children.push(Element::Group(Group {
+            transform: Matrix::IDENTITY,
+            clip: Some(Arc::clone(clip)),
+            opacity: 1.0,
+            children: vec![element],
+        }));
+    } else {
+        scene.root.children.push(element);
+    }
+}
+
+fn alpha_value(alpha: f32) -> u8 {
+    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn build_scene<'a>(page: &'a Page<'a>, stats: &mut Stats) -> Scene {
@@ -982,6 +1055,39 @@ fn execute_content<'a>(
                     pdf_image(&stream, state, scene, stats);
                 }
             }
+            b"W" | b"W*" => {
+                if !path.is_empty() {
+                    let rule = if operator == b"W*" {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    };
+                    let clip_path = transformed_path(&path, state.ctm);
+                    state.clip = Some(Arc::new(Clip {
+                        path: Arc::new(clip_path),
+                        rule,
+                    }));
+                    stats.clips += 1;
+                }
+            }
+            b"gs" => {
+                if let Some(Object::Name(name)) = operands.first().copied() {
+                    if let Some(ext) = resources.ext_g_states.get::<Dict<'_>>(name.as_ref()) {
+                        if let Some(alpha) = ext
+                            .get::<Object<'_>>(b"ca")
+                            .and_then(|object| number_of(&object))
+                        {
+                            state.fill_alpha = alpha as f32;
+                        }
+                        if let Some(alpha) = ext
+                            .get::<Object<'_>>(b"CA")
+                            .and_then(|object| number_of(&object))
+                        {
+                            state.stroke_alpha = alpha as f32;
+                        }
+                    }
+                }
+            }
             _ => stats.skipped_ops += 1,
         }
     }
@@ -1028,7 +1134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let scene = build_scene(page, &mut stats);
     println!(
-        "scene {:?}x{:?} in {:?}: text_runs={} glyphs={} paths={} images={} skipped={}",
+        "scene {:?}x{:?} in {:?}: text_runs={} glyphs={} paths={} images={} clips={} skipped={}",
         scene.size.width,
         scene.size.height,
         start.elapsed(),
@@ -1036,6 +1142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.glyphs,
         stats.paths,
         stats.images,
+        stats.clips,
         stats.skipped_ops
     );
     let mut target = RasterTarget::from_size(scene.size, 96.0)?;
