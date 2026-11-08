@@ -2,20 +2,23 @@
 //!
 //! This is the first migration step: it builds Fixed IR text and path content with
 //! `hayro-syntax` alone (no `lopdf`), so the frontend migration can be validated
-//! incrementally. Images, forms, clipping, masks and shadings are not built yet.
+//! incrementally. Images, Form XObjects, clipping and basic transparency are ported;
+//! soft masks, shadings, patterns and complex colour spaces are not built yet.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use hayro_syntax::Filter;
 use hayro_syntax::Pdf;
 use hayro_syntax::content::UntypedIter;
 use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use hayro_syntax::page::Page;
+use hayro_syntax::page::Resources;
 use ofdbox_folio_ir::{
-    AttachmentId, Cluster, DocumentInfo, DocumentSource, Element, FillRule, FontAsset,
-    FontProvider, Glyph, GlyphRun, Group, Matrix, Metadata, Page as FixedPage, PageError, PageInfo,
-    Paint, Path, PathElement, Point, Rect, Rgba, Rotation, Scene, Size, SourceFormat, StrokePaint,
-    StrokeStyle, TextElement,
+    AttachmentId, Clip, Cluster, DocumentInfo, DocumentSource, Element, FillRule, FontAsset,
+    FontProvider, Glyph, GlyphRun, Group, ImageAsset, ImageElement, ImageFormat, Matrix, Metadata,
+    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, Rgba, Rotation,
+    Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
 
 use crate::error::PdfError;
@@ -178,6 +181,9 @@ struct State {
     fill: Rgba,
     stroke: Rgba,
     line_width: f64,
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    clip: Option<Arc<Clip>>,
 }
 
 impl Default for State {
@@ -195,6 +201,9 @@ impl Default for State {
             fill: Rgba::BLACK,
             stroke: Rgba::BLACK,
             line_width: 1.0,
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            clip: None,
         }
     }
 }
@@ -414,16 +423,201 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         .then(Matrix::scale(1.0, -1.0))
         .then(state.text_matrix)
         .then(state.ctm);
+    let fill = Rgba::new(
+        state.fill.r,
+        state.fill.g,
+        state.fill.b,
+        alpha_value(state.fill_alpha),
+    );
     let element = TextElement {
         font: Arc::clone(&font.asset),
         font_size: state.font_size,
         transform,
         run,
-        fill: Some(Paint::Color(state.fill)),
+        fill: Some(Paint::Color(fill)),
         stroke: None,
     };
-    scene.root.children.push(Element::Text(element));
+    push_element(scene, state, Element::Text(element));
     state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
+}
+
+fn transformed_path(path: &Path, matrix: Matrix) -> Path {
+    let mut out = Path::new();
+    let map = |point: Point| {
+        let point = matrix.transform_point(point);
+        Point::new(point.x, point.y)
+    };
+    for segment in path.segments() {
+        match *segment {
+            ofdbox_folio_ir::PathSegment::MoveTo(point) => out.move_to(map(point)),
+            ofdbox_folio_ir::PathSegment::LineTo(point) => out.line_to(map(point)),
+            ofdbox_folio_ir::PathSegment::QuadTo(control, point) => {
+                out.quadratic_to(map(control), map(point));
+            }
+            ofdbox_folio_ir::PathSegment::CubicTo(control_a, control_b, point) => {
+                out.cubic_to(map(control_a), map(control_b), map(point));
+            }
+            ofdbox_folio_ir::PathSegment::ArcTo { .. } | ofdbox_folio_ir::PathSegment::Close => {
+                // Arcs only come from our own builders; close is handled below.
+                if matches!(segment, ofdbox_folio_ir::PathSegment::Close) {
+                    out.close();
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_element(scene: &mut Scene, state: &State, element: Element) {
+    if let Some(clip) = &state.clip {
+        scene.root.children.push(Element::Group(Group {
+            transform: Matrix::IDENTITY,
+            clip: Some(Arc::clone(clip)),
+            opacity: 1.0,
+            children: vec![element],
+        }));
+    } else {
+        scene.root.children.push(element);
+    }
+}
+
+fn alpha_value(alpha: f32) -> u8 {
+    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(rgba).expect("png data");
+    }
+    out
+}
+
+fn image_color_space(dict: &Dict<'_>) -> Option<Vec<u8>> {
+    let object = dict.get::<Object<'_>>(b"ColorSpace")?;
+    let name = match object {
+        Object::Name(name) => name,
+        Object::Array(array) => array.iter::<Name<'_>>().next()?,
+        _ => return None,
+    };
+    Some(name.as_ref().to_vec())
+}
+
+fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene) {
+    let dict = stream.dict();
+    let width = dict
+        .get::<Object<'_>>(b"Width")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    let height = dict
+        .get::<Object<'_>>(b"Height")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let bits = dict
+        .get::<Object<'_>>(b"BitsPerComponent")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(8.0) as u32;
+    let image_mask = dict
+        .get::<Object<'_>>(b"ImageMask")
+        .and_then(|object| match object {
+            Object::Boolean(value) => Some(value),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if dict.get::<Object<'_>>(b"SMask").is_some() {
+        return;
+    }
+    let filters = stream.filters();
+    let filter = filters.first();
+    let asset = match filter {
+        Some(Filter::DctDecode) => {
+            let data = stream.raw_data().into_owned();
+            ImageAsset::new(ImageFormat::Jpeg, Arc::from(data), width, height)
+        }
+        Some(Filter::Jbig2Decode) => {
+            let data = stream.raw_data().into_owned();
+            ImageAsset::new(ImageFormat::Jbig2, Arc::from(data), width, height)
+        }
+        Some(Filter::CcittFaxDecode) => {
+            let data = stream.raw_data().into_owned();
+            ImageAsset::new(ImageFormat::Ccitt, Arc::from(data), width, height)
+        }
+        Some(Filter::JpxDecode) => {
+            return;
+        }
+        _ => {
+            let Ok(data) = stream.decoded_data() else {
+                return;
+            };
+            let color_space = if image_mask {
+                Vec::new()
+            } else {
+                let Some(space) = image_color_space(dict) else {
+                    return;
+                };
+                space
+            };
+            if bits != 8 && !image_mask {
+                return;
+            }
+            let pixels = width as usize * height as usize;
+            let rgba = if image_mask {
+                if data.len() < pixels.div_ceil(8) * height as usize {
+                    return;
+                }
+                let mut rgba = vec![0u8; pixels * 4];
+                for y in 0..height as usize {
+                    for x in 0..width as usize {
+                        let byte = data[y * (width as usize).div_ceil(8) + x / 8];
+                        let value = (byte >> (7 - (x % 8))) & 1;
+                        if value == 0 {
+                            rgba[(y * width as usize + x) * 4..][..4]
+                                .copy_from_slice(&state.fill.to_array());
+                        }
+                    }
+                }
+                rgba
+            } else if color_space.as_slice() == b"DeviceRGB" && data.len() >= pixels * 3 {
+                let mut rgba = Vec::with_capacity(pixels * 4);
+                for pixel in data.chunks_exact(3).take(pixels) {
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                }
+                rgba
+            } else if color_space.as_slice() == b"DeviceGray" && data.len() >= pixels {
+                let mut rgba = Vec::with_capacity(pixels * 4);
+                for &value in data.iter().take(pixels) {
+                    rgba.extend_from_slice(&[value, value, value, 255]);
+                }
+                rgba
+            } else {
+                return;
+            };
+            let encoded = encode_png_rgba(width, height, &rgba);
+            ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
+        }
+    };
+    let local = Matrix::scale(1.0 / f64::from(width), 1.0 / f64::from(height))
+        .then(Matrix::scale(1.0, -1.0))
+        .then(Matrix::translate(0.0, 1.0));
+    let element = Element::Group(Group {
+        transform: state.ctm,
+        children: vec![Element::Image(ImageElement {
+            image: Arc::new(asset),
+            rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            transform: local,
+            alpha: state.fill_alpha,
+        })],
+        ..Group::default()
+    });
+    push_element(scene, state, element);
 }
 
 fn flush_path(
@@ -437,15 +631,27 @@ fn flush_path(
     if path.is_empty() {
         return;
     }
-    let fill_paint = fill.then_some(Paint::Color(state.fill));
+    let fill_color = Rgba::new(
+        state.fill.r,
+        state.fill.g,
+        state.fill.b,
+        alpha_value(state.fill_alpha),
+    );
+    let stroke_color = Rgba::new(
+        state.stroke.r,
+        state.stroke.g,
+        state.stroke.b,
+        alpha_value(state.stroke_alpha),
+    );
+    let fill_paint = fill.then_some(Paint::Color(fill_color));
     let stroke_paint = stroke.then_some(StrokePaint {
-        paint: Paint::Color(state.stroke),
+        paint: Paint::Color(stroke_color),
         style: StrokeStyle {
             width: state.line_width * PT_TO_MM,
             ..StrokeStyle::default()
         },
     });
-    scene.root.children.push(Element::Group(Group {
+    let element = Element::Group(Group {
         transform: state.ctm,
         children: vec![Element::Path(PathElement {
             path: Arc::new(std::mem::take(path)),
@@ -455,7 +661,8 @@ fn flush_path(
             rule,
         })],
         ..Group::default()
-    }));
+    });
+    push_element(scene, state, element);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -699,7 +906,90 @@ fn execute(
                     state.line_width = value;
                 }
             }
-            b"W" | b"W*" | b"gs" | b"Do" | b"BI" | b"sh" => {}
+            b"W" | b"W*" => {
+                if !path.is_empty() {
+                    let rule = if operator == b"W*" {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::NonZero
+                    };
+                    state.clip = Some(Arc::new(Clip {
+                        path: Arc::new(transformed_path(&path, state.ctm)),
+                        rule,
+                    }));
+                }
+            }
+            b"gs" => {
+                if let Some(Object::Name(name)) = operands.first().copied() {
+                    if let Some(ext) = resources.ext_g_states.get::<Dict<'_>>(name.as_ref()) {
+                        if let Some(alpha) = ext
+                            .get::<Object<'_>>(b"ca")
+                            .and_then(|object| number_of(&object))
+                        {
+                            state.fill_alpha = alpha as f32;
+                        }
+                        if let Some(alpha) = ext
+                            .get::<Object<'_>>(b"CA")
+                            .and_then(|object| number_of(&object))
+                        {
+                            state.stroke_alpha = alpha as f32;
+                        }
+                    }
+                }
+            }
+            b"Do" => {
+                if let Some(Object::Name(name)) = operands.first().copied() {
+                    if let Some(stream) = resources.x_objects.get::<Stream<'_>>(name.as_ref()) {
+                        let subtype = stream.dict().get::<Name<'_>>(b"Subtype");
+                        if subtype
+                            .as_ref()
+                            .is_some_and(|name| name.as_ref() == b"Form")
+                        {
+                            let form_resources = stream
+                                .dict()
+                                .get::<Dict<'_>>(b"Resources")
+                                .map(Resources::new)
+                                .unwrap_or_else(|| resources.clone());
+                            let form_matrix = stream
+                                .dict()
+                                .get::<Array<'_>>(b"Matrix")
+                                .and_then(|array| {
+                                    let values: Vec<f64> = array
+                                        .iter::<Object<'_>>()
+                                        .filter_map(|object| match object {
+                                            Object::Number(number) => Some(number.as_f64()),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    (values.len() >= 6).then(|| {
+                                        Matrix::new(
+                                            values[0], values[1], values[2], values[3], values[4],
+                                            values[5],
+                                        )
+                                    })
+                                })
+                                .unwrap_or(Matrix::IDENTITY);
+                            let saved = state.clone();
+                            state.ctm = form_matrix.then(state.ctm);
+                            if let Ok(data) = stream.decoded_data() {
+                                execute(&data, &form_resources, state, scene, fonts, depth + 1);
+                            }
+                            *state = saved;
+                        } else {
+                            pdf_image(&stream, state, scene);
+                        }
+                    }
+                }
+            }
+            b"BI" => {
+                if let Some(stream) = operands.iter().find_map(|object| match object {
+                    Object::Stream(stream) => Some(stream.clone()),
+                    _ => None,
+                }) {
+                    pdf_image(&stream, state, scene);
+                }
+            }
+            b"sh" => {}
             _ => {}
         }
     }
