@@ -14,6 +14,7 @@ use hayro_syntax::content::UntypedIter;
 use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
 use hayro_syntax::page::Page;
 use hayro_syntax::page::Resources;
+use hayro_syntax::page::Rotation as HayroRotation;
 use ofdbox_folio_ir::{
     AttachmentId, Clip, Cluster, DocumentInfo, DocumentSource, Element, FillRule, FontAsset,
     FontProvider, Glyph, GlyphRun, Group, ImageAsset, ImageElement, ImageFormat, Matrix, Metadata,
@@ -24,6 +25,15 @@ use ofdbox_folio_ir::{
 use crate::error::PdfError;
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
+
+fn rotation_of(rotation: HayroRotation) -> Rotation {
+    match rotation {
+        HayroRotation::None => Rotation::None,
+        HayroRotation::Horizontal => Rotation::Cw90,
+        HayroRotation::Flipped => Rotation::Cw180,
+        HayroRotation::FlippedHorizontal => Rotation::Cw270,
+    }
+}
 
 /// A PDF source backed by hayro-syntax.
 pub struct HayroPdfDocument {
@@ -84,7 +94,7 @@ impl DocumentSource for HayroPdfDocument {
                 f64::from(crop.x1 - crop.x0) * PT_TO_MM,
                 f64::from(crop.y1 - crop.y0) * PT_TO_MM,
             ),
-            rotation: Rotation::None,
+            rotation: rotation_of(page.rotation()),
             label: None,
         })
     }
@@ -92,15 +102,17 @@ impl DocumentSource for HayroPdfDocument {
     fn load_page(&mut self, index: usize) -> Result<FixedPage, PageError> {
         let page = self.page(index)?;
         let crop = page.intersected_crop_box();
+        let (render_width, render_height) = page.render_dimensions();
+        let initial = page.initial_transform(true).as_coeffs();
+        let root = Matrix::scale(PT_TO_MM, PT_TO_MM).then(Matrix::new(
+            initial[0], initial[1], initial[2], initial[3], initial[4], initial[5],
+        ));
         let mut scene = Scene {
             size: Size::new(
-                f64::from(crop.x1 - crop.x0) * PT_TO_MM,
-                f64::from(crop.y1 - crop.y0) * PT_TO_MM,
+                f64::from(render_width) * PT_TO_MM,
+                f64::from(render_height) * PT_TO_MM,
             ),
-            root: Group::new(Matrix::scale(PT_TO_MM, -PT_TO_MM).then(Matrix::translate(
-                -f64::from(crop.x0) * PT_TO_MM,
-                f64::from(crop.y0) * PT_TO_MM + f64::from(crop.y1 - crop.y0) * PT_TO_MM,
-            ))),
+            root: Group::new(root),
             diagnostics: Vec::new(),
         };
         let mut state = State::default();
@@ -129,7 +141,7 @@ impl DocumentSource for HayroPdfDocument {
                 f64::from(crop.x1 - crop.x0) * PT_TO_MM,
                 f64::from(crop.y1 - crop.y0) * PT_TO_MM,
             ),
-            rotation: Rotation::None,
+            rotation: rotation_of(page.rotation()),
             label: None,
         };
         let text = crate::frontend::build_text_layer(&scene, index);
