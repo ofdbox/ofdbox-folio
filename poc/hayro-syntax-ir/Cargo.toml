@@ -1,0 +1,19 @@
+[package]
+name = "hayro-syntax-ir-poc"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+hayro-syntax = "0.9"
+hayro = "0.9"
+color = "0.3"
+ofdbox-folio-ir = { path = "../../crates/ofdbox-folio-ir" }
+ofdbox-folio-render = { path = "../../crates/ofdbox-folio-render" }
+ttf-parser = "0.25"
+png = "0.18"
+
+[profile.release]
+debug = false

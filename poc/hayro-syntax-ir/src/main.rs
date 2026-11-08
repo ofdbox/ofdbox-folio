@@ -1,0 +1,623 @@
+//! PoC: parse a PDF with hayro-syntax only and build folio Fixed IR text elements.
+//!
+//! Supports a deliberately small subset: Type0/Identity-H fonts with an embedded
+//! TrueType FontFile2, ToUnicode CMap, CIDToGIDMap, basic text operators and solid
+//! fill colours. Other operators are counted and skipped.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use hayro_syntax::Pdf;
+use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
+use hayro_syntax::page::Page;
+use ofdbox_folio_ir::{
+    Cluster, Element, FontAsset, Glyph, GlyphRun, Group, Matrix, Paint, Rgba, Scene, Size,
+    TextElement,
+};
+use ofdbox_folio_render::{CpuRenderer, RasterTarget};
+
+const PT_TO_MM: f64 = 25.4 / 72.0;
+
+#[derive(Default)]
+struct Stats {
+    text_runs: usize,
+    glyphs: usize,
+    skipped_ops: usize,
+    missing_glyphs: usize,
+}
+
+struct LoadedFont {
+    asset: Arc<FontAsset>,
+    face: ttf_parser::Face<'static>,
+    identity: bool,
+    cid_to_gid: Option<Vec<u16>>,
+    to_unicode: HashMap<u32, char>,
+}
+
+impl LoadedFont {
+    fn glyph_id(&self, code: u32) -> u32 {
+        if self.identity {
+            if let Some(map) = &self.cid_to_gid {
+                map.get(code as usize).copied().map(u32::from).unwrap_or(0)
+            } else {
+                code
+            }
+        } else {
+            code
+        }
+    }
+}
+
+fn parse_hex_u16(token: &str) -> Option<Vec<u16>> {
+    let token = token.trim();
+    let token = token.strip_prefix('<')?.strip_suffix('>')?;
+    let mut digits = String::with_capacity(token.len());
+    for char in token.chars() {
+        if char.is_ascii_hexdigit() {
+            digits.push(char);
+        }
+    }
+    if digits.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        digits
+            .as_bytes()
+            .chunks(4)
+            .filter_map(|chunk| std::str::from_utf8(chunk).ok())
+            .filter_map(|chunk| u16::from_str_radix(chunk, 16).ok())
+            .collect(),
+    )
+}
+
+fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, char> {
+    let text = String::from_utf8_lossy(bytes);
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut map = HashMap::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        match tokens[index] {
+            "beginbfchar" => {
+                index += 1;
+                while index + 1 < tokens.len() && tokens[index] != "endbfchar" {
+                    if let (Some(source), Some(destination)) = (
+                        parse_hex_u16(tokens[index]),
+                        parse_hex_u16(tokens[index + 1]),
+                    ) {
+                        if let Some(code) = source.first() {
+                            if let Some(value) = destination.first() {
+                                if let Some(character) = char::from_u32(u32::from(*value)) {
+                                    map.insert(u32::from(*code), character);
+                                }
+                            }
+                        }
+                    }
+                    index += 2;
+                }
+            }
+            "beginbfrange" => {
+                index += 1;
+                while index + 2 < tokens.len() && tokens[index] != "endbfrange" {
+                    if let (Some(start), Some(end)) = (
+                        parse_hex_u16(tokens[index]),
+                        parse_hex_u16(tokens[index + 1]),
+                    ) {
+                        let Some(start) = start.first().copied() else {
+                            index += 3;
+                            continue;
+                        };
+                        let Some(end) = end.first().copied() else {
+                            index += 3;
+                            continue;
+                        };
+                        let destination = tokens[index + 2];
+                        if destination.starts_with('<') {
+                            if let Some(values) = parse_hex_u16(destination) {
+                                if values.len() == 1 {
+                                    // Single base destination: the whole range maps to
+                                    // consecutive code points starting at `values[0]`.
+                                    let base = u32::from(values[0]);
+                                    for code in start..=end {
+                                        let value = base + u32::from(code - start);
+                                        if let Some(character) = char::from_u32(value) {
+                                            map.insert(u32::from(code), character);
+                                        }
+                                    }
+                                } else {
+                                    for (offset, value) in values.iter().enumerate() {
+                                        let code = start.saturating_add(offset as u16);
+                                        if code > end {
+                                            break;
+                                        }
+                                        if let Some(character) = char::from_u32(u32::from(*value)) {
+                                            map.insert(u32::from(code), character);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Ok(base) = destination.parse::<u32>() {
+                            for code in start..=end {
+                                let value = base + u32::from(code - start);
+                                if let Some(character) = char::from_u32(value) {
+                                    map.insert(u32::from(code), character);
+                                }
+                            }
+                        }
+                    }
+                    index += 3;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    map
+}
+
+fn load_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<LoadedFont> {
+    let font = fonts.get::<Dict<'_>>(name.as_ref())?;
+    let subtype = font.get::<Name<'_>>(b"Subtype")?;
+    if subtype.as_ref() != b"Type0" {
+        return None;
+    }
+    let descendants = font.get::<Array<'_>>(b"DescendantFonts")?;
+    let descendant = descendants.iter::<Dict<'_>>().next()?;
+    let descriptor = descendant.get::<Dict<'_>>(b"FontDescriptor")?;
+    let font_file = descriptor
+        .get::<Stream<'_>>(b"FontFile2")
+        .or_else(|| descriptor.get::<Stream<'_>>(b"FontFile3"))?;
+    let data = font_file.decoded_data().ok()?.into_owned();
+    // The PoC leaks the font bytes so the parsed face can borrow them for the
+    // process lifetime; a production backend would keep an owned font store.
+    let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+    let face = ttf_parser::Face::parse(data, 0).ok()?;
+
+    let cid_to_gid = match descendant.get::<Object<'_>>(b"CIDToGIDMap") {
+        Some(Object::Name(name)) if name.as_ref() == b"Identity" => None,
+        Some(Object::Stream(stream)) => {
+            let bytes = stream.decoded_data().ok()?.into_owned();
+            let mut map = Vec::with_capacity(bytes.len() / 2);
+            for pair in bytes.chunks_exact(2) {
+                map.push(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            Some(map)
+        }
+        _ => None,
+    };
+    let to_unicode = font
+        .get::<Stream<'_>>(b"ToUnicode")
+        .and_then(|stream| stream.decoded_data().ok())
+        .map(|bytes| parse_to_unicode(&bytes))
+        .unwrap_or_default();
+    let base_font = font
+        .get::<Name<'_>>(b"BaseFont")
+        .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
+    let mut asset = FontAsset::new(Arc::from(data), 0);
+    if let Some(base_font) = base_font {
+        asset = asset.with_postscript_name(base_font);
+    }
+    Some(LoadedFont {
+        asset: Arc::new(asset),
+        face,
+        identity: true,
+        cid_to_gid,
+        to_unicode,
+    })
+}
+
+struct State {
+    ctm: Matrix,
+    font: Option<Arc<LoadedFont>>,
+    font_size: f64,
+    horizontal_scale: f64,
+    leading: f64,
+    char_spacing: f64,
+    word_spacing: f64,
+    text_matrix: Matrix,
+    line_matrix: Matrix,
+    fill: Rgba,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            ctm: Matrix::IDENTITY,
+            font: None,
+            font_size: 0.0,
+            horizontal_scale: 1.0,
+            leading: 0.0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            text_matrix: Matrix::IDENTITY,
+            line_matrix: Matrix::IDENTITY,
+            fill: Rgba::BLACK,
+        }
+    }
+}
+
+fn number(value: hayro_syntax::object::Number) -> f64 {
+    value.as_f64()
+}
+
+fn matrix(values: [hayro_syntax::object::Number; 6]) -> Matrix {
+    Matrix::new(
+        number(values[0]),
+        number(values[1]),
+        number(values[2]),
+        number(values[3]),
+        number(values[4]),
+        number(values[5]),
+    )
+}
+
+fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene, stats: &mut Stats) {
+    let Some(font) = state.font.clone() else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let mut glyphs = Vec::new();
+    let mut text = String::new();
+    let mut clusters = Vec::new();
+    let mut x = 0.0;
+    for pair in bytes.chunks_exact(2) {
+        let code = u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+        let glyph_id = font.glyph_id(code);
+        let character = font
+            .to_unicode
+            .get(&code)
+            .copied()
+            .or_else(|| char::from_u32(code))
+            .unwrap_or('\u{FFFD}');
+        let units = f64::from(font.face.units_per_em());
+        let advance_units = font
+            .face
+            .glyph_hor_advance(ttf_parser::GlyphId(u16::try_from(glyph_id).unwrap_or(0)))
+            .unwrap_or(0);
+        let advance = state.font_size * f64::from(advance_units) / units
+            + state.char_spacing
+            + if character == ' ' {
+                state.word_spacing
+            } else {
+                0.0
+            };
+        let index = text.chars().count() as u32;
+        text.push(character);
+        clusters.push(Cluster {
+            text_start: index,
+            text_end: index + 1,
+            glyph_start: glyphs.len() as u32,
+            glyph_end: glyphs.len() as u32 + 1,
+        });
+        glyphs.push(Glyph {
+            id: glyph_id,
+            x,
+            y: 0.0,
+            advance,
+        });
+        x += advance;
+    }
+    if glyphs.is_empty() {
+        return;
+    }
+    let run = Arc::new(GlyphRun::new(text, glyphs, clusters));
+    let transform = Matrix::scale(state.horizontal_scale, 1.0)
+        .then(Matrix::scale(1.0, -1.0))
+        .then(state.text_matrix)
+        .then(state.ctm);
+    let element = TextElement {
+        font: Arc::clone(&font.asset),
+        font_size: state.font_size,
+        transform,
+        run,
+        fill: Some(Paint::Color(state.fill)),
+        stroke: None,
+    };
+    let mut group = Group::new(Matrix::IDENTITY);
+    group.children.push(Element::Text(element));
+    scene.root.children.push(Element::Group(group));
+    stats.text_runs += 1;
+    stats.glyphs += bytes.len() / 2;
+    state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
+}
+
+fn number_of(object: &Object<'_>) -> Option<f64> {
+    match object {
+        Object::Number(value) => Some(value.as_f64()),
+        _ => None,
+    }
+}
+
+fn matrix_operands(operands: &[&Object<'_>]) -> Option<Matrix> {
+    if operands.len() < 6 {
+        return None;
+    }
+    Some(Matrix::new(
+        number_of(operands[0])?,
+        number_of(operands[1])?,
+        number_of(operands[2])?,
+        number_of(operands[3])?,
+        number_of(operands[4])?,
+        number_of(operands[5])?,
+    ))
+}
+
+fn clone_state(state: &State) -> State {
+    State {
+        ctm: state.ctm,
+        font: state.font.clone(),
+        font_size: state.font_size,
+        horizontal_scale: state.horizontal_scale,
+        leading: state.leading,
+        char_spacing: state.char_spacing,
+        word_spacing: state.word_spacing,
+        text_matrix: state.text_matrix,
+        line_matrix: state.line_matrix,
+        fill: state.fill,
+    }
+}
+
+fn build_scene(page: &Page<'_>, stats: &mut Stats) -> Scene {
+    let crop = page.intersected_crop_box();
+    let width = f64::from(crop.x1 - crop.x0) * PT_TO_MM;
+    let height = f64::from(crop.y1 - crop.y0) * PT_TO_MM;
+    let page_transform = Matrix::scale(PT_TO_MM, -PT_TO_MM).then(Matrix::translate(
+        -f64::from(crop.x0) * PT_TO_MM,
+        f64::from(crop.y0) * PT_TO_MM + height,
+    ));
+    let mut scene = Scene {
+        size: Size::new(width, height),
+        root: Group::new(page_transform),
+        diagnostics: Vec::new(),
+    };
+    let resources = page.resources();
+    let fonts = &resources.fonts;
+    let mut font_cache: HashMap<Vec<u8>, Arc<LoadedFont>> = HashMap::new();
+    let mut state = State::default();
+    let mut stack: Vec<State> = Vec::new();
+    let mut operations = page.operations();
+    while let Some(instruction) = operations.next() {
+        let operator = &**instruction.operator;
+        let operands: Vec<&Object<'_>> = instruction.operands().collect();
+        match operator {
+            b"q" => stack.push(clone_state(&state)),
+            b"Q" => {
+                if let Some(previous) = stack.pop() {
+                    state = previous;
+                }
+            }
+            b"cm" => {
+                if let Some(value) = matrix_operands(&operands) {
+                    state.ctm = value.then(state.ctm);
+                }
+            }
+            b"BT" => {
+                state.text_matrix = Matrix::IDENTITY;
+                state.line_matrix = Matrix::IDENTITY;
+            }
+            b"ET" => {}
+            b"Tf" => {
+                let font_name = operands.first().and_then(|object| match object {
+                    Object::Name(name) => Some(name.clone()),
+                    _ => None,
+                });
+                let size = operands.get(1).and_then(|object| number_of(object));
+                if let Some(size) = size {
+                    state.font_size = size;
+                }
+                if let Some(font_name) = font_name {
+                    let key = font_name.as_ref().to_vec();
+                    if let Some(loaded) = font_cache.get(&key) {
+                        state.font = Some(Arc::clone(loaded));
+                    } else if let Some(loaded) = load_font(&fonts, &font_name) {
+                        let loaded = Arc::new(loaded);
+                        font_cache.insert(key, Arc::clone(&loaded));
+                        state.font = Some(loaded);
+                    } else {
+                        state.font = None;
+                        stats.skipped_ops += 1;
+                    }
+                }
+            }
+            b"Tm" => {
+                if let Some(value) = matrix_operands(&operands) {
+                    state.text_matrix = value;
+                    state.line_matrix = value;
+                }
+            }
+            b"Td" => {
+                if let (Some(tx), Some(ty)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                ) {
+                    state.line_matrix = Matrix::translate(tx, ty).then(state.line_matrix);
+                    state.text_matrix = state.line_matrix;
+                }
+            }
+            b"TD" => {
+                if let (Some(tx), Some(ty)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                ) {
+                    state.leading = -ty;
+                    state.line_matrix = Matrix::translate(tx, ty).then(state.line_matrix);
+                    state.text_matrix = state.line_matrix;
+                }
+            }
+            b"T*" => {
+                state.line_matrix = Matrix::translate(0.0, -state.leading).then(state.line_matrix);
+                state.text_matrix = state.line_matrix;
+            }
+            b"TL" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.leading = value;
+                }
+            }
+            b"Tc" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.char_spacing = value;
+                }
+            }
+            b"Tw" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.word_spacing = value;
+                }
+            }
+            b"Tz" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.horizontal_scale = value / 100.0;
+                }
+            }
+            b"rg" => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                    operands.get(2).and_then(|object| number_of(object)),
+                ) {
+                    state.fill = Rgba::new(
+                        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+                        255,
+                    );
+                }
+            }
+            b"g" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    let value = (value * 255.0).round().clamp(0.0, 255.0) as u8;
+                    state.fill = Rgba::new(value, value, value, 255);
+                }
+            }
+            b"Tj" => {
+                if let Some(Object::String(string)) = operands.first().copied() {
+                    show_text(string.as_bytes(), &mut state, &mut scene, stats);
+                }
+            }
+            b"'" => {
+                state.line_matrix = Matrix::translate(0.0, -state.leading).then(state.line_matrix);
+                state.text_matrix = state.line_matrix;
+                if let Some(Object::String(string)) = operands.first().copied() {
+                    show_text(string.as_bytes(), &mut state, &mut scene, stats);
+                }
+            }
+            b"\"" => {
+                if let (Some(word_spacing), Some(char_spacing)) = (
+                    operands.first().and_then(|object| number_of(object)),
+                    operands.get(1).and_then(|object| number_of(object)),
+                ) {
+                    state.word_spacing = word_spacing;
+                    state.char_spacing = char_spacing;
+                }
+                state.line_matrix = Matrix::translate(0.0, -state.leading).then(state.line_matrix);
+                state.text_matrix = state.line_matrix;
+                if let Some(Object::String(string)) = operands.get(2).copied() {
+                    show_text(string.as_bytes(), &mut state, &mut scene, stats);
+                }
+            }
+            b"TJ" => {
+                if let Some(Object::Array(array)) = operands.first().copied() {
+                    let mut iter = array.flex_iter();
+                    while let Some(object) = iter.next::<Object<'_>>() {
+                        match object {
+                            Object::Number(adjust) => {
+                                let amount = -adjust.as_f64() / 1000.0
+                                    * state.font_size
+                                    * state.horizontal_scale;
+                                state.text_matrix =
+                                    Matrix::translate(amount, 0.0).then(state.text_matrix);
+                            }
+                            Object::String(string) => {
+                                show_text(string.as_bytes(), &mut state, &mut scene, stats);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => stats.skipped_ops += 1,
+        }
+    }
+    scene
+}
+
+fn write_png(
+    path: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgba)?;
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let path = args
+        .get(1)
+        .expect("usage: hayro-syntax-ir-poc <pdf> [page] [out.png]");
+    let index: usize = args
+        .get(2)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let output = args.get(3).map(String::as_str).unwrap_or("syntax-ir.png");
+    let bytes = std::fs::read(path)?;
+    let start = Instant::now();
+    let pdf = Pdf::new(Arc::new(bytes)).map_err(|error| format!("{error:?}"))?;
+    println!(
+        "opened {} pages in {:?}",
+        pdf.pages().len(),
+        start.elapsed()
+    );
+    let page = &pdf.pages()[index];
+    let mut stats = Stats::default();
+    let start = Instant::now();
+    let scene = build_scene(page, &mut stats);
+    println!(
+        "scene {:?}x{:?} in {:?}: text_runs={} glyphs={} skipped={}",
+        scene.size.width,
+        scene.size.height,
+        start.elapsed(),
+        stats.text_runs,
+        stats.glyphs,
+        stats.skipped_ops
+    );
+    let mut target = RasterTarget::from_size(scene.size, 96.0)?;
+    let mut renderer = CpuRenderer::with_defaults();
+    let start = Instant::now();
+    renderer.render_scene(&scene, &mut target)?;
+    println!("render in {:?}", start.elapsed());
+    write_png(
+        output,
+        u32::from(target.width()),
+        u32::from(target.height()),
+        target.data(),
+    )?;
+    for item in scene_text(&scene) {
+        println!("text item: {:?}", item);
+    }
+    Ok(())
+}
+
+fn scene_text(scene: &Scene) -> Vec<String> {
+    let mut items = Vec::new();
+    fn walk(group: &Group, items: &mut Vec<String>) {
+        for element in &group.children {
+            match element {
+                Element::Group(child) => walk(child, items),
+                Element::Text(text) => items.push(text.run.text.clone()),
+                _ => {}
+            }
+        }
+    }
+    walk(&scene.root, &mut items);
+    items
+}
