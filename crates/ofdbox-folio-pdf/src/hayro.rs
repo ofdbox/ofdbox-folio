@@ -5,7 +5,7 @@
 //! incrementally. Images, Form XObjects, clipping and basic transparency are ported;
 //! soft masks, shadings, patterns and complex colour spaces are not built yet.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,10 +17,10 @@ use hayro_syntax::page::Page;
 use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use ofdbox_folio_ir::{
-    AttachmentId, Clip, Cluster, DocumentInfo, DocumentSource, Element, FillRule, FontAsset,
-    FontProvider, Glyph, GlyphRun, Group, ImageAsset, ImageElement, ImageFormat, Matrix, Metadata,
-    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, ResourceStore,
-    Rgba, Rotation, Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
+    AssetId, AttachmentId, Clip, Cluster, DocumentInfo, DocumentSource, Element, FillRule,
+    FontAsset, FontProvider, Glyph, GlyphRun, Group, ImageAsset, ImageElement, ImageFormat, Matrix,
+    Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, Rgba,
+    Rotation, Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
 use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
@@ -41,7 +41,7 @@ fn rotation_of(rotation: HayroRotation) -> Rotation {
 pub struct HayroPdfDocument {
     pdf: Pdf,
     info: DocumentInfo,
-    resources: RefCell<ResourceStore>,
+    next_asset_id: Cell<u64>,
     font_cache: RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
 }
 
@@ -86,7 +86,7 @@ impl HayroPdfDocument {
         Ok(Self {
             pdf,
             info,
-            resources: RefCell::new(ResourceStore::new()),
+            next_asset_id: Cell::new(0),
             font_cache: RefCell::new(HashMap::new()),
         })
     }
@@ -155,7 +155,7 @@ impl DocumentSource for HayroPdfDocument {
                 &mut state,
                 &mut scene,
                 &mut fonts,
-                &self.resources,
+                &self.next_asset_id,
                 &self.font_cache,
                 0,
             );
@@ -284,7 +284,7 @@ fn point_of(operands: &[&Object<'_>], index: usize) -> Option<Point> {
 fn load_font(
     fonts: &Dict<'_>,
     name: &Name<'_>,
-    resources: &RefCell<ResourceStore>,
+    next_asset_id: &Cell<u64>,
     cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
 ) -> Option<Arc<LoadedFont>> {
     let font = fonts.get::<Dict<'_>>(name.as_ref())?;
@@ -337,14 +337,12 @@ fn load_font(
     }
     // Fonts need a stable, unique asset id: the renderer's font cache is keyed
     // by it, so leaving every font at the unassigned id would make the first
-    // font on a page leak into all later text.
-    let id = resources.borrow_mut().add_font_asset(asset);
-    let asset = Arc::clone(
-        resources
-            .borrow()
-            .font(id)
-            .expect("font added to the resource store"),
-    );
+    // font on a page leak into all later text. Ids are allocated per document
+    // and not retained by a resource table, so evicting a page eventually frees
+    // its font/image bytes.
+    let id = next_asset_id.get() + 1;
+    next_asset_id.set(id);
+    let asset = Arc::new(asset.with_id(AssetId::new(id)));
     let font = Arc::new(LoadedFont {
         asset,
         face,
@@ -352,7 +350,13 @@ fn load_font(
         cid_to_gid,
         to_unicode,
     });
-    cache.borrow_mut().insert(key, Arc::clone(&font));
+    {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&font));
+    }
     Some(font)
 }
 
@@ -867,12 +871,7 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     ))
 }
 
-fn pdf_image(
-    stream: &Stream<'_>,
-    state: &State,
-    scene: &mut Scene,
-    resources: &RefCell<ResourceStore>,
-) {
+fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_id: &Cell<u64>) {
     let dict = stream.dict();
     let width = dict
         .get::<Object<'_>>(b"Width")
@@ -961,14 +960,11 @@ fn pdf_image(
         asset
     };
     // The renderer caches decoded pixmaps by asset id; assign a unique id so
-    // different images on the same page do not share a cached pixmap.
-    let id = resources.borrow_mut().add_image(asset);
-    let asset = Arc::clone(
-        resources
-            .borrow()
-            .image(id)
-            .expect("image added to the resource store"),
-    );
+    // different images on the same page do not share a cached pixmap. The id is
+    // not retained by a resource table, so page eviction frees the bytes.
+    let id = next_asset_id.get() + 1;
+    next_asset_id.set(id);
+    let asset = Arc::new(asset.with_id(AssetId::new(id)));
     let local = Matrix::scale(1.0 / f64::from(width), 1.0 / f64::from(height))
         .then(Matrix::scale(1.0, -1.0))
         .then(Matrix::translate(0.0, 1.0));
@@ -1064,7 +1060,7 @@ fn execute(
     state: &mut State,
     scene: &mut Scene,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
-    resources_store: &RefCell<ResourceStore>,
+    next_asset_id: &Cell<u64>,
     font_cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
     depth: usize,
 ) {
@@ -1104,7 +1100,7 @@ fn execute(
                     if let Some(font) = fonts.get(&key) {
                         state.font = Some(Arc::clone(font));
                     } else if let Some(font) =
-                        load_font(&resources.fonts, &name, resources_store, font_cache)
+                        load_font(&resources.fonts, &name, next_asset_id, font_cache)
                     {
                         fonts.insert(key, Arc::clone(&font));
                         state.font = Some(font);
@@ -1385,14 +1381,14 @@ fn execute(
                                     state,
                                     scene,
                                     fonts,
-                                    resources_store,
+                                    next_asset_id,
                                     font_cache,
                                     depth + 1,
                                 );
                             }
                             *state = saved;
                         } else {
-                            pdf_image(&stream, state, scene, resources_store);
+                            pdf_image(&stream, state, scene, next_asset_id);
                         }
                     }
                 }
@@ -1402,7 +1398,7 @@ fn execute(
                     Object::Stream(stream) => Some(stream.clone()),
                     _ => None,
                 }) {
-                    pdf_image(&stream, state, scene, resources_store);
+                    pdf_image(&stream, state, scene, next_asset_id);
                 }
             }
             b"sh" => {}

@@ -134,6 +134,15 @@ impl FontAsset {
         self.id
     }
 
+    /// Assign an explicit asset id.
+    ///
+    /// Adapters without a [`ResourceStore`] can allocate unique ids themselves;
+    /// the id is used as a renderer cache key.
+    pub fn with_id(mut self, id: AssetId) -> Self {
+        self.id = id;
+        self
+    }
+
     /// Font file bytes.
     pub fn data(&self) -> &[u8] {
         &self.data
@@ -218,6 +227,15 @@ impl ImageAsset {
     /// Resource identifier.
     pub fn id(&self) -> AssetId {
         self.id
+    }
+
+    /// Assign an explicit asset id.
+    ///
+    /// Adapters without a [`ResourceStore`] can allocate unique ids themselves;
+    /// the id is used as a renderer cache key.
+    pub fn with_id(mut self, id: AssetId) -> Self {
+        self.id = id;
+        self
     }
 }
 
