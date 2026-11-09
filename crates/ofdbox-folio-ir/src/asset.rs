@@ -5,6 +5,63 @@
 //! shared handles without copying bytes.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Live encoded asset payload statistics, useful for memory diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssetStats {
+    /// Live font assets.
+    pub fonts: usize,
+    /// Live font payload bytes.
+    pub font_bytes: usize,
+    /// Live image assets.
+    pub images: usize,
+    /// Live encoded image bytes.
+    pub image_bytes: usize,
+}
+
+static LIVE_FONTS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_FONT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static LIVE_IMAGES: AtomicUsize = AtomicUsize::new(0);
+static LIVE_IMAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Snapshot of live font and image payload bytes.
+pub fn asset_stats() -> AssetStats {
+    AssetStats {
+        fonts: LIVE_FONTS.load(Ordering::Relaxed),
+        font_bytes: LIVE_FONT_BYTES.load(Ordering::Relaxed),
+        images: LIVE_IMAGES.load(Ordering::Relaxed),
+        image_bytes: LIVE_IMAGE_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+fn add_font(data: &[u8]) {
+    LIVE_FONTS.fetch_add(1, Ordering::Relaxed);
+    LIVE_FONT_BYTES.fetch_add(data.len(), Ordering::Relaxed);
+}
+
+fn remove_font(data: &[u8]) {
+    let _ = LIVE_FONTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_sub(1))
+    });
+    let _ = LIVE_FONT_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_sub(data.len()))
+    });
+}
+
+fn add_image(encoded: &[u8]) {
+    LIVE_IMAGES.fetch_add(1, Ordering::Relaxed);
+    LIVE_IMAGE_BYTES.fetch_add(encoded.len(), Ordering::Relaxed);
+}
+
+fn remove_image(encoded: &[u8]) {
+    let _ = LIVE_IMAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_sub(1))
+    });
+    let _ = LIVE_IMAGE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_sub(encoded.len()))
+    });
+}
 
 /// A font or image resource identifier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,6 +158,7 @@ pub struct FontAsset {
 impl FontAsset {
     /// Create a font resource; the ID is allocated by the resource table.
     pub fn new(data: Arc<[u8]>, face_index: u32) -> Self {
+        add_font(&data);
         Self {
             id: AssetId::UNASSIGNED,
             data,
@@ -201,6 +259,7 @@ impl ImageAsset {
         pixel_width: u32,
         pixel_height: u32,
     ) -> Self {
+        add_image(&encoded);
         Self {
             id: AssetId::UNASSIGNED,
             format,
@@ -236,6 +295,18 @@ impl ImageAsset {
     pub fn with_id(mut self, id: AssetId) -> Self {
         self.id = id;
         self
+    }
+}
+
+impl Drop for FontAsset {
+    fn drop(&mut self) {
+        remove_font(&self.data);
+    }
+}
+
+impl Drop for ImageAsset {
+    fn drop(&mut self) {
+        remove_image(&self.encoded);
     }
 }
 
