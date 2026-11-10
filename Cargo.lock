@@ -1604,8 +1604,8 @@ dependencies = [
  "memmap2",
  "ofdbox-folio-ir",
  "ofdbox-folio-render",
- "owned_ttf_parser",
  "png 0.18.1",
+ "self_cell",
  "thiserror 2.0.21",
  "ttf-parser",
 ]
@@ -2013,6 +2013,12 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
+
+[[package]]
+name = "self_cell"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "serde"

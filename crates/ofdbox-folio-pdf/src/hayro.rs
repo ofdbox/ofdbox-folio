@@ -22,9 +22,18 @@ use ofdbox_folio_ir::{
     Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, Rgba,
     Rotation, Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
-use owned_ttf_parser::{AsFaceRef, OwnedFace};
+
+use ttf_parser::Face;
 
 use crate::error::PdfError;
+
+self_cell::self_cell!(
+    struct FaceCell {
+        owner: Arc<[u8]>,
+        #[covariant]
+        dependent: Face,
+    }
+);
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
 
@@ -192,7 +201,7 @@ impl DocumentSource for HayroPdfDocument {
 
 struct LoadedFont {
     asset: Arc<FontAsset>,
-    face: OwnedFace,
+    face: FaceCell,
     identity: bool,
     cid_to_gid: Option<Vec<u16>>,
     to_unicode: HashMap<u32, char>,
@@ -309,7 +318,10 @@ fn load_font(
         return Some(Arc::clone(font));
     }
     let data: Arc<[u8]> = Arc::from(stream.decoded_data().ok()?.into_owned());
-    let face = OwnedFace::from_vec(data.to_vec(), 0).ok()?;
+    // The face borrows the same allocation as the FontAsset instead of copying
+    // the font program a second time.
+    let face =
+        FaceCell::try_new(Arc::clone(&data), |bytes| ttf_parser::Face::parse(bytes, 0)).ok()?;
     let cid_to_gid = match descendant.get::<Object<'_>>(b"CIDToGIDMap") {
         Some(Object::Name(name)) if name.as_ref() == b"Identity" => None,
         Some(Object::Stream(stream)) => {
@@ -431,7 +443,7 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
     let Some(font) = state.font.clone() else {
         return;
     };
-    let face = font.face.as_face_ref();
+    let face = font.face.borrow_dependent();
     let mut glyphs = Vec::new();
     let mut text = String::new();
     let mut clusters = Vec::new();
