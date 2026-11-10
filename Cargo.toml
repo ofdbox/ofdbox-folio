@@ -58,3 +58,6 @@ ofdbox-folio-ofd = { path = "crates/ofdbox-folio-ofd", version = "0.0.1" }
 ofdbox-folio-pdf = { path = "crates/ofdbox-folio-pdf", version = "0.0.1" }
 ofdbox-folio-docx = { path = "crates/ofdbox-folio-docx", version = "0.0.1" }
 ofdbox-folio-markdown = { path = "crates/ofdbox-folio-markdown", version = "0.0.1" }
+
+[patch.crates-io]
+hayro-syntax = { path = "../hayro/hayro-syntax" }
