@@ -55,13 +55,17 @@ pub struct WgpuContext {
 }
 
 /// Options for creating an embedded wgpu context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub use wgpu_lib::MemoryHints;
+
+#[derive(Clone, Debug)]
 pub struct WgpuContextOptions {
     /// Enabled backends.
     pub backends: wgpu_lib::Backends,
     /// Instance flags; empty by default so embedded rendering does not enable
     /// backend debug/validation layers.
     pub flags: wgpu_lib::InstanceFlags,
+    /// Device memory allocation strategy hint.
+    pub memory_hints: wgpu_lib::MemoryHints,
 }
 
 impl Default for WgpuContextOptions {
@@ -69,6 +73,7 @@ impl Default for WgpuContextOptions {
         Self {
             backends: wgpu_lib::Backends::all(),
             flags: wgpu_lib::InstanceFlags::empty(),
+            memory_hints: wgpu_lib::MemoryHints::Performance,
         }
     }
 }
@@ -105,6 +110,7 @@ impl WgpuContext {
         let (device, queue) = adapter
             .request_device(&wgpu_lib::DeviceDescriptor {
                 label: Some("ofdbox-wgpu"),
+                memory_hints: options.memory_hints,
                 ..Default::default()
             })
             .await
@@ -138,6 +144,7 @@ impl WgpuContext {
         let (device, queue) = adapter
             .request_device(&wgpu_lib::DeviceDescriptor {
                 label: Some("ofdbox-wgpu-env"),
+                memory_hints: wgpu_lib::MemoryHints::Performance,
                 ..Default::default()
             })
             .await
@@ -154,6 +161,11 @@ impl WgpuContext {
     /// Creates the context in a blocking manner.
     pub fn new_blocking() -> Result<Self, RenderError> {
         pollster::block_on(Self::new())
+    }
+
+    /// Creates a context from explicit options in a blocking manner.
+    pub fn new_blocking_with_options(options: WgpuContextOptions) -> Result<Self, RenderError> {
+        pollster::block_on(Self::new_with(options))
     }
 
     /// Creates the context from environment variables in a blocking manner.
