@@ -737,6 +737,8 @@ pub struct WgpuBackend {
     /// Decoded image textures keyed by `ImageAsset` pointer.
     image_cache: Arc<Mutex<ImageCache>>,
     image_sampler: wgpu_lib::Sampler,
+    /// Reusable full-target path-layer textures, keyed by dimensions.
+    path_layer_pool: Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>,
     options: WgpuOptions,
 }
 
@@ -884,6 +886,7 @@ impl WgpuBackend {
             image_pipeline,
             image_cache: SharedByteCache::new(options.max_image_cache_bytes as u64, budget),
             image_sampler,
+            path_layer_pool: Mutex::new(Vec::new()),
             options,
         })
     }
@@ -923,6 +926,52 @@ impl WgpuBackend {
             .unwrap_or_else(|error| error.into_inner())
             .clear();
         SharedByteCache::clear(&self.image_cache);
+        self.path_layer_pool
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    fn take_path_layer(&self, width: u32, height: u32) -> wgpu_lib::Texture {
+        {
+            let mut pool = self
+                .path_layer_pool
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(index) = pool.iter().position(|(pool_width, pool_height, _)| {
+                *pool_width == width && *pool_height == height
+            }) {
+                return pool.swap_remove(index).2;
+            }
+        }
+        self.context
+            .device
+            .create_texture(&wgpu_lib::TextureDescriptor {
+                label: Some("ofdbox-path-layer"),
+                size: wgpu_lib::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu_lib::TextureDimension::D2,
+                format: wgpu_lib::TextureFormat::Rgba8Unorm,
+                usage: wgpu_lib::TextureUsages::STORAGE_BINDING
+                    | wgpu_lib::TextureUsages::TEXTURE_BINDING
+                    | wgpu_lib::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+    }
+
+    fn recycle_path_layer(&self, texture: wgpu_lib::Texture, width: u32, height: u32) {
+        let mut pool = self
+            .path_layer_pool
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pool.len() < 8 {
+            pool.push((width, height, texture));
+        }
     }
 
     /// Detailed cache occupancy.
@@ -1437,25 +1486,7 @@ impl WgpuBackend {
         }
         let has_paths = runs.iter().any(|run| matches!(run, DrawRun::Paths(_)));
         let layer = has_paths.then(|| {
-            let texture = self
-                .context
-                .device
-                .create_texture(&wgpu_lib::TextureDescriptor {
-                    label: Some("ofdbox-path-layer"),
-                    size: wgpu_lib::Extent3d {
-                        width: target.width,
-                        height: target.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu_lib::TextureDimension::D2,
-                    format: wgpu_lib::TextureFormat::Rgba8Unorm,
-                    usage: wgpu_lib::TextureUsages::STORAGE_BINDING
-                        | wgpu_lib::TextureUsages::TEXTURE_BINDING
-                        | wgpu_lib::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                });
+            let texture = self.take_path_layer(target.width, target.height);
             let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
             (texture, view)
         });
@@ -1701,6 +1732,9 @@ impl WgpuBackend {
             .device
             .poll(wgpu_lib::PollType::wait_indefinitely())
             .map_err(|error| RenderError::Backend(format!("wgpu poll: {error}")))?;
+        if let Some((texture, _)) = layer {
+            self.recycle_path_layer(texture, target.width, target.height);
+        }
         Ok(())
     }
 }
