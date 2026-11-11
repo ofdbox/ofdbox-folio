@@ -536,6 +536,16 @@ impl WgpuTarget {
         &self.texture
     }
 
+    /// Texture view used as the render attachment.
+    pub fn view(&self) -> &wgpu_lib::TextureView {
+        &self.view
+    }
+
+    /// Device pixels per point used when this target was created.
+    pub fn dpi(&self) -> f64 {
+        self.dpi
+    }
+
     /// Reads back the RGBA8 pixels.
     pub fn read_rgba(&self, context: &WgpuContext) -> Result<Vec<u8>, RenderError> {
         let row = self.width * 4;
