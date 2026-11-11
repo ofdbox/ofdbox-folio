@@ -265,6 +265,22 @@ pub struct WgpuCacheStats {
     pub font_hashes: usize,
     /// Live offscreen targets.
     pub live_targets: usize,
+    /// Draw runs seen by the path renderer.
+    pub render_runs: u64,
+    /// Path runs seen by the path renderer.
+    pub path_runs: u64,
+    /// Decoration runs seen by the path renderer.
+    pub decor_runs: u64,
+    /// Compute passes recorded.
+    pub compute_passes: u64,
+    /// Render passes recorded, including the clear pass.
+    pub render_passes: u64,
+    /// Clear-only render passes.
+    pub clear_passes: u64,
+    /// Compute dispatches recorded.
+    pub dispatches: u64,
+    /// Draw calls recorded inside decoration passes.
+    pub draws: u64,
 }
 
 impl Default for WgpuOptions {
@@ -759,6 +775,18 @@ impl Scissor {
 }
 
 /// The wgpu compute backend.
+#[derive(Default)]
+struct RenderStats {
+    runs: std::sync::atomic::AtomicU64,
+    path_runs: std::sync::atomic::AtomicU64,
+    decor_runs: std::sync::atomic::AtomicU64,
+    compute_passes: std::sync::atomic::AtomicU64,
+    render_passes: std::sync::atomic::AtomicU64,
+    clear_passes: std::sync::atomic::AtomicU64,
+    dispatches: std::sync::atomic::AtomicU64,
+    draws: std::sync::atomic::AtomicU64,
+}
+
 pub struct WgpuBackend {
     context: Arc<WgpuContext>,
     pipeline: wgpu_lib::ComputePipeline,
@@ -783,6 +811,7 @@ pub struct WgpuBackend {
     image_sampler: wgpu_lib::Sampler,
     /// Reusable full-target path-layer textures, keyed by dimensions.
     path_layer_pool: Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>,
+    render_stats: RenderStats,
     options: WgpuOptions,
 }
 
@@ -931,6 +960,7 @@ impl WgpuBackend {
             image_cache: SharedByteCache::new(options.max_image_cache_bytes as u64, budget),
             image_sampler,
             path_layer_pool: Mutex::new(Vec::new()),
+            render_stats: RenderStats::default(),
             options,
         })
     }
@@ -1061,6 +1091,38 @@ impl WgpuBackend {
             font_faces,
             font_hashes,
             live_targets: live_targets(),
+            render_runs: self
+                .render_stats
+                .runs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            path_runs: self
+                .render_stats
+                .path_runs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            decor_runs: self
+                .render_stats
+                .decor_runs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            compute_passes: self
+                .render_stats
+                .compute_passes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            render_passes: self
+                .render_stats
+                .render_passes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            clear_passes: self
+                .render_stats
+                .clear_passes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            dispatches: self
+                .render_stats
+                .dispatches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            draws: self
+                .render_stats
+                .draws
+                .load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -1539,6 +1601,12 @@ impl WgpuBackend {
             ..Default::default()
         };
         {
+            self.render_stats
+                .render_passes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.render_stats
+                .clear_passes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _pass = encoder.begin_render_pass(&clear_descriptor);
         }
         let has_paths = runs.iter().any(|run| matches!(run, DrawRun::Paths(_)));
@@ -1562,9 +1630,21 @@ impl WgpuBackend {
                     usage: wgpu_lib::BufferUsages::STORAGE,
                 })
         });
+        self.render_stats
+            .runs
+            .fetch_add(runs.len() as u64, std::sync::atomic::Ordering::Relaxed);
         for run in &runs {
             match run {
                 DrawRun::Paths(indices) => {
+                    self.render_stats
+                        .path_runs
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.render_stats
+                        .compute_passes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.render_stats
+                        .dispatches
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((_layer_texture, layer_view)) = &layer else {
                         continue;
                     };
@@ -1724,6 +1804,9 @@ impl WgpuBackend {
                         color_attachments: &[attachment],
                         ..Default::default()
                     };
+                    self.render_stats
+                        .render_passes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut pass = encoder.begin_render_pass(&descriptor);
                     pass.set_pipeline(self.image_pipeline.pipeline());
                     pass.set_bind_group(0, &composite_group, &[]);
@@ -1731,6 +1814,12 @@ impl WgpuBackend {
                     pass.draw(0..6, 0..1);
                 }
                 DrawRun::Decor(indices) => {
+                    self.render_stats
+                        .decor_runs
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.render_stats
+                        .render_passes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let attachment = Some(wgpu_lib::RenderPassColorAttachment {
                         view: &target.view,
                         depth_slice: None,
@@ -1764,6 +1853,9 @@ impl WgpuBackend {
                                 pass.set_pipeline(self.text_pipeline.pipeline());
                                 pass.set_bind_group(0, bind_group, &[]);
                                 pass.draw(0..6, range.clone());
+                                self.render_stats
+                                    .draws
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                             DecorDraw::Image { index, scissor } => {
                                 let Some(Some(bind_group)) = image_batches.get(*index) else {
@@ -1778,6 +1870,9 @@ impl WgpuBackend {
                                 pass.set_pipeline(self.image_pipeline.pipeline());
                                 pass.set_bind_group(0, bind_group, &[]);
                                 pass.draw(0..6, 0..1);
+                                self.render_stats
+                                    .draws
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
                     }
