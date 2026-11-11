@@ -247,6 +247,12 @@ pub struct WgpuCacheStats {
     pub image_bytes: usize,
     /// Fraction of the glyph atlas area currently packed.
     pub atlas_occupancy: f32,
+    /// Parsed font faces retained by the renderer.
+    pub font_faces: usize,
+    /// Font content hashes retained by the renderer.
+    pub font_hashes: usize,
+    /// Live offscreen targets.
+    pub live_targets: usize,
 }
 
 impl Default for WgpuOptions {
@@ -283,6 +289,13 @@ pub struct WgpuCapabilities {
 }
 
 /// A wgpu render target.
+static LIVE_TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of live WgpuTarget values (diagnostic).
+pub fn live_targets() -> usize {
+    LIVE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct WgpuTarget {
     texture: wgpu_lib::Texture,
     view: wgpu_lib::TextureView,
@@ -290,6 +303,12 @@ pub struct WgpuTarget {
     height: u32,
     dpi: f64,
     background: wgpu_lib::Color,
+}
+
+impl Drop for WgpuTarget {
+    fn drop(&mut self) {
+        LIVE_TARGETS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl WgpuTarget {
@@ -325,6 +344,7 @@ impl WgpuTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
+        LIVE_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             texture,
             view,
@@ -387,6 +407,7 @@ impl WgpuTarget {
         }
         let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
         let _ = context;
+        LIVE_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             texture,
             view,
@@ -478,6 +499,7 @@ impl WgpuTarget {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
+        LIVE_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             texture,
             view,
@@ -997,6 +1019,16 @@ impl WgpuBackend {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .occupancy();
+        let font_faces = self
+            .font_faces
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len();
+        let font_hashes = self
+            .font_hashes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len();
         WgpuCacheStats {
             glyphs,
             tiles,
@@ -1004,6 +1036,9 @@ impl WgpuBackend {
             images,
             image_bytes: image_bytes as usize,
             atlas_occupancy,
+            font_faces,
+            font_hashes,
+            live_targets: live_targets(),
         }
     }
 
@@ -2355,6 +2390,9 @@ fn emit_text_instances(
             face_index.hash(&mut hasher);
             let hash = hasher.finish();
             hashes.insert((font_ptr, face_index), hash);
+            if hashes.len() >= 64 {
+                hashes.clear();
+            }
             hash
         }
     };
@@ -2374,10 +2412,11 @@ fn emit_text_instances(
                     _font: Arc::clone(&text.font),
                     face: parsed,
                 });
-                font_faces
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(face_key, Arc::clone(&cached));
+                let mut faces = font_faces.lock().unwrap_or_else(|error| error.into_inner());
+                if faces.len() >= 64 {
+                    faces.clear();
+                }
+                faces.insert(face_key, Arc::clone(&cached));
                 cached
             }
         }
