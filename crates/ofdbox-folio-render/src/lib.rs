@@ -33,9 +33,9 @@ pub use prepared::{
 pub use renderer::{CpuRenderer, PixelRect, RasterTarget, RenderCacheStats, RenderRegion};
 #[cfg(feature = "tiny-skia")]
 pub use tiny_skia_renderer::TinySkiaRenderer;
+pub use wgpu::WgpuBackend;
 #[cfg(any(feature = "wgpu27", feature = "wgpu30"))]
 pub use wgpu::{
     MemoryHints, WgpuCacheStats, WgpuCapabilities, WgpuContext, WgpuContextOptions, WgpuOptions,
-    WgpuTarget,
+    WgpuTarget, live_targets,
 };
-pub use wgpu::{WgpuBackend, live_targets};

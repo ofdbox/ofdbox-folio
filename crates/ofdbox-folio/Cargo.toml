@@ -67,3 +67,7 @@ required-features = ["hayro-syntax"]
 [[example]]
 name = "memory_hints_bench"
 required-features = ["gpu27", "hayro-syntax"]
+
+[[example]]
+name = "cpu_page_bench"
+required-features = ["cpu", "hayro-syntax"]
