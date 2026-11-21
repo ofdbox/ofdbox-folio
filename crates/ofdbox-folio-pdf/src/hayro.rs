@@ -923,7 +923,28 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             ImageAsset::new(ImageFormat::Ccitt, Arc::from(data), width, height)
         }
         Some(Filter::JpxDecode) => {
-            return;
+            let data = stream.raw_data();
+            let Ok(image) =
+                hayro_jpeg2000::Image::new(&data, &hayro_jpeg2000::DecodeSettings::default())
+            else {
+                return;
+            };
+            let (jpx_width, jpx_height) = (image.width(), image.height());
+            let channels = usize::from(image.color_space().num_channels());
+            let has_alpha = image.has_alpha();
+            let samples = {
+                let mut context = hayro_jpeg2000::DecoderContext::default();
+                let Ok(decoded) = image.decode(&mut context) else {
+                    return;
+                };
+                decoded.data_u8()
+            };
+            let rgba = jpx_to_rgba(&samples, channels, has_alpha);
+            if rgba.is_empty() || jpx_width == 0 || jpx_height == 0 {
+                return;
+            }
+            let encoded = encode_png_rgba(jpx_width, jpx_height, &rgba);
+            ImageAsset::new(ImageFormat::Png, Arc::from(encoded), jpx_width, jpx_height)
         }
         _ => {
             let Ok(data) = stream.decoded_data() else {
@@ -991,6 +1012,49 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
         ..Group::default()
     });
     push_element(scene, state, element);
+}
+
+/// Converts interleaved JPEG 2000 samples into packed RGBA8.
+///
+/// Gray, RGB and CMYK are supported, with an optional trailing alpha channel. CMYK is
+/// converted with the naive ink model rather than through an ICC transform, which is
+/// good enough for rendering fidelity but not colorimetrically exact.
+fn jpx_to_rgba(samples: &[u8], channels: usize, has_alpha: bool) -> Vec<u8> {
+    if channels == 0 {
+        return Vec::new();
+    }
+    let color_channels = channels - usize::from(has_alpha);
+    let pixels = samples.len() / channels;
+    let mut out = Vec::with_capacity(pixels * 4);
+    for index in 0..pixels {
+        let base = index * channels;
+        let alpha = if has_alpha {
+            samples[base + color_channels]
+        } else {
+            255
+        };
+        let (red, green, blue) = match color_channels {
+            1 => {
+                let value = samples[base];
+                (value, value, value)
+            }
+            3 => (samples[base], samples[base + 1], samples[base + 2]),
+            4 => {
+                let c = u32::from(samples[base]);
+                let m = u32::from(samples[base + 1]);
+                let y = u32::from(samples[base + 2]);
+                let k = u32::from(samples[base + 3]);
+                (
+                    ((255 - c) * (255 - k) / 255) as u8,
+                    ((255 - m) * (255 - k) / 255) as u8,
+                    ((255 - y) * (255 - k) / 255) as u8,
+                )
+            }
+            _ => return Vec::new(),
+        };
+        out.extend_from_slice(&[red, green, blue, alpha]);
+    }
+    out
 }
 
 fn color_from_operands(operands: &[&Object<'_>]) -> Option<Rgba> {

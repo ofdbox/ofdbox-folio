@@ -44,6 +44,7 @@ jpeg-decoder = "0.3"
 bmp = "0.5"
 tiff = "0.9"
 justbig2 = "0.2"
+hayro-jpeg2000 = { version = "0.5", default-features = false, features = ["std", "simd"] }
 hayro-ccitt = "0.3"
 flate2 = "1"
 kurbo = "0.13"
