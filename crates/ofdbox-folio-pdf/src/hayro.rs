@@ -1340,6 +1340,16 @@ fn execute(
                 }
             }
             b"cs" | b"CS" => {}
+            b"k" => {
+                if let Some(color) = color_from_operands(&operands) {
+                    state.fill = color;
+                }
+            }
+            b"K" => {
+                if let Some(color) = color_from_operands(&operands) {
+                    state.stroke = color;
+                }
+            }
             b"Tj" => {
                 if let Some(Object::String(string)) = operands.first().copied() {
                     show_text(string.as_bytes(), state, scene);
