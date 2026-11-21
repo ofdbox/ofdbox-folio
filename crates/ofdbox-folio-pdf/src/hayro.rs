@@ -18,7 +18,8 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use ofdbox_folio_ir::{
     AssetId, AttachmentId, Clip, Cluster, DocumentInfo, DocumentSource, Element, FillRule,
-    FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, Group, ImageAsset, ImageElement,
+    Diagnostic, DiagnosticCode, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, Group,
+    ImageAsset, ImageElement, Severity,
     ImageFormat, Matrix,
     Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, Rgba,
     Rotation, Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
@@ -497,6 +498,11 @@ fn hex_token(token: &str) -> Option<Vec<u16>> {
 
 fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
     let Some(font) = state.font.clone() else {
+        diagnose(
+            scene,
+            DiagnosticCode::MissingFont,
+            "text skipped because no font was available",
+        );
         return;
     };
     let face = font.face.borrow_dependent();
@@ -939,6 +945,13 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     ))
 }
 
+/// Records a skipped or unrepresentable item instead of dropping it silently.
+fn diagnose(scene: &mut Scene, code: DiagnosticCode, message: impl Into<String>) {
+    scene
+        .diagnostics
+        .push(Diagnostic::new(Severity::Warning, code, message));
+}
+
 fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_id: &Cell<u64>) {
     let dict = stream.dict();
     let width = dict
@@ -950,6 +963,7 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
         .and_then(|object| number_of(&object))
         .unwrap_or(0.0) as u32;
     if width == 0 || height == 0 {
+        diagnose(scene, DiagnosticCode::Image, "image with zero size");
         return;
     }
     let bits = dict
@@ -983,6 +997,7 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             let Ok(image) =
                 hayro_jpeg2000::Image::new(&data, &hayro_jpeg2000::DecodeSettings::default())
             else {
+                diagnose(scene, DiagnosticCode::Image, "JPEG 2000 image failed to parse");
                 return;
             };
             let (jpx_width, jpx_height) = (image.width(), image.height());
@@ -991,12 +1006,18 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             let samples = {
                 let mut context = hayro_jpeg2000::DecoderContext::default();
                 let Ok(decoded) = image.decode(&mut context) else {
+                    diagnose(scene, DiagnosticCode::Image, "JPEG 2000 image failed to decode");
                     return;
                 };
                 decoded.data_u8()
             };
             let rgba = jpx_to_rgba(&samples, channels, has_alpha);
             if rgba.is_empty() || jpx_width == 0 || jpx_height == 0 {
+                diagnose(
+                    scene,
+                    DiagnosticCode::Image,
+                    "JPEG 2000 image used an unsupported colour layout",
+                );
                 return;
             }
             let encoded = encode_png_rgba(jpx_width, jpx_height, &rgba);
@@ -1004,6 +1025,7 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
         }
         _ => {
             let Ok(data) = stream.decoded_data() else {
+                diagnose(scene, DiagnosticCode::Image, "image stream failed to decode");
                 return;
             };
             if image_mask {
@@ -1029,10 +1051,16 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                 ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
             } else {
                 let Some(space) = image_color_space(dict) else {
+                    diagnose(
+                        scene,
+                        DiagnosticCode::Image,
+                        "image uses an unsupported colour space",
+                    );
                     return;
                 };
                 let decode = image_decode(dict);
                 let Some(rgba) = image_to_rgba(&data, width, height, bits, &space, &decode) else {
+                    diagnose(scene, DiagnosticCode::Image, "image samples failed to decode");
                     return;
                 };
                 let encoded = encode_png_rgba(width, height, &rgba);
