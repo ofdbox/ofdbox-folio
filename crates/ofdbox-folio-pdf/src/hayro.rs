@@ -989,8 +989,20 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             ImageAsset::new(ImageFormat::Jbig2, Arc::from(data), width, height)
         }
         Some(Filter::CcittFaxDecode) => {
-            let data = stream.raw_data().into_owned();
-            ImageAsset::new(ImageFormat::Ccitt, Arc::from(data), width, height)
+            let data = stream.raw_data();
+            let Some((rgba, ccitt_width, ccitt_height)) =
+                decode_ccitt(&data, dict, image_mask, &state.fill)
+            else {
+                diagnose(scene, DiagnosticCode::Image, "CCITT image failed to decode");
+                return;
+            };
+            let encoded = encode_png_rgba(ccitt_width, ccitt_height, &rgba);
+            ImageAsset::new(
+                ImageFormat::Png,
+                Arc::from(encoded),
+                ccitt_width,
+                ccitt_height,
+            )
         }
         Some(Filter::JpxDecode) => {
             let data = stream.raw_data();
@@ -1141,7 +1153,134 @@ fn jpx_to_rgba(samples: &[u8], channels: usize, has_alpha: bool) -> Vec<u8> {
     out
 }
 
+/// Collects CCITT Fax pixels row by row.
+struct CcittPixels {
+    width: u32,
+    pixels: Vec<u8>,
+}
+
+impl hayro_ccitt::Decoder for CcittPixels {
+    fn push_pixel(&mut self, white: bool) {
+        self.pixels.push(if white { 255 } else { 0 });
+    }
+
+    fn push_pixel_chunk(&mut self, white: bool, chunk_count: u32) {
+        let value = if white { 255 } else { 0 };
+        for _ in 0..chunk_count * 8 {
+            self.pixels.push(value);
+        }
+    }
+
+    fn next_line(&mut self) {
+        let width = self.width as usize;
+        if width == 0 {
+            return;
+        }
+        let remainder = self.pixels.len() % width;
+        if remainder != 0 {
+            let padding = width - remainder;
+            self.pixels
+                .extend(std::iter::repeat_n(255, padding));
+        }
+    }
+}
+
+/// Decodes a CCITT Fax stream into packed RGBA8.
+///
+/// The stream alone does not identify the encoding, so `/DecodeParms` supplies `K`
+/// (Group 3/4), `Columns`, `Rows`, `BlackIs1` and the alignment flags. Black pixels use
+/// the image mask fill colour when the image is a mask, and opaque black otherwise.
+fn decode_ccitt(
+    data: &[u8],
+    dict: &Dict<'_>,
+    image_mask: bool,
+    fill: &Rgba,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let params = dict
+        .get::<Dict<'_>>(b"DecodeParms")
+        .or_else(|| {
+            dict.get::<Array<'_>>(b"DecodeParms")
+                .and_then(|array| array.iter::<Dict<'_>>().next())
+        });
+    let number = |key: &[u8]| {
+        params
+            .as_ref()
+            .and_then(|params| params.get::<Object<'_>>(key))
+            .and_then(|object| number_of(&object))
+    };
+    let boolean = |key: &[u8]| {
+        params
+            .as_ref()
+            .and_then(|params| params.get::<Object<'_>>(key))
+            .and_then(|object| match object {
+                Object::Boolean(value) => Some(value),
+                _ => None,
+            })
+    };
+
+    let columns = number(b"Columns").unwrap_or(1728.0).max(0.0) as u32;
+    let rows = number(b"Rows")
+        .map(|value| value.max(0.0) as u32)
+        .unwrap_or_else(|| {
+            dict.get::<Object<'_>>(b"Height")
+                .and_then(|object| number_of(&object))
+                .unwrap_or(0.0)
+                .max(0.0) as u32
+        });
+    if columns == 0 || rows == 0 {
+        return None;
+    }
+    let k = number(b"K").unwrap_or(0.0);
+    let encoding = if k < 0.0 {
+        hayro_ccitt::EncodingMode::Group4
+    } else if k == 0.0 {
+        hayro_ccitt::EncodingMode::Group3_1D
+    } else {
+        hayro_ccitt::EncodingMode::Group3_2D { k: k as u32 }
+    };
+    let settings = hayro_ccitt::DecodeSettings {
+        columns,
+        rows,
+        end_of_block: boolean(b"EndOfBlock").unwrap_or(true),
+        end_of_line: boolean(b"EndOfLine").unwrap_or(false),
+        rows_are_byte_aligned: boolean(b"EncodedByteAlign").unwrap_or(false),
+        encoding,
+        // PDF `BlackIs1` is false by default, meaning 1 bits are white; the decoder's
+        // flag is the opposite polarity.
+        invert_black: !boolean(b"BlackIs1").unwrap_or(false),
+    };
+
+    let mut collector = CcittPixels {
+        width: columns,
+        pixels: Vec::new(),
+    };
+    let mut context = hayro_ccitt::DecoderContext::new(settings);
+    hayro_ccitt::decode(data, &mut collector, &mut context).ok()?;
+
+    let expected = columns as usize * rows as usize;
+    if collector.pixels.len() < expected {
+        collector.pixels.extend(std::iter::repeat_n(255, expected - collector.pixels.len()));
+    }
+    collector.pixels.truncate(expected);
+
+    let ink = if image_mask {
+        [fill.r, fill.g, fill.b]
+    } else {
+        [0, 0, 0]
+    };
+    let mut rgba = Vec::with_capacity(expected * 4);
+    for value in &collector.pixels {
+        if *value == 255 {
+            rgba.extend_from_slice(&[255, 255, 255, 255]);
+        } else {
+            rgba.extend_from_slice(&[ink[0], ink[1], ink[2], 255]);
+        }
+    }
+    Some((rgba, columns, rows))
+}
+
 fn color_from_operands(operands: &[&Object<'_>]) -> Option<Rgba> {
+
     let values: Vec<f64> = operands
         .iter()
         .filter_map(|object| number_of(object))
