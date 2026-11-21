@@ -222,9 +222,29 @@ struct LoadedFont {
     identity: bool,
     cid_to_gid: Option<Vec<u16>>,
     to_unicode: HashMap<u32, char>,
+    /// `/Widths` of a simple font, in thousandths of an em.
+    widths: Option<Vec<f64>>,
+    /// `/FirstChar`, the code the first `/Widths` entry belongs to.
+    first_char: u32,
 }
 
 impl LoadedFont {
+    /// Advance width declared by the PDF, in thousandths of an em.
+    ///
+    /// A substitute face has its own metrics, so the declared widths keep the line
+    /// layout of the original document even when the glyph shapes differ.
+    fn declared_width(&self, code: u32) -> Option<f64> {
+        if self.identity {
+            return None;
+        }
+        let index = code.checked_sub(self.first_char)? as usize;
+        self.widths
+            .as_ref()?
+            .get(index)
+            .copied()
+            .filter(|width| *width > 0.0)
+    }
+
     fn glyph_id(&self, code: u32) -> u32 {
         if self.identity {
             self.cid_to_gid
@@ -335,6 +355,17 @@ fn load_font(
     let base_font = font
         .get::<Name<'_>>(b"BaseFont")
         .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
+    let first_char = font
+        .get::<Object<'_>>(b"FirstChar")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0)
+        .max(0.0) as u32;
+    let widths = font.get::<Array<'_>>(b"Widths").map(|array| {
+        array
+            .iter::<Object<'_>>()
+            .filter_map(|object| number_of(&object))
+            .collect::<Vec<f64>>()
+    });
     let (data, key): (Arc<[u8]>, (u32, i32)) = match stream {
         Some(stream) => {
             let id = stream.obj_id();
@@ -424,6 +455,8 @@ fn load_font(
         identity,
         cid_to_gid,
         to_unicode,
+        widths,
+        first_char,
     });
     {
         let mut cache = cache.borrow_mut();
@@ -548,11 +581,18 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
             }
         }
         let units = f64::from(face.units_per_em());
-        let advance = f64::from(
-            face.glyph_hor_advance(ttf_parser::GlyphId(u16::try_from(glyph_id).unwrap_or(0)))
-                .unwrap_or(0),
-        ) * state.font_size
-            / units
+        let advance = font
+            .declared_width(code)
+            .map(|width| width * state.font_size / 1000.0)
+            .unwrap_or_else(|| {
+                f64::from(
+                    face.glyph_hor_advance(ttf_parser::GlyphId(
+                        u16::try_from(glyph_id).unwrap_or(0),
+                    ))
+                    .unwrap_or(0),
+                ) * state.font_size
+                    / units
+            })
             + state.char_spacing
             + if character == ' ' {
                 state.word_spacing
