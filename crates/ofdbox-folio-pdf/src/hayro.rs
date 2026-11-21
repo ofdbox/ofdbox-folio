@@ -18,7 +18,8 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use ofdbox_folio_ir::{
     AssetId, AttachmentId, Clip, Cluster, DocumentInfo, DocumentSource, Element, FillRule,
-    FontAsset, FontProvider, Glyph, GlyphRun, Group, ImageAsset, ImageElement, ImageFormat, Matrix,
+    FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, Group, ImageAsset, ImageElement,
+    ImageFormat, Matrix,
     Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, Rgba,
     Rotation, Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
@@ -52,6 +53,7 @@ pub struct HayroPdfDocument {
     info: DocumentInfo,
     next_asset_id: Cell<u64>,
     font_cache: RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+    font_provider: Option<Box<dyn FontProvider>>,
 }
 
 impl HayroPdfDocument {
@@ -63,9 +65,11 @@ impl HayroPdfDocument {
     /// Opens a PDF from in-memory bytes with an optional fallback font provider.
     pub fn open_bytes_with_fonts(
         bytes: Vec<u8>,
-        _font_provider: Option<Box<dyn FontProvider>>,
+        font_provider: Option<Box<dyn FontProvider>>,
     ) -> Result<Self, PdfError> {
-        Self::from_pdf(Arc::new(bytes))
+        let mut document = Self::from_pdf(Arc::new(bytes))?;
+        document.font_provider = font_provider;
+        Ok(document)
     }
 
     /// Opens a PDF by memory-mapping the file.
@@ -97,6 +101,7 @@ impl HayroPdfDocument {
             info,
             next_asset_id: Cell::new(0),
             font_cache: RefCell::new(HashMap::new()),
+            font_provider: None,
         })
     }
 
@@ -136,7 +141,17 @@ impl DocumentSource for HayroPdfDocument {
     }
 
     fn load_page(&mut self, index: usize) -> Result<FixedPage, PageError> {
-        let page = self.page(index)?;
+        let Self {
+            pdf,
+            next_asset_id,
+            font_cache,
+            font_provider,
+            ..
+        } = self;
+        let page = pdf
+            .pages()
+            .get(index)
+            .ok_or(PdfError::InvalidPage(index))?;
         let crop = page.intersected_crop_box();
         let (render_width, render_height) = page.render_dimensions();
         let initial = page.initial_transform(true).as_coeffs();
@@ -164,8 +179,9 @@ impl DocumentSource for HayroPdfDocument {
                 &mut state,
                 &mut scene,
                 &mut fonts,
-                &self.next_asset_id,
-                &self.font_cache,
+                next_asset_id,
+                font_cache,
+                font_provider,
                 0,
             );
         }
@@ -295,6 +311,7 @@ fn load_font(
     name: &Name<'_>,
     next_asset_id: &Cell<u64>,
     cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+    provider: &mut Option<Box<dyn FontProvider>>,
 ) -> Option<Arc<LoadedFont>> {
     let font = fonts.get::<Dict<'_>>(name.as_ref())?;
     let subtype = font.get::<Name<'_>>(b"Subtype")?;
@@ -308,16 +325,45 @@ fn load_font(
     };
     let descriptor = descendant
         .get::<Dict<'_>>(b"FontDescriptor")
-        .or_else(|| font.get::<Dict<'_>>(b"FontDescriptor"))?;
-    let stream = descriptor
-        .get::<Stream<'_>>(b"FontFile2")
-        .or_else(|| descriptor.get::<Stream<'_>>(b"FontFile3"))?;
-    let id = stream.obj_id();
-    let key = (id.obj_number, id.gen_number);
-    if let Some(font) = cache.borrow().get(&key) {
-        return Some(Arc::clone(font));
-    }
-    let data: Arc<[u8]> = Arc::from(stream.decoded_data().ok()?.into_owned());
+        .or_else(|| font.get::<Dict<'_>>(b"FontDescriptor"));
+    let stream = descriptor.as_ref().and_then(|descriptor| {
+        descriptor
+            .get::<Stream<'_>>(b"FontFile2")
+            .or_else(|| descriptor.get::<Stream<'_>>(b"FontFile3"))
+    });
+    let base_font = font
+        .get::<Name<'_>>(b"BaseFont")
+        .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
+    let (data, key): (Arc<[u8]>, (u32, i32)) = match stream {
+        Some(stream) => {
+            let id = stream.obj_id();
+            let key = (id.obj_number, id.gen_number);
+            if let Some(font) = cache.borrow().get(&key) {
+                return Some(Arc::clone(font));
+            }
+            (Arc::from(stream.decoded_data().ok()?.into_owned()), key)
+        }
+        None => {
+            // No embedded font program: substitute through the injected provider so
+            // the text keeps rendering instead of disappearing from the page.
+            let request = FontRequest {
+                font_id: None,
+                font_name: base_font.as_deref(),
+                family_name: base_font.as_deref(),
+                charset: None,
+                bold: false,
+                italic: false,
+                serif: false,
+                fixed_width: false,
+                font_file: None,
+            };
+            let bytes = provider
+                .as_mut()
+                .and_then(|provider| provider.load(&request).ok().flatten())?;
+            let substitute = font_name_hash(base_font.as_deref().unwrap_or_default());
+            (bytes, (u32::MAX, substitute as i32))
+        }
+    };
     // The face borrows the same allocation as the FontAsset instead of copying
     // the font program a second time.
     let face =
@@ -370,6 +416,16 @@ fn load_font(
         cache.insert(key, Arc::clone(&font));
     }
     Some(font)
+}
+
+/// Stable cache key for a font substituted through the provider.
+fn font_name_hash(name: &str) -> u32 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash ^ (hash >> 32)) as u32
 }
 
 fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, char> {
@@ -1138,6 +1194,7 @@ fn execute(
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
     next_asset_id: &Cell<u64>,
     font_cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+    font_provider: &mut Option<Box<dyn FontProvider>>,
     depth: usize,
 ) {
     if depth > 8 {
@@ -1176,7 +1233,7 @@ fn execute(
                     if let Some(font) = fonts.get(&key) {
                         state.font = Some(Arc::clone(font));
                     } else if let Some(font) =
-                        load_font(&resources.fonts, &name, next_asset_id, font_cache)
+                        load_font(&resources.fonts, &name, next_asset_id, font_cache, font_provider)
                     {
                         fonts.insert(key, Arc::clone(&font));
                         state.font = Some(font);
@@ -1459,6 +1516,7 @@ fn execute(
                                     fonts,
                                     next_asset_id,
                                     font_cache,
+                                    font_provider,
                                     depth + 1,
                                 );
                             }
