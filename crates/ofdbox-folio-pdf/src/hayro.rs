@@ -1185,6 +1185,31 @@ impl hayro_ccitt::Decoder for CcittPixels {
     }
 }
 
+/// Whether a CCITT stream decodes with inverted polarity.
+///
+/// `/BlackIs1` flips the meaning of the bits, and a `/Decode` array starting at 1
+/// flips it a second time; both appear in the wild and must be combined.
+fn ccitt_inverted(dict: &Dict<'_>) -> bool {
+    let black_is_1 = dict
+        .get::<Object<'_>>(b"DecodeParms")
+        .and_then(|object| match object {
+            Object::Dict(dict) => dict
+                .get::<Object<'_>>(b"BlackIs1")
+                .and_then(|value| match value {
+                    Object::Boolean(value) => Some(value),
+                    _ => None,
+                }),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let decode_starts_at_one = dict
+        .get::<Array<'_>>(b"Decode")
+        .and_then(|array| array.iter::<Object<'_>>().next())
+        .and_then(|object| number_of(&object))
+        .is_some_and(|first| first >= 0.5);
+    black_is_1 ^ decode_starts_at_one
+}
+
 /// Decodes a CCITT Fax stream into packed RGBA8.
 ///
 /// The stream alone does not identify the encoding, so `/DecodeParms` supplies `K`
@@ -1245,9 +1270,7 @@ fn decode_ccitt(
         end_of_line: boolean(b"EndOfLine").unwrap_or(false),
         rows_are_byte_aligned: boolean(b"EncodedByteAlign").unwrap_or(false),
         encoding,
-        // PDF `BlackIs1` is false by default, meaning 1 bits are white; the decoder's
-        // flag is the opposite polarity.
-        invert_black: !boolean(b"BlackIs1").unwrap_or(false),
+        invert_black: ccitt_inverted(dict),
     };
 
     let mut collector = CcittPixels {
@@ -1263,17 +1286,26 @@ fn decode_ccitt(
     }
     collector.pixels.truncate(expected);
 
-    let ink = if image_mask {
-        [fill.r, fill.g, fill.b]
-    } else {
-        [0, 0, 0]
-    };
     let mut rgba = Vec::with_capacity(expected * 4);
-    for value in &collector.pixels {
-        if *value == 255 {
-            rgba.extend_from_slice(&[255, 255, 255, 255]);
-        } else {
-            rgba.extend_from_slice(&[ink[0], ink[1], ink[2], 255]);
+    if image_mask {
+        // A CCITT image used as a stencil paints the current fill colour where the
+        // mask selects a pixel and stays transparent everywhere else. `/Decode [1 0]`
+        // inverts the selection.
+        for value in &collector.pixels {
+            let selected = *value != 255;
+            if selected {
+                rgba.extend_from_slice(&[fill.r, fill.g, fill.b, 255]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    } else {
+        for value in &collector.pixels {
+            if *value == 255 {
+                rgba.extend_from_slice(&[255, 255, 255, 255]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 255]);
+            }
         }
     }
     Some((rgba, columns, rows))

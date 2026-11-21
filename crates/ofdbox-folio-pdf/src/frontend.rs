@@ -1821,9 +1821,21 @@ impl Builder<'_> {
                 .and_then(|object| object.as_bool().ok())
                 .unwrap_or(default)
         };
+        // A `/Decode` array starting at 1 flips the sample polarity on top of
+        // `/BlackIs1`; the decoder only takes one combined flag.
+        let decode_starts_at_one = stream_value(&stream.dict, b"Decode", b"D")
+            .and_then(|object| self.resolve(object))
+            .and_then(|object| match object {
+                Object::Array(values) => values
+                    .first()
+                    .and_then(|value| self.resolve(value))
+                    .and_then(|value| value.as_float().ok()),
+                _ => None,
+            })
+            .is_some_and(|first| first >= 0.5);
         Some(CcittParams {
             k: number(b"K").unwrap_or(0.0) as i64,
-            black_is_1: boolean(b"BlackIs1", false),
+            black_is_1: boolean(b"BlackIs1", false) ^ decode_starts_at_one,
             end_of_line: boolean(b"EndOfLine", false),
             encoded_byte_align: boolean(b"EncodedByteAlign", false),
         })
@@ -2111,9 +2123,9 @@ fn decode_ccitt_bits(
         end_of_line: params.end_of_line,
         rows_are_byte_aligned: params.encoded_byte_align,
         encoding,
-        // PDF `BlackIs1` defaults to false, meaning 1 bits are white; the decoder flag
-        // is the opposite polarity.
-        invert_black: !params.black_is_1,
+        // `CcittParams::black_is_1` already folds in the `/Decode` inversion, which is
+        // the polarity the decoder expects.
+        invert_black: params.black_is_1,
     };
     let mut context = hayro_ccitt::DecoderContext::new(settings);
     let mut bitmap = BitmapDecoder::default();
