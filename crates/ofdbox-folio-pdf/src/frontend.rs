@@ -2111,7 +2111,9 @@ fn decode_ccitt_bits(
         end_of_line: params.end_of_line,
         rows_are_byte_aligned: params.encoded_byte_align,
         encoding,
-        invert_black: params.black_is_1,
+        // PDF `BlackIs1` defaults to false, meaning 1 bits are white; the decoder flag
+        // is the opposite polarity.
+        invert_black: !params.black_is_1,
     };
     let mut context = hayro_ccitt::DecoderContext::new(settings);
     let mut bitmap = BitmapDecoder::default();
