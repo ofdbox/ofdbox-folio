@@ -469,6 +469,21 @@ fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
                 .collect()
         }
         Object::Stream(stream) => {
+            let kind = stream
+                .dict()
+                .get::<Object<'_>>(b"FunctionType")
+                .and_then(|object| number_of(&object))?;
+            if kind == 4.0 {
+                // A PostScript calculator tint transform, e.g. `{0 0 0 4 -1 roll}`
+                // for "black at the requested tint".
+                let body = stream.decoded_data().ok()?;
+                let start = body.iter().position(|byte| *byte == b'{')?;
+                let end = body.iter().rposition(|byte| *byte == b'}').unwrap_or(body.len());
+                let program = &body[start + 1..end];
+                return (0..=SAMPLES)
+                    .map(|index| evaluate_postscript(program, &[index as f64 / SAMPLES as f64]))
+                    .collect();
+            }
             let sampled = SampledFunction::new(stream)?;
             Some(
                 (0..=SAMPLES)
@@ -478,6 +493,75 @@ fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
         }
         _ => None,
     }
+}
+
+/// Evaluates the handful of PostScript calculator operators that tint transforms use.
+fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
+    let mut stack: Vec<f64> = inputs.to_vec();
+    let text = String::from_utf8_lossy(program);
+    for token in text.split_ascii_whitespace() {
+        match token {
+            "{" | "}" => continue,
+            "dup" => {
+                let value = *stack.last()?;
+                stack.push(value);
+            }
+            "exch" => {
+                let length = stack.len();
+                if length < 2 {
+                    return None;
+                }
+                stack.swap(length - 1, length - 2);
+            }
+            "pop" => {
+                stack.pop()?;
+            }
+            "roll" => {
+                let shift = stack.pop()? as i64;
+                let count = stack.pop()? as i64;
+                let length = stack.len();
+                if count < 0 || count as usize > length {
+                    return None;
+                }
+                let start = length - count as usize;
+                let slice = stack[start..].to_vec();
+                let count = slice.len() as i64;
+                for (offset, value) in slice.iter().enumerate() {
+                    let target = (((offset as i64 - shift) % count) + count) % count;
+                    stack[start + target as usize] = *value;
+                }
+            }
+            "add" | "sub" | "mul" | "div" => {
+                let right = stack.pop()?;
+                let left = stack.pop()?;
+                let value = match token {
+                    "add" => left + right,
+                    "sub" => left - right,
+                    "mul" => left * right,
+                    _ => {
+                        if right == 0.0 {
+                            return None;
+                        }
+                        left / right
+                    }
+                };
+                stack.push(value);
+            }
+            "neg" => {
+                let value = stack.pop()?;
+                stack.push(-value);
+            }
+            "abs" => {
+                let value = stack.pop()?;
+                stack.push(value.abs());
+            }
+            other => {
+                let value: f64 = other.parse().ok()?;
+                stack.push(value);
+            }
+        }
+    }
+    Some(stack)
 }
 
 /// Builds the paint for a `/Shading` resource (ShadingType 2 or 3).
