@@ -588,10 +588,18 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
             .copied()
             .or_else(|| char::from_u32(code))
             .unwrap_or('\u{FFFD}');
+        // A simple font code is an encoding code, not a glyph index: resolve it through
+        // the face's Unicode cmap whenever the character is known. Using the raw code
+        // as the glyph index produced pages of valid-looking but wrong glyphs.
         let mut glyph_id = font.glyph_id(code);
-        if glyph_id == 0 || glyph_id >= u32::from(face.number_of_glyphs()) {
-            if let Some(mapped) = face.glyph_index(character) {
-                glyph_id = u32::from(mapped.0);
+        let cmap_glyph = face.glyph_index(character).map(|mapped| u32::from(mapped.0));
+        if !font.identity {
+            if let Some(mapped) = cmap_glyph {
+                glyph_id = mapped;
+            }
+        } else if glyph_id == 0 || glyph_id >= u32::from(face.number_of_glyphs()) {
+            if let Some(mapped) = cmap_glyph {
+                glyph_id = mapped;
             }
         }
         let units = f64::from(face.units_per_em());
