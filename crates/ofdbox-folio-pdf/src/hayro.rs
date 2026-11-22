@@ -739,11 +739,68 @@ fn tiling_pattern(
     if inner.root.children.is_empty() {
         return None;
     }
+    // Repeat the tile across the page. The pattern matrix defines the cell in the
+    // space the children already live in, so a plain translation is enough.
+    let bbox = dict
+        .get::<Array<'_>>(b"BBox")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect::<Vec<f64>>()
+        })
+        .filter(|values| values.len() >= 4);
+    let (Some(bbox), true) = (bbox, true) else {
+        return Some(Group {
+            transform: Matrix::IDENTITY,
+            clip: None,
+            opacity: 1.0,
+            children: inner.root.children,
+        });
+    };
+    let cell_width = (bbox[2] - bbox[0]).abs() * matrix.a.hypot(matrix.b);
+    let cell_height = (bbox[3] - bbox[1]).abs() * matrix.c.hypot(matrix.d);
+    let page_width = size.width / PT_TO_MM;
+    let page_height = size.height / PT_TO_MM;
+    if !(cell_width > 1.0e-6 && cell_height > 1.0e-6) || !(page_width > 0.0 && page_height > 0.0) {
+        return Some(Group {
+            transform: Matrix::IDENTITY,
+            clip: None,
+            opacity: 1.0,
+            children: inner.root.children,
+        });
+    }
+    // The first tile sits at the pattern origin, which is where the fill starts in
+    // practice; further tiles march towards the far edge.
+    let columns = ((page_width / cell_width).ceil() as i32).max(1);
+    let rows = ((page_height / cell_height).ceil() as i32).max(1);
+    if columns <= 0 || rows <= 0 || i64::from(columns) * i64::from(rows) > 512 {
+        // The cell is far smaller than the page; one tile is the safe approximation.
+        return Some(Group {
+            transform: Matrix::IDENTITY,
+            clip: None,
+            opacity: 1.0,
+            children: inner.root.children,
+        });
+    }
+    let mut children = Vec::with_capacity(inner.root.children.len() * (columns * rows) as usize);
+    for row in 0..rows {
+        for column in 0..columns {
+            let offset_x = f64::from(column) * (cell_width * matrix.a.signum());
+            let offset_y = f64::from(row) * (cell_height * matrix.d.signum());
+            children.push(Element::Group(Group {
+                transform: Matrix::new(1.0, 0.0, 0.0, 1.0, offset_x, offset_y),
+                clip: None,
+                opacity: 1.0,
+                children: inner.root.children.clone(),
+            }));
+        }
+    }
     Some(Group {
         transform: Matrix::IDENTITY,
         clip: None,
         opacity: 1.0,
-        children: inner.root.children,
+        children,
     })
 }
 
