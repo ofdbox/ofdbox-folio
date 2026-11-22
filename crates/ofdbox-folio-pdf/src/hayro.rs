@@ -527,7 +527,9 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
                 let slice = stack[start..].to_vec();
                 let count = slice.len() as i64;
                 for (offset, value) in slice.iter().enumerate() {
-                    let target = (((offset as i64 - shift) % count) + count) % count;
+                    // Positive shift rolls towards the top of the stack, so an element
+                    // moves down by the inverse amount.
+                    let target = (((offset as i64 + shift) % count) + count) % count;
                     stack[start + target as usize] = *value;
                 }
             }
