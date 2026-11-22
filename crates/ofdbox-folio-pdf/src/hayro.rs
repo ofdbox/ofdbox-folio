@@ -226,6 +226,9 @@ struct LoadedFont {
     widths: Option<Vec<f64>>,
     /// `/FirstChar`, the code the first `/Widths` entry belongs to.
     first_char: u32,
+    /// Character-to-glyph mapping built from the font's own glyph names; a wrapped
+    /// CFF has no usable `cmap`, but its glyph names still identify the character.
+    unicode_to_gid: HashMap<u32, u16>,
 }
 
 impl LoadedFont {
@@ -385,8 +388,11 @@ fn load_font(
     };
     // The face borrows the same allocation as the FontAsset instead of copying
     // the font program a second time.
-    // A bare CFF or Type 1 program is not an sfnt container, so `ttf_parser` rejects
-    // it. Substitute through the provider instead of dropping the text entirely.
+    // A bare CFF is not an sfnt container, so wrap it first: the wrapped font keeps the
+    // original CFF table, which is what `glyph_name` reads.
+    let data = wrap_cff_program(&data).unwrap_or(data);
+    // Anything else that still cannot be parsed is substituted through the provider
+    // instead of dropping the text entirely.
     let (data, face) =
         match FaceCell::try_new(Arc::clone(&data), |bytes| ttf_parser::Face::parse(bytes, 0)) {
             Ok(face) => (data, face),
@@ -398,6 +404,11 @@ fn load_font(
                 (bytes, face)
             }
         };
+    let unicode_to_gid = if identity {
+        HashMap::new()
+    } else {
+        build_unicode_gid(&face)
+    };
     let cid_to_gid = match descendant.get::<Object<'_>>(b"CIDToGIDMap") {
         Some(Object::Name(name)) if name.as_ref() == b"Identity" => None,
         Some(Object::Stream(stream)) => {
@@ -444,6 +455,7 @@ fn load_font(
         to_unicode,
         widths,
         first_char,
+        unicode_to_gid,
     });
     {
         let mut cache = cache.borrow_mut();
@@ -513,6 +525,35 @@ fn code_unicode_from_encoding(font: &Dict<'_>) -> HashMap<u32, char> {
         }
     }
     map
+}
+
+/// Builds character-to-glyph from the face's glyph names.
+///
+/// `ttf-parser` resolves CFF glyph names through the charset and the Adobe standard
+/// strings, so a font whose `cmap` is empty can still be mapped by character.
+fn build_unicode_gid(face: &FaceCell) -> HashMap<u32, u16> {
+    let face = face.borrow_dependent();
+    let mut map = HashMap::new();
+    for glyph in 0..face.number_of_glyphs() {
+        if let Some(name) = face.glyph_name(ttf_parser::GlyphId(glyph))
+            && let Some(character) = crate::glyph_names::name_to_unicode(name)
+        {
+            map.entry(character as u32).or_insert(glyph);
+        }
+    }
+    map
+}
+
+/// Wraps a bare CFF program in an OpenType container so `ttf-parser` can read it.
+fn wrap_cff_program(data: &Arc<[u8]>) -> Option<Arc<[u8]>> {
+    if data.first().copied() != Some(1) || data.len() < 4 {
+        return None;
+    }
+    let cff = ofdbox_folio_ir::cff::parse_bare_cff(data).ok()?;
+    let advances = vec![1000_u16; usize::from(cff.glyphs)];
+    let wrapped =
+        ofdbox_folio_ir::cff::wrap_otf(&cff, data, &advances, [0, 0, 1000, 1000]).ok()?;
+    Some(Arc::from(wrapped))
 }
 
 /// Stable cache key for a font substituted through the provider.
@@ -626,7 +667,11 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         // as the glyph index produced pages of valid-looking but wrong glyphs.
         let mut glyph_id = font.glyph_id(code);
         let cmap_glyph = face.glyph_index(character).map(|mapped| u32::from(mapped.0));
-        if !font.identity {
+        if let Some(mapped) = font.unicode_to_gid.get(&(character as u32)) {
+            // A wrapped CFF has no usable cmap, but its glyph names identify the
+            // character; this is the only way to reach the real outlines.
+            glyph_id = u32::from(*mapped);
+        } else if !font.identity {
             if let Some(mapped) = cmap_glyph {
                 glyph_id = mapped;
             }
