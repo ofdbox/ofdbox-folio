@@ -291,13 +291,9 @@ enum ColorSpace {
     Gray,
     Rgb,
     Cmyk,
-    /// A Separation (spot) colour: a tint that maps to `components` values through a
-    /// type-2 exponential function.
-    Separation {
-        start: Vec<f64>,
-        end: Vec<f64>,
-        exponent: f64,
-    },
+    /// A Separation (spot) colour: the tint reaches the alternate space through a
+    /// function, sampled once into a lookup table.
+    Separation { samples: Vec<Vec<f64>> },
 }
 
 impl Default for ColorSpace {
@@ -344,36 +340,15 @@ fn color_space(spaces: &Dict<'_>, name: &[u8]) -> ColorSpace {
                 return ColorSpace::Rgb;
             };
             match first.as_ref() {
-                b"Separation" => {
-                    let Some(Object::Dict(function)) =
-                        array.iter::<Object<'_>>().nth(3)
-                    else {
+                b"Separation" | b"DeviceN" => {
+                    // [ /Separation name alternateSpace tintTransform ] (the same shape
+                    // for a DeviceN with a single component).
+                    let Some(function) = array.iter::<Object<'_>>().nth(3) else {
                         return ColorSpace::Gray;
                     };
-                    let values = |key: &[u8]| {
-                        function
-                            .get::<Array<'_>>(key)
-                            .map(|array| {
-                                array
-                                    .iter::<Object<'_>>()
-                                    .filter_map(|object| number_of(&object))
-                                    .collect::<Vec<f64>>()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let start = values(b"C0");
-                    let end = values(b"C1");
-                    if start.is_empty() || start.len() != end.len() {
-                        return ColorSpace::Gray;
-                    }
-                    let exponent = function
-                        .get::<Object<'_>>(b"N")
-                        .and_then(|object| number_of(&object))
-                        .unwrap_or(1.0);
-                    ColorSpace::Separation {
-                        start,
-                        end,
-                        exponent,
+                    match sample_function(&function) {
+                        Some(samples) => ColorSpace::Separation { samples },
+                        None => ColorSpace::Gray,
                     }
                 }
                 b"ICCBased" => {
@@ -429,21 +404,20 @@ fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>]) -> Option<Rgba> 
         ColorSpace::Cmyk => (values.len() >= 4).then(|| cmyk_to_rgba(
             values[0], values[1], values[2], values[3],
         )),
-        ColorSpace::Separation {
-            start,
-            end,
-            exponent,
-        } => {
-            let tint = values[0].clamp(0.0, 1.0);
-            let position = if (*exponent - 1.0).abs() < f64::EPSILON {
-                tint
-            } else {
-                tint.powf(*exponent)
-            };
+        ColorSpace::Separation { samples } => {
+            if samples.is_empty() {
+                return None;
+            }
+            let tint = values[0].clamp(0.0, 1.0) * (samples.len() - 1) as f64;
+            let index = (tint.floor() as usize).min(samples.len() - 1);
+            let next = (index + 1).min(samples.len() - 1);
+            let fraction = tint - index as f64;
+            let start = samples.get(index)?;
+            let end = samples.get(next)?;
             let components: Vec<f64> = start
                 .iter()
                 .zip(end)
-                .map(|(from, to)| from + (to - from) * position)
+                .map(|(from, to)| from + (to - from) * fraction)
                 .collect();
             rgba_from_components(&components)
         }
@@ -472,6 +446,33 @@ fn rgba_from_components(values: &[f64]) -> Option<Rgba> {
             255,
         )),
         [cyan, magenta, yellow, black] => Some(cmyk_to_rgba(*cyan, *magenta, *yellow, *black)),
+        _ => None,
+    }
+}
+
+/// Samples a tint-transform function at 33 positions into alternate-space values.
+fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
+    const SAMPLES: usize = 32;
+    match object {
+        Object::Dict(dictionary) => {
+            let kind = dictionary
+                .get::<Object<'_>>(b"FunctionType")
+                .and_then(|object| number_of(&object))?;
+            if kind != 2.0 {
+                return None;
+            }
+            (0..=SAMPLES)
+                .map(|index| evaluate_function(dictionary, index as f64 / SAMPLES as f64))
+                .collect()
+        }
+        Object::Stream(stream) => {
+            let sampled = SampledFunction::new(stream)?;
+            Some(
+                (0..=SAMPLES)
+                    .map(|index| sampled.sample(index as f64 / SAMPLES as f64))
+                    .collect(),
+            )
+        }
         _ => None,
     }
 }
