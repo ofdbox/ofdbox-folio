@@ -1056,6 +1056,97 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     ))
 }
 
+/// Decodes a stencil `/Mask` into a grayscale asset the renderer multiplies in.
+fn stencil_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
+    let dict = stream.dict();
+    let width = dict
+        .get::<Object<'_>>(b"Width")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    let height = dict
+        .get::<Object<'_>>(b"Height")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let invert = image_decode(dict).first().is_some_and(|value| *value < 0.5);
+    let painted: Vec<bool> = match stream.filters().first() {
+        Some(Filter::Jbig2Decode) => {
+            let data = stream.raw_data();
+            let page = decode_jbig2_page(&data)?;
+            let mut bits = Vec::with_capacity(page.width as usize * page.height as usize);
+            for y in 0..page.height {
+                for x in 0..page.width {
+                    bits.push((page.get_pixel(x, y) != 0) ^ invert);
+                }
+            }
+            bits
+        }
+        Some(Filter::CcittFaxDecode) => {
+            let data = stream.raw_data();
+            let (rgba, mask_width, mask_height) = decode_ccitt(&data, dict, false, &Rgba::BLACK)?;
+            let mut bits = Vec::with_capacity(mask_width as usize * mask_height as usize);
+            for pixel in 0..(mask_width as usize * mask_height as usize) {
+                bits.push(rgba[pixel * 4] == 0);
+            }
+            bits
+        }
+        _ => {
+            let data = stream.decoded_data().ok()?;
+            let stride = (width as usize).div_ceil(8);
+            if data.len() < stride * height as usize {
+                return None;
+            }
+            let mut bits = Vec::with_capacity(width as usize * height as usize);
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let byte = data[y * stride + x / 8];
+                    let bit = (byte >> (7 - (x % 8))) & 1;
+                    bits.push((bit == 1) ^ invert);
+                }
+            }
+            bits
+        }
+    };
+    let mut rgba = Vec::with_capacity(painted.len() * 4);
+    for flag in painted {
+        let value = if flag { 255 } else { 0 };
+        rgba.extend_from_slice(&[value, value, value, 255]);
+    }
+    let encoded = encode_png_rgba(width, height, &rgba);
+    Some(ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(encoded),
+        width,
+        height,
+    ))
+}
+
+/// Decodes the first JBIG2 page, appending an End-of-Page segment when the stream
+/// omits it.
+///
+/// PDF producers routinely stop after the page's last stripe; the decoder only marks a
+/// page complete when it sees `EndOfPage` (segment type 49), so a stream without one
+/// decodes to zero pages.
+fn decode_jbig2_page(data: &[u8]) -> Option<justbig2::Page> {
+    let pages = justbig2::decode(data)
+        .or_else(|_| justbig2::decode_embedded(data))
+        .ok()
+        .unwrap_or_default();
+    if let Some(page) = pages.into_iter().next() {
+        return Some(page);
+    }
+    let mut patched = data.to_vec();
+    // Segment number 0 is already used by the page information segment; reuse a high
+    // number, flags 0x31 = EndOfPage, no referrers, page 1, zero-length data.
+    patched.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xF0, 0x31, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    justbig2::decode_embedded(&patched)
+        .ok()?
+        .into_iter()
+        .next()
+}
+
 /// Records a skipped or unrepresentable item instead of dropping it silently.
 fn diagnose(scene: &mut Scene, code: DiagnosticCode, message: impl Into<String>) {
     scene
@@ -1193,6 +1284,13 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
     };
     let asset = if let Some(mask_stream) = dict.get::<Stream<'_>>(b"SMask") {
         match soft_mask_asset(&mask_stream) {
+            Some(mask) => asset.with_mask(Arc::new(mask)),
+            None => asset,
+        }
+    } else if let Some(mask_stream) = dict.get::<Stream<'_>>(b"Mask") {
+        // A stencil `/Mask` selects which pixels of the image exist at all. Ignoring
+        // it painted the filler colour stored under the transparent region.
+        match stencil_mask_asset(&mask_stream) {
             Some(mask) => asset.with_mask(Arc::new(mask)),
             None => asset,
         }
