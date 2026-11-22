@@ -1351,9 +1351,25 @@ impl ImageColorSpace {
 
 fn image_color_space(dict: &Dict<'_>) -> Option<ImageColorSpace> {
     let object = dict.get::<Object<'_>>(b"ColorSpace")?;
+    color_space_from_object(&object)
+}
+
+fn color_space_from_object(object: &Object<'_>) -> Option<ImageColorSpace> {
     match object {
         Object::Name(name) => color_space_from_name(name.as_ref()),
-        Object::Array(array) => color_space_from_array(&array),
+        Object::Array(array) => color_space_from_array(array),
+        Object::Stream(stream) => {
+            let components = stream
+                .dict()
+                .get::<Object<'_>>(b"N")
+                .and_then(|object| number_of(&object))
+                .unwrap_or(3.0) as u32;
+            Some(match components {
+                1 => ImageColorSpace::Gray,
+                4 => ImageColorSpace::Cmyk,
+                other => ImageColorSpace::Icc { components: other },
+            })
+        }
         _ => None,
     }
 }
@@ -1371,13 +1387,12 @@ fn color_space_from_array(array: &Array<'_>) -> Option<ImageColorSpace> {
     let first = array.iter::<Name<'_>>().next()?;
     match first.as_ref() {
         b"Indexed" | b"I" => {
+            // The base space may itself be an indirect array or an ICC profile stream,
+            // not just a device name.
             let base = array
                 .iter::<Object<'_>>()
                 .nth(1)
-                .and_then(|object| match object {
-                    Object::Name(name) => color_space_from_name(name.as_ref()),
-                    _ => None,
-                })
+                .and_then(|object| color_space_from_object(&object))
                 .unwrap_or(ImageColorSpace::Rgb);
             let hival = array
                 .iter::<Object<'_>>()
@@ -1515,7 +1530,37 @@ fn index_to_rgb(space: &ImageColorSpace, lookup: &[u8], index: usize) -> [u8; 4]
                 255,
             ]
         }
-        ImageColorSpace::Indexed { .. } | ImageColorSpace::Icc { .. } => [0, 0, 0, 255],
+        // An ICC-based base space was treated as black, so an indexed palette over a
+        // CMYK profile painted the whole page black.
+        ImageColorSpace::Icc { components } => match components {
+            1 => {
+                let value = lookup.get(index).copied().unwrap_or(0);
+                [value, value, value, 255]
+            }
+            4 => {
+                let base = index * 4;
+                let c = f64::from(lookup.get(base).copied().unwrap_or(0)) / 255.0;
+                let m = f64::from(lookup.get(base + 1).copied().unwrap_or(0)) / 255.0;
+                let y = f64::from(lookup.get(base + 2).copied().unwrap_or(0)) / 255.0;
+                let k = f64::from(lookup.get(base + 3).copied().unwrap_or(0)) / 255.0;
+                [
+                    ((1.0 - c) * (1.0 - k) * 255.0).round() as u8,
+                    ((1.0 - m) * (1.0 - k) * 255.0).round() as u8,
+                    ((1.0 - y) * (1.0 - k) * 255.0).round() as u8,
+                    255,
+                ]
+            }
+            _ => {
+                let base = index * 3;
+                [
+                    lookup.get(base).copied().unwrap_or(0),
+                    lookup.get(base + 1).copied().unwrap_or(0),
+                    lookup.get(base + 2).copied().unwrap_or(0),
+                    255,
+                ]
+            }
+        },
+        ImageColorSpace::Indexed { .. } => [0, 0, 0, 255],
     }
 }
 
