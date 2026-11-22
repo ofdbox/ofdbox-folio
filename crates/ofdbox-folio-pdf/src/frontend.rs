@@ -1464,7 +1464,13 @@ impl Builder<'_> {
                 }
             }
         };
-        let image = ImageAsset::new(format, bytes, width as u32, height as u32);
+        let mut image = ImageAsset::new(format, bytes, width as u32, height as u32);
+        // A stencil `/Mask` selects which image pixels exist; the filler stored under
+        // the transparent region is often black, so it must be applied to every image
+        // type, not only the ones that go through `raw_image_data`.
+        if let Some(mask) = self.stencil_mask_asset(&stream.dict) {
+            image = image.with_mask(Arc::new(mask));
+        }
         let id = self.store.add_image(image);
         let Some(image) = self.store.image(id).cloned() else {
             return Ok(());
@@ -1842,6 +1848,76 @@ impl Builder<'_> {
     }
 
     /// Decodes CCITT G3/G4 fax encoding and converts it to an RGBA PNG.
+    /// Builds a grayscale asset for an image's stencil `/Mask`, if it has one.
+    fn stencil_mask_asset(&self, dictionary: &Dictionary) -> Option<ImageAsset> {
+        let mask = self
+            .resolve(dictionary.get(b"Mask").ok()?)
+            .and_then(|object| object.as_stream().ok())?;
+        let width = stream_number(&mask.dict, b"Width", b"W").unwrap_or(0.0) as u32;
+        let height = stream_number(&mask.dict, b"Height", b"H").unwrap_or(0.0) as u32;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let invert = stream_value(&mask.dict, b"Decode", b"D")
+            .and_then(|object| match self.resolve(object) {
+                Some(Object::Array(values)) => values
+                    .first()
+                    .and_then(|value| self.resolve(value))
+                    .and_then(|value| value.as_float().ok()),
+                _ => None,
+            })
+            .is_some_and(|first| first < 0.5);
+        let filters = mask.filters().ok()?;
+        let last = filters.last()?;
+        let painted: Vec<bool> = if last == b"JBIG2Decode" {
+            let payload = mask
+                .decompressed_content()
+                .unwrap_or_else(|_| mask.content.clone());
+            let page = jbig2_first_page(&payload)?;
+            let mut bits = Vec::with_capacity(page.width as usize * page.height as usize);
+            for y in 0..page.height {
+                for x in 0..page.width {
+                    bits.push((page.get_pixel(x, y) != 0) ^ invert);
+                }
+            }
+            bits
+        } else if last == b"CCITTFaxDecode" {
+            let params = self.ccitt_params(mask)?;
+            let white = decode_ccitt_bits(&mask.content, width, height, params)?;
+            white.into_iter().map(|value| !value).collect()
+        } else {
+            let (mask_width, mask_height) = (width as usize, height as usize);
+            let data = mask
+                .decompressed_content()
+                .unwrap_or_else(|_| mask.content.clone());
+            let stride = mask_width.div_ceil(8);
+            if data.len() < stride * mask_height {
+                return None;
+            }
+            let mut bits = Vec::with_capacity(mask_width * mask_height);
+            for y in 0..mask_height {
+                for x in 0..mask_width {
+                    let byte = data[y * stride + x / 8];
+                    let bit = (byte >> (7 - (x % 8))) & 1;
+                    bits.push((bit == 1) ^ invert);
+                }
+            }
+            bits
+        };
+        let mut rgba = Vec::with_capacity(painted.len() * 4);
+        for flag in painted {
+            let value = if flag { 255 } else { 0 };
+            rgba.extend_from_slice(&[value, value, value, 255]);
+        }
+        let encoded = encode_rgba_png(width, height, &rgba)?;
+        Some(ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(encoded),
+            width,
+            height,
+        ))
+    }
+
     fn ccitt_image(&self, stream: &lopdf::Stream, width: u32, height: u32) -> Option<Vec<u8>> {
         let params = self.ccitt_params(stream)?;
         let rgba = decode_ccitt_rgba(&stream.content, width, height, params)?;
@@ -2178,6 +2254,23 @@ impl hayro_ccitt::Decoder for BitmapDecoder {
     }
 
     fn next_line(&mut self) {}
+}
+
+/// Decodes the first JBIG2 page, appending an End-of-Page segment when the stream
+/// omits it; the decoder only completes a page on that segment.
+fn jbig2_first_page(data: &[u8]) -> Option<justbig2::Page> {
+    let decoded = justbig2::decode(data).or_else(|_| justbig2::decode_embedded(data));
+    if let Ok(pages) = decoded
+        && let Some(page) = pages.into_iter().next()
+    {
+        return Some(page);
+    }
+    let mut patched = data.to_vec();
+    patched.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xF0, 0x31, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    justbig2::decode_embedded(&patched)
+        .ok()?
+        .into_iter()
+        .next()
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
