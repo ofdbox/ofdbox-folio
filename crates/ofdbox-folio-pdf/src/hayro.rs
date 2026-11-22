@@ -279,6 +279,8 @@ struct State {
     fill_alpha: f32,
     stroke_alpha: f32,
     clip: Option<Arc<Clip>>,
+    /// A tiling pattern was selected by `scn`, so the next fill paints no solid colour.
+    pattern_fill: bool,
     /// Current fill colour space (0 = device gray, 1 = RGB, 3 = RGB blend, 4 = CMYK,
     /// plus the tint transform of a Separation space).
     fill_space: ColorSpace,
@@ -320,6 +322,7 @@ impl Default for State {
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             clip: None,
+            pattern_fill: false,
             fill_space: ColorSpace::default(),
             stroke_space: ColorSpace::default(),
         }
@@ -671,6 +674,77 @@ fn evaluate_function(dictionary: &Dict<'_>, position: f64) -> Option<Vec<f64>> {
             .map(|(from, to)| from + (to - from) * position)
             .collect(),
     )
+}
+
+/// Expands a tiling pattern (PatternType 1) into a group of elements.
+///
+/// The pattern's content stream is executed once with the pattern matrix folded into the
+/// current transform; the caller's clip restricts the result to the fill area, and the
+/// fill that follows paints no solid colour.
+fn tiling_pattern(
+    patterns: &Dict<'_>,
+    name: &[u8],
+    state: &State,
+    size: Size,
+    fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    next_asset_id: &Cell<u64>,
+    font_cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+    font_provider: &mut Option<Box<dyn FontProvider>>,
+    depth: usize,
+) -> Option<Group> {
+    if depth > 8 {
+        return None;
+    }
+    let pattern = patterns.get::<Stream<'_>>(name)?;
+    let dict = pattern.dict();
+    let kind = dict
+        .get::<Object<'_>>(b"PatternType")
+        .and_then(|object| number_of(&object))?;
+    if kind != 1.0 {
+        return None;
+    }
+    let matrix = dict
+        .get::<Array<'_>>(b"Matrix")
+        .map(|array| array.iter::<Object<'_>>().filter_map(|object| number_of(&object)).collect::<Vec<f64>>())
+        .filter(|values| values.len() >= 6)
+        .map(|values| {
+            Matrix::new(
+                values[0], values[1], values[2], values[3], values[4], values[5],
+            )
+        })
+        .unwrap_or(Matrix::IDENTITY);
+    let resources = dict.get::<Dict<'_>>(b"Resources").unwrap_or_default();
+    let data = pattern.decoded_data().ok()?;
+
+    let mut inner = Scene {
+        size,
+        root: Group::default(),
+        diagnostics: Vec::new(),
+    };
+    let mut inner_state = State {
+        ctm: matrix.then(state.ctm),
+        ..State::default()
+    };
+    execute(
+        &data,
+        &Resources::new(resources),
+        &mut inner_state,
+        &mut inner,
+        fonts,
+        next_asset_id,
+        font_cache,
+        font_provider,
+        depth + 1,
+    );
+    if inner.root.children.is_empty() {
+        return None;
+    }
+    Some(Group {
+        transform: Matrix::IDENTITY,
+        clip: None,
+        opacity: 1.0,
+        children: inner.root.children,
+    })
 }
 
 fn number_of(object: &Object<'_>) -> Option<f64> {
@@ -2237,8 +2311,32 @@ fn execute(
                 }
             }
             b"scn" | b"sc" => {
-                // A pattern name is not a colour; leave the fill untouched.
-                if let Some(color) = color_in_space(&state.fill_space, &operands) {
+                // A pattern name selects a paint, not a colour. Tiling patterns are
+                // expanded once over the current clip; a pattern smaller than the fill
+                // area therefore paints a single tile.
+                let mut painted = false;
+                if let Some(Object::Name(name)) = operands.first().copied()
+                    && let Some(group) = tiling_pattern(
+                        &resources.patterns,
+                        name.as_ref(),
+                        state,
+                        scene.size,
+                        fonts,
+                        next_asset_id,
+                        font_cache,
+                        font_provider,
+                        depth,
+                    )
+                {
+                    push_element(scene, state, Element::Group(group));
+                    // The pattern already covers the clip; the following fill must not
+                    // paint the previous solid colour over it.
+                    state.pattern_fill = true;
+                    painted = true;
+                }
+                if !painted
+                    && let Some(color) = color_in_space(&state.fill_space, &operands)
+                {
                     state.fill = color;
                 }
             }
@@ -2346,15 +2444,55 @@ fn execute(
                 path.close();
                 current = Point::new(x, y);
             }
-            b"f" | b"F" => flush_path(&mut path, state, scene, FillRule::NonZero, true, false),
-            b"f*" => flush_path(&mut path, state, scene, FillRule::EvenOdd, true, false),
+            b"f" | b"F" => {
+                flush_path(
+                    &mut path,
+                    state,
+                    scene,
+                    FillRule::NonZero,
+                    !state.pattern_fill,
+                    false,
+                );
+                state.pattern_fill = false;
+            }
+            b"f*" => {
+                flush_path(
+                    &mut path,
+                    state,
+                    scene,
+                    FillRule::EvenOdd,
+                    !state.pattern_fill,
+                    false,
+                );
+                state.pattern_fill = false;
+            }
             b"S" => flush_path(&mut path, state, scene, FillRule::NonZero, false, true),
             b"s" => {
                 path.close();
                 flush_path(&mut path, state, scene, FillRule::NonZero, false, true);
             }
-            b"B" => flush_path(&mut path, state, scene, FillRule::NonZero, true, true),
-            b"B*" => flush_path(&mut path, state, scene, FillRule::EvenOdd, true, true),
+            b"B" => {
+                flush_path(
+                    &mut path,
+                    state,
+                    scene,
+                    FillRule::NonZero,
+                    !state.pattern_fill,
+                    true,
+                );
+                state.pattern_fill = false;
+            }
+            b"B*" => {
+                flush_path(
+                    &mut path,
+                    state,
+                    scene,
+                    FillRule::EvenOdd,
+                    !state.pattern_fill,
+                    true,
+                );
+                state.pattern_fill = false;
+            }
             b"b" => {
                 path.close();
                 flush_path(&mut path, state, scene, FillRule::NonZero, true, true);
