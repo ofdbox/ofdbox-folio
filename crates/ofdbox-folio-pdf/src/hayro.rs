@@ -378,44 +378,26 @@ fn load_font(
         None => {
             // No embedded font program: substitute through the injected provider so
             // the text keeps rendering instead of disappearing from the page.
-            // Strip the six-letter subset tag ("ABCDEF+Arial") and derive the
-            // style flags from the name so the provider can pick a closer face.
-            let raw_name = base_font.as_deref().unwrap_or_default();
-            let family = raw_name
-                .split_once('+')
-                .map_or(raw_name, |(_, rest)| rest);
-            let lower = family.to_ascii_lowercase();
-            let request = FontRequest {
-                font_id: None,
-                font_name: Some(family),
-                family_name: Some(family),
-                charset: None,
-                bold: lower.contains("bold")
-                    || lower.contains("black")
-                    || lower.contains("heavy"),
-                italic: lower.contains("italic") || lower.contains("oblique"),
-                serif: lower.contains("times")
-                    || lower.contains("serif")
-                    || lower.contains("roman")
-                    || lower.contains("georgia")
-                    || lower.contains("garamond")
-                    || lower.contains("bookman"),
-                fixed_width: lower.contains("courier")
-                    || lower.contains("mono")
-                    || lower.contains("consol"),
-                font_file: None,
-            };
-            let bytes = provider
-                .as_mut()
-                .and_then(|provider| provider.load(&request).ok().flatten())?;
+            let bytes = substitute_bytes(provider, base_font.as_deref())?;
             let substitute = font_name_hash(base_font.as_deref().unwrap_or_default());
             (bytes, (u32::MAX, substitute as i32))
         }
     };
     // The face borrows the same allocation as the FontAsset instead of copying
     // the font program a second time.
-    let face =
-        FaceCell::try_new(Arc::clone(&data), |bytes| ttf_parser::Face::parse(bytes, 0)).ok()?;
+    // A bare CFF or Type 1 program is not an sfnt container, so `ttf_parser` rejects
+    // it. Substitute through the provider instead of dropping the text entirely.
+    let (data, face) =
+        match FaceCell::try_new(Arc::clone(&data), |bytes| ttf_parser::Face::parse(bytes, 0)) {
+            Ok(face) => (data, face),
+            Err(_) => {
+                let bytes = substitute_bytes(provider, base_font.as_deref())?;
+                let face =
+                    FaceCell::try_new(Arc::clone(&bytes), |bytes| ttf_parser::Face::parse(bytes, 0))
+                        .ok()?;
+                (bytes, face)
+            }
+        };
     let cid_to_gid = match descendant.get::<Object<'_>>(b"CIDToGIDMap") {
         Some(Object::Name(name)) if name.as_ref() == b"Identity" => None,
         Some(Object::Stream(stream)) => {
@@ -466,6 +448,38 @@ fn load_font(
         cache.insert(key, Arc::clone(&font));
     }
     Some(font)
+}
+
+/// Asks the provider for a stand-in, deriving style hints from the BaseFont name.
+fn substitute_bytes(
+    provider: &mut Option<Box<dyn FontProvider>>,
+    base_font: Option<&str>,
+) -> Option<Arc<[u8]>> {
+    // Strip the six-letter subset tag ("ABCDEF+Arial") so the provider sees the family.
+    let raw_name = base_font.unwrap_or_default();
+    let family = raw_name
+        .split_once('+')
+        .map_or(raw_name, |(_, rest)| rest);
+    let lower = family.to_ascii_lowercase();
+    let request = FontRequest {
+        font_id: None,
+        font_name: Some(family),
+        family_name: Some(family),
+        charset: None,
+        bold: lower.contains("bold") || lower.contains("black") || lower.contains("heavy"),
+        italic: lower.contains("italic") || lower.contains("oblique"),
+        serif: lower.contains("times")
+            || lower.contains("serif")
+            || lower.contains("roman")
+            || lower.contains("georgia")
+            || lower.contains("garamond")
+            || lower.contains("bookman"),
+        fixed_width: lower.contains("courier") || lower.contains("mono") || lower.contains("consol"),
+        font_file: None,
+    };
+    provider
+        .as_mut()
+        .and_then(|provider| provider.load(&request).ok().flatten())
 }
 
 /// Stable cache key for a font substituted through the provider.
