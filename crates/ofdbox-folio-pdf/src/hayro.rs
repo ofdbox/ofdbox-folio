@@ -1842,6 +1842,17 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
         .get::<Object<'_>>(b"BitsPerComponent")
         .and_then(|object| number_of(&object))
         .unwrap_or(8.0) as u32;
+    // A JPEG soft mask is passed to the renderer as-is: the decoder already produces
+    // single-channel pixels for it.
+    if stream.filters().last() == Some(&Filter::DctDecode) {
+        let raw = stream.raw_data().into_owned();
+        return Some(ImageAsset::new(
+            ImageFormat::Jpeg,
+            Arc::from(raw),
+            width,
+            height,
+        ));
+    }
     // A JPEG 2000 soft mask has no RGB payload `decoded_data` can hand over, so decode
     // it here and keep its luminance. Without this the mask was dropped and a
     // transparent background turned black.
