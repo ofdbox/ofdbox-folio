@@ -77,6 +77,9 @@ pub(crate) struct FontState {
     code_unicode: HashMap<u32, char>,
     /// The embedded font was unavailable and an external font was substituted.
     fallback: bool,
+    /// Character-to-glyph built from the font's glyph names; a wrapped CFF has no
+    /// usable cmap, but its names still identify the character.
+    unicode_to_gid: HashMap<u32, u16>,
 }
 
 #[derive(Clone)]
@@ -1094,6 +1097,14 @@ impl Builder<'_> {
         }
         let id = self.store.add_font_asset(asset);
         let font = self.store.font(id).cloned()?;
+        let unicode_to_gid = if identity {
+            HashMap::new()
+        } else {
+            ttf_parser::Face::parse(font.data(), font.face_index())
+                .ok()
+                .map(|face| build_unicode_gid(&face))
+                .unwrap_or_default()
+        };
         Some(Arc::new(FontState {
             font,
             identity,
@@ -1102,6 +1113,7 @@ impl Builder<'_> {
             cff_code_to_gid,
             code_unicode,
             fallback,
+            unicode_to_gid,
         }))
     }
 
@@ -1173,13 +1185,20 @@ impl Builder<'_> {
                     .and_then(char::from_u32)
                     .or_else(|| font_state.code_unicode.get(&u32::from(code)).copied())
                     .unwrap_or('\u{FFFD}');
-                let glyph_id = if let Some(glyph) = font_state.cff_code_to_gid.get(&code) {
+                // A wrapped CFF has no usable cmap, but its glyph names identify the
+                // character; then the cmap, then the CFF's own encoding.
+                let glyph_id = if let Some(glyph) =
+                    font_state.unicode_to_gid.get(&(character as u32))
+                {
+                    u32::from(*glyph)
+                } else if let Some(glyph) =
+                    face.as_ref().and_then(|face| face.glyph_index(character))
+                {
+                    u32::from(glyph.0)
+                } else if let Some(glyph) = font_state.cff_code_to_gid.get(&code) {
                     u32::from(*glyph)
                 } else {
-                    face.as_ref()
-                        .and_then(|face| face.glyph_index(character))
-                        .map(|glyph| u32::from(glyph.0))
-                        .unwrap_or(u32::from(code))
+                    u32::from(code)
                 };
                 let glyph_id = clamp_glyph(face.as_ref(), glyph_id);
                 let advance = glyph_advance(face.as_ref(), glyph_id, size, units)
@@ -2388,6 +2407,19 @@ fn transform_path(path: &Path, matrix: Matrix) -> Path {
 }
 
 /// Keeps a glyph index inside the face's glyph range (foreign subsets can be sparse).
+/// Builds character-to-glyph from the face's glyph names.
+fn build_unicode_gid(face: &ttf_parser::Face<'_>) -> HashMap<u32, u16> {
+    let mut map = HashMap::new();
+    for glyph in 0..face.number_of_glyphs() {
+        if let Some(name) = face.glyph_name(ttf_parser::GlyphId(glyph))
+            && let Some(character) = crate::glyph_names::name_to_unicode(name)
+        {
+            map.entry(character as u32).or_insert(glyph);
+        }
+    }
+    map
+}
+
 fn clamp_glyph(face: Option<&ttf_parser::Face<'_>>, glyph_id: u32) -> u32 {
     match face {
         Some(face) if glyph_id >= u32::from(face.number_of_glyphs()) => 0,
