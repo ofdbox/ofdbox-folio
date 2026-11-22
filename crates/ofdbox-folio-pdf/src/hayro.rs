@@ -1842,6 +1842,45 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
         .get::<Object<'_>>(b"BitsPerComponent")
         .and_then(|object| number_of(&object))
         .unwrap_or(8.0) as u32;
+    // A JPEG 2000 soft mask has no RGB payload `decoded_data` can hand over, so decode
+    // it here and keep its luminance. Without this the mask was dropped and a
+    // transparent background turned black.
+    if stream.filters().last() == Some(&Filter::JpxDecode) {
+        let raw = stream.raw_data();
+        let image = hayro_jpeg2000::Image::new(&raw, &hayro_jpeg2000::DecodeSettings::default())
+            .ok()?;
+        let (mask_width, mask_height) = (image.width(), image.height());
+        if mask_width == 0 || mask_height == 0 {
+            return None;
+        }
+        let channels = usize::from(image.color_space().num_channels());
+        let has_alpha = image.has_alpha();
+        let samples = {
+            let mut context = hayro_jpeg2000::DecoderContext::default();
+            image.decode(&mut context).ok()?.data_u8()
+        };
+        let decoded = jpx_to_rgba(&samples, channels, has_alpha);
+        if decoded.len() < (mask_width as usize * mask_height as usize) * 4 {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity(decoded.len());
+        for pixel in decoded.as_chunks::<4>().0 {
+            // A gray mask carries the same value in every channel; a colour mask is
+            // reduced through the usual luminance weights.
+            let luminance = ((u16::from(pixel[0]) * 77
+                + u16::from(pixel[1]) * 150
+                + u16::from(pixel[2]) * 29)
+                / 256) as u8;
+            rgba.extend_from_slice(&[luminance, luminance, luminance, 255]);
+        }
+        let encoded = encode_png_rgba(mask_width, mask_height, &rgba);
+        return Some(ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(encoded),
+            mask_width,
+            mask_height,
+        ));
+    }
     let data = stream.decoded_data().ok()?;
     let space = image_color_space(dict).unwrap_or(ImageColorSpace::Gray);
     let decode = image_decode(dict);
