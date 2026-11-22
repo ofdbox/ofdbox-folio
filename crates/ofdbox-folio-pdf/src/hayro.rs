@@ -1751,7 +1751,10 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                     for x in 0..width as usize {
                         let byte = data[y * stride + x / 8];
                         let value = (byte >> (7 - (x % 8))) & 1;
-                        if (value == 1) != invert {
+                        // A stencil mask is not an alpha ramp: the samples that are 0
+                        // select the painted area. Painting the complement turned a
+                        // scanned page into a solid block (74% error on J4I447QIOR).
+                        if (value == 0) != invert {
                             rgba[(y * width as usize + x) * 4..][..4]
                                 .copy_from_slice(&state.fill.to_array());
                         }
