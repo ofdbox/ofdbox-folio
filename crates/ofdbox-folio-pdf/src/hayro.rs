@@ -411,11 +411,16 @@ fn load_font(
         }
         _ => None,
     };
-    let to_unicode = font
+    let mut to_unicode = font
         .get::<Stream<'_>>(b"ToUnicode")
         .and_then(|stream| stream.decoded_data().ok())
         .map(|bytes| parse_to_unicode(&bytes))
         .unwrap_or_default();
+    // `/ToUnicode` wins where it exists; `/Encoding /Differences` fills the rest so a
+    // custom encoding still maps a code to the right character (and therefore glyph).
+    for (code, character) in code_unicode_from_encoding(&font) {
+        to_unicode.entry(code).or_insert(character);
+    }
     let base_font = font
         .get::<Name<'_>>(b"BaseFont")
         .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
@@ -480,6 +485,34 @@ fn substitute_bytes(
     provider
         .as_mut()
         .and_then(|provider| provider.load(&request).ok().flatten())
+}
+
+/// Builds a code-to-character map from the font's `/Encoding /Differences` array.
+fn code_unicode_from_encoding(font: &Dict<'_>) -> HashMap<u32, char> {
+    let mut map = HashMap::new();
+    let Some(Object::Dict(encoding)) = font.get::<Object<'_>>(b"Encoding") else {
+        return map;
+    };
+    let Some(differences) = encoding.get::<Array<'_>>(b"Differences") else {
+        return map;
+    };
+    let mut code = 0_u32;
+    for item in differences.iter::<Object<'_>>() {
+        match item {
+            Object::Number(number) => {
+                code = number.as_f64().max(0.0) as u32;
+            }
+            Object::Name(name) => {
+                let text = String::from_utf8_lossy(name.as_ref());
+                if let Some(character) = crate::glyph_names::name_to_unicode(&text) {
+                    map.insert(code, character);
+                }
+                code = code.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    map
 }
 
 /// Stable cache key for a font substituted through the provider.
