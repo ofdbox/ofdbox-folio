@@ -493,7 +493,10 @@ fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect)> {
         .unwrap_or_default();
     let stops = shading_stops(&shading)?;
     let area = |min_x: f64, min_y: f64, max_x: f64, max_y: f64| {
-        let pad = ((max_x - min_x).abs() + (max_y - min_y).abs()) * 0.1 + 1.0;
+        // A vertical or horizontal gradient is degenerate along one axis, so pad by the
+        // larger extent: the clip, not this rectangle, decides where the paint lands.
+        let extent = (max_x - min_x).abs().max((max_y - min_y).abs());
+        let pad = extent * 2.0 + 1.0;
         Rect::new(
             min_x - pad,
             min_y - pad,
@@ -541,7 +544,15 @@ fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect)> {
 fn shading_stops(shading: &Dict<'_>) -> Option<Vec<GradientStop>> {
     const SAMPLES: usize = 32;
     let mut stops = Vec::with_capacity(SAMPLES + 1);
-    if let Some(function) = shading.get::<Dict<'_>>(b"Function") {
+    // `get::<Dict>` also succeeds for a stream's dictionary, so check the function type
+    // before taking the exponential branch; sampled (type 0) functions arrive as streams.
+    let exponential = shading.get::<Dict<'_>>(b"Function").filter(|function| {
+        function
+            .get::<Object<'_>>(b"FunctionType")
+            .and_then(|object| number_of(&object))
+            .is_some_and(|kind| kind == 2.0)
+    });
+    if let Some(function) = exponential {
         for index in 0..=SAMPLES {
             let position = index as f64 / SAMPLES as f64;
             let values = evaluate_function(&function, position)?;
