@@ -1140,8 +1140,30 @@ fn substitute_bytes(
 
 /// Builds a code-to-character map from the font's `/Encoding /Differences` array.
 fn code_unicode_from_encoding(font: &Dict<'_>) -> HashMap<u32, char> {
+    use crate::glyph_names::BaseEncoding;
     let mut map = HashMap::new();
-    let Some(Object::Dict(encoding)) = font.get::<Object<'_>>(b"Encoding") else {
+    // Start from the declared base encoding: a font with `/Encoding /WinAnsiEncoding`
+    // and no `/ToUnicode` still needs every code mapped, not just the exceptions.
+    let (encoding, base) = match font.get::<Object<'_>>(b"Encoding") {
+        Some(Object::Name(name)) => (
+            None,
+            BaseEncoding::from_name(name.as_ref()).unwrap_or(BaseEncoding::Standard),
+        ),
+        Some(Object::Dict(encoding)) => {
+            let base = encoding
+                .get::<Name<'_>>(b"BaseEncoding")
+                .and_then(|name| BaseEncoding::from_name(name.as_ref()))
+                .unwrap_or(BaseEncoding::Standard);
+            (Some(encoding), base)
+        }
+        _ => return map,
+    };
+    for code in 0..=255_u8 {
+        if let Some(character) = base.code_to_unicode(code) {
+            map.insert(u32::from(code), character);
+        }
+    }
+    let Some(encoding) = encoding else {
         return map;
     };
     let Some(differences) = encoding.get::<Array<'_>>(b"Differences") else {

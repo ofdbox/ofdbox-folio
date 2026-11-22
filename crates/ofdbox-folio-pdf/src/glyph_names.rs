@@ -32,6 +32,11 @@ impl BaseEncoding {
         }
     }
 
+    /// Resolves a character code to Unicode through this base encoding.
+    pub(crate) fn code_to_unicode(self, code: u8) -> Option<char> {
+        name_to_unicode(self.glyph_name(code)?)
+    }
+
     fn glyph_name(self, code: u8) -> Option<&'static str> {
         let table: &[Option<&'static str>; 256] = match self {
             Self::Standard => &STANDARDENCODING,
