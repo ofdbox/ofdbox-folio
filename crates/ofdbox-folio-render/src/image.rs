@@ -147,9 +147,10 @@ fn decode_jpeg_tier(
         .info()
         .ok_or_else(|| RenderError::Image("missing JPEG image info".to_owned()))?;
     let pixel_format = info.pixel_format;
+    let adobe_inverted = jpeg_has_adobe_marker(data);
     let width = u32::from(info.width);
     let height = u32::from(info.height);
-    let rgba = jpeg_to_rgba(pixels, pixel_format);
+    let rgba = jpeg_to_rgba(pixels, pixel_format, adobe_inverted);
     Ok(DecodedImage {
         width,
         height,
@@ -157,7 +158,43 @@ fn decode_jpeg_tier(
     })
 }
 
-fn jpeg_to_rgba(pixels: Vec<u8>, pixel_format: jpeg_decoder::PixelFormat) -> Vec<u8> {
+/// True when the JPEG carries an Adobe APP14 marker.
+///
+/// Adobe writes CMYK samples inverted (0 means full ink), so the conversion has to
+/// un-invert them before mixing with the black channel.
+fn jpeg_has_adobe_marker(data: &[u8]) -> bool {
+    let mut offset = 2_usize;
+    while offset + 4 <= data.len() {
+        if data[offset] != 0xFF {
+            offset += 1;
+            continue;
+        }
+        let marker = data[offset + 1];
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            offset += 2;
+            continue;
+        }
+        // Start of scan: no more segments before the entropy-coded data.
+        if marker == 0xDA {
+            return false;
+        }
+        let length = (usize::from(data[offset + 2]) << 8) | usize::from(data[offset + 3]);
+        if marker == 0xEE && length >= 7 {
+            let end = (offset + 2 + length).min(data.len());
+            if data[offset + 4..end].starts_with(b"Adobe") {
+                return true;
+            }
+        }
+        offset += 2 + length;
+    }
+    false
+}
+
+fn jpeg_to_rgba(
+    pixels: Vec<u8>,
+    pixel_format: jpeg_decoder::PixelFormat,
+    adobe_inverted: bool,
+) -> Vec<u8> {
     match pixel_format {
         jpeg_decoder::PixelFormat::L8 => pixels
             .iter()
@@ -174,14 +211,24 @@ fn jpeg_to_rgba(pixels: Vec<u8>, pixel_format: jpeg_decoder::PixelFormat) -> Vec
             .0
             .iter()
             .flat_map(|pixel| {
-                let c = u16::from(pixel[0]);
-                let m = u16::from(pixel[1]);
-                let y = u16::from(pixel[2]);
-                let k = u16::from(pixel[3]);
+                // Adobe stores the ink values inverted, so white arrives as 255 and has
+                // to be flipped before mixing; without this a scanned page came out
+                // solid black.
+                let ink = |value: u8| {
+                    if adobe_inverted {
+                        255 - u16::from(value)
+                    } else {
+                        u16::from(value)
+                    }
+                };
+                let c = ink(pixel[0]);
+                let m = ink(pixel[1]);
+                let y = ink(pixel[2]);
+                let k = 255 - ink(pixel[3]);
                 [
-                    (255 - (c + k).min(255)) as u8,
-                    (255 - (m + k).min(255)) as u8,
-                    (255 - (y + k).min(255)) as u8,
+                    ((255 - c) * k / 255) as u8,
+                    ((255 - m) * k / 255) as u8,
+                    ((255 - y) * k / 255) as u8,
                     255,
                 ]
             })
@@ -307,7 +354,7 @@ fn decode_jpeg(data: &[u8], max_pixels: u64) -> Result<DecodedImage, RenderError
             "16-bit grayscale JPEG is not supported".to_owned(),
         ));
     }
-    let rgba = jpeg_to_rgba(pixels, info.pixel_format);
+    let rgba = jpeg_to_rgba(pixels, info.pixel_format, jpeg_has_adobe_marker(data));
     Ok(DecodedImage {
         width: u32::from(info.width),
         height: u32::from(info.height),
