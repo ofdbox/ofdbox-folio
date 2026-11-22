@@ -2048,7 +2048,7 @@ fn image_filters(dictionary: &Dictionary) -> Vec<Vec<u8>> {
 }
 
 /// Decodes one leading filter of an image filter chain.
-fn decode_filter(filter: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_filter(filter: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     match filter {
         b"FlateDecode" | b"Fl" => {
             let mut decoder = flate2::read::ZlibDecoder::new(data);

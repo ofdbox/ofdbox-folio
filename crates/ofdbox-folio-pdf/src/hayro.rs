@@ -1698,6 +1698,25 @@ fn image_to_rgba(
     Some(rgba)
 }
 
+/// Applies every filter except the last (the image codec) to the raw stream bytes.
+fn decode_leading_filters(filters: &[Filter], data: &[u8]) -> Option<Vec<u8>> {
+    let leading = filters.split_last().map(|(_, leading)| leading).unwrap_or(&[]);
+    let mut current = data.to_vec();
+    for filter in leading {
+        let name: &[u8] = match filter {
+            Filter::AsciiHexDecode => b"ASCIIHexDecode",
+            Filter::Ascii85Decode => b"ASCII85Decode",
+            Filter::LzwDecode => b"LZWDecode",
+            Filter::FlateDecode => b"FlateDecode",
+            Filter::RunLengthDecode => b"RunLengthDecode",
+            Filter::Crypt => return None,
+            _ => return None,
+        };
+        current = crate::frontend::decode_filter(name, &current).ok()?;
+    }
+    Some(current)
+}
+
 fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     let dict = stream.dict();
     let width = dict
@@ -1852,14 +1871,25 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
         })
         .unwrap_or(false);
     let filters = stream.filters();
-    let filter = filters.first();
+    // The image codec is the *last* filter; ASCII85 or Flate frequently wrap it, and
+    // handing the fully decoded bytes to a JPEG decoder produced a blank image.
+    let filter = filters.last();
+    let payload: Option<Vec<u8>> = if filters.len() > 1 {
+        decode_leading_filters(&filters, &stream.raw_data())
+    } else {
+        None
+    };
+    let raw = |stream: &Stream<'_>| match &payload {
+        Some(data) => data.clone(),
+        None => stream.raw_data().into_owned(),
+    };
     let asset = match filter {
         Some(Filter::DctDecode) => {
-            let data = stream.raw_data().into_owned();
+            let data = raw(stream);
             ImageAsset::new(ImageFormat::Jpeg, Arc::from(data), width, height)
         }
         Some(Filter::Jbig2Decode) => {
-            let data = stream.raw_data().into_owned();
+            let data = raw(stream);
             ImageAsset::new(ImageFormat::Jbig2, Arc::from(data), width, height)
         }
         Some(Filter::CcittFaxDecode) => {
