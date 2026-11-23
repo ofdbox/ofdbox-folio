@@ -2051,7 +2051,7 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             ImageAsset::new(ImageFormat::Jbig2, Arc::from(data), width, height)
         }
         Some(Filter::CcittFaxDecode) => {
-            let data = stream.raw_data();
+            let data = raw(stream);
             let Some((rgba, ccitt_width, ccitt_height)) =
                 decode_ccitt(&data, dict, image_mask, &state.fill)
             else {
@@ -2067,7 +2067,7 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             )
         }
         Some(Filter::JpxDecode) => {
-            let data = stream.raw_data();
+            let data = raw(stream);
             let Ok(image) =
                 hayro_jpeg2000::Image::new(&data, &hayro_jpeg2000::DecodeSettings::default())
             else {
