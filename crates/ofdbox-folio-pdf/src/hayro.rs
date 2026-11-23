@@ -946,33 +946,7 @@ fn load_font(
     let base_font = font
         .get::<Name<'_>>(b"BaseFont")
         .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
-    let advance_widths = font.get::<Array<'_>>(b"Widths").map(|array| {
-        array
-            .iter::<Object<'_>>()
-            .filter_map(|object| number_of(&object))
-            .collect::<Vec<f64>>()
-    });
-    let advance_first = font
-        .get::<Object<'_>>(b"FirstChar")
-        .and_then(|object| number_of(&object))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
-    let descriptor_bbox = descriptor.as_ref().and_then(|descriptor| {
-        let array = descriptor.get::<Array<'_>>(b"FontBBox")?;
-        let values: Vec<f64> = array
-            .iter::<Object<'_>>()
-            .filter_map(|object| number_of(&object))
-            .collect();
-        if values.len() < 4 {
-            return None;
-        }
-        Some([
-            values[0].round() as i16,
-            values[1].round() as i16,
-            values[2].round() as i16,
-            values[3].round() as i16,
-        ])
-    });
+
     let first_char = font
         .get::<Object<'_>>(b"FirstChar")
         .and_then(|object| number_of(&object))
@@ -1001,6 +975,7 @@ fn load_font(
             (bytes, (u32::MAX, substitute as i32))
         }
     };
+
     // The face borrows the same allocation as the FontAsset instead of copying
     // the font program a second time.
     // A bare CFF or Type 1 program is not an sfnt container, so `ttf_parser` rejects
@@ -1044,36 +1019,6 @@ fn load_font(
     for (code, character) in code_unicode_from_encoding(&font) {
         to_unicode.entry(code).or_insert(character);
     }
-    let base_font = font
-        .get::<Name<'_>>(b"BaseFont")
-        .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
-    let advance_widths = font.get::<Array<'_>>(b"Widths").map(|array| {
-        array
-            .iter::<Object<'_>>()
-            .filter_map(|object| number_of(&object))
-            .collect::<Vec<f64>>()
-    });
-    let advance_first = font
-        .get::<Object<'_>>(b"FirstChar")
-        .and_then(|object| number_of(&object))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
-    let descriptor_bbox = descriptor.as_ref().and_then(|descriptor| {
-        let array = descriptor.get::<Array<'_>>(b"FontBBox")?;
-        let values: Vec<f64> = array
-            .iter::<Object<'_>>()
-            .filter_map(|object| number_of(&object))
-            .collect();
-        if values.len() < 4 {
-            return None;
-        }
-        Some([
-            values[0].round() as i16,
-            values[1].round() as i16,
-            values[2].round() as i16,
-            values[3].round() as i16,
-        ])
-    });
     let mut asset = FontAsset::new(Arc::clone(&data), 0);
     if let Some(base_font) = base_font {
         asset = asset.with_postscript_name(base_font);
@@ -1200,52 +1145,6 @@ fn build_unicode_gid(face: &FaceCell) -> HashMap<u32, u16> {
         }
     }
     map
-}
-
-/// Wraps a bare CFF in an OpenType container, using the document's per-glyph advances.
-fn wrap_cff_program(
-    data: &Arc<[u8]>,
-    bbox: [i16; 4],
-    widths: &[f64],
-    first_char: u32,
-) -> Option<Arc<[u8]>> {
-    // The CFF parser indexes raw offsets and a malformed subset can make it panic; a
-    // panic here would abort the whole page, so contain it.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        wrap_cff_unchecked(data, bbox, widths, first_char)
-    }))
-    .ok()
-    .flatten()
-}
-
-fn wrap_cff_unchecked(
-    data: &Arc<[u8]>,
-    bbox: [i16; 4],
-    widths: &[f64],
-    first_char: u32,
-) -> Option<Arc<[u8]>> {
-    if data.first().copied() != Some(1) || data.len() < 4 {
-        return None;
-    }
-    let cff = ofdbox_folio_ir::cff::parse_bare_cff(data).ok()?;
-    let mut advances = vec![1000_u16; usize::from(cff.glyphs)];
-    for (code, glyph) in &cff.code_to_gid {
-        let Some(index) = (u32::from(*code)).checked_sub(first_char) else {
-            continue;
-        };
-        let Some(width) = widths
-            .get(index as usize)
-            .copied()
-            .filter(|width| *width > 0.0)
-        else {
-            continue;
-        };
-        if let Some(slot) = advances.get_mut(usize::from(*glyph)) {
-            *slot = width.round().clamp(1.0, f64::from(u16::MAX)) as u16;
-        }
-    }
-    let wrapped = ofdbox_folio_ir::cff::wrap_otf(&cff, data, &advances, bbox).ok()?;
-    Some(Arc::from(wrapped))
 }
 
 /// Stable cache key for a font substituted through the provider.
@@ -2293,12 +2192,22 @@ fn decode_ccitt(
     image_mask: bool,
     fill: &Rgba,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    let params = dict
-        .get::<Dict<'_>>(b"DecodeParms")
-        .or_else(|| {
-            dict.get::<Array<'_>>(b"DecodeParms")
-                .and_then(|array| array.iter::<Dict<'_>>().next())
-        });
+    // `/DecodeParms` is an array with one entry per filter, often `[null <<...>>]`, so
+    // the entry that belongs to the fax codec is the last dictionary, not the first.
+    let decode_parms = dict.get::<Array<'_>>(b"DecodeParms");
+    let params: Option<Dict<'_>> = dict.get::<Dict<'_>>(b"DecodeParms").or_else(|| {
+        // The array holds one entry per filter and is usually `[null <<...>>]`; walk the
+        // raw objects because the typed iterator stops at the null.
+        decode_parms.and_then(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| match object {
+                    Object::Dict(inner) => Some(inner),
+                    _ => None,
+                })
+                .last()
+        })
+    });
     let number = |key: &[u8]| {
         params
             .as_ref()
