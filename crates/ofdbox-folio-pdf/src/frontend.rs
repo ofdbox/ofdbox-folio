@@ -1187,19 +1187,18 @@ impl Builder<'_> {
                     .unwrap_or('\u{FFFD}');
                 // A wrapped CFF has no usable cmap, but its glyph names identify the
                 // character; then the cmap, then the CFF's own encoding.
-                let glyph_id = if let Some(glyph) =
-                    font_state.unicode_to_gid.get(&(character as u32))
-                {
-                    u32::from(*glyph)
-                } else if let Some(glyph) =
-                    face.as_ref().and_then(|face| face.glyph_index(character))
-                {
-                    u32::from(glyph.0)
-                } else if let Some(glyph) = font_state.cff_code_to_gid.get(&code) {
-                    u32::from(*glyph)
-                } else {
-                    u32::from(code)
-                };
+                let glyph_id =
+                    if let Some(glyph) = font_state.unicode_to_gid.get(&(character as u32)) {
+                        u32::from(*glyph)
+                    } else if let Some(glyph) =
+                        face.as_ref().and_then(|face| face.glyph_index(character))
+                    {
+                        u32::from(glyph.0)
+                    } else if let Some(glyph) = font_state.cff_code_to_gid.get(&code) {
+                        u32::from(*glyph)
+                    } else {
+                        u32::from(code)
+                    };
                 let glyph_id = clamp_glyph(face.as_ref(), glyph_id);
                 let advance = glyph_advance(face.as_ref(), glyph_id, size, units)
                     + state.char_spacing
@@ -2285,11 +2284,10 @@ fn jbig2_first_page(data: &[u8]) -> Option<justbig2::Page> {
         return Some(page);
     }
     let mut patched = data.to_vec();
-    patched.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xF0, 0x31, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
-    justbig2::decode_embedded(&patched)
-        .ok()?
-        .into_iter()
-        .next()
+    patched.extend_from_slice(&[
+        0xFF, 0xFF, 0xFF, 0xF0, 0x31, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    justbig2::decode_embedded(&patched).ok()?.into_iter().next()
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {

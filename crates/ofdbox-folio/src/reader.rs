@@ -554,7 +554,7 @@ impl Document {
                 ));
             }
             let bytes = std::fs::read(path)?;
-            return Self::open_bytes(
+            Self::open_bytes(
                 bytes,
                 OpenOptions {
                     format: detected,
@@ -562,7 +562,7 @@ impl Document {
                     font_provider,
                     password,
                 },
-            );
+            )
         }
         #[cfg(not(all(feature = "pdf", feature = "hayro-syntax")))]
         {

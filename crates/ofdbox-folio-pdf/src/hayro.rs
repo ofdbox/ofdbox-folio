@@ -17,13 +17,11 @@ use hayro_syntax::page::Page;
 use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use ofdbox_folio_ir::{
-    AssetId, AttachmentId, Clip, Cluster, DocumentInfo, DocumentSource, Element, FillRule,
-    Diagnostic, DiagnosticCode, FontAsset, FontProvider, FontRequest, GradientExtend, GradientStop,
-    Glyph, GlyphRun, Group, LinearGradient, RadialGradient,
-    ImageAsset, ImageElement, Severity,
-    ImageFormat, Matrix,
-    Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, Rect, Rgba,
-    Rotation, Scene, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
+    AssetId, AttachmentId, Clip, Cluster, Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource,
+    Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend,
+    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, Metadata,
+    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect,
+    Rgba, Rotation, Scene, Severity, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
 
 use ttf_parser::Face;
@@ -126,16 +124,16 @@ impl DocumentSource for HayroPdfDocument {
         let media = page.media_box();
         Ok(PageInfo {
             media_box: Rect::new(
-                f64::from(media.x0) * PT_TO_MM,
-                f64::from(media.y0) * PT_TO_MM,
-                f64::from(media.x1 - media.x0) * PT_TO_MM,
-                f64::from(media.y1 - media.y0) * PT_TO_MM,
+                media.x0 * PT_TO_MM,
+                media.y0 * PT_TO_MM,
+                (media.x1 - media.x0) * PT_TO_MM,
+                (media.y1 - media.y0) * PT_TO_MM,
             ),
             crop_box: Rect::new(
-                f64::from(crop.x0) * PT_TO_MM,
-                f64::from(crop.y0) * PT_TO_MM,
-                f64::from(crop.x1 - crop.x0) * PT_TO_MM,
-                f64::from(crop.y1 - crop.y0) * PT_TO_MM,
+                crop.x0 * PT_TO_MM,
+                crop.y0 * PT_TO_MM,
+                (crop.x1 - crop.x0) * PT_TO_MM,
+                (crop.y1 - crop.y0) * PT_TO_MM,
             ),
             rotation: rotation_of(page.rotation()),
             label: None,
@@ -150,10 +148,7 @@ impl DocumentSource for HayroPdfDocument {
             font_provider,
             ..
         } = self;
-        let page = pdf
-            .pages()
-            .get(index)
-            .ok_or(PdfError::InvalidPage(index))?;
+        let page = pdf.pages().get(index).ok_or(PdfError::InvalidPage(index))?;
         let crop = page.intersected_crop_box();
         let (render_width, render_height) = page.render_dimensions();
         let initial = page.initial_transform(true).as_coeffs();
@@ -190,16 +185,16 @@ impl DocumentSource for HayroPdfDocument {
         let media = page.media_box();
         let info = PageInfo {
             media_box: Rect::new(
-                f64::from(media.x0) * PT_TO_MM,
-                f64::from(media.y0) * PT_TO_MM,
-                f64::from(media.x1 - media.x0) * PT_TO_MM,
-                f64::from(media.y1 - media.y0) * PT_TO_MM,
+                media.x0 * PT_TO_MM,
+                media.y0 * PT_TO_MM,
+                (media.x1 - media.x0) * PT_TO_MM,
+                (media.y1 - media.y0) * PT_TO_MM,
             ),
             crop_box: Rect::new(
-                f64::from(crop.x0) * PT_TO_MM,
-                f64::from(crop.y0) * PT_TO_MM,
-                f64::from(crop.x1 - crop.x0) * PT_TO_MM,
-                f64::from(crop.y1 - crop.y0) * PT_TO_MM,
+                crop.x0 * PT_TO_MM,
+                crop.y0 * PT_TO_MM,
+                (crop.x1 - crop.x0) * PT_TO_MM,
+                (crop.y1 - crop.y0) * PT_TO_MM,
             ),
             rotation: rotation_of(page.rotation()),
             label: None,
@@ -288,20 +283,17 @@ struct State {
 }
 
 /// The colour space a fill or stroke currently uses.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 enum ColorSpace {
+    #[default]
     Gray,
     Rgb,
     Cmyk,
     /// A Separation (spot) colour: the tint reaches the alternate space through a
     /// function, sampled once into a lookup table.
-    Separation { samples: Vec<Vec<f64>> },
-}
-
-impl Default for ColorSpace {
-    fn default() -> Self {
-        Self::Gray
-    }
+    Separation {
+        samples: Vec<Vec<f64>>,
+    },
 }
 
 impl Default for State {
@@ -404,9 +396,9 @@ fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>]) -> Option<Rgba> 
                 255,
             )
         }),
-        ColorSpace::Cmyk => (values.len() >= 4).then(|| cmyk_to_rgba(
-            values[0], values[1], values[2], values[3],
-        )),
+        ColorSpace::Cmyk => {
+            (values.len() >= 4).then(|| cmyk_to_rgba(values[0], values[1], values[2], values[3]))
+        }
         ColorSpace::Separation { samples } => {
             if samples.is_empty() {
                 return None;
@@ -441,7 +433,12 @@ fn cmyk_to_rgba(c: f64, m: f64, y: f64, k: f64) -> Rgba {
 fn rgba_from_components(values: &[f64]) -> Option<Rgba> {
     let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     match values {
-        [gray] => Some(Rgba::new(channel(*gray), channel(*gray), channel(*gray), 255)),
+        [gray] => Some(Rgba::new(
+            channel(*gray),
+            channel(*gray),
+            channel(*gray),
+            255,
+        )),
         [red, green, blue] => Some(Rgba::new(
             channel(*red),
             channel(*green),
@@ -478,7 +475,10 @@ fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
                 // for "black at the requested tint".
                 let body = stream.decoded_data().ok()?;
                 let start = body.iter().position(|byte| *byte == b'{')?;
-                let end = body.iter().rposition(|byte| *byte == b'}').unwrap_or(body.len());
+                let end = body
+                    .iter()
+                    .rposition(|byte| *byte == b'}')
+                    .unwrap_or(body.len());
                 let program = &body[start + 1..end];
                 return (0..=SAMPLES)
                     .map(|index| evaluate_postscript(program, &[index as f64 / SAMPLES as f64]))
@@ -611,10 +611,10 @@ fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect)> {
         )),
         3 if coords.len() >= 6 => Some((
             Paint::RadialGradient(RadialGradient {
-            start_center: Point::new(coords[0], coords[1]),
-            start_radius: coords[2].max(0.0),
-            end_center: Point::new(coords[3], coords[4]),
-            end_radius: coords[5].max(0.0),
+                start_center: Point::new(coords[0], coords[1]),
+                start_radius: coords[2].max(0.0),
+                end_center: Point::new(coords[3], coords[4]),
+                end_radius: coords[5].max(0.0),
                 stops,
                 extend: GradientExtend::Pad,
                 eccentricity: 0.0,
@@ -767,6 +767,7 @@ fn evaluate_function(dictionary: &Dict<'_>, position: f64) -> Option<Vec<f64>> {
 /// The pattern's content stream is executed once with the pattern matrix folded into the
 /// current transform; the caller's clip restricts the result to the fill area, and the
 /// fill that follows paints no solid colour.
+#[allow(clippy::too_many_arguments)]
 fn tiling_pattern(
     patterns: &Dict<'_>,
     name: &[u8],
@@ -791,7 +792,12 @@ fn tiling_pattern(
     }
     let matrix = dict
         .get::<Array<'_>>(b"Matrix")
-        .map(|array| array.iter::<Object<'_>>().filter_map(|object| number_of(&object)).collect::<Vec<f64>>())
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect::<Vec<f64>>()
+        })
         .filter(|values| values.len() >= 6)
         .map(|values| {
             Matrix::new(
@@ -985,9 +991,10 @@ fn load_font(
             Ok(face) => (data, face),
             Err(_) => {
                 let bytes = substitute_bytes(provider, base_font.as_deref())?;
-                let face =
-                    FaceCell::try_new(Arc::clone(&bytes), |bytes| ttf_parser::Face::parse(bytes, 0))
-                        .ok()?;
+                let face = FaceCell::try_new(Arc::clone(&bytes), |bytes| {
+                    ttf_parser::Face::parse(bytes, 0)
+                })
+                .ok()?;
                 (bytes, face)
             }
         };
@@ -1002,7 +1009,9 @@ fn load_font(
             let bytes = stream.decoded_data().ok()?.into_owned();
             Some(
                 bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                     .collect(),
             )
@@ -1058,9 +1067,7 @@ fn substitute_bytes(
 ) -> Option<Arc<[u8]>> {
     // Strip the six-letter subset tag ("ABCDEF+Arial") so the provider sees the family.
     let raw_name = base_font.unwrap_or_default();
-    let family = raw_name
-        .split_once('+')
-        .map_or(raw_name, |(_, rest)| rest);
+    let family = raw_name.split_once('+').map_or(raw_name, |(_, rest)| rest);
     let lower = family.to_ascii_lowercase();
     let request = FontRequest {
         font_id: None,
@@ -1075,7 +1082,9 @@ fn substitute_bytes(
             || lower.contains("georgia")
             || lower.contains("garamond")
             || lower.contains("bookman"),
-        fixed_width: lower.contains("courier") || lower.contains("mono") || lower.contains("consol"),
+        fixed_width: lower.contains("courier")
+            || lower.contains("mono")
+            || lower.contains("consol"),
         font_file: None,
     };
     provider
@@ -1184,15 +1193,13 @@ fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, char> {
                         (hex_token(tokens[index]), hex_token(tokens[index + 1]))
                         && let (Some(start), Some(end)) =
                             (start.first().copied(), end.first().copied())
+                        && let Some(base) = hex_token(tokens[index + 2])
+                        && let Some(base) = base.first()
                     {
-                        if let Some(base) = hex_token(tokens[index + 2])
-                            && let Some(base) = base.first()
-                        {
-                            for code in start..=end {
-                                let value = u32::from(*base) + u32::from(code - start);
-                                if let Some(character) = char::from_u32(value) {
-                                    map.insert(u32::from(code), character);
-                                }
+                        for code in start..=end {
+                            let value = u32::from(*base) + u32::from(code - start);
+                            if let Some(character) = char::from_u32(value) {
+                                map.insert(u32::from(code), character);
                             }
                         }
                     }
@@ -1211,7 +1218,7 @@ fn hex_token(token: &str) -> Option<Vec<u16>> {
         .chars()
         .filter(|character| character.is_ascii_hexdigit())
         .collect();
-    if digits.len() % 4 != 0 {
+    if !digits.len().is_multiple_of(4) {
         return None;
     }
     Some(
@@ -1240,7 +1247,9 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
     let mut x = 0.0;
     let codes: Vec<u32> = if font.identity {
         bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
             .collect()
     } else {
@@ -1257,17 +1266,19 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         // the face's Unicode cmap whenever the character is known. Using the raw code
         // as the glyph index produced pages of valid-looking but wrong glyphs.
         let mut glyph_id = font.glyph_id(code);
-        let cmap_glyph = face.glyph_index(character).map(|mapped| u32::from(mapped.0));
+        let cmap_glyph = face
+            .glyph_index(character)
+            .map(|mapped| u32::from(mapped.0));
         if let Some(mapped) = font.unicode_to_gid.get(&(character as u32)) {
             glyph_id = u32::from(*mapped);
         } else if !font.identity {
             if let Some(mapped) = cmap_glyph {
                 glyph_id = mapped;
             }
-        } else if glyph_id == 0 || glyph_id >= u32::from(face.number_of_glyphs()) {
-            if let Some(mapped) = cmap_glyph {
-                glyph_id = mapped;
-            }
+        } else if (glyph_id == 0 || glyph_id >= u32::from(face.number_of_glyphs()))
+            && let Some(mapped) = cmap_glyph
+        {
+            glyph_id = mapped;
         }
         let units = f64::from(face.units_per_em());
         let advance = font
@@ -1707,7 +1718,10 @@ fn image_to_rgba(
 
 /// Applies every filter except the last (the image codec) to the raw stream bytes.
 fn decode_leading_filters(filters: &[Filter], data: &[u8]) -> Option<Vec<u8>> {
-    let leading = filters.split_last().map(|(_, leading)| leading).unwrap_or(&[]);
+    let leading = filters
+        .split_last()
+        .map(|(_, leading)| leading)
+        .unwrap_or(&[]);
     let mut current = data.to_vec();
     for filter in leading {
         let name: &[u8] = match filter {
@@ -1757,8 +1771,8 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     // transparent background turned black.
     if stream.filters().last() == Some(&Filter::JpxDecode) {
         let raw = stream.raw_data();
-        let image = hayro_jpeg2000::Image::new(&raw, &hayro_jpeg2000::DecodeSettings::default())
-            .ok()?;
+        let image =
+            hayro_jpeg2000::Image::new(&raw, &hayro_jpeg2000::DecodeSettings::default()).ok()?;
         let (mask_width, mask_height) = (image.width(), image.height());
         if mask_width == 0 || mask_height == 0 {
             return None;
@@ -1777,10 +1791,9 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
         for pixel in decoded.as_chunks::<4>().0 {
             // A gray mask carries the same value in every channel; a colour mask is
             // reduced through the usual luminance weights.
-            let luminance = ((u16::from(pixel[0]) * 77
-                + u16::from(pixel[1]) * 150
-                + u16::from(pixel[2]) * 29)
-                / 256) as u8;
+            let luminance =
+                ((u16::from(pixel[0]) * 77 + u16::from(pixel[1]) * 150 + u16::from(pixel[2]) * 29)
+                    / 256) as u8;
             rgba.extend_from_slice(&[luminance, luminance, luminance, 255]);
         }
         let encoded = encode_png_rgba(mask_width, mask_height, &rgba);
@@ -1888,11 +1901,10 @@ fn decode_jbig2_page(data: &[u8]) -> Option<justbig2::Page> {
     let mut patched = data.to_vec();
     // Segment number 0 is already used by the page information segment; reuse a high
     // number, flags 0x31 = EndOfPage, no referrers, page 1, zero-length data.
-    patched.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xF0, 0x31, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
-    justbig2::decode_embedded(&patched)
-        .ok()?
-        .into_iter()
-        .next()
+    patched.extend_from_slice(&[
+        0xFF, 0xFF, 0xFF, 0xF0, 0x31, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    justbig2::decode_embedded(&patched).ok()?.into_iter().next()
 }
 
 /// Records a skipped or unrepresentable item instead of dropping it silently.
@@ -1970,7 +1982,11 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             let Ok(image) =
                 hayro_jpeg2000::Image::new(&data, &hayro_jpeg2000::DecodeSettings::default())
             else {
-                diagnose(scene, DiagnosticCode::Image, "JPEG 2000 image failed to parse");
+                diagnose(
+                    scene,
+                    DiagnosticCode::Image,
+                    "JPEG 2000 image failed to parse",
+                );
                 return;
             };
             let (jpx_width, jpx_height) = (image.width(), image.height());
@@ -1979,7 +1995,11 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             let samples = {
                 let mut context = hayro_jpeg2000::DecoderContext::default();
                 let Ok(decoded) = image.decode(&mut context) else {
-                    diagnose(scene, DiagnosticCode::Image, "JPEG 2000 image failed to decode");
+                    diagnose(
+                        scene,
+                        DiagnosticCode::Image,
+                        "JPEG 2000 image failed to decode",
+                    );
                     return;
                 };
                 decoded.data_u8()
@@ -1998,7 +2018,11 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
         }
         _ => {
             let Ok(data) = stream.decoded_data() else {
-                diagnose(scene, DiagnosticCode::Image, "image stream failed to decode");
+                diagnose(
+                    scene,
+                    DiagnosticCode::Image,
+                    "image stream failed to decode",
+                );
                 return;
             };
             if image_mask {
@@ -2036,7 +2060,11 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                 };
                 let decode = image_decode(dict);
                 let Some(rgba) = image_to_rgba(&data, width, height, bits, &space, &decode) else {
-                    diagnose(scene, DiagnosticCode::Image, "image samples failed to decode");
+                    diagnose(
+                        scene,
+                        DiagnosticCode::Image,
+                        "image samples failed to decode",
+                    );
                     return;
                 };
                 let encoded = encode_png_rgba(width, height, &rgba);
@@ -2150,8 +2178,7 @@ impl hayro_ccitt::Decoder for CcittPixels {
         let remainder = self.pixels.len() % width;
         if remainder != 0 {
             let padding = width - remainder;
-            self.pixels
-                .extend(std::iter::repeat_n(255, padding));
+            self.pixels.extend(std::iter::repeat_n(255, padding));
         }
     }
 }
@@ -2164,12 +2191,13 @@ fn ccitt_inverted(dict: &Dict<'_>) -> bool {
     let black_is_1 = dict
         .get::<Object<'_>>(b"DecodeParms")
         .and_then(|object| match object {
-            Object::Dict(dict) => dict
-                .get::<Object<'_>>(b"BlackIs1")
-                .and_then(|value| match value {
-                    Object::Boolean(value) => Some(value),
-                    _ => None,
-                }),
+            Object::Dict(dict) => {
+                dict.get::<Object<'_>>(b"BlackIs1")
+                    .and_then(|value| match value {
+                        Object::Boolean(value) => Some(value),
+                        _ => None,
+                    })
+            }
             _ => None,
         })
         .unwrap_or(false);
@@ -2263,7 +2291,9 @@ fn decode_ccitt(
 
     let expected = columns as usize * rows as usize;
     if collector.pixels.len() < expected {
-        collector.pixels.extend(std::iter::repeat_n(255, expected - collector.pixels.len()));
+        collector
+            .pixels
+            .extend(std::iter::repeat_n(255, expected - collector.pixels.len()));
     }
     collector.pixels.truncate(expected);
 
@@ -2293,7 +2323,6 @@ fn decode_ccitt(
 }
 
 fn color_from_operands(operands: &[&Object<'_>]) -> Option<Rgba> {
-
     let values: Vec<f64> = operands
         .iter()
         .filter_map(|object| number_of(object))
@@ -2412,9 +2441,13 @@ fn execute(
                     let key = name.as_ref().to_vec();
                     if let Some(font) = fonts.get(&key) {
                         state.font = Some(Arc::clone(font));
-                    } else if let Some(font) =
-                        load_font(&resources.fonts, &name, next_asset_id, font_cache, font_provider)
-                    {
+                    } else if let Some(font) = load_font(
+                        &resources.fonts,
+                        name,
+                        next_asset_id,
+                        font_cache,
+                        font_provider,
+                    ) {
                         fonts.insert(key, Arc::clone(&font));
                         state.font = Some(font);
                     }
@@ -2533,9 +2566,7 @@ fn execute(
                     state.pattern_fill = true;
                     painted = true;
                 }
-                if !painted
-                    && let Some(color) = color_in_space(&state.fill_space, &operands)
-                {
+                if !painted && let Some(color) = color_in_space(&state.fill_space, &operands) {
                     state.fill = color;
                 }
             }
@@ -2720,74 +2751,74 @@ fn execute(
                 }
             }
             b"gs" => {
-                if let Some(Object::Name(name)) = operands.first().copied() {
-                    if let Some(ext) = resources.ext_g_states.get::<Dict<'_>>(name.as_ref()) {
-                        if let Some(alpha) = ext
-                            .get::<Object<'_>>(b"ca")
-                            .and_then(|object| number_of(&object))
-                        {
-                            state.fill_alpha = alpha as f32;
-                        }
-                        if let Some(alpha) = ext
-                            .get::<Object<'_>>(b"CA")
-                            .and_then(|object| number_of(&object))
-                        {
-                            state.stroke_alpha = alpha as f32;
-                        }
+                if let Some(Object::Name(name)) = operands.first().copied()
+                    && let Some(ext) = resources.ext_g_states.get::<Dict<'_>>(name.as_ref())
+                {
+                    if let Some(alpha) = ext
+                        .get::<Object<'_>>(b"ca")
+                        .and_then(|object| number_of(&object))
+                    {
+                        state.fill_alpha = alpha as f32;
+                    }
+                    if let Some(alpha) = ext
+                        .get::<Object<'_>>(b"CA")
+                        .and_then(|object| number_of(&object))
+                    {
+                        state.stroke_alpha = alpha as f32;
                     }
                 }
             }
             b"Do" => {
-                if let Some(Object::Name(name)) = operands.first().copied() {
-                    if let Some(stream) = resources.x_objects.get::<Stream<'_>>(name.as_ref()) {
-                        let subtype = stream.dict().get::<Name<'_>>(b"Subtype");
-                        if subtype
-                            .as_ref()
-                            .is_some_and(|name| name.as_ref() == b"Form")
-                        {
-                            let form_resources = stream
-                                .dict()
-                                .get::<Dict<'_>>(b"Resources")
-                                .map(Resources::new)
-                                .unwrap_or_else(|| resources.clone());
-                            let form_matrix = stream
-                                .dict()
-                                .get::<Array<'_>>(b"Matrix")
-                                .and_then(|array| {
-                                    let values: Vec<f64> = array
-                                        .iter::<Object<'_>>()
-                                        .filter_map(|object| match object {
-                                            Object::Number(number) => Some(number.as_f64()),
-                                            _ => None,
-                                        })
-                                        .collect();
-                                    (values.len() >= 6).then(|| {
-                                        Matrix::new(
-                                            values[0], values[1], values[2], values[3], values[4],
-                                            values[5],
-                                        )
+                if let Some(Object::Name(name)) = operands.first().copied()
+                    && let Some(stream) = resources.x_objects.get::<Stream<'_>>(name.as_ref())
+                {
+                    let subtype = stream.dict().get::<Name<'_>>(b"Subtype");
+                    if subtype
+                        .as_ref()
+                        .is_some_and(|name| name.as_ref() == b"Form")
+                    {
+                        let form_resources = stream
+                            .dict()
+                            .get::<Dict<'_>>(b"Resources")
+                            .map(Resources::new)
+                            .unwrap_or_else(|| resources.clone());
+                        let form_matrix = stream
+                            .dict()
+                            .get::<Array<'_>>(b"Matrix")
+                            .and_then(|array| {
+                                let values: Vec<f64> = array
+                                    .iter::<Object<'_>>()
+                                    .filter_map(|object| match object {
+                                        Object::Number(number) => Some(number.as_f64()),
+                                        _ => None,
                                     })
+                                    .collect();
+                                (values.len() >= 6).then(|| {
+                                    Matrix::new(
+                                        values[0], values[1], values[2], values[3], values[4],
+                                        values[5],
+                                    )
                                 })
-                                .unwrap_or(Matrix::IDENTITY);
-                            let saved = state.clone();
-                            state.ctm = form_matrix.then(state.ctm);
-                            if let Ok(data) = stream.decoded_data() {
-                                execute(
-                                    &data,
-                                    &form_resources,
-                                    state,
-                                    scene,
-                                    fonts,
-                                    next_asset_id,
-                                    font_cache,
-                                    font_provider,
-                                    depth + 1,
-                                );
-                            }
-                            *state = saved;
-                        } else {
-                            pdf_image(&stream, state, scene, next_asset_id);
+                            })
+                            .unwrap_or(Matrix::IDENTITY);
+                        let saved = state.clone();
+                        state.ctm = form_matrix.then(state.ctm);
+                        if let Ok(data) = stream.decoded_data() {
+                            execute(
+                                &data,
+                                &form_resources,
+                                state,
+                                scene,
+                                fonts,
+                                next_asset_id,
+                                font_cache,
+                                font_provider,
+                                depth + 1,
+                            );
                         }
+                        *state = saved;
+                    } else {
+                        pdf_image(&stream, state, scene, next_asset_id);
                     }
                 }
             }

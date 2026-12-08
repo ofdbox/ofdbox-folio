@@ -41,12 +41,23 @@ fn add_font(data: &[u8]) {
 }
 
 fn remove_font(data: &[u8]) {
-    let _ = LIVE_FONTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_sub(1))
-    });
-    let _ = LIVE_FONT_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_sub(data.len()))
-    });
+    subtract(&LIVE_FONTS, 1);
+    subtract(&LIVE_FONT_BYTES, data.len());
+}
+
+/// Subtracts `amount` from a counter without going below zero.
+///
+/// A compare-exchange loop keeps the workspace MSRV: `Atomic::fetch_update` was
+/// renamed to `try_update`, which is newer than the supported compiler.
+fn subtract(counter: &AtomicUsize, amount: usize) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_sub(amount);
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 fn add_image(encoded: &[u8]) {
@@ -55,12 +66,8 @@ fn add_image(encoded: &[u8]) {
 }
 
 fn remove_image(encoded: &[u8]) {
-    let _ = LIVE_IMAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_sub(1))
-    });
-    let _ = LIVE_IMAGE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_sub(encoded.len()))
-    });
+    subtract(&LIVE_IMAGES, 1);
+    subtract(&LIVE_IMAGE_BYTES, encoded.len());
 }
 
 /// A font or image resource identifier.

@@ -1073,8 +1073,9 @@ mod tests {
         assert!(
             target
                 .data()
-                .chunks_exact(4)
-                .any(|pixel| pixel == [200, 30, 30, 255]),
+                .as_chunks::<4>()
+                .0
+                .contains(&[200, 30, 30, 255]),
             "image did not reach the tiny page: {:?}",
             target.data()
         );
