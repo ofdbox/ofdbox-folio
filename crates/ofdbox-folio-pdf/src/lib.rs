@@ -4,6 +4,13 @@
 //! `lopdf` types are not exposed publicly; patterns, transparency groups,
 //! encryption and complex CMaps on the PDF reading side are hardened in
 //! stages per the roadmap.
+//!
+//! # Features
+//!
+//! The optional `hayro-syntax` feature adds a second reading backend built on
+//! `hayro-syntax`. It requires Rust 1.92, above the workspace MSRV of 1.89,
+//! because of that dependency; the default `lopdf` backend keeps the lower
+//! floor.
 
 #![allow(clippy::too_many_lines)]
 

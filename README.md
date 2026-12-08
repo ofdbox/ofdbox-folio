@@ -13,6 +13,7 @@ OFDBox Folio is a page-centric multi-format document engine: it reads OFD, PDF a
 - Wrap any laid-out `FixedDocument` back into the reader (`FixedDocumentSource`) to reuse caching, selection and search.
 - Deterministic output for the same input, font bytes and engine version.
 - CPU renderer plus optional GPU (wgpu 27/30) and tiny-skia backends; the GPU backend is selected at build time with `gpu27` / `gpu30`.
+- Optional `hayro-syntax` PDF backend (`--features hayro-syntax`): a lazy, low-memory reader that renders through the same Fixed IR. It requires **Rust 1.92**, above the workspace MSRV of 1.89, because of its `hayro-syntax` dependency; the default `lopdf` backend keeps the lower floor.
 - OFD/PDF writers with font subsetting.
 
 The engine is organized around a single flow:

@@ -124,6 +124,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p ofdbox-folio --target wasm32-unknown-unknown --locked
 
+  # Covers the default feature set only: the optional `hayro-syntax` PDF backend
+  # pulls a dependency that needs a newer compiler, which the `hayro` job checks.
   msrv:
     name: msrv (1.89)
     runs-on: ubuntu-latest
@@ -133,6 +135,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --locked
+
+  # The optional PDF backend needs Rust 1.92 (hayro-syntax), above the workspace
+  # MSRV. It stays opt-in so the default build keeps the lower floor; this job
+  # makes sure enabling it still compiles.
+  hayro:
+    name: hayro backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p ofdbox-folio-pdf --features hayro-syntax --locked
+      - run: cargo check -p ofdbox-folio --features hayro-syntax --locked
+      - run: cargo test -p ofdbox-folio-pdf --features hayro-syntax --locked
 
   package:
     name: package
