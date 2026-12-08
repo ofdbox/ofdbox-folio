@@ -58,6 +58,7 @@ pub struct WgpuContext {
 pub use wgpu_lib::MemoryHints;
 
 #[derive(Clone, Debug)]
+/// Options applied when the embedded wgpu context is created.
 pub struct WgpuContextOptions {
     /// Enabled backends.
     pub backends: wgpu_lib::Backends,
@@ -324,6 +325,7 @@ pub fn live_targets() -> usize {
     LIVE_TARGETS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A render target backed by a wgpu texture, view and buffers.
 pub struct WgpuTarget {
     texture: wgpu_lib::Texture,
     view: wgpu_lib::TextureView,
@@ -787,6 +789,7 @@ struct RenderStats {
     draws: std::sync::atomic::AtomicU64,
 }
 
+/// The wgpu compute backend that rasterizes a scene into a target.
 pub struct WgpuBackend {
     context: Arc<WgpuContext>,
     pipeline: wgpu_lib::ComputePipeline,
