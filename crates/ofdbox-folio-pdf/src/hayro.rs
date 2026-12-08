@@ -169,9 +169,9 @@ impl DocumentSource for HayroPdfDocument {
         };
         let mut state = State::default();
         let mut fonts = HashMap::new();
-        if let Some(data) = page.page_stream_owned() {
+        if let Some(data) = page.page_stream() {
             execute(
-                &data,
+                data,
                 page.resources(),
                 &mut state,
                 &mut scene,
