@@ -5,7 +5,7 @@ use std::io::Cursor;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[cfg(all(feature = "docx", feature = "layout"))]
 use ofdbox_folio_ir::{FontError, FontRequest};
@@ -27,6 +27,57 @@ use ofdbox_folio_render::{PageSnapshot, PageSnapshotCache};
 
 use crate::error::Error;
 
+/// Which PDF reader to use when the build offers both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfBackend {
+    /// The `lopdf` based reader, available on every target.
+    Lopdf,
+    /// The `hayro-syntax` based reader, available with the `hayro-syntax` feature.
+    Hayro,
+}
+
+/// Overrides the PDF backend for this process.
+///
+/// Passing `None` restores the default: the `OFDBOX_PDF_BACKEND` environment variable,
+/// or `lopdf` when it is unset. Browser builds have no environment, so they call this
+/// with an explicit value instead.
+pub fn set_pdf_backend(backend: Option<PdfBackend>) {
+    PDF_BACKEND.store(
+        match backend {
+            None => 0,
+            Some(PdfBackend::Lopdf) => 1,
+            Some(PdfBackend::Hayro) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// `0` follows the environment, `1` forces lopdf, `2` forces hayro.
+static PDF_BACKEND: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the hayro reader should be used, if it is compiled in at all.
+///
+/// Only the feature-gated branches of the open paths call it.
+#[cfg_attr(not(feature = "hayro-syntax"), allow(dead_code))]
+fn use_hayro() -> bool {
+    let forced = PDF_BACKEND.load(Ordering::Relaxed);
+    #[cfg(feature = "hayro-syntax")]
+    {
+        match forced {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        std::env::var("OFDBOX_PDF_BACKEND").is_ok_and(|value| value.eq_ignore_ascii_case("hayro"))
+    }
+    #[cfg(not(feature = "hayro-syntax"))]
+    {
+        // Without the feature there is nothing to switch to; the override is recorded
+        // so callers can set it unconditionally.
+        let _ = forced;
+        false
+    }
+}
 /// Process-wide document and page parsing counters.
 ///
 /// A page is parsed only when it misses every reader cache; these counters make
@@ -448,9 +499,7 @@ impl Document {
             SourceFormat::Pdf => {
                 #[cfg(feature = "hayro-syntax")]
                 {
-                    if std::env::var("OFDBOX_PDF_BACKEND")
-                        .is_ok_and(|value| value.eq_ignore_ascii_case("hayro"))
-                    {
+                    if use_hayro() {
                         Box::new(
                             ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts(
                                 bytes,
@@ -543,10 +592,9 @@ impl Document {
             let read = file.read(&mut header)?;
             drop(file);
             let detected = format.or_else(|| detect_format(&header[..read]).ok());
-            let use_hayro = std::env::var("OFDBOX_PDF_BACKEND")
-                .is_ok_and(|value| value.eq_ignore_ascii_case("hayro"));
+            let prefer_hayro = use_hayro();
             let use_mmap = std::env::var("OFDBOX_PDF_MMAP").map_or(true, |value| value != "0");
-            if detected == Some(SourceFormat::Pdf) && use_hayro && use_mmap {
+            if detected == Some(SourceFormat::Pdf) && prefer_hayro && use_mmap {
                 let document = ofdbox_folio_pdf::hayro::HayroPdfDocument::open_mmap(path)?;
                 return Ok(Self::from_source(
                     Box::new(document),

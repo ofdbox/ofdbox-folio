@@ -23,7 +23,8 @@ pub use ofdbox_folio_ir::{SearchHit, SearchQuery, Selection, TextPosition, TextR
 /// Reader and cache types.
 pub use reader::{
     CacheOptions, CacheStats, Document, OpenOptions, PageLoad, PageSelection, ParseStats,
-    PrefetchProgress, ReaderOptions, SearchProgress, parse_stats, reset_parse_stats,
+    PdfBackend, PrefetchProgress, ReaderOptions, SearchProgress, parse_stats, reset_parse_stats,
+    set_pdf_backend,
 };
 
 /// Flow IR, Fixed IR and reader contracts.
