@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "lopdf-pdf")]
 use lopdf::Object;
 
 use crate::glyph_names_data::{AGL, MACROMANENCODING, STANDARDENCODING, WINANSIENCODING};
@@ -103,6 +104,7 @@ pub(crate) fn code_to_unicode(
 }
 
 /// Parses a simple font `/Encoding` value into its base encoding and `/Differences` names.
+#[cfg(feature = "lopdf-pdf")]
 pub(crate) fn parse_encoding(
     encoding: &Object,
     default_base: BaseEncoding,
@@ -143,6 +145,7 @@ pub(crate) fn parse_encoding(
     (base, differences)
 }
 
+#[cfg(feature = "lopdf-pdf")]
 /// Builds the full code-to-Unicode map for a simple font.
 pub(crate) fn code_unicode_map(
     encoding: Option<&Object>,

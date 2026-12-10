@@ -60,6 +60,13 @@ static PDF_BACKEND: AtomicU8 = AtomicU8::new(0);
 /// Only the feature-gated branches of the open paths call it.
 #[cfg_attr(not(feature = "hayro-syntax"), allow(dead_code))]
 fn use_hayro() -> bool {
+    #[cfg(not(feature = "lopdf-pdf"))]
+    {
+        // hayro is the only PDF reader in this build.
+        return true;
+    }
+    #[cfg(feature = "lopdf-pdf")]
+    {
     let forced = PDF_BACKEND.load(Ordering::Relaxed);
     #[cfg(feature = "hayro-syntax")]
     {
@@ -76,6 +83,7 @@ fn use_hayro() -> bool {
         // so callers can set it unconditionally.
         let _ = forced;
         false
+    }
     }
 }
 /// Process-wide document and page parsing counters.
@@ -497,7 +505,8 @@ impl Document {
             )?),
             #[cfg(feature = "pdf")]
             SourceFormat::Pdf => {
-                #[cfg(feature = "hayro-syntax")]
+                // Both readers compiled in: pick by request.
+                #[cfg(all(feature = "hayro-syntax", feature = "lopdf-pdf"))]
                 {
                     if use_hayro() {
                         Box::new(
@@ -517,7 +526,19 @@ impl Document {
                         )?)
                     }
                 }
-                #[cfg(not(feature = "hayro-syntax"))]
+                // hayro only.
+                #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+                {
+                    let _ = password;
+                    Box::new(
+                        ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts(
+                            bytes,
+                            font_provider,
+                        )?,
+                    )
+                }
+                // lopdf only.
+                #[cfg(all(not(feature = "hayro-syntax"), feature = "lopdf-pdf"))]
                 {
                     Box::new(ofdbox_folio_pdf::PdfDocument::open_bytes_with_fonts(
                         bytes,
@@ -527,6 +548,12 @@ impl Document {
                         },
                         font_provider,
                     )?)
+                }
+                #[cfg(all(not(feature = "hayro-syntax"), not(feature = "lopdf-pdf")))]
+                {
+                    return Err(Error::UnsupportedFormat(
+                        "PDF reading needs the hayro-syntax or lopdf-pdf feature".to_owned(),
+                    ));
                 }
             }
             #[cfg(not(feature = "pdf"))]

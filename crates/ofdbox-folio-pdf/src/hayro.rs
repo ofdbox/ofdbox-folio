@@ -199,7 +199,7 @@ impl DocumentSource for HayroPdfDocument {
             rotation: rotation_of(page.rotation()),
             label: None,
         };
-        let text = crate::frontend::build_text_layer(&scene, index);
+        let text = crate::text_layer::build_text_layer(&scene, index);
         let mut page = FixedPage::new(info, scene);
         page.text = text;
         Ok(page)
@@ -1733,7 +1733,7 @@ fn decode_leading_filters(filters: &[Filter], data: &[u8]) -> Option<Vec<u8>> {
             Filter::Crypt => return None,
             _ => return None,
         };
-        current = crate::frontend::decode_filter(name, &current).ok()?;
+        current = crate::filters::decode_filter(name, &current).ok()?;
     }
     Some(current)
 }

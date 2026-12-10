@@ -23,6 +23,8 @@ use ofdbox_folio_ir::{
 };
 
 use crate::error::{PdfError, parse_error};
+use crate::filters::decode_filter;
+use crate::text_layer::{build_text_layer, text_bbox, union};
 use crate::glyph_names::{code_unicode_map, default_base_for};
 use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
 
@@ -211,64 +213,6 @@ pub(crate) fn build_page(
     Ok(page)
 }
 
-pub(crate) fn build_text_layer(scene: &Scene, index: usize) -> TextLayer {
-    let mut items = Vec::new();
-    let mut lines = Vec::new();
-    collect_text(&scene.root, Matrix::IDENTITY, &mut items, &mut lines);
-    merge_lines(&mut lines);
-    TextLayer {
-        page: index,
-        items,
-        lines,
-    }
-}
-
-fn collect_text(
-    group: &Group,
-    parent: Matrix,
-    items: &mut Vec<TextItem>,
-    lines: &mut Vec<TextLine>,
-) {
-    let transform = group.transform.then(parent);
-    for element in &group.children {
-        match element {
-            Element::Group(child) => collect_text(child, transform, items, lines),
-            Element::Text(text) => {
-                let item_transform = text.transform.then(transform);
-                let bbox = text_bbox(&text.run, text.font_size, item_transform);
-                let index = items.len() as u32;
-                items.push(TextItem {
-                    run: Arc::clone(&text.run),
-                    transform: item_transform,
-                    bbox,
-                    font: Arc::clone(&text.font),
-                    font_size: text.font_size,
-                });
-                lines.push(TextLine {
-                    items: index..index + 1,
-                    bbox,
-                    baseline: bbox.bottom(),
-                });
-            }
-            _ => {}
-        }
-    }
-}
-
-fn merge_lines(lines: &mut Vec<TextLine>) {
-    let mut merged: Vec<TextLine> = Vec::with_capacity(lines.len());
-    for line in lines.drain(..) {
-        if let Some(previous) = merged.last_mut()
-            && (previous.baseline - line.baseline).abs() <= line.bbox.height.max(0.1) * 0.5
-        {
-            previous.bbox = union(previous.bbox, line.bbox);
-            previous.items.end = line.items.end;
-            continue;
-        }
-        merged.push(line);
-    }
-    *lines = merged;
-}
 
 /// Page size and rotation info; content is not parsed.
 pub(crate) fn page_info(document: &Document, page_id: ObjectId) -> Result<PageInfo, PdfError> {
@@ -2046,81 +1990,6 @@ fn image_filters(dictionary: &Dictionary) -> Vec<Vec<u8>> {
     }
 }
 
-/// Decodes one leading filter of an image filter chain.
-pub(crate) fn decode_filter(filter: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
-    match filter {
-        b"FlateDecode" | b"Fl" => {
-            let mut decoder = flate2::read::ZlibDecoder::new(data);
-            let mut output = Vec::new();
-            decoder
-                .read_to_end(&mut output)
-                .map_err(|error| format!("FlateDecode: {error}"))?;
-            Ok(output)
-        }
-        b"ASCIIHexDecode" | b"AHx" => decode_ascii_hex(data),
-        b"ASCII85Decode" | b"A85" => decode_ascii85(data),
-        other => Err(format!("{:?}", String::from_utf8_lossy(other))),
-    }
-}
-
-fn decode_ascii_hex(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut output = Vec::with_capacity(data.len() / 2);
-    let mut pending = None;
-    for &byte in data {
-        match byte {
-            b'>' => break,
-            b' ' | b'\n' | b'\r' | b'\t' | b'\x0c' | b'\x00' => continue,
-            _ => {}
-        }
-        let value = match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            b'A'..=b'F' => byte - b'A' + 10,
-            other => return Err(format!("ASCIIHexDecode: invalid digit {other:#x}")),
-        };
-        match pending.take() {
-            Some(high) => output.push(high << 4 | value),
-            None => pending = Some(value),
-        }
-    }
-    if let Some(high) = pending {
-        output.push(high << 4);
-    }
-    Ok(output)
-}
-
-fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut output = Vec::with_capacity(data.len() * 4 / 5);
-    let mut group = Vec::with_capacity(5);
-    for &byte in data {
-        match byte {
-            b'~' => break,
-            b' ' | b'\n' | b'\r' | b'\t' | b'\x0c' | b'\x00' => continue,
-            b'z' if group.is_empty() => {
-                output.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            b'!'..=b'u' => {}
-            other => return Err(format!("ASCII85Decode: invalid byte {other:#x}")),
-        }
-        group.push(u32::from(byte - b'!'));
-        if group.len() == 5 {
-            let value = group.iter().fold(0u32, |value, digit| value * 85 + digit);
-            output.extend_from_slice(&value.to_be_bytes());
-            group.clear();
-        }
-    }
-    if !group.is_empty() {
-        let length = group.len();
-        while group.len() < 5 {
-            group.push(84);
-        }
-        let value = group.iter().fold(0u32, |value, digit| value * 85 + digit);
-        let bytes = value.to_be_bytes();
-        output.extend_from_slice(&bytes[..length - 1]);
-    }
-    Ok(output)
-}
 
 fn push_clip(state: &mut State, clip: ClipState) {
     state.clips.push(clip);
@@ -2339,30 +2208,6 @@ fn glyph_advance(
     }
 }
 
-fn text_bbox(run: &GlyphRun, size: f64, transform: Matrix) -> Rect {
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for glyph in &run.glyphs {
-        min_x = min_x.min(glyph.x);
-        max_x = max_x.max(glyph.x + glyph.advance);
-        min_y = min_y.min(glyph.y - size);
-        max_y = max_y.max(glyph.y + size * 0.2);
-    }
-    if !min_x.is_finite() {
-        return Rect::default();
-    }
-    transform.transform_rect(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
-}
-
-fn union(a: Rect, b: Rect) -> Rect {
-    let x = a.x.min(b.x);
-    let y = a.y.min(b.y);
-    let right = a.right().max(b.right());
-    let bottom = a.bottom().max(b.bottom());
-    Rect::new(x, y, right - x, bottom - y)
-}
 
 fn transform_path(path: &Path, matrix: Matrix) -> Path {
     let mut output = Path::new();

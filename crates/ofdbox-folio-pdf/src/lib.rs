@@ -15,17 +15,22 @@
 #![allow(clippy::too_many_lines)]
 
 mod backend;
+#[cfg(feature = "lopdf-pdf")]
 mod catalog;
 mod error;
+mod filters;
+#[cfg(feature = "lopdf-pdf")]
 mod frontend;
 mod glyph_names;
 mod glyph_names_data;
+mod text_layer;
 #[cfg(feature = "hayro-syntax")]
 pub mod hayro;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(feature = "lopdf-pdf")]
 use lopdf::{Document, Object, ObjectId};
 
 use ofdbox_folio_ir::{
@@ -37,6 +42,7 @@ pub use backend::{
     PdfBackend, PdfMetadata, PdfOptions, PdfOutline, PdfVersion, TextMode, Writer, write_fixed,
 };
 pub use error::PdfError;
+#[cfg(feature = "lopdf-pdf")]
 pub use frontend::PdfReadOptions;
 
 /// Probes whether the bytes are a PDF.
@@ -50,6 +56,7 @@ pub fn probe(bytes: &[u8]) -> bool {
 }
 
 /// A PDF document source.
+#[cfg(feature = "lopdf-pdf")]
 pub struct PdfDocument {
     document: Document,
     pages: Vec<ObjectId>,
@@ -61,6 +68,7 @@ pub struct PdfDocument {
     attachment_objects: Vec<(AttachmentId, ObjectId)>,
 }
 
+#[cfg(feature = "lopdf-pdf")]
 impl PdfDocument {
     /// Opens a PDF from in-memory bytes.
     pub fn open_bytes(bytes: Vec<u8>, options: PdfReadOptions) -> Result<Self, PdfError> {
@@ -127,6 +135,7 @@ impl PdfDocument {
     }
 }
 
+#[cfg(feature = "lopdf-pdf")]
 impl DocumentSource for PdfDocument {
     fn info(&self) -> &DocumentInfo {
         &self.info
@@ -228,6 +237,7 @@ impl DocumentSource for PdfDocument {
 }
 
 /// Loads and decrypts a PDF; distinguishes a wrong password from a general parse failure.
+#[cfg(feature = "lopdf-pdf")]
 fn load_document(bytes: &[u8], password: Option<&str>) -> Result<Document, PdfError> {
     // Some generators write the /Encrypt dictionary inline in the trailer, while lopdf only recognizes indirect objects.
     let normalized = normalize_inline_encryption(bytes);
@@ -253,6 +263,7 @@ fn load_document(bytes: &[u8], password: Option<&str>) -> Result<Document, PdfEr
 }
 
 /// Rewrites a direct `/Encrypt <<...>>` in the trailer into an indirect object and forces an xref rebuild.
+#[cfg(feature = "lopdf-pdf")]
 fn normalize_inline_encryption(bytes: &[u8]) -> Option<Vec<u8>> {
     let marker = b"/Encrypt";
     let mut search_end = bytes.len();
@@ -295,6 +306,7 @@ endobj
     None
 }
 
+#[cfg(feature = "lopdf-pdf")]
 fn dictionary_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut index = start;
     let mut depth = 0usize;
@@ -345,6 +357,7 @@ fn dictionary_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// After appending objects the original xref is no longer complete, so make lopdf scan and rebuild it.
+#[cfg(feature = "lopdf-pdf")]
 fn force_xref_recovery(bytes: &mut [u8]) {
     let marker = b"startxref";
     let Some(position) = bytes
@@ -369,6 +382,7 @@ fn force_xref_recovery(bytes: &mut [u8]) {
     }
 }
 
+#[cfg(feature = "lopdf-pdf")]
 fn password_error(password: Option<&str>) -> PdfError {
     if password.is_some() {
         PdfError::PasswordIncorrect
@@ -377,6 +391,7 @@ fn password_error(password: Option<&str>) -> PdfError {
     }
 }
 
+#[cfg(feature = "lopdf-pdf")]
 fn metadata(document: &Document) -> Metadata {
     let Ok(info) = document.trailer.get(b"Info") else {
         return Metadata::default();
@@ -433,6 +448,7 @@ pub(crate) fn decode_pdf_string(bytes: &[u8]) -> String {
 }
 
 /// Strips the PDF subset prefix, e.g. `ABCDEF+SimSun` → `SimSun`.
+#[cfg(feature = "lopdf-pdf")]
 fn strip_subset_prefix(name: &str) -> &str {
     match name.split_once('+') {
         Some((prefix, rest))
@@ -444,7 +460,7 @@ fn strip_subset_prefix(name: &str) -> &str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lopdf-pdf"))]
 mod tests {
     use super::{PdfDocument, PdfReadOptions, probe, strip_subset_prefix};
 
