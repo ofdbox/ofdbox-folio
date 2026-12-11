@@ -924,6 +924,64 @@ fn point_of(operands: &[&Object<'_>], index: usize) -> Option<Point> {
     ))
 }
 
+/// Wraps a bare CFF font program (`/Type1C`, `/CIDFontType0C`) into a minimal OpenType
+/// container so `ttf_parser` can read the outlines.
+///
+/// Advances come from the font dictionary (`/FirstChar` + `/Widths`), the same way the
+/// `lopdf` frontend builds them; a CID font keeps the default width for now.
+fn wrap_bare_cff_font(
+    data: &[u8],
+    is_cid: bool,
+    font: &Dict<'_>,
+    descriptor: Option<&Dict<'_>>,
+) -> Option<Vec<u8>> {
+    use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
+
+    let cff = parse_bare_cff(data).ok()?;
+    let mut advances = vec![1000_u16; usize::from(cff.glyphs)];
+    if !is_cid {
+        let first_char = font
+            .get::<Object<'_>>(b"FirstChar")
+            .and_then(|object| number_of(&object))
+            .unwrap_or(0.0)
+            .max(0.0) as u32;
+        let widths = font.get::<Array<'_>>(b"Widths").map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect::<Vec<f64>>()
+        });
+        if let Some(widths) = widths {
+            for (code, gid) in &cff.code_to_gid {
+                let index = u32::from(*code).saturating_sub(first_char) as usize;
+                if let Some(width) = widths.get(index)
+                    && let Some(slot) = advances.get_mut(usize::from(*gid))
+                {
+                    *slot = (*width as u16).max(1);
+                }
+            }
+        }
+    }
+    let bbox = descriptor
+        .and_then(|descriptor| descriptor.get::<Array<'_>>(b"FontBBox"))
+        .and_then(|array| {
+            let values: Vec<f64> = array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect();
+            (values.len() >= 4).then(|| {
+                [
+                    values[0] as i16,
+                    values[1] as i16,
+                    values[2] as i16,
+                    values[3] as i16,
+                ]
+            })
+        })
+        .unwrap_or([0, -200, 1000, 800]);
+    wrap_otf(&cff, data, &advances, bbox).ok()
+}
+
 fn load_font(
     fonts: &Dict<'_>,
     name: &Name<'_>,
@@ -964,6 +1022,13 @@ fn load_font(
             .filter_map(|object| number_of(&object))
             .collect::<Vec<f64>>()
     });
+    // A bare CFF (`/Type1C` or `/CIDFontType0C`) is not an sfnt container, so it has to be
+    // wrapped before `ttf_parser` can read its outlines; remember the subtype while the
+    // stream is still around.
+    let stream_subtype = stream
+        .as_ref()
+        .and_then(|stream| stream.dict().get::<Name<'_>>(b"Subtype"))
+        .map(|subtype| subtype.as_ref().to_vec());
     let (data, key): (Arc<[u8]>, (u32, i32)) = match stream {
         Some(stream) => {
             let id = stream.obj_id();
@@ -986,18 +1051,45 @@ fn load_font(
     // the font program a second time.
     // A bare CFF or Type 1 program is not an sfnt container, so `ttf_parser` rejects
     // it. Substitute through the provider instead of dropping the text entirely.
-    let (data, face) =
-        match FaceCell::try_new(Arc::clone(&data), |bytes| ttf_parser::Face::parse(bytes, 0)) {
-            Ok(face) => (data, face),
-            Err(_) => {
-                let bytes = substitute_bytes(provider, base_font.as_deref())?;
-                let face = FaceCell::try_new(Arc::clone(&bytes), |bytes| {
-                    ttf_parser::Face::parse(bytes, 0)
+    let (data, face) = match FaceCell::try_new(Arc::clone(&data), |bytes| {
+        ttf_parser::Face::parse(bytes, 0)
+    }) {
+        Ok(face) => (data, face),
+        Err(_) => {
+            // Wrapping keeps the real outlines and their widths, which a substitute face
+            // cannot: the text keeps its design instead of merely being visible.
+            let wrapped = stream_subtype
+                .as_deref()
+                .filter(|subtype| *subtype == b"Type1C" || *subtype == b"CIDFontType0C")
+                .and_then(|subtype| {
+                    wrap_bare_cff_font(
+                        &data,
+                        subtype == b"CIDFontType0C",
+                        &font,
+                        descriptor.as_ref(),
+                    )
                 })
-                .ok()?;
-                (bytes, face)
+                .and_then(|wrapped| {
+                    let bytes: Arc<[u8]> = Arc::from(wrapped);
+                    match FaceCell::try_new(Arc::clone(&bytes), |bytes| {
+                        ttf_parser::Face::parse(bytes, 0)
+                    }) {
+                        Ok(face) => Some((bytes, face)),
+                        Err(_) => None,
+                    }
+                });
+            match wrapped {
+                Some(pair) => pair,
+                None => {
+                    let bytes = substitute_bytes(provider, base_font.as_deref())?;
+                    let face =
+                        FaceCell::try_new(Arc::clone(&bytes), |bytes| ttf_parser::Face::parse(bytes, 0))
+                            .ok()?;
+                    (bytes, face)
+                }
             }
-        };
+        }
+    };
     let unicode_to_gid = if identity {
         HashMap::new()
     } else {

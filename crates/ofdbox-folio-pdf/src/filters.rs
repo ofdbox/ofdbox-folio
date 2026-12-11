@@ -18,7 +18,7 @@ pub(crate) fn decode_filter(filter: &[u8], data: &[u8]) -> Result<Vec<u8>, Strin
     }
 }
 
-fn decode_ascii_hex(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_ascii_hex(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = Vec::with_capacity(data.len() / 2);
     let mut pending = None;
     for &byte in data {
@@ -44,7 +44,7 @@ fn decode_ascii_hex(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = Vec::with_capacity(data.len() * 4 / 5);
     let mut group = Vec::with_capacity(5);
     for &byte in data {

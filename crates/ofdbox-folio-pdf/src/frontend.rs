@@ -2449,10 +2449,8 @@ fn resolve<'a>(document: &'a Document, object: &'a Object) -> Option<&'a Object>
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CcittParams, decode_ascii_hex, decode_ascii85, decode_ccitt_rgba, decode_filter,
-        image_filters,
-    };
+    use super::{CcittParams, decode_ccitt_rgba, image_filters};
+    use crate::filters::{decode_ascii85, decode_ascii_hex, decode_filter};
     use lopdf::{Dictionary, Object};
 
     fn flate_encode(data: &[u8]) -> Vec<u8> {
