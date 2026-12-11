@@ -217,7 +217,9 @@ struct LoadedFont {
     face: FaceCell,
     identity: bool,
     cid_to_gid: Option<Vec<u16>>,
-    to_unicode: HashMap<u32, char>,
+    /// Text for a character code. A code can stand for more than one character: a ligature
+    /// such as "ff" is a single glyph whose ToUnicode entry is the expanded spelling.
+    to_unicode: HashMap<u32, String>,
     /// `/Widths` of a simple font, in thousandths of an em.
     widths: Option<Vec<f64>>,
     /// `/FirstChar`, the code the first `/Widths` entry belongs to.
@@ -225,6 +227,9 @@ struct LoadedFont {
     /// Character-to-glyph built from the font's glyph names; a wrapped CFF has no
     /// usable `cmap`, but its glyph names still identify the character.
     unicode_to_gid: HashMap<u32, u16>,
+    /// Code to glyph index from a wrapped CFF encoding. A bare CFF carries its own encoding,
+    /// which is the only way to reach a glyph that no single character can name (a ligature).
+    code_to_gid: HashMap<u8, u16>,
 }
 
 impl LoadedFont {
@@ -252,7 +257,11 @@ impl LoadedFont {
                 .map(u32::from)
                 .unwrap_or(code)
         } else {
-            code
+            self.code_to_gid
+                .get(&(code as u8))
+                .copied()
+                .map(u32::from)
+                .unwrap_or(code)
         }
     }
 }
@@ -934,7 +943,7 @@ fn wrap_bare_cff_font(
     is_cid: bool,
     font: &Dict<'_>,
     descriptor: Option<&Dict<'_>>,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, HashMap<u8, u16>)> {
     use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
 
     let cff = parse_bare_cff(data).ok()?;
@@ -979,7 +988,10 @@ fn wrap_bare_cff_font(
             })
         })
         .unwrap_or([0, -200, 1000, 800]);
-    wrap_otf(&cff, data, &advances, bbox).ok()
+    let code_to_gid = cff.code_to_gid.clone();
+    wrap_otf(&cff, data, &advances, bbox)
+        .ok()
+        .map(|bytes| (bytes, code_to_gid))
 }
 
 fn load_font(
@@ -1051,6 +1063,7 @@ fn load_font(
     // the font program a second time.
     // A bare CFF or Type 1 program is not an sfnt container, so `ttf_parser` rejects
     // it. Substitute through the provider instead of dropping the text entirely.
+    let mut wrapped_code_to_gid: HashMap<u8, u16> = HashMap::new();
     let (data, face) = match FaceCell::try_new(Arc::clone(&data), |bytes| {
         ttf_parser::Face::parse(bytes, 0)
     }) {
@@ -1069,17 +1082,20 @@ fn load_font(
                         descriptor.as_ref(),
                     )
                 })
-                .and_then(|wrapped| {
+                .and_then(|(wrapped, mapping)| {
                     let bytes: Arc<[u8]> = Arc::from(wrapped);
                     match FaceCell::try_new(Arc::clone(&bytes), |bytes| {
                         ttf_parser::Face::parse(bytes, 0)
                     }) {
-                        Ok(face) => Some((bytes, face)),
+                        Ok(face) => Some((bytes, face, mapping)),
                         Err(_) => None,
                     }
                 });
             match wrapped {
-                Some(pair) => pair,
+                Some((bytes, face, mapping)) => {
+                    wrapped_code_to_gid = mapping;
+                    (bytes, face)
+                }
                 None => {
                     let bytes = substitute_bytes(provider, base_font.as_deref())?;
                     let face =
@@ -1118,9 +1134,10 @@ fn load_font(
     // `/ToUnicode` wins where it exists; `/Encoding /Differences` fills the rest so a
     // custom encoding still maps a code to the right character (and therefore glyph).
     for (code, character) in code_unicode_from_encoding(&font) {
-        to_unicode.entry(code).or_insert(character);
+        to_unicode.entry(code).or_insert_with(|| character.to_string());
     }
     let mut asset = FontAsset::new(Arc::clone(&data), 0);
+    let _ = &wrapped_code_to_gid;
     if let Some(base_font) = base_font {
         asset = asset.with_postscript_name(base_font);
     }
@@ -1138,6 +1155,7 @@ fn load_font(
         identity,
         cid_to_gid,
         to_unicode,
+        code_to_gid: wrapped_code_to_gid,
         widths,
         first_char,
         unicode_to_gid,
@@ -1258,7 +1276,7 @@ fn font_name_hash(name: &str) -> u32 {
     (hash ^ (hash >> 32)) as u32
 }
 
-fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, char> {
+fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, String> {
     let text = String::from_utf8_lossy(bytes);
     let tokens: Vec<&str> = text.split_whitespace().collect();
     let mut map = HashMap::new();
@@ -1270,10 +1288,14 @@ fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, char> {
                 while index + 1 < tokens.len() && tokens[index] != "endbfchar" {
                     if let (Some(source), Some(destination)) =
                         (hex_token(tokens[index]), hex_token(tokens[index + 1]))
-                        && let (Some(code), Some(value)) = (source.first(), destination.first())
-                        && let Some(character) = char::from_u32(u32::from(*value))
+                        && let Some(code) = source.first()
+                        && !destination.is_empty()
                     {
-                        map.insert(u32::from(*code), character);
+                        // The destination is UTF-16BE and may hold several code units.
+                        map.insert(
+                            u32::from(*code),
+                            String::from_utf16_lossy(&destination),
+                        );
                     }
                     index += 2;
                 }
@@ -1291,7 +1313,7 @@ fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, char> {
                         for code in start..=end {
                             let value = u32::from(*base) + u32::from(code - start);
                             if let Some(character) = char::from_u32(value) {
-                                map.insert(u32::from(code), character);
+                                map.insert(u32::from(code), character.to_string());
                             }
                         }
                     }
@@ -1348,20 +1370,30 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         bytes.iter().map(|byte| u32::from(*byte)).collect()
     };
     for code in codes {
-        let character = font
+        let segment = font
             .to_unicode
             .get(&code)
-            .copied()
-            .or_else(|| char::from_u32(code))
-            .unwrap_or('\u{FFFD}');
+            .cloned()
+            .or_else(|| char::from_u32(code).map(String::from))
+            .unwrap_or_else(|| "\u{FFFD}".to_owned());
+        let single = if segment.chars().count() == 1 {
+            segment.chars().next()
+        } else {
+            None
+        };
         // A simple font code is an encoding code, not a glyph index: resolve it through
         // the face's Unicode cmap whenever the character is known. Using the raw code
         // as the glyph index produced pages of valid-looking but wrong glyphs.
+        //
+        // A code that spells several characters (a ligature) has no single character to look
+        // up, and the encoding already names its glyph, so the raw mapping is the right one.
         let mut glyph_id = font.glyph_id(code);
-        let cmap_glyph = face
-            .glyph_index(character)
+        let cmap_glyph = single
+            .and_then(|character| face.glyph_index(character))
             .map(|mapped| u32::from(mapped.0));
-        if let Some(mapped) = font.unicode_to_gid.get(&(character as u32)) {
+        if let Some(character) = single
+            && let Some(mapped) = font.unicode_to_gid.get(&(character as u32))
+        {
             glyph_id = u32::from(*mapped);
         } else if !font.identity {
             if let Some(mapped) = cmap_glyph {
@@ -1386,16 +1418,16 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
                     / units
             })
             + state.char_spacing
-            + if character == ' ' {
+            + if segment == " " {
                 state.word_spacing
             } else {
                 0.0
             };
         let index = text.chars().count() as u32;
-        text.push(character);
+        text.push_str(&segment);
         clusters.push(Cluster {
             text_start: index,
-            text_end: index + 1,
+            text_end: index + segment.chars().count() as u32,
             glyph_start: glyphs.len() as u32,
             glyph_end: glyphs.len() as u32 + 1,
         });
