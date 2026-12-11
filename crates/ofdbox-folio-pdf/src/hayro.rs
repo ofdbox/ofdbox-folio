@@ -938,6 +938,29 @@ fn point_of(operands: &[&Object<'_>], index: usize) -> Option<Point> {
 ///
 /// Advances come from the font dictionary (`/FirstChar` + `/Widths`), the same way the
 /// `lopdf` frontend builds them; a CID font keeps the default width for now.
+/// Character code to glyph name from `/Encoding /Differences`.
+fn encoding_differences(font: &Dict<'_>) -> Vec<(u8, String)> {
+    let Some(encoding) = font.get::<Dict<'_>>(b"Encoding") else {
+        return Vec::new();
+    };
+    let Some(array) = encoding.get::<Array<'_>>(b"Differences") else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let mut code = 0_u16;
+    for object in array.iter::<Object<'_>>() {
+        if let Some(number) = number_of(&object) {
+            if number >= 0.0 && number <= 255.0 {
+                code = number as u16;
+            }
+        } else if let Object::Name(name) = object {
+            result.push((code as u8, String::from_utf8_lossy(name.as_ref()).into_owned()));
+            code = code.saturating_add(1);
+        }
+    }
+    result
+}
+
 fn wrap_bare_cff_font(
     data: &[u8],
     is_cid: bool,
@@ -988,7 +1011,18 @@ fn wrap_bare_cff_font(
             })
         })
         .unwrap_or([0, -200, 1000, 800]);
-    let code_to_gid = cff.code_to_gid.clone();
+    let mut code_to_gid = cff.code_to_gid.clone();
+    // A code that names a glyph instead of a character (`/Differences`) has no encoding
+    // entry: look the name up in the CFF charset, which is how a ligature is reached.
+    for (code, name) in encoding_differences(font) {
+        if code_to_gid.contains_key(&code) {
+            continue;
+        }
+        let gid = (0..cff.glyphs).find(|gid| cff.glyph_name(*gid) == Some(name.as_str()));
+        if let Some(gid) = gid {
+            code_to_gid.insert(code, gid);
+        }
+    }
     wrap_otf(&cff, data, &advances, bbox)
         .ok()
         .map(|bytes| (bytes, code_to_gid))

@@ -25,6 +25,22 @@ pub struct BareCff {
     pub code_to_gid: HashMap<u8, u16>,
     /// Glyph index to CID (or SID) mapping, indexed by glyph.
     pub cid_of_gid: Vec<u16>,
+    /// Custom strings of the String INDEX; SID 391 and above index into this list.
+    pub strings: Vec<String>,
+}
+
+impl BareCff {
+    /// Glyph name of a glyph, when its charset entry points at a custom string.
+    ///
+    /// A subset keeps its ligature glyphs under names such as `f_f`, and a PDF reaches them
+    /// through `/Encoding /Differences` rather than through a character code.
+    pub fn glyph_name(&self, gid: u16) -> Option<&str> {
+        /// SIDs below this are the CFF standard strings, which are not stored in the font.
+        const STANDARD_STRINGS: u16 = 391;
+        let sid = *self.cid_of_gid.get(usize::from(gid))?;
+        let index = usize::from(sid.checked_sub(STANDARD_STRINGS)?);
+        self.strings.get(index).map(String::as_str)
+    }
 }
 
 /// Parses a standalone CFF table and recovers its glyph count, charset and encoding mappings.
@@ -39,7 +55,7 @@ pub fn parse_bare_cff(data: &[u8]) -> Result<BareCff, CffError> {
     let top_dict = top_dicts
         .first()
         .ok_or_else(|| CffError::Invalid("missing top dict".to_owned()))?;
-    let (_, position) = read_index(data, position)?;
+    let (strings, position) = read_index(data, position)?;
     let (_, position) = read_index(data, position)?;
     let _ = position;
     let dict = parse_dict(top_dict)?;
@@ -93,6 +109,10 @@ pub fn parse_bare_cff(data: &[u8]) -> Result<BareCff, CffError> {
         cid_to_gid: if is_cid { cid_to_gid } else { HashMap::new() },
         code_to_gid,
         cid_of_gid,
+        strings: strings
+            .iter()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .collect(),
     })
 }
 
