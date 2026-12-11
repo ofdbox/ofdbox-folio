@@ -270,6 +270,8 @@ impl LoadedFont {
 struct State {
     ctm: Matrix,
     font: Option<Arc<LoadedFont>>,
+    /// Name of the font the last `Tf` selected, for diagnostics.
+    font_name: Option<String>,
     font_size: f64,
     horizontal_scale: f64,
     leading: f64,
@@ -310,6 +312,7 @@ impl Default for State {
         Self {
             ctm: Matrix::IDENTITY,
             font: None,
+            font_name: None,
             font_size: 0.0,
             horizontal_scale: 1.0,
             leading: 0.0,
@@ -1381,10 +1384,11 @@ fn hex_token(token: &str) -> Option<Vec<u16>> {
 
 fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
     let Some(font) = state.font.clone() else {
+        let wanted = state.font_name.as_deref().unwrap_or("unnamed");
         diagnose(
             scene,
             DiagnosticCode::MissingFont,
-            "text skipped because no font was available",
+            format!("text skipped: font {wanted} could not be loaded"),
         );
         return;
     };
@@ -2597,6 +2601,13 @@ fn execute(
                 }
                 if let Some(Object::Name(name)) = operands.first().copied() {
                     let key = name.as_ref().to_vec();
+                    // Kept even when the program cannot be loaded: the diagnostic should say
+                    // which family the page asked for instead of "no font available".
+                    state.font_name = resources
+                        .fonts
+                        .get::<Dict<'_>>(name.as_ref())
+                        .and_then(|font| font.get::<Name<'_>>(b"BaseFont"))
+                        .map(|base| String::from_utf8_lossy(base.as_ref()).into_owned());
                     if let Some(font) = fonts.get(&key) {
                         state.font = Some(Arc::clone(font));
                     } else if let Some(font) = load_font(
