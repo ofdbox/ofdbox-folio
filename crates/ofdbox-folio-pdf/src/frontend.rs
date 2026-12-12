@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lopdf::content::{Content, Operation};
-use std::io::Read as _;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
@@ -19,13 +18,13 @@ use ofdbox_folio_ir::{
     FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
     ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, Page, PageInfo, Paint, Path,
     PathElement, PathSegment, Point, RadialGradient, Rect, ResourceStore, Rgba, Rotation, Scene,
-    Size, StrokePaint, StrokeStyle, TextElement, TextItem, TextLayer, TextLine,
+    Size, StrokePaint, StrokeStyle, TextElement,
 };
 
 use crate::error::{PdfError, parse_error};
 use crate::filters::decode_filter;
 use crate::glyph_names::{code_unicode_map, default_base_for};
-use crate::text_layer::{build_text_layer, text_bbox, union};
+use crate::text_layer::build_text_layer;
 use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
