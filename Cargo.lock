@@ -1539,6 +1539,7 @@ dependencies = [
 name = "ofdbox-folio"
 version = "0.0.1"
 dependencies = [
+ "lopdf",
  "ofdbox-folio-docx",
  "ofdbox-folio-ir",
  "ofdbox-folio-layout",

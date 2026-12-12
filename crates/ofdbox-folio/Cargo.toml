@@ -42,6 +42,8 @@ threaded-render = ["threaded"]
 
 [dev-dependencies]
 png.workspace = true
+# Encrypts a fixture in tests/password.rs: the reader has to open password-protected files.
+lopdf.workspace = true
 
 [[example]]
 name = "render_bench"
