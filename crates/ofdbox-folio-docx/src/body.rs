@@ -1031,6 +1031,22 @@ impl<'a> Builder<'a> {
                             }
                             continue;
                         }
+                        // Word writes `a:blip` with children (`a:extLst`) whenever the image
+                        // carries an effect list, so the reference sits on a start tag
+                        // rather than a self-closing one: reading it only from `Event::Empty`
+                        // dropped the image and left its paragraph as plain text.
+                        "blip" => {
+                            if let Some(value) = attr(&element, "embed") {
+                                embed = Some(value);
+                            }
+                        }
+                        "extent" => {
+                            if let (Some(cx), Some(cy)) =
+                                (attr_f64(&element, "cx"), attr_f64(&element, "cy"))
+                            {
+                                extent = Some((cx, cy));
+                            }
+                        }
                         _ => {}
                     }
                     depth += 1;
