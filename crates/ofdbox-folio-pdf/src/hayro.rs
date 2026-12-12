@@ -230,6 +230,12 @@ struct LoadedFont {
     /// Code to glyph index from a wrapped CFF encoding. A bare CFF carries its own encoding,
     /// which is the only way to reach a glyph that no single character can name (a ligature).
     code_to_gid: HashMap<u8, u16>,
+    /// Code to glyph index through the glyph names the font's `/Encoding` declares.
+    ///
+    /// A subset program often carries no `cmap`, and its glyph names are the only link from a
+    /// character code to a glyph. Those names also survive the switch to a substitute face,
+    /// where the same name is the right glyph of the substitute.
+    name_to_gid: HashMap<u32, u16>,
 }
 
 impl LoadedFont {
@@ -1148,6 +1154,11 @@ fn load_font(
     } else {
         build_unicode_gid(&face)
     };
+    let name_to_gid = if identity {
+        HashMap::new()
+    } else {
+        build_encoding_gid(&font, &face)
+    };
     let cid_to_gid = match descendant.get::<Object<'_>>(b"CIDToGIDMap") {
         Some(Object::Name(name)) if name.as_ref() == b"Identity" => None,
         Some(Object::Stream(stream)) => {
@@ -1196,6 +1207,7 @@ fn load_font(
         widths,
         first_char,
         unicode_to_gid,
+        name_to_gid,
     });
     {
         let mut cache = cache.borrow_mut();
@@ -1298,6 +1310,74 @@ fn build_unicode_gid(face: &FaceCell) -> HashMap<u32, u16> {
             && let Some(character) = crate::glyph_names::name_to_unicode(name)
         {
             map.entry(character as u32).or_insert(glyph);
+        }
+    }
+    map
+}
+
+/// Builds code-to-glyph from the glyph names the font's `/Encoding` declares.
+///
+/// A subset program is often a bare CFF with no `cmap`: its glyph names are then the only
+/// link from a code to a glyph. The base encoding covers the codes `/Differences` leaves
+/// alone, and both are resolved through the face's own charset so the mapping also works
+/// after the font was replaced by a substitute.
+fn build_encoding_gid(font: &Dict<'_>, face: &FaceCell) -> HashMap<u32, u16> {
+    use crate::glyph_names::BaseEncoding;
+    let face = face.borrow_dependent();
+    let mut by_name: HashMap<String, u16> = HashMap::new();
+    for glyph in 0..face.number_of_glyphs() {
+        if let Some(name) = face.glyph_name(ttf_parser::GlyphId(glyph)) {
+            by_name.entry(name.to_owned()).or_insert(glyph);
+        }
+    }
+    if by_name.is_empty() {
+        return HashMap::new();
+    }
+    let (encoding, base) = match font.get::<Object<'_>>(b"Encoding") {
+        Some(Object::Name(name)) => (
+            None,
+            BaseEncoding::from_name(name.as_ref()).unwrap_or(BaseEncoding::Standard),
+        ),
+        Some(Object::Dict(encoding)) => {
+            let base = encoding
+                .get::<Name<'_>>(b"BaseEncoding")
+                .and_then(|name| BaseEncoding::from_name(name.as_ref()))
+                .unwrap_or(BaseEncoding::Standard);
+            (Some(encoding), base)
+        }
+        _ => (None, BaseEncoding::Standard),
+    };
+    let mut map = HashMap::new();
+    for code in 0..=255_u8 {
+        if let Some(name) = base.glyph_name(code)
+            && let Some(glyph) = by_name.get(name)
+        {
+            map.insert(u32::from(code), *glyph);
+        }
+    }
+    let Some(encoding) = encoding else {
+        return map;
+    };
+    let Some(differences) = encoding.get::<Array<'_>>(b"Differences") else {
+        return map;
+    };
+    let mut code = 0_u32;
+    for item in differences.iter::<Object<'_>>() {
+        match item {
+            Object::Number(number) => code = number.as_f64().max(0.0) as u32,
+            Object::Name(name) => {
+                let text = String::from_utf8_lossy(name.as_ref());
+                match by_name.get(text.as_ref()) {
+                    Some(glyph) => {
+                        map.insert(code, *glyph);
+                    }
+                    None => {
+                        map.remove(&code);
+                    }
+                }
+                code = code.saturating_add(1);
+            }
+            _ => {}
         }
     }
     map
@@ -1442,10 +1522,17 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         {
             glyph_id = mapped;
         }
-        // An encoding code or a stale mapping can name a glyph the face does not have. Asking the
-        // outline renderer for it is not harmless: the CFF charstring reader panics on an index
-        // past the end of the table, which takes the whole reader down. Nothing can be drawn for
-        // such a code, so fall back to .notdef (or the cmap glyph when one exists).
+        // An encoding code or a stale mapping can name a glyph the face does not have, and a
+        // subset program without a `cmap` leaves both the character lookup and the code lookup
+        // empty. The glyph names in `/Encoding` still identify the glyph, and they survive a
+        // switch to a substitute face, so that is the last mapping to try.
+        if glyph_id == 0 || glyph_id >= u32::from(face.number_of_glyphs()) {
+            if let Some(mapped) = font.name_to_gid.get(&code) {
+                glyph_id = u32::from(*mapped);
+            }
+        }
+        // Nothing can be drawn for a code the face does not have: the outline reader panics on
+        // such an index, which takes the whole reader down. Fall back to .notdef.
         if glyph_id >= u32::from(face.number_of_glyphs()) {
             glyph_id = cmap_glyph.unwrap_or(0);
         }

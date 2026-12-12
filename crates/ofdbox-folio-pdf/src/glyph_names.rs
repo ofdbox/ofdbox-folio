@@ -39,7 +39,7 @@ impl BaseEncoding {
         name_to_unicode(self.glyph_name(code)?)
     }
 
-    fn glyph_name(self, code: u8) -> Option<&'static str> {
+    pub(crate) fn glyph_name(self, code: u8) -> Option<&'static str> {
         let table: &[Option<&'static str>; 256] = match self {
             Self::Standard => &STANDARDENCODING,
             Self::WinAnsi => &WINANSIENCODING,
