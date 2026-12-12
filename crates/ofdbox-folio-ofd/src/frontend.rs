@@ -1374,7 +1374,7 @@ impl Builder<'_> {
                     Some(Some(glyphs)) => glyphs.clone(),
                     Some(None) | None => face
                         .as_ref()
-                        .and_then(|face| face.glyph_index(*character))
+                        .and_then(|face| glyph_for(face, *character))
                         .map(|id| vec![u32::from(id.0)])
                         .unwrap_or_else(|| vec![0]),
                 };
@@ -2881,6 +2881,30 @@ fn template_ref_order(value: &TemplateZOrder) -> TemplateOrder {
         TemplateZOrder::Foreground => TemplateOrder::Foreground,
         TemplateZOrder::Background => TemplateOrder::Background,
         TemplateZOrder::Other(value) => template_order_text(value),
+    }
+}
+
+/// Glyph for a character, accepting the code point a Chinese font may use for the same mark.
+///
+/// The bundled GB2312 faces map the horizontal bar to `U+2015` and have no `U+2014`, so a page
+/// number written as "— 2 —" drew .notdef boxes for both dashes while the digit rendered.
+fn glyph_for(face: &ttf_parser::Face<'_>, character: char) -> Option<ttf_parser::GlyphId> {
+    face.glyph_index(character).or_else(|| {
+        glyph_equivalents(character)
+            .iter()
+            .find_map(|alternative| face.glyph_index(*alternative))
+    })
+}
+
+/// Code points another font may use for the same mark.
+fn glyph_equivalents(character: char) -> &'static [char] {
+    match character {
+        '\u{2014}' => &['\u{2015}', '\u{2500}', '\u{FF0D}'],
+        '\u{2015}' => &['\u{2014}', '\u{2500}'],
+        '\u{2500}' => &['\u{2015}', '\u{2014}'],
+        '\u{2013}' => &['\u{2014}', '\u{2015}'],
+        '\u{FE31}' | '\u{FE32}' => &['\u{2014}', '\u{2015}'],
+        _ => &[],
     }
 }
 
