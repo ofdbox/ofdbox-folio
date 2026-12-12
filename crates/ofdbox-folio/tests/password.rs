@@ -57,6 +57,15 @@ fn sample_pdf() -> Vec<u8> {
 
 fn encrypted_pdf(user_password: &str) -> Vec<u8> {
     let mut doc = PdfDocument::load_mem(&sample_pdf()).expect("load pdf");
+    // The encryption key is derived from the trailer /ID as well as the password, so a
+    // document without one cannot be decrypted by anyone, including the writer.
+    doc.trailer.set(
+        "ID",
+        vec![
+            Object::string_literal("0123456789abcdef"),
+            Object::string_literal("0123456789abcdef"),
+        ],
+    );
     let version = EncryptionVersion::V2 {
         document: &doc,
         owner_password: "owner",
@@ -72,7 +81,6 @@ fn encrypted_pdf(user_password: &str) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "the generated fixture is not readable by the reader yet; needs a real encrypted sample"]
 fn encrypted_document_opens_with_its_password() {
     let bytes = encrypted_pdf("ofdbox");
     let document = Document::open_bytes(
