@@ -2713,6 +2713,11 @@ fn execute(
                     ) {
                         fonts.insert(key, Arc::clone(&font));
                         state.font = Some(font);
+                    } else {
+                        // The program could not be loaded and nothing named a stand-in. Keeping
+                        // the previous font here draws the text with another family's glyphs,
+                        // which looks like scrambled letters; no font draws nothing.
+                        state.font = None;
                     }
                 }
             }
