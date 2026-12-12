@@ -491,9 +491,14 @@ impl Document {
             font_provider,
             password,
         } = options;
-        let format = match format {
-            Some(format) => format,
-            None => detect_format(&bytes)?,
+        // A document saved under the wrong extension is common enough (a government site that
+        // serves a PDF as `xxx.ofd`) that the content decides for the formats with a signature;
+        // the caller's hint only covers the ones without one (Markdown).
+        let format = match (format, detect_format(&bytes).ok()) {
+            (Some(hint), Some(detected)) if hint != detected => detected,
+            (Some(hint), _) => hint,
+            (None, Some(detected)) => detected,
+            (None, None) => return Err(detect_format(&bytes).unwrap_err()),
         };
         #[cfg(not(feature = "pdf"))]
         let _ = &password;
