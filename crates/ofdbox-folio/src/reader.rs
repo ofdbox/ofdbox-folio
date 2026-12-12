@@ -622,7 +622,10 @@ impl Document {
             let prefer_hayro = use_hayro();
             let use_mmap = std::env::var("OFDBOX_PDF_MMAP").map_or(true, |value| value != "0");
             if detected == Some(SourceFormat::Pdf) && prefer_hayro && use_mmap {
-                let document = ofdbox_folio_pdf::hayro::HayroPdfDocument::open_mmap(path)?;
+                let document = ofdbox_folio_pdf::hayro::HayroPdfDocument::open_mmap_with_fonts(
+                    path,
+                    font_provider,
+                )?;
                 return Ok(Self::from_source(
                     Box::new(document),
                     ReaderOptions { cache },

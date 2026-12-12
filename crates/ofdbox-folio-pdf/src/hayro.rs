@@ -86,6 +86,19 @@ impl HayroPdfDocument {
         Self::from_pdf(Arc::new(mmap))
     }
 
+    /// Opens a PDF by memory-mapping the file with an optional fallback font provider.
+    ///
+    /// The mapped path is the fast one, and it used to skip the provider: every document
+    /// opened by path silently lost the fonts that are not embedded.
+    pub fn open_mmap_with_fonts(
+        path: impl AsRef<std::path::Path>,
+        font_provider: Option<Box<dyn FontProvider>>,
+    ) -> Result<Self, PdfError> {
+        let mut document = Self::open_mmap(path)?;
+        document.font_provider = font_provider;
+        Ok(document)
+    }
+
     fn from_pdf<T: AsRef<[u8]> + Send + Sync + 'static>(data: Arc<T>) -> Result<Self, PdfError> {
         let pdf =
             Pdf::new(data).map_err(|error| PdfError::Parse(format!("hayro-syntax: {error:?}")))?;
