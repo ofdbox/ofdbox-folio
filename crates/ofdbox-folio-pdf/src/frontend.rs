@@ -24,8 +24,8 @@ use ofdbox_folio_ir::{
 
 use crate::error::{PdfError, parse_error};
 use crate::filters::decode_filter;
-use crate::text_layer::{build_text_layer, text_bbox, union};
 use crate::glyph_names::{code_unicode_map, default_base_for};
+use crate::text_layer::{build_text_layer, text_bbox, union};
 use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
@@ -212,7 +212,6 @@ pub(crate) fn build_page(
     page.text = text;
     Ok(page)
 }
-
 
 /// Page size and rotation info; content is not parsed.
 pub(crate) fn page_info(document: &Document, page_id: ObjectId) -> Result<PageInfo, PdfError> {
@@ -1990,7 +1989,6 @@ fn image_filters(dictionary: &Dictionary) -> Vec<Vec<u8>> {
     }
 }
 
-
 fn push_clip(state: &mut State, clip: ClipState) {
     state.clips.push(clip);
 }
@@ -2207,7 +2205,6 @@ fn glyph_advance(
         _ => size * 0.5,
     }
 }
-
 
 fn transform_path(path: &Path, matrix: Matrix) -> Path {
     let mut output = Path::new();
@@ -2450,7 +2447,7 @@ fn resolve<'a>(document: &'a Document, object: &'a Object) -> Option<&'a Object>
 #[cfg(test)]
 mod tests {
     use super::{CcittParams, decode_ccitt_rgba, image_filters};
-    use crate::filters::{decode_ascii85, decode_ascii_hex, decode_filter};
+    use crate::filters::{decode_ascii_hex, decode_ascii85, decode_filter};
     use lopdf::{Dictionary, Object};
 
     fn flate_encode(data: &[u8]) -> Vec<u8> {

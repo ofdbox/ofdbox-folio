@@ -76,4 +76,3 @@ pub(crate) fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>, String> {
     }
     Ok(output)
 }
-

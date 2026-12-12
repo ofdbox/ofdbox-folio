@@ -7,7 +7,7 @@
 #![cfg(all(feature = "pdf", feature = "hayro-syntax"))]
 
 use lopdf::encryption::{EncryptionState, EncryptionVersion};
-use lopdf::{dictionary, Document as PdfDocument, Object, Stream};
+use lopdf::{Document as PdfDocument, Object, Stream, dictionary};
 use ofdbox_folio::{Document, OpenOptions};
 
 /// A one-page PDF with a single line of text.

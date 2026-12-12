@@ -662,7 +662,12 @@ impl CpuRenderer {
         // A glyph id past the end of the font is not a harmless miss: the outline reader panics
         // on it (a CFF charstring index out of range), which takes the whole process down. The
         // scene should never carry one, so drop it here rather than trusting every producer.
-        let count = u32::from(self.glyph_counts.get(&element.font.id().get()).copied().unwrap_or(0));
+        let count = u32::from(
+            self.glyph_counts
+                .get(&element.font.id().get())
+                .copied()
+                .unwrap_or(0),
+        );
         let glyphs = glyphs.filter(move |glyph| count == 0 || glyph.id < count);
         // Font sizes are in user units (millimeters) and the text transform scales them up to
         // device pixels. Hinting/grid-fitting inside the glyph renderer would run at the

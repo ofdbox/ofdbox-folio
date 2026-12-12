@@ -1010,7 +1010,10 @@ fn encoding_differences(font: &Dict<'_>) -> Vec<(u8, String)> {
                 code = number as u16;
             }
         } else if let Object::Name(name) = object {
-            result.push((code as u8, String::from_utf8_lossy(name.as_ref()).into_owned()));
+            result.push((
+                code as u8,
+                String::from_utf8_lossy(name.as_ref()).into_owned(),
+            ));
             code = code.saturating_add(1);
         }
     }
@@ -1154,48 +1157,48 @@ fn load_font(
     // A bare CFF or Type 1 program is not an sfnt container, so `ttf_parser` rejects
     // it. Substitute through the provider instead of dropping the text entirely.
     let mut wrapped_code_to_gid: HashMap<u8, u16> = HashMap::new();
-    let (data, face) = match FaceCell::try_new(Arc::clone(&data), |bytes| {
-        ttf_parser::Face::parse(bytes, 0)
-    }) {
-        Ok(face) => (data, face),
-        Err(_) => {
-            // Wrapping keeps the real outlines and their widths, which a substitute face
-            // cannot: the text keeps its design instead of merely being visible.
-            let wrapped = stream_subtype
-                .as_deref()
-                .filter(|subtype| *subtype == b"Type1C" || *subtype == b"CIDFontType0C")
-                .and_then(|subtype| {
-                    wrap_bare_cff_font(
-                        &data,
-                        subtype == b"CIDFontType0C",
-                        &font,
-                        descriptor.as_ref(),
-                    )
-                })
-                .and_then(|(wrapped, mapping)| {
-                    let bytes: Arc<[u8]> = Arc::from(wrapped);
-                    match FaceCell::try_new(Arc::clone(&bytes), |bytes| {
-                        ttf_parser::Face::parse(bytes, 0)
-                    }) {
-                        Ok(face) => Some((bytes, face, mapping)),
-                        Err(_) => None,
+    let (data, face) =
+        match FaceCell::try_new(Arc::clone(&data), |bytes| ttf_parser::Face::parse(bytes, 0)) {
+            Ok(face) => (data, face),
+            Err(_) => {
+                // Wrapping keeps the real outlines and their widths, which a substitute face
+                // cannot: the text keeps its design instead of merely being visible.
+                let wrapped = stream_subtype
+                    .as_deref()
+                    .filter(|subtype| *subtype == b"Type1C" || *subtype == b"CIDFontType0C")
+                    .and_then(|subtype| {
+                        wrap_bare_cff_font(
+                            &data,
+                            subtype == b"CIDFontType0C",
+                            &font,
+                            descriptor.as_ref(),
+                        )
+                    })
+                    .and_then(|(wrapped, mapping)| {
+                        let bytes: Arc<[u8]> = Arc::from(wrapped);
+                        match FaceCell::try_new(Arc::clone(&bytes), |bytes| {
+                            ttf_parser::Face::parse(bytes, 0)
+                        }) {
+                            Ok(face) => Some((bytes, face, mapping)),
+                            Err(_) => None,
+                        }
+                    });
+                match wrapped {
+                    Some((bytes, face, mapping)) => {
+                        wrapped_code_to_gid = mapping;
+                        (bytes, face)
                     }
-                });
-            match wrapped {
-                Some((bytes, face, mapping)) => {
-                    wrapped_code_to_gid = mapping;
-                    (bytes, face)
-                }
-                None => {
-                    let bytes = substitute_bytes(provider, base_font.as_deref())?;
-                    let face =
-                        FaceCell::try_new(Arc::clone(&bytes), |bytes| ttf_parser::Face::parse(bytes, 0))
-                            .ok()?;
-                    (bytes, face)
+                    None => {
+                        let bytes = substitute_bytes(provider, base_font.as_deref())?;
+                        let face = FaceCell::try_new(Arc::clone(&bytes), |bytes| {
+                            ttf_parser::Face::parse(bytes, 0)
+                        })
+                        .ok()?;
+                        (bytes, face)
+                    }
                 }
             }
-        }
-    };
+        };
     let unicode_to_gid = if identity {
         HashMap::new()
     } else {
@@ -1229,7 +1232,9 @@ fn load_font(
     // `/ToUnicode` wins where it exists; `/Encoding /Differences` fills the rest so a
     // custom encoding still maps a code to the right character (and therefore glyph).
     for (code, character) in code_unicode_from_encoding(&font) {
-        to_unicode.entry(code).or_insert_with(|| character.to_string());
+        to_unicode
+            .entry(code)
+            .or_insert_with(|| character.to_string());
     }
     let mut asset = FontAsset::new(Arc::clone(&data), 0);
     let _ = &wrapped_code_to_gid;
@@ -1456,10 +1461,7 @@ fn parse_to_unicode(bytes: &[u8]) -> HashMap<u32, String> {
                         && !destination.is_empty()
                     {
                         // The destination is UTF-16BE and may hold several code units.
-                        map.insert(
-                            u32::from(*code),
-                            String::from_utf16_lossy(&destination),
-                        );
+                        map.insert(u32::from(*code), String::from_utf16_lossy(&destination));
                     }
                     index += 2;
                 }

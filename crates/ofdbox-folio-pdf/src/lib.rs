@@ -23,9 +23,9 @@ mod filters;
 mod frontend;
 mod glyph_names;
 mod glyph_names_data;
-mod text_layer;
 #[cfg(feature = "hayro-syntax")]
 pub mod hayro;
+mod text_layer;
 
 use std::collections::HashMap;
 use std::sync::Arc;

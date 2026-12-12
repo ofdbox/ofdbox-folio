@@ -67,23 +67,24 @@ fn use_hayro() -> bool {
     }
     #[cfg(feature = "lopdf-pdf")]
     {
-    let forced = PDF_BACKEND.load(Ordering::Relaxed);
-    #[cfg(feature = "hayro-syntax")]
-    {
-        match forced {
-            1 => return false,
-            2 => return true,
-            _ => {}
+        let forced = PDF_BACKEND.load(Ordering::Relaxed);
+        #[cfg(feature = "hayro-syntax")]
+        {
+            match forced {
+                1 => return false,
+                2 => return true,
+                _ => {}
+            }
+            std::env::var("OFDBOX_PDF_BACKEND")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("hayro"))
         }
-        std::env::var("OFDBOX_PDF_BACKEND").is_ok_and(|value| value.eq_ignore_ascii_case("hayro"))
-    }
-    #[cfg(not(feature = "hayro-syntax"))]
-    {
-        // Without the feature there is nothing to switch to; the override is recorded
-        // so callers can set it unconditionally.
-        let _ = forced;
-        false
-    }
+        #[cfg(not(feature = "hayro-syntax"))]
+        {
+            // Without the feature there is nothing to switch to; the override is recorded
+            // so callers can set it unconditionally.
+            let _ = forced;
+            false
+        }
     }
 }
 /// Process-wide document and page parsing counters.
@@ -626,11 +627,12 @@ impl Document {
             let prefer_hayro = use_hayro();
             let use_mmap = std::env::var("OFDBOX_PDF_MMAP").map_or(true, |value| value != "0");
             if detected == Some(SourceFormat::Pdf) && prefer_hayro && use_mmap {
-                let document = ofdbox_folio_pdf::hayro::HayroPdfDocument::open_mmap_with_fonts_and_password(
-                    path,
-                    font_provider,
-                    password.as_deref(),
-                )?;
+                let document =
+                    ofdbox_folio_pdf::hayro::HayroPdfDocument::open_mmap_with_fonts_and_password(
+                        path,
+                        font_provider,
+                        password.as_deref(),
+                    )?;
                 return Ok(Self::from_source(
                     Box::new(document),
                     ReaderOptions { cache },

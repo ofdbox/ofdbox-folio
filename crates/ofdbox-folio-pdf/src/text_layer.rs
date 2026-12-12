@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use ofdbox_folio_ir::{Element, GlyphRun, Group, Matrix, Rect, Scene, TextItem, TextLayer, TextLine};
+use ofdbox_folio_ir::{
+    Element, GlyphRun, Group, Matrix, Rect, Scene, TextItem, TextLayer, TextLine,
+};
 pub(crate) fn build_text_layer(scene: &Scene, index: usize) -> TextLayer {
     let mut items = Vec::new();
     let mut lines = Vec::new();
@@ -65,7 +67,6 @@ fn merge_lines(lines: &mut Vec<TextLine>) {
     *lines = merged;
 }
 
-
 pub(crate) fn text_bbox(run: &GlyphRun, size: f64, transform: Matrix) -> Rect {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -90,4 +91,3 @@ pub(crate) fn union(a: Rect, b: Rect) -> Rect {
     let bottom = a.bottom().max(b.bottom());
     Rect::new(x, y, right - x, bottom - y)
 }
-
