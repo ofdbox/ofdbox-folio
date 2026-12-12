@@ -1091,7 +1091,7 @@ impl Builder<'_> {
                     .unwrap_or('\u{FFFD}');
                 let glyph_id = if font_state.fallback {
                     face.as_ref()
-                        .and_then(|face| face.glyph_index(character))
+                        .and_then(|face| crate::glyph_lookup(face, character))
                         .map(|glyph| u32::from(glyph.0))
                         .unwrap_or(code)
                 } else if let Some(glyph) = font_state.cff_cid_to_gid.get(&(code as u16)) {
@@ -1132,8 +1132,9 @@ impl Builder<'_> {
                 let glyph_id =
                     if let Some(glyph) = font_state.unicode_to_gid.get(&(character as u32)) {
                         u32::from(*glyph)
-                    } else if let Some(glyph) =
-                        face.as_ref().and_then(|face| face.glyph_index(character))
+                    } else if let Some(glyph) = face
+                        .as_ref()
+                        .and_then(|face| crate::glyph_lookup(face, character))
                     {
                         u32::from(glyph.0)
                     } else if let Some(glyph) = font_state.cff_code_to_gid.get(&code) {

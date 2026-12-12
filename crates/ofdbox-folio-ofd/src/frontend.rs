@@ -2890,7 +2890,7 @@ fn template_ref_order(value: &TemplateZOrder) -> TemplateOrder {
 /// number written as "— 2 —" drew .notdef boxes for both dashes while the digit rendered.
 fn glyph_for(face: &ttf_parser::Face<'_>, character: char) -> Option<ttf_parser::GlyphId> {
     face.glyph_index(character).or_else(|| {
-        glyph_equivalents(character)
+        ofdbox_folio_ir::equivalent_codepoints(character)
             .iter()
             .find_map(|alternative| face.glyph_index(*alternative))
     })
@@ -2898,14 +2898,7 @@ fn glyph_for(face: &ttf_parser::Face<'_>, character: char) -> Option<ttf_parser:
 
 /// Code points another font may use for the same mark.
 fn glyph_equivalents(character: char) -> &'static [char] {
-    match character {
-        '\u{2014}' => &['\u{2015}', '\u{2500}', '\u{FF0D}'],
-        '\u{2015}' => &['\u{2014}', '\u{2500}'],
-        '\u{2500}' => &['\u{2015}', '\u{2014}'],
-        '\u{2013}' => &['\u{2014}', '\u{2015}'],
-        '\u{FE31}' | '\u{FE32}' => &['\u{2014}', '\u{2015}'],
-        _ => &[],
-    }
+    ofdbox_folio_ir::equivalent_codepoints(character)
 }
 
 fn template_order_text(value: &str) -> TemplateOrder {

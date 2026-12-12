@@ -56,6 +56,7 @@ pub use source::{
 };
 pub use text::{
     Cluster, Glyph, GlyphRun, SearchHit, SearchQuery, Selection, TextItem, TextLayer, TextLine,
-    TextPosition, TextRange, hit_test, search, selection_rects, selection_text,
+    TextPosition, TextRange, equivalent_codepoints, hit_test, search, selection_rects,
+    selection_text,
 };
 pub use units::Twips;

@@ -236,6 +236,22 @@ impl DocumentSource for PdfDocument {
     }
 }
 
+/// Glyph for a character, accepting an equivalent code point the font may map instead.
+///
+/// Both PDF frontends resolve characters through the face's cmap; a face that maps a mark
+/// under a neighbouring code point (see ofdbox_folio_ir::equivalent_codepoints) would
+/// otherwise draw .notdef.
+#[cfg(feature = "lopdf-pdf")]
+pub(crate) fn glyph_lookup(
+    face: &ttf_parser::Face<'_>,
+    character: char,
+) -> Option<ttf_parser::GlyphId> {
+    face.glyph_index(character).or_else(|| {
+        ofdbox_folio_ir::equivalent_codepoints(character)
+            .iter()
+            .find_map(|alternative| face.glyph_index(*alternative))
+    })
+}
 /// Loads and decrypts a PDF; distinguishes a wrong password from a general parse failure.
 #[cfg(feature = "lopdf-pdf")]
 fn load_document(bytes: &[u8], password: Option<&str>) -> Result<Document, PdfError> {

@@ -10,6 +10,23 @@ use std::sync::Arc;
 use crate::asset::FontAsset;
 use crate::geometry::{Matrix, Point, Rect};
 
+/// Code points another font may use for the same mark, in order of preference.
+///
+/// Unicode keeps several code points for one mark, and Chinese fonts disagree about which one
+/// they map: the bundled GB2312 faces map the horizontal bar to `U+2015` and have no `U+2014`,
+/// so a page number written as an em dash drew .notdef boxes while the digit was fine. Callers
+/// resolve a character to a glyph, fall back to these on a miss, and keep the original code point
+/// in the text layer so copy and search still see what the document says.
+pub fn equivalent_codepoints(character: char) -> &'static [char] {
+    match character {
+        '\u{2014}' => &['\u{2015}', '\u{2500}', '\u{FF0D}'],
+        '\u{2015}' => &['\u{2014}', '\u{2500}'],
+        '\u{2500}' => &['\u{2015}', '\u{2014}'],
+        '\u{2013}' => &['\u{2014}', '\u{2015}'],
+        '\u{FE31}' | '\u{FE32}' => &['\u{2014}', '\u{2015}'],
+        _ => &[],
+    }
+}
 /// A positioned glyph.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Glyph {

@@ -1556,7 +1556,7 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         // up, and the encoding already names its glyph, so the raw mapping is the right one.
         let mut glyph_id = font.glyph_id(code);
         let cmap_glyph = single
-            .and_then(|character| face.glyph_index(character))
+            .and_then(|character| crate::glyph_lookup(&face, character))
             .map(|mapped| u32::from(mapped.0));
         if let Some(character) = single
             && let Some(mapped) = font.unicode_to_gid.get(&(character as u32))
