@@ -221,6 +221,8 @@ pub struct CpuRenderer {
     options: RenderOptions,
     resources: Resources,
     fonts: HashMap<u64, FontData>,
+    /// Glyph count of each cached font, so a glyph id past the end can be dropped.
+    glyph_counts: HashMap<u64, u16>,
     /// Decoded image pixmaps; optionally charged to a shared [`CacheBudget`].
     pixmaps: Arc<Mutex<SharedByteCache<(u64, u32), Pixmap>>>,
     report: Report,
@@ -253,6 +255,7 @@ impl CpuRenderer {
             options,
             resources: Resources::new(),
             fonts: HashMap::new(),
+            glyph_counts: HashMap::new(),
             pixmaps: SharedByteCache::new(options.max_image_cache_bytes, budget),
             report: Report::new(),
             prepared: None,
@@ -656,6 +659,11 @@ impl CpuRenderer {
             x: glyph.x as f32,
             y: glyph.y as f32,
         });
+        // A glyph id past the end of the font is not a harmless miss: the outline reader panics
+        // on it (a CFF charstring index out of range), which takes the whole process down. The
+        // scene should never carry one, so drop it here rather than trusting every producer.
+        let count = u32::from(self.glyph_counts.get(&element.font.id().get()).copied().unwrap_or(0));
+        let glyphs = glyphs.filter(move |glyph| count == 0 || glyph.id < count);
         // Font sizes are in user units (millimeters) and the text transform scales them up to
         // device pixels. Hinting/grid-fitting inside the glyph renderer would run at the
         // un-scaled size and then be upscaled by the transform, which distorts outlines (a
@@ -737,12 +745,14 @@ impl CpuRenderer {
         if let Some(data) = self.fonts.get(&font.id().get()) {
             return Some(data.clone());
         }
-        if skrifa::FontRef::from_index(font.data(), font.face_index()).is_err() {
+        let Ok(parsed) = skrifa::FontRef::from_index(font.data(), font.face_index()) else {
             return None;
-        }
+        };
+        let count = glyph_count(&parsed);
         let blob = Blob::new(Arc::new(font.data().to_vec()));
         let data = FontData::new(blob, font.face_index());
         self.fonts.insert(font.id().get(), data.clone());
+        self.glyph_counts.insert(font.id().get(), count);
         Some(data)
     }
 
@@ -830,6 +840,12 @@ fn create_pixmap(decoded: &crate::image::DecodedImage) -> Result<Pixmap, RenderE
 
 fn affine(matrix: Matrix) -> Affine {
     Affine::new([matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f])
+}
+
+/// Glyph count of a parsed font; zero when the font has no `maxp` table.
+fn glyph_count(font: &skrifa::FontRef<'_>) -> u16 {
+    use skrifa::raw::TableProvider as _;
+    font.maxp().map(|maxp| maxp.num_glyphs()).unwrap_or(0)
 }
 
 fn color(color: Rgba) -> AlphaColor<Srgb> {

@@ -1442,6 +1442,13 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         {
             glyph_id = mapped;
         }
+        // An encoding code or a stale mapping can name a glyph the face does not have. Asking the
+        // outline renderer for it is not harmless: the CFF charstring reader panics on an index
+        // past the end of the table, which takes the whole reader down. Nothing can be drawn for
+        // such a code, so fall back to .notdef (or the cmap glyph when one exists).
+        if glyph_id >= u32::from(face.number_of_glyphs()) {
+            glyph_id = cmap_glyph.unwrap_or(0);
+        }
         let units = f64::from(face.units_per_em());
         let advance = font
             .declared_width(code)
