@@ -508,7 +508,12 @@ impl Document {
                 // Both readers compiled in: pick by request.
                 #[cfg(all(feature = "hayro-syntax", feature = "lopdf-pdf"))]
                 {
-                    if use_hayro() {
+                    // The hayro reader cannot decrypt, so it rejects an encrypted file before a
+                    // password is ever considered; the lopdf reader can open it and reports a
+                    // missing password in terms a user can act on. An encrypted file always
+                    // names /Encrypt in its trailer, which is enough to pick the reader.
+                    let encrypted = bytes.windows(7).any(|window| window == b"/Encrypt");
+                    if use_hayro() && !encrypted {
                         Box::new(
                             ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts(
                                 bytes,
