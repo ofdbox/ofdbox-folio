@@ -67,7 +67,16 @@ impl HayroPdfDocument {
         bytes: Vec<u8>,
         font_provider: Option<Box<dyn FontProvider>>,
     ) -> Result<Self, PdfError> {
-        let mut document = Self::from_pdf(Arc::new(bytes))?;
+        Self::open_bytes_with_fonts_and_password(bytes, font_provider, None)
+    }
+
+    /// Opens a PDF from memory with a password and an optional fallback font provider.
+    pub fn open_bytes_with_fonts_and_password(
+        bytes: Vec<u8>,
+        font_provider: Option<Box<dyn FontProvider>>,
+        password: Option<&str>,
+    ) -> Result<Self, PdfError> {
+        let mut document = Self::from_pdf_with_password(Arc::new(bytes), password)?;
         document.font_provider = font_provider;
         Ok(document)
     }
@@ -99,9 +108,34 @@ impl HayroPdfDocument {
         Ok(document)
     }
 
+    /// Opens a PDF by memory-mapping the file with a password and a fallback font provider.
+    #[allow(unsafe_code)]
+    pub fn open_mmap_with_fonts_and_password(
+        path: impl AsRef<std::path::Path>,
+        font_provider: Option<Box<dyn FontProvider>>,
+        password: Option<&str>,
+    ) -> Result<Self, PdfError> {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: the mapping is read-only and the file is kept open for the map lifetime.
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let mut document = Self::from_pdf_with_password(Arc::new(mmap), password)?;
+        document.font_provider = font_provider;
+        Ok(document)
+    }
+
     fn from_pdf<T: AsRef<[u8]> + Send + Sync + 'static>(data: Arc<T>) -> Result<Self, PdfError> {
-        let pdf =
-            Pdf::new(data).map_err(|error| PdfError::Parse(format!("hayro-syntax: {error:?}")))?;
+        Self::from_pdf_with_password(data, None)
+    }
+
+    /// Parses a document, unlocking it with `password` when it is encrypted.
+    fn from_pdf_with_password<T: AsRef<[u8]> + Send + Sync + 'static>(
+        data: Arc<T>,
+        password: Option<&str>,
+    ) -> Result<Self, PdfError> {
+        // hayro can decrypt; the empty password it uses by default only opens documents that
+        // have no user password at all.
+        let pdf = Pdf::new_with_password(data, password.unwrap_or_default())
+            .map_err(|error| PdfError::Parse(format!("hayro-syntax: {error:?}")))?;
         let info = DocumentInfo {
             format: SourceFormat::Pdf,
             metadata: Metadata::default(),

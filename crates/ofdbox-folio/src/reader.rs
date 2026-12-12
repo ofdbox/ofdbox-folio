@@ -508,16 +508,14 @@ impl Document {
                 // Both readers compiled in: pick by request.
                 #[cfg(all(feature = "hayro-syntax", feature = "lopdf-pdf"))]
                 {
-                    // The hayro reader cannot decrypt, so it rejects an encrypted file before a
-                    // password is ever considered; the lopdf reader can open it and reports a
-                    // missing password in terms a user can act on. An encrypted file always
-                    // names /Encrypt in its trailer, which is enough to pick the reader.
-                    let encrypted = bytes.windows(7).any(|window| window == b"/Encrypt");
-                    if use_hayro() && !encrypted {
+                    // hayro decrypts too, so an encrypted document stays on the same reader as
+                    // every other one; `password` is the user or owner password.
+                    if use_hayro() {
                         Box::new(
-                            ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts(
+                            ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts_and_password(
                                 bytes,
                                 font_provider,
+                                password.as_deref(),
                             )?,
                         )
                     } else {
@@ -536,9 +534,10 @@ impl Document {
                 {
                     let _ = password;
                     Box::new(
-                        ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts(
+                        ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts_and_password(
                             bytes,
                             font_provider,
+                            password.as_deref(),
                         )?,
                     )
                 }
@@ -627,9 +626,10 @@ impl Document {
             let prefer_hayro = use_hayro();
             let use_mmap = std::env::var("OFDBOX_PDF_MMAP").map_or(true, |value| value != "0");
             if detected == Some(SourceFormat::Pdf) && prefer_hayro && use_mmap {
-                let document = ofdbox_folio_pdf::hayro::HayroPdfDocument::open_mmap_with_fonts(
+                let document = ofdbox_folio_pdf::hayro::HayroPdfDocument::open_mmap_with_fonts_and_password(
                     path,
                     font_provider,
+                    password.as_deref(),
                 )?;
                 return Ok(Self::from_source(
                     Box::new(document),

@@ -4,7 +4,7 @@
 //! dictionary must be handed to the lopdf reader, which can use the password. This test
 //! encrypts a small document with lopdf and opens it back through the public reader API.
 
-#![cfg(all(feature = "pdf", feature = "hayro-syntax", feature = "lopdf-pdf"))]
+#![cfg(all(feature = "pdf", feature = "hayro-syntax"))]
 
 use lopdf::encryption::{EncryptionState, EncryptionVersion};
 use lopdf::{dictionary, Document as PdfDocument, Object, Stream};
