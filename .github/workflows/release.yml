@@ -78,6 +78,7 @@ jobs:
           publish ofdbox-folio-ir
           publish ofdbox-folio-layout
           publish ofdbox-folio-render
+          publish ofdbox-folio-markdown
           publish ofdbox-folio-docx
           publish ofdbox-folio-pdf
           publish ofdbox-folio-ofd

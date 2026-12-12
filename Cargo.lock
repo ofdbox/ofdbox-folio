@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "lopdf",
  "ofdbox-folio-docx",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio-docx"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ofdbox-folio-ir",
  "png 0.18.1",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio-ir"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "thiserror 2.0.21",
  "ttf-parser",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio-layout"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ofdbox-folio-ir",
  "thiserror 2.0.21",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio-markdown"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ofdbox-folio-ir",
  "thiserror 2.0.21",
@@ -1590,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio-ofd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ofdbox-core",
  "ofdbox-crypto",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio-pdf"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bmp",
  "flate2",
@@ -1626,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio-render"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bmp",
  "jpeg-decoder",
