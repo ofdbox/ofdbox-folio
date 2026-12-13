@@ -303,7 +303,14 @@ impl<'a> Engine<'a> {
             return;
         };
         let page_index = self.fixed.pages.len();
-        for plan in plan_in.iter().filter(|plan| plan.page == page_index) {
+        // Objects that move the body out of the way have to be placed first: an overlay that
+        // hangs off a paragraph lands where that paragraph ends up.
+        let mut plans: Vec<&FloatPlan> = plan_in
+            .iter()
+            .filter(|plan| plan.page == page_index)
+            .collect();
+        plans.sort_by_key(|plan| matches!(plan.wrap, ofdbox_folio_ir::WrapMode::None));
+        for plan in plans {
             self.place_planned(plan);
         }
     }
@@ -360,7 +367,15 @@ impl<'a> Engine<'a> {
         let page = self.page_frame();
         let width = plan.width.clamp(1.0, page.width);
         let x = plan.x.clamp(0.0, page.left + page.width);
-        let y = plan.y.max(0.0);
+        // An overlay anchored to a paragraph follows that paragraph. The planned y was frozen
+        // before the page break, so a top-and-bottom object on this page would move the text
+        // away from the picture it belongs to.
+        let y = match (plan.wrap, plan.object.position_from.1) {
+            (ofdbox_folio_ir::WrapMode::None, ofdbox_folio_ir::PositionFrom::Paragraph) => {
+                (self.cursor + plan.object.position.y).max(0.0)
+            }
+            _ => plan.y.max(0.0),
+        };
         let saved = (self.frame, self.cursor, self.in_frame);
         self.in_frame = true;
         self.frame = Frame {
