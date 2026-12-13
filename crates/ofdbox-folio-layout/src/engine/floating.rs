@@ -241,19 +241,22 @@ impl<'a> Engine<'a> {
                 // Floating on top; the body is unaffected.
             }
             ofdbox_folio_ir::WrapMode::TopBottom => {
-                // The body continues below the object.
-                if bottom > self.cursor {
-                    self.cursor = bottom;
+                // The body continues below the object, after the gap Word reserves.
+                let below = bottom + floating.text_distance.3;
+                if below > self.cursor {
+                    self.cursor = below;
                 }
             }
             ofdbox_folio_ir::WrapMode::Square => {
                 // Record an exclusion area: paragraphs that vertically overlap it
-                // move to the other side of the object.
+                // move to the other side of the object. The anchor distances widen it, so
+                // the text keeps the gap Word shows.
+                let (left_gap, right_gap, top_gap, bottom_gap) = floating.text_distance;
                 self.float_exclusions.push(FloatExclusion {
-                    top: y,
-                    bottom,
-                    left: x,
-                    right: x + width,
+                    top: y - top_gap,
+                    bottom: bottom + bottom_gap,
+                    left: x - left_gap,
+                    right: x + width + right_gap,
                 });
             }
             _ => {}
@@ -413,11 +416,12 @@ impl<'a> Engine<'a> {
                 }
             }
             ofdbox_folio_ir::WrapMode::Square => {
+                let (left_gap, right_gap, top_gap, bottom_gap) = plan.object.text_distance;
                 self.float_exclusions.push(FloatExclusion {
-                    top: y,
-                    bottom: y + height,
-                    left: x,
-                    right: x + width,
+                    top: y - top_gap,
+                    bottom: y + height + bottom_gap,
+                    left: x - left_gap,
+                    right: x + width + right_gap,
                 });
             }
             _ => {}

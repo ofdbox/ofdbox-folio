@@ -245,6 +245,10 @@ pub struct FloatingObject {
     pub align: Option<Align>,
     /// Draw behind body text (`wp:anchor/@behindDoc`).
     pub behind_text: bool,
+    /// Distance the body text keeps from the object, in millimetres: left, right, top, bottom
+    /// (`wp:anchor/@distL`, `distR`, `distT`, `distB`). Wrapping already leaves the object out, but
+    /// Word also reserves this gap, and without it the text touches the picture.
+    pub text_distance: (f64, f64, f64, f64),
 }
 
 impl FloatingObject {
@@ -258,6 +262,7 @@ impl FloatingObject {
             wrap: WrapMode::None,
             align: None,
             behind_text: false,
+            text_distance: (0.0, 0.0, 0.0, 0.0),
         }
     }
 }

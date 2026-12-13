@@ -992,6 +992,7 @@ impl<'a> Builder<'a> {
         // posOffset apart.
         let mut horizontal = false;
         let mut align_h: Option<String> = None;
+        let mut text_distance = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         let mut vertical = false;
         let mut from_h = ofdbox_folio_ir::PositionFrom::Margin;
         let mut from_v = ofdbox_folio_ir::PositionFrom::Margin;
@@ -1003,6 +1004,18 @@ impl<'a> Builder<'a> {
                     match local_name(&element).as_str() {
                         "anchor" => {
                             anchor = true;
+                            // Word writes the text distances on the anchor itself, in EMU.
+                            let distance = |name: &str| {
+                                attr_f64(&element, name)
+                                    .map(|value| value / 36000.0)
+                                    .unwrap_or(0.0)
+                            };
+                            text_distance = (
+                                distance("distL"),
+                                distance("distR"),
+                                distance("distT"),
+                                distance("distB"),
+                            );
                             behind_text = matches!(
                                 attr(&element, "behindDoc").as_deref(),
                                 Some("1") | Some("true")
@@ -1137,6 +1150,7 @@ impl<'a> Builder<'a> {
         object.width = size.map(|(width, _)| width);
         object.wrap = wrap;
         object.behind_text = behind_text;
+        object.text_distance = text_distance;
         object.align = match align_h.as_deref() {
             Some("right") => Some(Align::Right),
             Some("center") => Some(Align::Center),
