@@ -219,14 +219,7 @@ impl<'a> Engine<'a> {
             ofdbox_folio_ir::PositionFrom::Page => 0.0,
             ofdbox_folio_ir::PositionFrom::Margin => page.top,
             ofdbox_folio_ir::PositionFrom::Column => self.frame.top,
-            // keeps following the flow, because its anchor paragraph may end on another page.
-            ofdbox_folio_ir::PositionFrom::Paragraph => {
-                if matches!(floating.wrap, ofdbox_folio_ir::WrapMode::None) {
-                    self.cursor
-                } else {
-                    self.last_paragraph_top
-                }
-            }
+            ofdbox_folio_ir::PositionFrom::Paragraph => self.cursor,
             _ => page.top,
         };
         // Word anchors an image by alignment or by offset; when an alignment is present the
@@ -330,9 +323,6 @@ impl<'a> Engine<'a> {
                 height,
             } = self.place_floating_impl(&object, false)
             {
-                // It is on the page now; record it so no other pass draws it again.
-                self.applied_geometry
-                    .insert(index, (page, x, y, width, height));
                 self.float_plan_out.push(FloatPlan {
                     index,
                     page,
@@ -362,12 +352,7 @@ impl<'a> Engine<'a> {
             .filter(|plan| plan.page == page_index)
             .collect();
         plans.sort_by_key(|plan| matches!(plan.wrap, ofdbox_folio_ir::WrapMode::None));
-        // An object the page already received must not be drawn a second time.
-        let pending: Vec<&FloatPlan> = plans
-            .into_iter()
-            .filter(|plan| plan.deferred && !self.applied_geometry.contains_key(&plan.index))
-            .collect();
-        for plan in pending {
+        for plan in plans.into_iter().filter(|plan| plan.deferred) {
             self.place_planned(plan);
         }
     }
