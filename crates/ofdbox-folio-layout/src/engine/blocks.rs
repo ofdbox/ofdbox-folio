@@ -44,10 +44,25 @@ impl<'a> Engine<'a> {
         while let Some(block) = blocks.get(cursor) {
             let keep =
                 matches!(block, Block::Paragraph(paragraph) if paragraph.style.keep_with_next);
-            if !keep {
+            // A paragraph that carries a painting floating object is one unit with it: Word moves
+            // the text and the picture together, instead of leaving the text behind and pushing
+            // only the picture to the next page.
+            let carries_float = matches!(block, Block::Paragraph(_))
+                && matches!(
+                    blocks.get(cursor + 1),
+                    Some(Block::Floating(object))
+                        if !matches!(object.wrap, ofdbox_folio_ir::WrapMode::None)
+                );
+            if !keep && !carries_float {
                 break;
             }
-            needed += self.measure_blocks(std::slice::from_ref(block), width);
+            let height = match block {
+                Block::Floating(object) => {
+                    self.measure_blocks(std::slice::from_ref(object.block.as_ref()), width)
+                }
+                _ => self.measure_blocks(std::slice::from_ref(block), width),
+            };
+            needed += height;
             cursor += 1;
         }
         if cursor == index {
