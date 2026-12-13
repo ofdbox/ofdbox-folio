@@ -30,6 +30,24 @@ impl<'a> Engine<'a> {
                     .get(&index)
                     .copied()
                     .unwrap_or((plan.page, plan.x, plan.y, plan.width, plan.height));
+                // An object the page already received - `place_planned_floats` pre-places a
+                // deferred one at the top of the page - must not be drawn a second time when the
+                // flow reaches its anchor. Keep the plan it was given.
+                if self.applied_geometry.contains_key(&index) {
+                    self.float_plan_out.push(FloatPlan {
+                        index,
+                        page,
+                        x,
+                        y,
+                        width,
+                        height,
+                        wrap: floating.wrap,
+                        behind_text: floating.behind_text,
+                        deferred: true,
+                        object: floating.clone(),
+                    });
+                    return;
+                }
                 // Recompute the placement against the flow this pass produced instead of
                 // reusing the coordinates frozen by the previous pass: after a reflow the
                 // anchor paragraph sits elsewhere, and a stale y put two pictures on top of
