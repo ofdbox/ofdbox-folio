@@ -81,6 +81,10 @@ struct FloatPlan {
     wrap: ofdbox_folio_ir::WrapMode,
     /// Whether the object is painted behind the body text.
     behind_text: bool,
+    /// The object did not fit where its paragraph was and waits at the top of the page it was
+    /// moved to. Only those are pre-placed before the body; every other object is drawn where
+    /// its anchor sits in the flow.
+    deferred: bool,
     /// Object content, kept so the next pass can draw it without re-reading.
     object: ofdbox_folio_ir::FloatingObject,
 }

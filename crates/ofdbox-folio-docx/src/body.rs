@@ -270,11 +270,9 @@ impl<'a> Builder<'a> {
         if resolved.page_break_before.unwrap_or(false) {
             blocks.push(Block::PageBreak);
         }
-        // Floating objects inside the paragraph leave the text flow, so output them as
-        // block-level elements first (each object carries its own position).
-        for floating in std::mem::take(&mut sink.floatings) {
-            blocks.push(Block::Floating(Box::new(floating)));
-        }
+        // Floating objects leave the text flow but stay where their anchor sits: the picture
+        // follows the paragraph that carries it, which is what Word lays out.
+        let floatings = std::mem::take(&mut sink.floatings);
         let mut segments: Vec<&[Inline]> = Vec::new();
         let mut segment_start = 0_usize;
         for boundary in sink.breaks.iter().copied() {
@@ -308,6 +306,9 @@ impl<'a> Builder<'a> {
                 }));
                 pushed = true;
             }
+        }
+        for floating in floatings {
+            blocks.push(Block::Floating(Box::new(floating)));
         }
         Ok((blocks, resolved.section))
     }

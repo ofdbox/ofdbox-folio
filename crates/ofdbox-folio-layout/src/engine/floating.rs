@@ -30,7 +30,7 @@ impl<'a> Engine<'a> {
                     .get(&index)
                     .copied()
                     .unwrap_or((plan.page, plan.x, plan.y, plan.width, plan.height));
-                self.float_plan_out.push(FloatPlan {
+                let plan = FloatPlan {
                     index,
                     page,
                     x,
@@ -39,8 +39,13 @@ impl<'a> Engine<'a> {
                     height,
                     wrap: floating.wrap,
                     behind_text: floating.behind_text,
+                    deferred: false,
                     object: floating.clone(),
-                });
+                };
+                // Draw it here, at the place its anchor reached: pre-placing every planned
+                // object at the page top put pictures above the text they belong to.
+                self.place_planned(&plan);
+                self.float_plan_out.push(plan);
                 return;
             }
             // A replay pass found an object without a plan (should not happen
@@ -69,6 +74,7 @@ impl<'a> Engine<'a> {
                     height,
                     wrap: floating.wrap,
                     behind_text: floating.behind_text,
+                    deferred: false,
                     object: floating.clone(),
                 });
             }
@@ -294,6 +300,7 @@ impl<'a> Engine<'a> {
                     height,
                     wrap: object.wrap,
                     behind_text: object.behind_text,
+                    deferred: true,
                     object,
                 });
             }
@@ -313,7 +320,7 @@ impl<'a> Engine<'a> {
             .filter(|plan| plan.page == page_index)
             .collect();
         plans.sort_by_key(|plan| matches!(plan.wrap, ofdbox_folio_ir::WrapMode::None));
-        for plan in plans {
+        for plan in plans.into_iter().filter(|plan| plan.deferred) {
             self.place_planned(plan);
         }
     }
