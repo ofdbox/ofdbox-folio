@@ -30,22 +30,36 @@ impl<'a> Engine<'a> {
                     .get(&index)
                     .copied()
                     .unwrap_or((plan.page, plan.x, plan.y, plan.width, plan.height));
-                let plan = FloatPlan {
-                    index,
-                    page,
-                    x,
-                    y,
-                    width,
-                    height,
-                    wrap: floating.wrap,
-                    behind_text: floating.behind_text,
-                    deferred: false,
-                    object: floating.clone(),
-                };
-                // Draw it here, at the place its anchor reached: pre-placing every planned
-                // object at the page top put pictures above the text they belong to.
-                self.place_planned(&plan);
-                self.float_plan_out.push(plan);
+                // Recompute the placement against the flow this pass produced instead of
+                // reusing the coordinates frozen by the previous pass: after a reflow the
+                // anchor paragraph sits elsewhere, and a stale y put two pictures on top of
+                // each other.
+                match self.place_floating_impl(floating, true) {
+                    FloatPlacement::Placed {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => self.float_plan_out.push(FloatPlan {
+                        index,
+                        page: self.fixed.pages.len(),
+                        x,
+                        y,
+                        width,
+                        height,
+                        wrap: floating.wrap,
+                        behind_text: floating.behind_text,
+                        deferred: false,
+                        object: floating.clone(),
+                    }),
+                    FloatPlacement::Deferred => {
+                        self.float_replay_needed = true;
+                        self.pending_floats.push(PendingFloat {
+                            index,
+                            object: floating.clone(),
+                        });
+                    }
+                }
                 return;
             }
             // A replay pass found an object without a plan (should not happen
