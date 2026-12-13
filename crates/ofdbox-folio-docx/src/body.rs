@@ -991,6 +991,7 @@ impl<'a> Builder<'a> {
         // Whether we are inside positionH / positionV, used to tell the two directions'
         // posOffset apart.
         let mut horizontal = false;
+        let mut align_h: Option<String> = None;
         let mut vertical = false;
         let mut from_h = ofdbox_folio_ir::PositionFrom::Margin;
         let mut from_v = ofdbox_folio_ir::PositionFrom::Margin;
@@ -1015,9 +1016,21 @@ impl<'a> Builder<'a> {
                             vertical = true;
                             from_v = position_from(attr(&element, "relativeFrom").as_deref());
                         }
-                        "wrapSquare" => wrap = WrapMode::Square,
+                        // `wrapTight`/`wrapThrough` wrap text around the contour of the image;
+                        // a rectangle is the closest shape the IR carries, and far better than
+                        // letting the text run straight over the picture.
+                        "wrapSquare" | "wrapTight" | "wrapThrough" => wrap = WrapMode::Square,
                         "wrapTopAndBottom" => wrap = WrapMode::TopBottom,
                         "wrapNone" => wrap = WrapMode::None,
+                        // `wp:align` is element text (`right`, `center`, `left`) and is written
+                        // instead of the offset when Word anchors by alignment.
+                        "align" => {
+                            let text = self.read_text(reader)?;
+                            if horizontal {
+                                align_h = Some(text.trim().to_owned());
+                            }
+                            continue;
+                        }
                         "posOffset" => {
                             // The value of `wp:posOffset` is element text, not an
                             // attribute.
@@ -1124,6 +1137,12 @@ impl<'a> Builder<'a> {
         object.width = size.map(|(width, _)| width);
         object.wrap = wrap;
         object.behind_text = behind_text;
+        object.align = match align_h.as_deref() {
+            Some("right") => Some(Align::Right),
+            Some("center") => Some(Align::Center),
+            Some("left") => Some(Align::Left),
+            _ => None,
+        };
         Ok(Some(Drawing::Floating(object)))
     }
 

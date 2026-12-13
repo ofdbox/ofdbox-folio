@@ -184,7 +184,15 @@ impl<'a> Engine<'a> {
             ofdbox_folio_ir::PositionFrom::Paragraph => self.cursor,
             _ => page.top,
         };
-        let x = (origin_x + floating.position.x).clamp(0.0, page.left + page.width);
+        // Word anchors an image by alignment or by offset; when an alignment is present the
+        // offset it wrote alongside is meaningless.
+        let x = match floating.align {
+            Some(ofdbox_folio_ir::Align::Right) => origin_x + page.width - width,
+            Some(ofdbox_folio_ir::Align::Center) => origin_x + (page.width - width) / 2.0,
+            Some(ofdbox_folio_ir::Align::Left) => origin_x,
+            _ => (origin_x + floating.position.x).clamp(0.0, page.left + page.width),
+        };
+        let x = x.clamp(0.0, (page.left + page.width - width).max(0.0));
         let y = (origin_y + floating.position.y).max(0.0);
         let saved = (self.frame, self.cursor, self.in_frame);
         self.in_frame = true;

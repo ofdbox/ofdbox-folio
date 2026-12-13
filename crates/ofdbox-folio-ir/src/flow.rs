@@ -238,6 +238,11 @@ pub struct FloatingObject {
     pub block: Box<Block>,
     /// Wrapping mode.
     pub wrap: WrapMode,
+    /// Horizontal alignment inside the reference area (`wp:align`).
+    ///
+    /// Word anchors an image either with an explicit offset or with an alignment; when this is
+    /// set the offset is ignored and the object is pulled to that edge of its reference area.
+    pub align: Option<Align>,
     /// Draw behind body text (`wp:anchor/@behindDoc`).
     pub behind_text: bool,
 }
@@ -251,6 +256,7 @@ impl FloatingObject {
             width: None,
             block: Box::new(block),
             wrap: WrapMode::None,
+            align: None,
             behind_text: false,
         }
     }
