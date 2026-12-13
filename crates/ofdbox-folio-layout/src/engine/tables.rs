@@ -888,6 +888,22 @@ impl<'a> Engine<'a> {
 
         let mut index = 0_usize;
         while index < line_count {
+            // A paragraph that reaches a floating object after its first lines were placed at
+            // full width - typically because it continued onto this page - finishes through
+            // the line-by-line path, which asks for the width available at each line.
+            if !self.in_frame {
+                let box_height = self
+                    .line_box(&style, &pieces, &images, &lines[index])
+                    .height;
+                let (left, right) = self.floating_insets(self.cursor, self.cursor + box_height);
+                if left > 0.001 || right > 0.001 {
+                    let start = lines[index].start;
+                    self.place_paragraph_wrapped_from(
+                        &style, &pieces, &links, &images, start, false,
+                    );
+                    return;
+                }
+            }
             // How many more lines still fit on this page.
             let fit = if self.in_frame {
                 line_count - index
@@ -943,9 +959,24 @@ impl<'a> Engine<'a> {
         links: &[(usize, usize, LinkTarget)],
         images: &[MeasuredImage],
     ) {
+        self.place_paragraph_wrapped_from(style, pieces, links, images, 0, true);
+    }
+    /// Wrapped layout starting at piece `from`, for a paragraph whose remaining lines ran
+    /// into a floating object after the first lines were already placed at full width.
+    /// a floating object after the first lines were already placed at full width.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn place_paragraph_wrapped_from(
+        &mut self,
+        style: &ParaStyle,
+        pieces: &[Piece],
+        links: &[(usize, usize, LinkTarget)],
+        images: &[MeasuredImage],
+        from: usize,
+        first: bool,
+    ) {
         let content = self.content_width();
-        let mut from = 0_usize;
-        let mut first = true;
+        let mut from = from;
+        let mut first = first;
         let mut guard = 0_usize;
         while from < pieces.len() {
             guard += 1;
