@@ -523,6 +523,9 @@ struct Engine<'a> {
     float_plan_out: Vec<FloatPlan>,
     /// Number of floating objects encountered so far in this pass.
     float_seen: usize,
+    /// Top of the paragraph placed last: an anchored object measures its offset from there,
+    /// not from the cursor that paragraph left behind.
+    last_paragraph_top: f64,
     /// Whether a replay pass is needed.
     float_replay_needed: bool,
     /// Geometry of the objects pre-placed on the current page, keyed by index.
@@ -599,6 +602,7 @@ impl<'a> Engine<'a> {
             float_plan_in: None,
             float_plan_out: Vec::new(),
             float_seen: 0,
+            last_paragraph_top: 0.0,
             float_replay_needed: false,
             applied_geometry: HashMap::new(),
             front_elements: Vec::new(),

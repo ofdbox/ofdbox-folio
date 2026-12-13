@@ -12,7 +12,10 @@ impl<'a> Engine<'a> {
             self.start_page_body();
         }
         match block {
-            Block::Paragraph(paragraph) => self.place_paragraph(paragraph, self.total_pages),
+            Block::Paragraph(paragraph) => {
+                self.last_paragraph_top = self.cursor;
+                self.place_paragraph(paragraph, self.total_pages);
+            }
             Block::Image(image) => self.place_image_block(image),
             Block::PageBreak => self.new_page(),
             Block::Table(table) => self.place_table(table),
