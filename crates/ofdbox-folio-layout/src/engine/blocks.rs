@@ -29,6 +29,21 @@ impl<'a> Engine<'a> {
         for (index, block) in blocks.iter().enumerate() {
             self.break_for_keep_with_next(blocks, index, width);
             self.place_block(block);
+            // A picture that owns an otherwise empty paragraph keeps its height: Word,
+            // LibreOffice and WPS all show the text after it starting below the picture
+            // rather than running through it.
+            if let Block::Floating(object) = block {
+                let alone = index > 0
+                    && matches!(&blocks[index - 1], Block::Paragraph(p) if p.runs.is_empty());
+                if alone
+                    && !object.behind_text
+                    && matches!(object.wrap, ofdbox_folio_ir::WrapMode::None)
+                {
+                    let height =
+                        self.measure_blocks(std::slice::from_ref(object.block.as_ref()), width);
+                    self.cursor += height;
+                }
+            }
         }
     }
 

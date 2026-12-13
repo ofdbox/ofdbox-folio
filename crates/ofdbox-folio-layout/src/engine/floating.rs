@@ -454,6 +454,14 @@ impl<'a> Engine<'a> {
                     self.cursor = bottom;
                 }
             }
+            // A deferred picture was put at the top of this page before the body started, so
+            // the body has to begin below it instead of running through it.
+            ofdbox_folio_ir::WrapMode::None if !plan.behind_text => {
+                let below = y + height;
+                if below > self.cursor {
+                    self.cursor = below;
+                }
+            }
             ofdbox_folio_ir::WrapMode::Square => {
                 let (left_gap, right_gap, top_gap, bottom_gap) = plan.object.text_distance;
                 self.float_exclusions.push(FloatExclusion {
