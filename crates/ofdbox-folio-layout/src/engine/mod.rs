@@ -523,6 +523,9 @@ struct Engine<'a> {
     float_plan_out: Vec<FloatPlan>,
     /// Number of floating objects encountered so far in this pass.
     float_seen: usize,
+    /// Page and top of the paragraph placed last. `wp:positionV relativeFrom="paragraph"`
+    /// counts from that top, but only while the anchor is still on the same page.
+    last_paragraph_top: Option<(usize, f64)>,
     /// Whether a replay pass is needed.
     float_replay_needed: bool,
     /// Geometry of the objects pre-placed on the current page, keyed by index.
@@ -599,6 +602,7 @@ impl<'a> Engine<'a> {
             float_plan_in: None,
             float_plan_out: Vec::new(),
             float_seen: 0,
+            last_paragraph_top: None,
             float_replay_needed: false,
             applied_geometry: HashMap::new(),
             front_elements: Vec::new(),

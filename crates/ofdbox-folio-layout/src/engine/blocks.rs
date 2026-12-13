@@ -12,7 +12,10 @@ impl<'a> Engine<'a> {
             self.start_page_body();
         }
         match block {
-            Block::Paragraph(paragraph) => self.place_paragraph(paragraph, self.total_pages),
+            Block::Paragraph(paragraph) => {
+                self.last_paragraph_top = Some((self.fixed.pages.len(), self.cursor));
+                self.place_paragraph(paragraph, self.total_pages);
+            }
             Block::Image(image) => self.place_image_block(image),
             Block::PageBreak => self.new_page(),
             Block::Table(table) => self.place_table(table),
@@ -29,6 +32,20 @@ impl<'a> Engine<'a> {
         for (index, block) in blocks.iter().enumerate() {
             self.break_for_keep_with_next(blocks, index, width);
             self.place_block(block);
+            // A picture that owns an otherwise empty paragraph keeps its height, as Word,
+            // LibreOffice and WPS show: the text after it starts below the picture.
+            if let Block::Floating(object) = block {
+                let alone = index > 0
+                    && matches!(&blocks[index - 1], Block::Paragraph(p) if p.runs.is_empty());
+                if alone
+                    && !object.behind_text
+                    && matches!(object.wrap, ofdbox_folio_ir::WrapMode::None)
+                {
+                    let height =
+                        self.measure_blocks(std::slice::from_ref(object.block.as_ref()), width);
+                    self.cursor += height;
+                }
+            }
         }
     }
 

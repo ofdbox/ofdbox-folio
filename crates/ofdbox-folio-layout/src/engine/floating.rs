@@ -219,7 +219,21 @@ impl<'a> Engine<'a> {
             ofdbox_folio_ir::PositionFrom::Page => 0.0,
             ofdbox_folio_ir::PositionFrom::Margin => page.top,
             ofdbox_folio_ir::PositionFrom::Column => self.frame.top,
-            ofdbox_folio_ir::PositionFrom::Paragraph => self.cursor,
+            ofdbox_folio_ir::PositionFrom::Paragraph => match self.last_paragraph_top {
+                // The anchor is still on this page: its offset counts from the paragraph top.
+                // Once the paragraph ended on an earlier page the flow cursor is the only
+                // position left to measure from.
+                // Only a top-and-bottom picture is laid out as its own band; a square or
+                // overlay one is measured from the flow, because its paragraphs are already
+                // broken around the place it ends up.
+                Some((page, top))
+                    if page == self.fixed.pages.len()
+                        && matches!(floating.wrap, ofdbox_folio_ir::WrapMode::TopBottom) =>
+                {
+                    top
+                }
+                _ => self.cursor,
+            },
             _ => page.top,
         };
         // Word anchors an image by alignment or by offset; when an alignment is present the
@@ -462,6 +476,14 @@ impl<'a> Engine<'a> {
                     left: x - left_gap,
                     right: x + width + right_gap,
                 });
+            }
+            // A deferred picture was put at the top of this page before the body started, so
+            // the body begins below it instead of running through it.
+            ofdbox_folio_ir::WrapMode::None if !plan.behind_text && plan.deferred => {
+                let below = y + height;
+                if below > self.cursor {
+                    self.cursor = below;
+                }
             }
             _ => {}
         }
