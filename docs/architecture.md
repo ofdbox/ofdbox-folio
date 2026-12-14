@@ -11,17 +11,17 @@ ofdbox-folio                façade: format probing, Reader, creation API, conve
 ├─ ofdbox-folio-ofd        OFD read/write        → ofdbox-core
 ├─ ofdbox-folio-pdf        PDF read/write        → hayro-syntax (lopdf opt-in)
 ├─ ofdbox-folio-docx       DOCX read/write       → zip + quick-xml
-├─ ofdbox-folio-layout     Flow → Fixed, one-way layout
+├─ ofdbox-folio-layout     Flow → Fixed layout, Composed → Fixed typesetting
 ├─ ofdbox-folio-render     Fixed → bitmap, CPU/GPU rendering and caching
-└─ ofdbox-folio-ir         Flow IR, Fixed IR, geometry, resources, text layer, Reader contracts
+└─ ofdbox-folio-ir         Flow IR, Composed IR, Fixed IR, geometry, resources, text layer, Reader contracts
 ```
 
 The dependency direction is fixed: the format adapters, layout and rendering all depend on `ofdbox-folio-ir`, while `ofdbox-folio-ir` depends on no format library or rendering backend.
 
 | crate | Public responsibility | Key constraints |
 |---|---|---|
-| `ofdbox-folio-ir` | Flow IR, Fixed IR, geometry/paths/pens, resources, `TextLayer`, `DocumentSource`, `FixedDocumentSource`, diagnostics | No format dependencies, no I/O |
-| `ofdbox-folio-layout` | `layout()`, `LayoutSession`, `FontProvider`, layout options and errors | Only Flow → Fixed; reads no clock/random numbers/system fonts |
+| `ofdbox-folio-ir` | Flow IR, Composed IR, Fixed IR, geometry/paths/pens, resources, `TextLayer`, `DocumentSource`, `FixedDocumentSource`, diagnostics | No format dependencies, no I/O |
+| `ofdbox-folio-layout` | `layout()`, `layout_composed()`, `LayoutOptions`, `FontProvider`, layout errors | Flow → Fixed and Composed → Fixed only; reads no clock/random numbers/system fonts |
 | `ofdbox-folio-render` | `CpuRenderer`, render targets, tiles, glyph and image caches | Consumes Fixed IR only, unaware of the source format |
 | `ofdbox-folio-ofd` | `OfdDocument` (`DocumentSource`), `write_fixed()` | Does not expose `ofdbox_core` types publicly |
 | `ofdbox-folio-pdf` | `HayroPdfDocument` (`DocumentSource`), `PdfDocument` (`lopdf-pdf`), `write_fixed()` | Does not expose `hayro-syntax` or `lopdf` types publicly |
@@ -36,25 +36,32 @@ The dependency direction is fixed: the format adapters, layout and rendering all
 Creation API ───┐
                 ├──► Flow IR ──────► DOCX write
 DOCX read ──────┘       │
-                        │ layout (one-way)
+                        │ layout (one-way, may add pages)
                         ▼
                     Fixed IR ─────┬──► bitmap rendering
                         ▲         ├──► OFD write
                         │         └──► PDF write
                         │
 OFD / PDF read ─────────┘
+
+presentation read ──► Composed IR ──typeset (page count preserved)──► Fixed IR
 ```
 
 - Flow IR sits on top and Fixed IR at the bottom; layout is the only downward path between them.
+- Composed IR is the middle rung for page-oriented formats; no adapter uses it yet, and [composed-ir.md](composed-ir.md) is its contract.
 - DOCX writing consumes Flow IR directly, bypassing both layout and Fixed IR.
 - OFD/PDF reading produces Fixed IR directly, bypassing Flow IR and layout.
 - Fixed IR is the common entry point for bitmap rendering, OFD writing and PDF writing.
 - Opening a document parses only metadata, the page table, outlines and resource indexes; `DocumentSource::load_page()` parses one page on demand, and the Reader keeps a byte-budgeted LRU cache. Damage to a single page affects only that page: the reader shows a placeholder and keeps the diagnostics. See [crates/ofdbox-folio/README.md](../crates/ofdbox-folio/README.md) for page caching, selection and search.
 - The same Reader dispatches DOCX: it reads the package into Flow IR, lays it out eagerly with the supplied `FontProvider`, and wraps the resulting `FixedDocument` in `FixedDocumentSource`, so DOCX pages use the same cache, selection and search APIs. `Document::from_fixed`/`from_flow` wrap layout output the same way.
 
-### The Two IRs
+### The IR Ladder
+
+The library has three models. Content moves down the ladder and never back up.
 
 **Flow IR** is a semantic, editable flow model: paragraphs, inline runs, headings, tables, images, fields, tables of contents, sections, headers and footers. Lengths are integer twips and no absolute coordinates are involved.
+
+**Composed IR** (see [composed-ir.md](composed-ir.md)) is the model for page-oriented documents whose pages carry live text: presentations (PPTX, ODP, UOF-P, WPS DPS) and pre-printed forms with variable text regions. A page has its final size and every item its final place in z-order, but text inside a `FlowBox` is still a flow. Geometry is millimetres, like Fixed IR; the content of a box is Flow IR blocks, still in twips. Composed holds no inheritance: theme colours, master shapes and placeholder styles are resolved by the adapter before the model is built.
 
 **Fixed IR** holds immutable, cacheable fixed-layout pages. The origin is top-left, x points right, y points down, and lengths are in millimeters. Each page carries:
 
@@ -64,6 +71,8 @@ OFD / PDF read ─────────┘
 - link regions and template layer references.
 
 `FixedDocument` is layout's complete output; `Page` is the reader's unit of loading. Both share the same content tree but build it differently: layout produces it in one pass, while the reader parses it on demand.
+
+`layout()` turns Flow IR into Fixed IR and may add pages when content does not fit; `layout_composed()` turns Composed IR into Fixed IR and preserves the page count exactly, so a slide whose text overflows shrinks or is reported instead of becoming two pages.
 
 ### Layout (A1)
 
@@ -119,18 +128,18 @@ cargo run -p ofdbox-folio --example create_document -- out.docx  # also produces
 
 ### Determinism
 
-- Flow IR uses twips and Fixed IR millimeters; the boundary is converted once, and OFD output is quantized to 0.001 mm.
+- Flow IR uses twips and Fixed IR millimeters; Composed IR carries both (millimetre geometry, twip text) and converts once during typesetting. The boundary is crossed a single time, and OFD output is quantized to 0.001 mm.
 - Layout reads no clock, random numbers or environment variables, and does not rely on HashMap iteration order.
 - `FixedDocument` records the layout engine version and font content fingerprints.
-- Same Flow + same font bytes + same options + same version → identical layout results.
+- Same Flow + same font bytes + same options + same version → identical layout results; the same holds for Composed IR.
 - Reader load timing may vary, but page content does not change because of it.
 
 ## Key Contracts
 
-1. **One-way**: only Flow → Fixed is allowed; Fixed IR keeps no back-references to Flow.
+1. **One-way**: only Flow → Fixed and Composed → Fixed are allowed; Fixed IR keeps no back-references, and Composed IR keeps none to Flow.
 2. **Format-neutral**: OFD/PDF/DOCX/ZIP/XML types do not appear in the IR, layout or rendering interfaces.
 3. **Immutable pages**: a `Page` can be cached and shared across threads, and the document does not build all pages at once.
-4. **Fixed units**: Flow uses twips, Fixed uses millimeters, and the coordinate system has its origin at the top-left with y pointing down.
+4. **Fixed units**: Flow uses twips, Composed uses millimetres for geometry and twips for text, Fixed uses millimeters, and the coordinate system has its origin at the top-left with y pointing down.
 5. **Silence**: no logging, no printing; unrepresentable items go into the report, and failures return errors.
 6. **No panics**: every format parser returns errors for untrusted input, bounded by limits on page count, decompression, image pixels and recursion depth.
 7. **No dependency leaks**: `ofdbox_core`, `lopdf`, `quick_xml`, `zip`, `rustybuzz`, `ttf_parser`, `vello` and `wgpu` types must not appear in public signatures.

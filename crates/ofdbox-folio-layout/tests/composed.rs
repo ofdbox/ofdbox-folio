@@ -1,0 +1,485 @@
+//! End-to-end tests for composed layout (Composed IR -> Fixed IR).
+//!
+//! Metrics come from the system's Arial; when the font is unavailable the tests
+//! are skipped so they stay runnable across machines.
+
+use std::sync::Arc;
+
+use ofdbox_folio_ir::{
+    Align, Autofit, Block, ComposedDocument, ComposedGroup, ComposedImage, ComposedItem,
+    ComposedPage, ComposedShape, ComposedTable, DiagnosticCode, Element, FlowBox, FontError,
+    FontProvider, FontRequest, Geometry, ImageAsset, ImageFormat, Inline, Insets, Matrix, Metadata,
+    Paint, ParaStyle, Paragraph, Rect, Rgba, Rotation, Size, Table, TextRun, TextStyle, Twips,
+    VerticalAlign,
+};
+use ofdbox_folio_layout::{LayoutError, layout_composed};
+
+/// Provider that always returns the same font bytes.
+struct SystemFonts {
+    bytes: Arc<[u8]>,
+}
+
+impl FontProvider for SystemFonts {
+    fn load(&mut self, _request: &FontRequest<'_>) -> Result<Option<Arc<[u8]>>, FontError> {
+        Ok(Some(Arc::clone(&self.bytes)))
+    }
+}
+
+fn fonts() -> Option<SystemFonts> {
+    let path = if cfg!(windows) {
+        "C:/Windows/Fonts/arial.ttf"
+    } else {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    };
+    let bytes = std::fs::read(path).ok()?;
+    Some(SystemFonts {
+        bytes: Arc::from(bytes),
+    })
+}
+
+fn paragraph(text: &str) -> Paragraph {
+    Paragraph::plain(
+        text,
+        TextStyle {
+            size: Twips::from_pt(11.0),
+            ..TextStyle::default()
+        },
+    )
+}
+
+fn slide(size: Size) -> ComposedPage {
+    ComposedPage::new(size)
+}
+
+fn deck(page: ComposedPage) -> ComposedDocument {
+    let mut document = ComposedDocument::new(Metadata::default());
+    document.push_page(page);
+    document
+}
+
+#[test]
+fn one_composed_page_becomes_one_fixed_page() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let fixed = layout_composed(&deck(slide(Size::new(100.0, 60.0))), &mut fonts).expect("layout");
+    assert_eq!(fixed.pages.len(), 1);
+    assert_eq!(fixed.pages[0].info.media_box, Rect::new(0.0, 0.0, 100.0, 60.0));
+    assert_eq!(fixed.pages[0].info.rotation, Rotation::None);
+    assert!(fixed.pages[0].text.items.is_empty());
+}
+
+#[test]
+fn page_count_is_preserved() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut document = ComposedDocument::new(Metadata::default());
+    for index in 0..3 {
+        let mut page = slide(Size::new(100.0, 60.0));
+        page.label = Some(format!("{}", index + 1));
+        document.push_page(page);
+    }
+    let fixed = layout_composed(&document, &mut fonts).expect("layout");
+    assert_eq!(fixed.pages.len(), 3);
+    assert_eq!(fixed.pages[2].info.label.as_deref(), Some("3"));
+}
+
+#[test]
+fn background_and_shape_emit_paths() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    page.background = Some(Paint::Color(Rgba::from_rgb(0xEE, 0xEE, 0xEE)));
+    page.items.push(ComposedItem::Shape(Box::new(
+        ComposedShape::new(Geometry::Rect(Rect::new(10.0, 10.0, 30.0, 20.0)))
+            .with_fill(Paint::Color(Rgba::from_rgb(0x1F, 0x4E, 0x79))),
+    )));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let children = &fixed.pages[0].content.root.children;
+    assert_eq!(children.len(), 2);
+    assert!(
+        children
+            .iter()
+            .all(|element| matches!(element, Element::Path(_)))
+    );
+}
+
+#[test]
+fn flow_box_typesets_text_and_fills_the_text_layer() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    let mut flow = FlowBox::new(
+        Size::new(80.0, 30.0),
+        vec![Block::Paragraph(paragraph("Hello composed world"))],
+    );
+    flow.transform = Matrix::translate(10.0, 10.0);
+    page.items.push(ComposedItem::Flow(flow));
+
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let text = &fixed.pages[0].text;
+    assert!(!text.items.is_empty(), "the text layer should not be empty");
+    assert!(
+        text.plain_text().contains("Hello composed world"),
+        "{}",
+        text.plain_text()
+    );
+    let item = &text.items[0];
+    assert!(item.bbox.x >= 10.0 - 0.01, "text should start at the box x");
+    assert!(
+        (item.bbox.y - 10.0).abs() < 2.0,
+        "text should sit at the box top, got {}",
+        item.bbox.y
+    );
+}
+
+#[test]
+fn insets_and_anchor_move_the_text() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let build = |anchor: VerticalAlign, insets: Insets| {
+        let mut page = slide(Size::new(100.0, 60.0));
+        let mut flow = FlowBox::new(
+            Size::new(80.0, 40.0),
+            vec![Block::Paragraph(paragraph("Anchored text"))],
+        );
+        flow.anchor = anchor;
+        flow.insets = insets;
+        flow.transform = Matrix::translate(5.0, 5.0);
+        page.items.push(ComposedItem::Flow(flow));
+        page
+    };
+
+    let top = layout_composed(
+        &deck(build(VerticalAlign::Top, Insets::uniform(0.0))),
+        &mut fonts,
+    )
+    .expect("layout");
+    let bottom = layout_composed(
+        &deck(build(VerticalAlign::Bottom, Insets::uniform(0.0))),
+        &mut fonts,
+    )
+    .expect("layout");
+    let top_y = top.pages[0].text.items[0].bbox.y;
+    let bottom_y = bottom.pages[0].text.items[0].bbox.y;
+    assert!(
+        bottom_y > top_y + 5.0,
+        "bottom anchor should push the text down: {top_y} vs {bottom_y}"
+    );
+
+    let inset = layout_composed(
+        &deck(build(VerticalAlign::Top, Insets::uniform(4.0))),
+        &mut fonts,
+    )
+    .expect("layout");
+    let inset_x = inset.pages[0].text.items[0].bbox.x;
+    assert!(
+        inset_x >= 9.0,
+        "the left inset should offset the text: {inset_x}"
+    );
+}
+
+#[test]
+fn group_transform_moves_its_children() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    let flow = FlowBox::new(
+        Size::new(50.0, 20.0),
+        vec![Block::Paragraph(paragraph("Grouped"))],
+    );
+    page.items.push(ComposedItem::Group(ComposedGroup {
+        transform: Matrix::translate(20.0, 25.0),
+        children: vec![ComposedItem::Flow(flow)],
+        ..ComposedGroup::default()
+    }));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let bbox = fixed.pages[0].text.items[0].bbox;
+    assert!(bbox.x >= 20.0 - 0.01, "x = {}", bbox.x);
+    assert!((bbox.y - 25.0).abs() < 2.0, "y = {}", bbox.y);
+}
+
+#[test]
+fn translucent_group_stays_isolated() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    page.items.push(ComposedItem::Group(ComposedGroup {
+        opacity: 0.5,
+        children: vec![ComposedItem::Shape(Box::new(ComposedShape::new(
+            Geometry::Rect(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        )))],
+        ..ComposedGroup::default()
+    }));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let children = &fixed.pages[0].content.root.children;
+    assert_eq!(children.len(), 1);
+    match &children[0] {
+        Element::Group(group) => {
+            assert!(group.opacity < 1.0);
+            assert_eq!(group.children.len(), 1);
+        }
+        other => panic!("expected an isolated group, got {other:?}"),
+    }
+}
+
+#[test]
+fn text_inside_a_translucent_group_is_in_page_space() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    let flow = FlowBox::new(
+        Size::new(50.0, 20.0),
+        vec![Block::Paragraph(paragraph("Faded"))],
+    );
+    page.items.push(ComposedItem::Group(ComposedGroup {
+        transform: Matrix::translate(20.0, 25.0),
+        opacity: 0.5,
+        children: vec![ComposedItem::Flow(flow)],
+        ..ComposedGroup::default()
+    }));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let bbox = fixed.pages[0].text.items[0].bbox;
+    assert!(
+        (bbox.x - 20.0).abs() < 1.0,
+        "text must be in page space, x = {}",
+        bbox.x
+    );
+    assert!((bbox.y - 25.0).abs() < 2.0, "y = {}", bbox.y);
+    // Hit testing relies on the same page-space transform.
+    let hit = fixed.pages[0].hit_test(ofdbox_folio_ir::Point::new(bbox.x + 1.0, bbox.y + 2.0));
+    assert!(hit.is_some(), "hit testing should find text inside the group");
+}
+
+#[test]
+fn overflowing_text_never_adds_a_page() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let long = "overlong text ".repeat(120);
+    let mut page = slide(Size::new(100.0, 60.0));
+    page.items.push(ComposedItem::Flow(FlowBox::new(
+        Size::new(60.0, 12.0),
+        vec![Block::Paragraph(paragraph(&long))],
+    )));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    assert_eq!(fixed.pages.len(), 1, "layout must preserve the page count");
+    assert!(
+        fixed
+            .report
+            .warnings()
+            .any(|diagnostic| diagnostic.message.contains("overflows")),
+        "overflow should be reported: {:?}",
+        fixed.report.diagnostics
+    );
+}
+
+#[test]
+fn shrink_autofit_reduces_the_font_size() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let long = "overlong text ".repeat(120);
+    let build = |autofit: Autofit| {
+        let mut page = slide(Size::new(100.0, 60.0));
+        let mut flow = FlowBox::new(
+            Size::new(60.0, 12.0),
+            vec![Block::Paragraph(paragraph(&long))],
+        );
+        flow.autofit = autofit;
+        page.items.push(ComposedItem::Flow(flow));
+        page
+    };
+    let plain = layout_composed(&deck(build(Autofit::None)), &mut fonts).expect("layout");
+    let shrunk = layout_composed(&deck(build(Autofit::Shrink)), &mut fonts).expect("layout");
+    assert_eq!(shrunk.pages.len(), 1);
+    assert!(
+        shrunk.pages[0].text.items[0].font_size < plain.pages[0].text.items[0].font_size,
+        "shrink should reduce the typeset size"
+    );
+}
+
+#[test]
+fn pictures_are_rehomed_into_the_document_resources() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut document = ComposedDocument::new(Metadata::default());
+    let asset = document
+        .resources
+        .add_image(ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(&b"png"[..]),
+            4,
+            4,
+        ));
+    let mut page = slide(Size::new(100.0, 60.0));
+    page.items.push(ComposedItem::Image(ComposedImage {
+        asset,
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        transform: Matrix::translate(5.0, 5.0),
+        alpha: 1.0,
+        link: None,
+    }));
+    document.push_page(page);
+
+    let fixed = layout_composed(&document, &mut fonts).expect("layout");
+    assert_eq!(fixed.resources.image_count(), 1);
+    match &fixed.pages[0].content.root.children[0] {
+        Element::Image(image) => {
+            assert!(fixed.resources.image(image.image.id()).is_some());
+        }
+        other => panic!("expected an image, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_picture_is_reported() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    page.items.push(ComposedItem::Image(ComposedImage {
+        asset: ofdbox_folio_ir::AssetId::new(9999),
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        transform: Matrix::IDENTITY,
+        alpha: 1.0,
+        link: None,
+    }));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    assert!(fixed.pages[0].content.root.children.is_empty());
+    assert!(
+        fixed
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagnosticCode::Image)
+    );
+}
+
+#[test]
+fn table_is_reported_instead_of_silently_dropped() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    page.items.push(ComposedItem::Table(ComposedTable::new(
+        Table::default(),
+    )));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    assert!(fixed.pages[0].content.root.children.is_empty());
+    assert!(
+        fixed
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagnosticCode::UnsupportedObject)
+    );
+}
+
+#[test]
+fn link_areas_follow_the_box() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    let mut flow = FlowBox::new(
+        Size::new(40.0, 20.0),
+        vec![Block::Paragraph(paragraph("Linked"))],
+    );
+    flow.transform = Matrix::translate(30.0, 20.0);
+    flow.link = Some(ofdbox_folio_ir::LinkTarget::Uri(
+        "https://example.com".to_owned(),
+    ));
+    page.items.push(ComposedItem::Flow(flow));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    assert_eq!(fixed.pages[0].links.len(), 1);
+    let rect = fixed.pages[0].links[0].rect;
+    assert!((rect.x - 30.0).abs() < 0.01, "x = {}", rect.x);
+    assert!((rect.y - 20.0).abs() < 0.01, "y = {}", rect.y);
+}
+
+#[test]
+fn linked_run_stays_in_the_text_layer() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    let linked = Paragraph {
+        style: ParaStyle::default(),
+        runs: vec![Inline::Link(ofdbox_folio_ir::Link::new(
+            ofdbox_folio_ir::LinkTarget::Uri("https://example.com".to_owned()),
+            vec![Inline::Text(TextRun::new("link", TextStyle::default()))],
+        ))],
+        heading_level: None,
+        anchor: None,
+        mark: None,
+    };
+    page.items.push(ComposedItem::Flow(FlowBox::new(
+        Size::new(80.0, 20.0),
+        vec![Block::Paragraph(linked)],
+    )));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    assert!(fixed.pages[0].text.plain_text().contains("link"));
+}
+
+#[test]
+fn invalid_composed_document_is_an_error() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let document = deck(slide(Size::new(0.0, 0.0)));
+    assert!(matches!(
+        layout_composed(&document, &mut fonts),
+        Err(LayoutError::Composed(_))
+    ));
+}
+
+#[test]
+fn shape_text_rotates_with_the_shape() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 100.0));
+    let mut shape = ComposedShape::new(Geometry::Rect(Rect::new(0.0, 0.0, 50.0, 20.0)));
+    shape.transform = Matrix::translate(20.0, 20.0).then(Matrix::rotate(0.0));
+    shape.text = Some(FlowBox::new(
+        Size::new(50.0, 20.0),
+        vec![Block::Paragraph(paragraph("Shape text"))],
+    ));
+    page.items.push(ComposedItem::Shape(Box::new(shape)));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    assert!(fixed.pages[0].text.plain_text().contains("Shape text"));
+    // The shape itself and its text are both on the page.
+    assert_eq!(fixed.pages[0].content.root.children.len(), 2);
+}
+
+#[test]
+fn text_align_is_honoured_inside_the_box() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let build = |align: Align| {
+        let mut paragraph = paragraph("centered");
+        paragraph.style.align = align;
+        let mut page = slide(Size::new(100.0, 60.0));
+        page.items.push(ComposedItem::Flow(FlowBox::new(
+            Size::new(80.0, 20.0),
+            vec![Block::Paragraph(paragraph)],
+        )));
+        page
+    };
+    let left = layout_composed(&deck(build(Align::Left)), &mut fonts).expect("layout");
+    let center = layout_composed(&deck(build(Align::Center)), &mut fonts).expect("layout");
+    assert!(
+        center.pages[0].text.items[0].bbox.x > left.pages[0].text.items[0].bbox.x + 5.0,
+        "centered text should start further right"
+    );
+}

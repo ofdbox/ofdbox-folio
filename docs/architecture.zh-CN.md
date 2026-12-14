@@ -11,17 +11,17 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 ├─ ofdbox-folio-ofd        OFD 读取/写出         → ofdbox-core
 ├─ ofdbox-folio-pdf        PDF 读取/写出         → hayro-syntax（lopdf 可选）
 ├─ ofdbox-folio-docx       DOCX 读取/写出        → zip + quick-xml
-├─ ofdbox-folio-layout     Flow → Fixed，单向排版
+├─ ofdbox-folio-layout     Flow → Fixed 排版、Composed → Fixed 组版转换
 ├─ ofdbox-folio-render     Fixed → 位图，CPU/GPU 渲染与缓存
-└─ ofdbox-folio-ir         Flow IR、Fixed IR、几何、资源、文本层、Reader 契约
+└─ ofdbox-folio-ir         Flow IR、Composed IR、Fixed IR、几何、资源、文本层、Reader 契约
 ```
 
 依赖方向固定：格式适配器、布局与渲染都依赖 `ofdbox-folio-ir`，而 `ofdbox-folio-ir` 不依赖任何格式库或渲染后端。
 
 | crate | 公开职责 | 关键约束 |
 |---|---|---|
-| `ofdbox-folio-ir` | Flow IR、Fixed IR、几何/路径/画笔、资源、`TextLayer`、`DocumentSource`、`FixedDocumentSource`、诊断 | 无格式依赖，无 I/O |
-| `ofdbox-folio-layout` | `layout()`、`LayoutSession`、`FontProvider`、布局选项与错误 | 只做 Flow → Fixed，不读时钟/随机数/系统字体 |
+| `ofdbox-folio-ir` | Flow IR、Composed IR、Fixed IR、几何/路径/画笔、资源、`TextLayer`、`DocumentSource`、`FixedDocumentSource`、诊断 | 无格式依赖，无 I/O |
+| `ofdbox-folio-layout` | `layout()`、`layout_composed()`、`LayoutOptions`、`FontProvider`、排版错误 | 只做 Flow → Fixed 与 Composed → Fixed，不读时钟/随机数/系统字体 |
 | `ofdbox-folio-render` | `CpuRenderer`、渲染目标、瓦片、字形与图片缓存 | 只消费 Fixed IR，不感知源格式 |
 | `ofdbox-folio-ofd` | `OfdDocument`（`DocumentSource`）、`write_fixed()` | 对外不暴露 `ofdbox_core` 类型 |
 | `ofdbox-folio-pdf` | `HayroPdfDocument`（`DocumentSource`）、`PdfDocument`（`lopdf-pdf`）、`write_fixed()` | 对外不暴露 `hayro-syntax` 或 `lopdf` 类型 |
@@ -36,25 +36,32 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 创建 API ───┐
             ├──► Flow IR ──────► DOCX 写出
 DOCX 读取 ──┘        │
-                     │ layout（单向）
+                     │ layout（单向，可能增页）
                      ▼
                 Fixed IR ──────┬──► 位图渲染
                      ▲         ├──► OFD 写出
                      │         └──► PDF 写出
                      │
 OFD / PDF 读取 ──────┘
+
+演示文稿读取 ──► Composed IR ──组版转换（页数守恒）──► Fixed IR
 ```
 
 - Flow IR 在上，Fixed IR 在下；布局是两者之间唯一的向下通路。
+- Composed IR 是面向页面型格式的中间阶梯；目前尚无适配器使用它，契约见 [composed-ir.md](composed-ir.md)。
 - DOCX 写出直接消费 Flow IR，不经过布局和 Fixed IR。
 - OFD/PDF 读取直接产出 Fixed IR，不经过 Flow IR 和布局。
 - Fixed IR 是位图渲染、OFD 写出与 PDF 写出的共同入口。
 - 打开文档时只解析元数据、页面表、大纲和资源索引；`DocumentSource::load_page()` 按需解析单页，Reader 使用带字节预算的 LRU 缓存。单页损坏只影响该页：阅读器显示占位内容并保留诊断。页面缓存、选择与搜索的实现见 [crates/ofdbox-folio/README.zh-CN.md](../crates/ofdbox-folio/README.zh-CN.md)。
 - 同一个 Reader 也会分发 DOCX：把包读成 Flow IR，用调用方提供的 `FontProvider` 立即排版，再把 `FixedDocument` 包成 `FixedDocumentSource`，因此 DOCX 页面复用同一套缓存、选择与搜索 API。`Document::from_fixed`/`from_flow` 也以同样方式包装排版结果。
 
-### 两种 IR
+### 三级 IR
+
+本库有三个模型，内容只沿阶梯向下流动，从不回流。
 
 **Flow IR** 是语义化、可编辑的流式文档模型，包含段落、行内 run、标题、表格、图片、字段、目录、分节、页眉页脚；长度以整数 twips 表示，不涉及绝对坐标。
+
+**Composed IR**（见 [composed-ir.md](composed-ir.md)）面向「页面已定位、页面内文字仍在流动」的文档：演示文稿（PPTX、ODP、UOF-P、WPS DPS）以及带可变文本域的套打报表。页面尺寸、每个元素的位置与层序都已确定，但 `FlowBox` 内的文字仍是流。几何用毫米（与 Fixed IR 一致），盒内内容仍是 Flow IR 的块（twips）。Composed 不承载任何继承：主题色、母版图形、占位符文本样式都由适配器在构建模型之前解析完毕。
 
 **Fixed IR** 是不可变、可缓存的固定版式页面。原点在左上，x 向右，y 向下，长度以毫米为单位。每页包含：
 
@@ -64,6 +71,8 @@ OFD / PDF 读取 ──────┘
 - 链接区域与模板层引用。
 
 `FixedDocument` 是布局的完整输出；`Page` 是阅读器的加载单位。两者共享同一套内容树，但构建方式不同：布局一次性产出，阅读器按需解析。
+
+`layout()` 把 Flow IR 排成 Fixed IR，内容放不下时会增加页；`layout_composed()` 把 Composed IR 转成 Fixed IR，**页数严格守恒**，幻灯片文字溢出时只会收缩或记诊断，不会变成两页。
 
 ### 排版（A1）
 
@@ -119,18 +128,18 @@ cargo run -p ofdbox-folio --example create_document -- out.docx  # 同时产出 
 
 ### 确定性
 
-- Flow IR 使用 twips，Fixed IR 使用毫米；边界只换算一次，OFD 输出量化到 0.001 mm。
+- Flow IR 使用 twips，Fixed IR 使用毫米；Composed IR 同时持有两者（几何毫米、文本 twips），在组版转换时一次性收敛；OFD 输出量化到 0.001 mm。
 - 布局不读时钟、随机数或环境变量，也不依赖 HashMap 遍历顺序。
 - `FixedDocument` 记录布局引擎版本与字体内容指纹。
-- 相同 Flow + 相同字体字节 + 相同选项 + 相同版本 → 布局结果一致。
+- 相同 Flow + 相同字体字节 + 相同选项 + 相同版本 → 布局结果一致；Composed IR 同理。
 - 阅读器的加载时序可以变化，但页面内容不会因此改变。
 
 ## 关键契约
 
-1. **单向**：只允许 Flow → Fixed；Fixed IR 不保留指向 Flow 的反向引用。
+1. **单向**：只允许 Flow → Fixed 与 Composed → Fixed；Fixed IR 不保留反向引用，Composed IR 也不保留指向 Flow 的引用。
 2. **格式中立**：IR、布局与渲染接口中不出现 OFD/PDF/DOCX/ZIP/XML 类型。
 3. **页面不可变**：`Page` 可缓存并跨线程共享，文档不会一次性构建所有页面。
-4. **单位固定**：Flow 用 twips，Fixed 用毫米；坐标系原点在左上、y 向下。
+4. **单位固定**：Flow 用 twips，Composed 几何用毫米、文本用 twips，Fixed 用毫米；坐标系原点在左上、y 向下。
 5. **沉默**：不写日志、不打印；无法表示的项进入报告，失败返回错误。
 6. **无 panic**：所有格式解析器对不可信输入返回错误，并受页数、解压、图片像素与递归深度上限约束。
 7. **不泄漏依赖**：`ofdbox_core`、`lopdf`、`quick_xml`、`zip`、`rustybuzz`、`ttf_parser`、`vello`、`wgpu` 类型不得出现在公开签名中。

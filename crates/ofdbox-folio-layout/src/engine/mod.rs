@@ -172,6 +172,9 @@ pub enum LayoutError {
     /// The document has no sections.
     #[error("the document has no sections and cannot be laid out")]
     NoSection,
+    /// The composed document does not validate.
+    #[error("invalid composed document: {0}")]
+    Composed(#[from] ofdbox_folio_ir::ComposedError),
 }
 
 /// Layout options.

@@ -7,7 +7,7 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 license.workspace = true
-description = "Flow IR, Fixed IR, and reader contracts for OFDBox Folio."
+description = "Flow IR, Composed IR, Fixed IR, and reader contracts for OFDBox Folio."
 keywords = ["ofd", "pdf", "docx", "document", "layout"]
 categories = ["text-processing", "graphics"]
 
