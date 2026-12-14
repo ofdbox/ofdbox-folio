@@ -37,8 +37,6 @@ pub(crate) struct ParseCtx {
     pub theme_colours: usize,
     /// Number of custom geometries that were skipped.
     pub skipped_custom_geometry: usize,
-    /// Number of pictures that were skipped.
-    pub skipped_pictures: usize,
     /// Number of graphic frames (tables, charts, diagrams) that were skipped.
     pub skipped_frames: usize,
     /// Number of `mc:AlternateContent` blocks that were skipped.
@@ -92,12 +90,6 @@ impl ParseCtx {
             self.warn(
                 DiagnosticCode::Unsupported,
                 format!("{} text body/bodies were not read yet", self.skipped_text),
-            );
-        }
-        if self.skipped_pictures > 0 {
-            self.warn(
-                DiagnosticCode::UnsupportedObject,
-                format!("{} picture(s) were not read yet", self.skipped_pictures),
             );
         }
         if self.skipped_frames > 0 {

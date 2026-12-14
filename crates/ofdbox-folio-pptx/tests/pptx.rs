@@ -14,18 +14,36 @@ const SLIDE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relat
 
 /// Zip the given parts into a package.
 fn package(parts: &[(&str, &str)]) -> Vec<u8> {
+    let owned: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, body)| (*name, body.as_bytes()))
+        .collect();
+    package_parts(&owned)
+}
+
+/// Zip parts that may hold binary bodies.
+fn package_parts(parts: &[(&str, &[u8])]) -> Vec<u8> {
     let mut buffer = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut buffer);
-        let options =
-            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
         for (name, body) in parts {
             writer.start_file(*name, options).expect("start part");
-            writer.write_all(body.as_bytes()).expect("write part");
+            writer.write_all(body).expect("write part");
         }
         writer.finish().expect("finish package");
     }
     buffer.into_inner()
+}
+
+/// A PNG header carrying nothing but signature and dimensions.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = vec![0_u8; 24];
+    bytes[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    bytes[16..20].copy_from_slice(&width.to_be_bytes());
+    bytes[20..24].copy_from_slice(&height.to_be_bytes());
+    bytes
 }
 
 fn root_rels() -> String {
@@ -361,6 +379,127 @@ fn a_slide_with_a_picture_is_reported() {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.message.contains("picture"))
+    );
+}
+
+fn picture_body(xfrm: &str, blip_fill: &str) -> String {
+    format!(
+        r#"<p:pic><p:nvPicPr><p:cNvPr id="4" name="Picture 3"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+             <p:blipFill>{blip_fill}</p:blipFill>
+             <p:spPr><a:xfrm>{xfrm}</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+           </p:pic>"#
+    )
+}
+
+const IMAGE_REL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+fn picture_deck(body: &str, with_media: bool) -> Vec<u8> {
+    let slide_rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+             <Relationship Id="rId2" Type="{IMAGE_REL}" Target="../media/image1.png"/>
+           </Relationships>"#
+    );
+    let mut parts: Vec<(String, Vec<u8>)> = vec![
+        ("_rels/.rels".to_owned(), root_rels().into_bytes()),
+        (
+            "ppt/presentation.xml".to_owned(),
+            presentation(
+                &[("rId2", "slides/slide1.xml")],
+                r#"<p:sldSz cx="12192000" cy="6858000"/>"#,
+            )
+            .into_bytes(),
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels".to_owned(),
+            presentation_rels(&[("rId2", "slides/slide1.xml")]).into_bytes(),
+        ),
+        (
+            "ppt/slides/slide1.xml".to_owned(),
+            shape_slide(body).into_bytes(),
+        ),
+        (
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            slide_rels.into_bytes(),
+        ),
+    ];
+    if with_media {
+        parts.push(("ppt/media/image1.png".to_owned(), png(4, 4)));
+    }
+    let owned: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_slice()))
+        .collect();
+    package_parts(&owned)
+}
+
+#[test]
+fn pictures_reach_the_fixed_page() {
+    let body = picture_body(
+        r#"<a:off x="914400" y="914400"/><a:ext cx="1828800" cy="914400"/>"#,
+        r#"<a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch>"#,
+    );
+    let bytes = picture_deck(&body, true);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    assert_eq!(document.pages[0].items.len(), 1, "{:?}", document.pages[0].items);
+    assert_eq!(document.resources.image_count(), 1);
+
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut NoFonts).expect("typeset");
+    assert_eq!(fixed.resources.image_count(), 1);
+    let elements = &fixed.pages[0].content.root.children;
+    assert_eq!(elements.len(), 1);
+    match &elements[0] {
+        ofdbox_folio_ir::Element::Image(image) => {
+            let origin = image.transform.transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
+            assert!((origin.x - 25.4).abs() < 1e-6, "x = {}", origin.x);
+            assert!((origin.y - 25.4).abs() < 1e-6, "y = {}", origin.y);
+            assert!((image.rect.width - 50.8).abs() < 1e-6);
+            assert!((image.rect.height - 25.4).abs() < 1e-6);
+        }
+        other => panic!("expected an image, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_cropped_picture_is_clipped_to_its_box() {
+    let body = picture_body(
+        r#"<a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/>"#,
+        r#"<a:blip r:embed="rId2"/>
+           <a:srcRect l="25000" r="25000"/>
+           <a:stretch><a:fillRect/></a:stretch>"#,
+    );
+    let bytes = picture_deck(&body, true);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut NoFonts).expect("typeset");
+    let elements = &fixed.pages[0].content.root.children;
+    assert_eq!(elements.len(), 1);
+    match &elements[0] {
+        ofdbox_folio_ir::Element::Group(group) => {
+            assert!(group.clip.is_some(), "the crop needs a clip");
+            assert_eq!(group.children.len(), 1);
+            assert!(matches!(&group.children[0], ofdbox_folio_ir::Element::Image(_)));
+        }
+        other => panic!("expected a clipped group, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_image_part_keeps_the_slide_and_reports_it() {
+    let body = picture_body(
+        r#"<a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/>"#,
+        r#"<a:blip r:embed="rId2"/>"#,
+    );
+    let bytes = picture_deck(&body, false);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    assert!(document.pages[0].items.is_empty());
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("missing")),
+        "{:?}",
+        document.report.diagnostics
     );
 }
 

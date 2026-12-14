@@ -225,14 +225,16 @@ impl ComposedShape {
 
 /// A picture.
 ///
-/// [`ComposedImage::rect`] is the painted part of the image in the image's own
-/// space (in millimetres, from its top-left corner), which is how a source crop
-/// (`a:srcRect`) is expressed. A zero-sized rectangle means the whole image.
+/// [`ComposedImage::rect`] is the box the image content is drawn into, in the
+/// item's local space; an empty rectangle means "the image's own pixel size".
+/// The transform then maps that local space into the parent's. A source crop
+/// (`a:srcRect`) is expressed by drawing the image larger than the visible box
+/// and clipping it, because the renderer has no source rectangle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposedImage {
     /// Image resource.
     pub asset: AssetId,
-    /// Source rectangle in image space, in millimetres.
+    /// Destination box in local space; empty means the image's pixel size.
     pub rect: Rect,
     /// Transform from image local space to the parent space.
     pub transform: Matrix,
