@@ -783,7 +783,8 @@ fn parse_prst_geom(
     })
 }
 
-/// Read the adjustment value from `a:gd fmla="val 16667"`; returns the raw value.
+/// Read the adjustment value from `a:gd fmla="val 16667"` and return it as a
+/// fraction; guide values are in hundred-thousandths.
 fn guide_adjust(element: &quick_xml::events::BytesStart<'_>) -> Option<f64> {
     let name = attr(element, "name")?;
     if name != "adj" && name != "adj1" {
@@ -794,6 +795,7 @@ fn guide_adjust(element: &quick_xml::events::BytesStart<'_>) -> Option<f64> {
         .trim()
         .strip_prefix("val ")
         .and_then(|value| value.trim().parse::<f64>().ok())
+        .map(|value| value / 100_000.0)
 }
 
 pub(crate) fn parse_solid_fill(
