@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-#[cfg(all(feature = "docx", feature = "layout"))]
+#[cfg(all(any(feature = "docx", feature = "pptx"), feature = "layout"))]
 use ofdbox_folio_ir::{FontError, FontRequest};
 
 use ofdbox_folio_ir::{
@@ -595,6 +595,24 @@ impl Document {
                     "DOCX support is not enabled".to_owned(),
                 ));
             }
+            #[cfg(all(feature = "pptx", feature = "layout"))]
+            SourceFormat::Pptx => {
+                // PPTX composes into Composed IR, then typesets into Fixed IR;
+                // the reader caches and renders the result like any other page.
+                let composed = ofdbox_folio_pptx::read(
+                    &bytes,
+                    &ofdbox_folio_pptx::PptxReadOptions::default(),
+                )?;
+                let mut fonts = font_provider.unwrap_or_else(|| Box::new(NoFonts));
+                let fixed = ofdbox_folio_layout::layout_composed(&composed, fonts.as_mut())?;
+                Box::new(FixedDocumentSource::new(fixed, SourceFormat::Pptx))
+            }
+            #[cfg(not(all(feature = "pptx", feature = "layout")))]
+            SourceFormat::Pptx => {
+                return Err(Error::UnsupportedFormat(
+                    "PPTX support is not enabled".to_owned(),
+                ));
+            }
             _ => {
                 return Err(Error::UnsupportedFormat(format!("{format:?}")));
             }
@@ -1022,6 +1040,10 @@ fn detect_format(bytes: &[u8]) -> Result<SourceFormat, Error> {
     if ofdbox_folio_ofd::probe(bytes) {
         return Ok(SourceFormat::Ofd);
     }
+    #[cfg(feature = "pptx")]
+    if ofdbox_folio_pptx::probe(bytes) {
+        return Ok(SourceFormat::Pptx);
+    }
     if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes))
         && archive.by_name("word/document.xml").is_ok()
     {
@@ -1031,10 +1053,10 @@ fn detect_format(bytes: &[u8]) -> Result<SourceFormat, Error> {
 }
 
 /// Font provider used when the caller does not supply one.
-#[cfg(all(feature = "docx", feature = "layout"))]
+#[cfg(all(any(feature = "docx", feature = "pptx"), feature = "layout"))]
 struct NoFonts;
 
-#[cfg(all(feature = "docx", feature = "layout"))]
+#[cfg(all(any(feature = "docx", feature = "pptx"), feature = "layout"))]
 impl FontProvider for NoFonts {
     fn load(&mut self, _request: &FontRequest<'_>) -> Result<Option<Arc<[u8]>>, FontError> {
         Ok(None)

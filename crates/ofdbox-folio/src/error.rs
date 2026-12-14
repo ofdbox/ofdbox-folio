@@ -24,6 +24,10 @@ pub enum Error {
     #[cfg(feature = "docx")]
     #[error(transparent)]
     Docx(#[from] ofdbox_folio_docx::DocxError),
+    /// PPTX adapter error.
+    #[cfg(feature = "pptx")]
+    #[error(transparent)]
+    Pptx(#[from] ofdbox_folio_pptx::PptxError),
     /// Markdown adapter error.
     #[cfg(feature = "markdown")]
     #[error(transparent)]

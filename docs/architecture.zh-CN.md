@@ -28,7 +28,7 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 | `ofdbox-folio-pdf` | `HayroPdfDocument`（`DocumentSource`）、`PdfDocument`（`lopdf-pdf`）、`write_fixed()` | 对外不暴露 `hayro-syntax` 或 `lopdf` 类型 |
 | `ofdbox-folio-docx` | `read_flow()`/`read_flow_path()` → Flow、`write_flow()` → DOCX、`probe()` | 不接触 Fixed IR |
 | `ofdbox-folio-pptx` | `read()`/`read_path()` → Composed、`probe()` | 不接触 Flow 与 Fixed IR |
-| `ofdbox-folio` | `Document::open_bytes()`/`open_path()`、`from_fixed()`/`from_flow()`、创建 API、便捷转换 | 统一错误、缓存与格式分发（DOCX → Flow → 排版） |
+| `ofdbox-folio` | `Document::open_bytes()`/`open_path()`、`from_fixed()`/`from_flow()`、创建 API、便捷转换 | 统一错误、缓存与格式分发（DOCX → Flow → 排版，PPTX → Composed → 排版） |
 
 ## 工作原理
 
@@ -56,6 +56,7 @@ OFD / PDF 读取 ──────┘
 - Fixed IR 是位图渲染、OFD 写出与 PDF 写出的共同入口。
 - 打开文档时只解析元数据、页面表、大纲和资源索引；`DocumentSource::load_page()` 按需解析单页，Reader 使用带字节预算的 LRU 缓存。单页损坏只影响该页：阅读器显示占位内容并保留诊断。页面缓存、选择与搜索的实现见 [crates/ofdbox-folio/README.zh-CN.md](../crates/ofdbox-folio/README.zh-CN.md)。
 - 同一个 Reader 也会分发 DOCX：把包读成 Flow IR，用调用方提供的 `FontProvider` 立即排版，再把 `FixedDocument` 包成 `FixedDocumentSource`，因此 DOCX 页面复用同一套缓存、选择与搜索 API。`Document::from_fixed`/`from_flow` 也以同样方式包装排版结果。
+- PPTX 走中间的阶梯：适配器把每张幻灯片组版（包、主题、母版、版式、形状、图片、文字）成 Composed IR，`layout_composed` 在页数不变的前提下排版，Reader 再像包装 DOCX 一样包装结果。两种「立即排版」的格式都在打开时支付排版成本。
 
 ### 三级 IR
 

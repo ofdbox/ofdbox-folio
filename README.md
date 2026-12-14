@@ -2,11 +2,11 @@ English | [简体中文](README.zh-CN.md)
 
 # ofdbox-folio
 
-OFDBox Folio is a page-centric multi-format document engine: it reads OFD, PDF and DOCX, unifies them into Flow IR / Fixed IR, and handles layout, rendering and writing.
+OFDBox Folio is a page-centric multi-format document engine: it reads OFD, PDF, DOCX and PPTX, unifies them into Flow IR / Composed IR / Fixed IR, and handles layout, rendering and writing.
 
 ## Features
 
-- Open OFD, PDF and DOCX through one reader: OFD/PDF load pages on demand, DOCX is read into Flow IR and laid out eagerly.
+- Open OFD, PDF, DOCX and PPTX through one reader: OFD/PDF load pages on demand, DOCX is read into Flow IR and laid out eagerly, and PPTX is composed into slides (layout, master and theme resolved) and typeset eagerly.
 - Import Markdown into Flow IR (headings, emphasis, links, lists, code blocks, tables and images) and export it through the same layout and OFD/PDF writers.
 - Build Flow IR with one creation API: write DOCX directly, or write OFD/PDF/bitmaps after layout.
 - Fixed IR as the unified read model: lazy pages, text selection/search, page cache, incremental rendering.
@@ -40,6 +40,7 @@ ofdbox-folio                façade: format probing, Reader, creation API, conve
 ├─ ofdbox-folio-ofd        OFD read/write        → ofdbox-core
 ├─ ofdbox-folio-pdf        PDF read/write        → hayro-syntax (lopdf opt-in)
 ├─ ofdbox-folio-docx       DOCX read/write       → zip + quick-xml
+├─ ofdbox-folio-pptx       PPTX read → Composed → zip + quick-xml
 ├─ ofdbox-folio-markdown   Markdown → Flow IR
 ├─ ofdbox-folio-layout     Flow → Fixed, one-way layout
 ├─ ofdbox-folio-render     Fixed → bitmap, CPU/GPU rendering and caching
@@ -101,7 +102,7 @@ cargo run -p ofdbox-folio --example docx_to_ofd -- input.docx output.ofd
 
 - One-way: only Flow → Fixed; Fixed IR keeps no back-references to Flow.
 - Format-neutral: OFD/PDF/DOCX types never appear in IR, layout or rendering interfaces.
-- Immutable pages: a `Page` is cacheable and shareable; OFD/PDF documents are not fully built on open (DOCX is laid out eagerly).
+- Immutable pages: a `Page` is cacheable and shareable; OFD/PDF documents are not fully built on open (DOCX and PPTX are laid out eagerly).
 - Units: Flow uses twips, Fixed uses millimetres, origin top-left, y down.
 - Determinism: no clock, randomness or environment reads; same input + fonts + options + version → identical output.
 - Failures are returned as errors or recorded as diagnostics; parsers do not panic on untrusted input.
@@ -114,7 +115,8 @@ Known limits:
 - The GPU backend covers solid fills, strokes, linear gradients, clipping, atlas-backed text and RGBA images; path radial gradients and blend modes are CPU-only, while text radial gradients are supported.
 - OFD pattern/mesh fills are not written yet; PDF tiling patterns are approximate and mesh
   shadings are not read yet.
-- DOCX is laid out eagerly when opened, so its page count and layout cost are paid up front; the page cache then caches laid-out pages instead of deferring parsing.
+- DOCX is laid out eagerly when opened, so its page count and layout cost are paid up front; the page cache then caches laid-out pages instead of deferring parsing. PPTX is composed and typeset eagerly for the same reason.
+- PPTX reading approximates PowerPoint: preset geometries other than rect/roundRect/ellipse/line fall back to their bounding box, tables, charts and diagrams are reported rather than drawn, and animation is ignored. Scheme colours and fonts resolve through the theme; layout and master placeholder placement and the `p:txStyles` cascade are applied.
 - DOCX layout approximates Word (no line-by-line fidelity); table and header/footer fidelity is still being hardened.
 
 ## Status & Roadmap
@@ -123,6 +125,7 @@ Known limits:
 |---|---|---|
 | R1 Reader kernel | IR, OFD reading, CPU rendering, text layer, page cache | done |
 | R2 Flow documents | Flow IR, layout (columns/tables/headers/footers/TOC), DOCX read/write, creation API | in progress |
+| R2.5 Presentations | Composed IR, Composed → Fixed typesetting, PPTX read (package, layout/master/theme, shapes, pictures, text) | in progress |
 | R3 PDF hardening | fonts/CMaps, patterns, transparency, encryption, malformed files | in progress |
 | R4 Document capabilities | annotations/forms, attachments, outline editing, GPU | planned |
 
