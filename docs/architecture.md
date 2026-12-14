@@ -28,7 +28,7 @@ The dependency direction is fixed: the format adapters, layout and rendering all
 | `ofdbox-folio-pdf` | `HayroPdfDocument` (`DocumentSource`), `PdfDocument` (`lopdf-pdf`), `write_fixed()` | Does not expose `hayro-syntax` or `lopdf` types publicly |
 | `ofdbox-folio-docx` | `read_flow()`/`read_flow_path()` → Flow, `write_flow()` → DOCX, `probe()` | Does not touch Fixed IR |
 | `ofdbox-folio-pptx` | `read()`/`read_path()` → Composed, `probe()` | Does not touch Flow or Fixed IR |
-| `ofdbox-folio` | `Document::open_bytes()`/`open_path()`, `from_fixed()`/`from_flow()`, creation API, convenience conversions | Unified errors, caching and format dispatch (DOCX → Flow → layout) |
+| `ofdbox-folio` | `Document::open_bytes()`/`open_path()`, `from_fixed()`/`from_flow()`, creation API, convenience conversions | Unified errors, caching and format dispatch (DOCX → Flow → layout, PPTX → Composed → layout) |
 
 ## How It Works
 
@@ -56,6 +56,7 @@ presentation read ──► Composed IR ──typeset (page count preserved)─�
 - Fixed IR is the common entry point for bitmap rendering, OFD writing and PDF writing.
 - Opening a document parses only metadata, the page table, outlines and resource indexes; `DocumentSource::load_page()` parses one page on demand, and the Reader keeps a byte-budgeted LRU cache. Damage to a single page affects only that page: the reader shows a placeholder and keeps the diagnostics. See [crates/ofdbox-folio/README.md](../crates/ofdbox-folio/README.md) for page caching, selection and search.
 - The same Reader dispatches DOCX: it reads the package into Flow IR, lays it out eagerly with the supplied `FontProvider`, and wraps the resulting `FixedDocument` in `FixedDocumentSource`, so DOCX pages use the same cache, selection and search APIs. `Document::from_fixed`/`from_flow` wrap layout output the same way.
+- PPTX takes the middle rung: the adapter composes each slide (package, theme, master, layout, shapes, pictures, text) into Composed IR, `layout_composed` typesets it without changing the page count, and the reader wraps the result exactly as it wraps DOCX. Both eager formats pay their layout cost on open.
 
 ### The IR Ladder
 

@@ -1546,6 +1546,7 @@ dependencies = [
  "ofdbox-folio-markdown",
  "ofdbox-folio-ofd",
  "ofdbox-folio-pdf",
+ "ofdbox-folio-pptx",
  "ofdbox-folio-render",
  "png 0.18.1",
  "thiserror 2.0.21",

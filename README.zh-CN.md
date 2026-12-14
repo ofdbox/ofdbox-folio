@@ -2,11 +2,11 @@
 
 # ofdbox-folio
 
-OFDBox Folio 是以“页”为中心的多格式文档引擎：读取 OFD、PDF、DOCX，统一为 Flow IR / Fixed IR，并负责排版、渲染与写出。
+OFDBox Folio 是以“页”为中心的多格式文档引擎：读取 OFD、PDF、DOCX、PPTX，统一为 Flow IR / Composed IR / Fixed IR，并负责排版、渲染与写出。
 
 ## 特性
 
-- 用同一个 Reader 打开 OFD/PDF/DOCX：OFD/PDF 按需加载页面，DOCX 读入 Flow IR 后立即排版。
+- 用同一个 Reader 打开 OFD/PDF/DOCX/PPTX：OFD/PDF 按需加载页面，DOCX 读入 Flow IR 后立即排版，PPTX 组版成幻灯片（解析版式、母版与主题）后立即排版。
 - 将 Markdown 导入 Flow IR（标题、强调、链接、列表、代码块、表格与图片），并走同一套排版与 OFD/PDF 写出。
 - 用一套创建 API 构建 Flow IR：可直接写 DOCX，也可排版后写 OFD/PDF/位图。
 - 以 Fixed IR 作为统一读取模型：按需加载、文本选择/搜索、页面缓存、增量渲染。
@@ -100,7 +100,7 @@ cargo run -p ofdbox-folio --example docx_to_ofd -- input.docx output.ofd
 
 - 单向：只允许 Flow → Fixed；Fixed IR 不保留对 Flow 的反向引用。
 - 格式中立：OFD/PDF/DOCX 类型不出现在 IR、排版或渲染接口中。
-- 页面不可变：`Page` 可缓存、可跨线程共享；OFD/PDF 打开时不会构建全部页面（DOCX 会立即排版）。
+- 页面不可变：`Page` 可缓存、可跨线程共享；OFD/PDF 打开时不会构建全部页面（DOCX、PPTX 会立即排版）。
 - 单位固定：Flow 用 twip，Fixed 用毫米，原点左上、y 向下。
 - 确定性：不读时钟、随机数或环境变量；相同输入 + 字体 + 选项 + 版本 → 相同输出。
 - 失败以错误或诊断返回；解析器面对不可信输入不 panic。
@@ -112,7 +112,8 @@ cargo run -p ofdbox-folio --example docx_to_ofd -- input.docx output.ofd
 - 页面缓存只计算页面结构；字体和图片是文档级共享资源。
 - GPU 后端覆盖实色填充、描边、线性渐变、裁剪、atlas 文字和 RGBA 图片；径向渐变和混合模式仅 CPU 支持。
 - OFD 的 Pattern/Mesh 填充尚未写出；PDF 的平铺 Pattern 和 JPEG2000 尚未读取。
-- DOCX 在打开时立即排版，页数与排版耗时都在打开阶段支付；页面缓存缓存的是排版后的页面，而不是延迟解析。
+- DOCX 在打开时立即排版，页数与排版耗时都在打开阶段支付；页面缓存缓存的是排版后的页面，而不是延迟解析。PPTX 同理，组版后立即排版。
+- PPTX 读取是对 PowerPoint 的近似：除 rect/roundRect/ellipse/line 外的预设几何退化为外接矩形，表格、图表与图示只记诊断不绘制，动画忽略。主题色与主题字体已解析；版式/母版的占位符定位与 `p:txStyles` 级联已生效。
 - DOCX 排版只是近似 Word（不保证逐行一致）；表格、页眉页脚的保真度仍在打磨。
 
 ## 状态与路线图

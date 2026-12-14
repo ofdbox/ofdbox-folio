@@ -23,6 +23,8 @@ pub enum SourceFormat {
     Pdf,
     /// DOCX.
     Docx,
+    /// PPTX.
+    Pptx,
     /// Markdown.
     Markdown,
 }

@@ -18,18 +18,21 @@ ofdbox-folio-render = { workspace = true, optional = true }
 ofdbox-folio-ofd = { workspace = true, optional = true }
 ofdbox-folio-pdf = { workspace = true, optional = true }
 ofdbox-folio-docx = { workspace = true, optional = true }
+ofdbox-folio-pptx = { workspace = true, optional = true }
 ofdbox-folio-markdown = { workspace = true, optional = true }
 thiserror.workspace = true
 zip.workspace = true
 
 [features]
-default = ["ofd", "pdf", "docx", "markdown", "layout", "cpu", "hayro-syntax"]
+default = ["ofd", "pdf", "docx", "pptx", "markdown", "layout", "cpu", "hayro-syntax"]
 ofd = ["dep:ofdbox-folio-ofd"]
 pdf = ["dep:ofdbox-folio-pdf"]
 hayro-syntax = ["pdf", "ofdbox-folio-pdf/hayro-syntax"]
 # The lopdf reader; opt in when the hayro-syntax default is not wanted.
 lopdf-pdf = ["pdf", "ofdbox-folio-pdf/lopdf-pdf"]
 docx = ["dep:ofdbox-folio-docx"]
+# PPTX is composed on open, so it always needs the typesetter.
+pptx = ["dep:ofdbox-folio-pptx", "layout"]
 markdown = ["dep:ofdbox-folio-markdown"]
 layout = ["dep:ofdbox-folio-layout"]
 cpu = ["dep:ofdbox-folio-render"]
