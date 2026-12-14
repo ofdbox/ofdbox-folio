@@ -1,0 +1,90 @@
+//! PPTX (PresentationML) adaptation layer for OFDBox Folio.
+//!
+//! Reads a `.pptx` package into [`ofdbox_folio_ir::ComposedDocument`]: one
+//! composed page per slide, sized in millimetres, ready for
+//! `ofdbox_folio_layout::layout_composed`.
+//!
+//! This is the first slice of the adapter. It establishes the package reader
+//! (Open Packaging Conventions: `[Content_Types].xml`, relationships and parts),
+//! the presentation part (slide size and slide order) and the page geometry. The
+//! slide shape tree, master/layout/theme resolution, preset geometry and text
+//! bodies land in later steps; until then a page carries only its size, its label
+//! and a diagnostic when its slide part could not be located.
+//!
+//! # Units
+//!
+//! PresentationML stores every length in EMU (1 in = 914400, 1 mm = 36000). The
+//! adapter converts to millimetres on the way into the IR, so no format unit ever
+//! reaches the model. Text sizes are hundredths of a point and convert to twips
+//! when text bodies are read.
+
+mod package;
+mod presentation;
+mod xml;
+
+use std::path::Path;
+
+use ofdbox_folio_ir::ComposedDocument;
+
+pub use presentation::{emu_to_mm, mm_to_emu};
+
+/// PPTX read options.
+#[derive(Clone, Debug)]
+pub struct PptxReadOptions {
+    /// Byte limit for a single decompressed package part.
+    pub max_part_bytes: usize,
+    /// Maximum number of slides.
+    pub max_slides: usize,
+}
+
+impl Default for PptxReadOptions {
+    fn default() -> Self {
+        Self {
+            max_part_bytes: 64 * 1024 * 1024,
+            max_slides: 100_000,
+        }
+    }
+}
+
+/// PPTX read error.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PptxError {
+    /// The ZIP container is unreadable.
+    #[error("invalid PPTX package: {0}")]
+    Package(String),
+    /// A required part is missing or the structure does not match PresentationML.
+    #[error("invalid PPTX structure: {0}")]
+    Structure(String),
+    /// A resource limit was exceeded.
+    #[error("PPTX limit exceeded: {0}")]
+    Limit(String),
+    /// XML syntax error.
+    #[error("PPTX XML parse failed: {0}")]
+    Xml(String),
+    /// File I/O failed.
+    #[error("PPTX I/O failed: {0}")]
+    Io(String),
+}
+
+/// Whether the bytes look like a PPTX (a ZIP containing `ppt/presentation.xml`).
+pub fn probe(bytes: &[u8]) -> bool {
+    let Ok(archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return false;
+    };
+    archive.index_for_name("ppt/presentation.xml").is_some()
+}
+
+/// Read a PPTX from memory into Composed IR.
+pub fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDocument, PptxError> {
+    presentation::read(bytes, options)
+}
+
+/// Read a PPTX from a file into Composed IR.
+pub fn read_path(
+    path: impl AsRef<Path>,
+    options: &PptxReadOptions,
+) -> Result<ComposedDocument, PptxError> {
+    let bytes = std::fs::read(path.as_ref()).map_err(|error| PptxError::Io(error.to_string()))?;
+    read(&bytes, options)
+}

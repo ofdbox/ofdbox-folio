@@ -1627,6 +1627,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ofdbox-folio-pptx"
+version = "0.1.0"
+dependencies = [
+ "ofdbox-folio-ir",
+ "ofdbox-folio-layout",
+ "quick-xml",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "ofdbox-folio-render"
 version = "0.2.0"
 dependencies = [

@@ -1,0 +1,238 @@
+//! Presentation part parsing: slide size, slide order, and the composed pages.
+//!
+//! This is the first slice of the adapter: it locates the presentation part,
+//! reads the slide size and the slide list, and produces one [`ComposedPage`] per
+//! slide. Shape trees, masters, themes and slide content land in later steps, so
+//! every page currently carries only its geometry and label.
+
+use ofdbox_folio_ir::{
+    ComposedDocument, ComposedPage, Diagnostic, DiagnosticCode, Metadata, Size,
+};
+
+use crate::package::Package;
+use crate::{PptxError, PptxReadOptions};
+
+/// Default 16:9 slide size in EMU (13.333 in by 7.5 in).
+const DEFAULT_CX: i64 = 12_192_000;
+/// Default 16:9 slide height in EMU.
+const DEFAULT_CY: i64 = 6_858_000;
+/// PowerPoint's minimum slide extent: 1 inch.
+const MIN_EMU: i64 = 914_400;
+/// PowerPoint's maximum slide extent: 56 inches.
+const MAX_EMU: i64 = 51_206_400;
+
+/// EMU per millimetre, exactly: 914400 EMU per inch and 25.4 mm per inch.
+const EMU_PER_MM: f64 = 36_000.0;
+
+/// Convert a DrawingML extent in EMU to millimetres.
+pub fn emu_to_mm(emu: i64) -> f64 {
+    emu as f64 / EMU_PER_MM
+}
+
+/// Convert millimetres back to EMU, rounding to the nearest unit.
+///
+/// `emu_to_mm` followed by this function is exact for every extent a presentation
+/// may contain, which is what makes a read/write round trip lossless.
+pub fn mm_to_emu(mm: f64) -> i64 {
+    (mm * EMU_PER_MM).round() as i64
+}
+
+/// Read a presentation package into a composed document.
+pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDocument, PptxError> {
+    let mut package = Package::open(bytes, options)?;
+    let main = main_part(&mut package)?;
+    let text = package.read_text(&main)?.ok_or_else(|| {
+        PptxError::Structure(format!("the presentation part {main} could not be read"))
+    })?;
+    let parts = parse_presentation(&text)?;
+    if parts.slides.len() > options.max_slides {
+        return Err(PptxError::Limit(format!(
+            "the presentation has {} slides, over the limit of {}",
+            parts.slides.len(),
+            options.max_slides
+        )));
+    }
+    let relations = package.relations(&main)?;
+    let mut diagnostics = parts.diagnostics;
+    let mut document = ComposedDocument::new(Metadata::default());
+    for (index, slide) in parts.slides.iter().enumerate() {
+        let mut page = ComposedPage::new(parts.size);
+        page.label = Some((index + 1).to_string());
+        match slide {
+            None => diagnostics.push(Diagnostic::warning(
+                DiagnosticCode::CorruptPage,
+                format!("slide {} has no relationship id; only its page geometry is known", index + 1),
+            )),
+            Some(id) => match relations.get(id) {
+                Some(relation) if !relation.external => {
+                    if !package.contains(&relation.target) {
+                        diagnostics.push(Diagnostic::warning(
+                            DiagnosticCode::CorruptPage,
+                            format!(
+                                "slide {} points at the missing part {}; only its page geometry is known",
+                                index + 1,
+                                relation.target
+                            ),
+                        ));
+                    }
+                }
+                _ => diagnostics.push(Diagnostic::warning(
+                    DiagnosticCode::CorruptPage,
+                    format!("slide {} references the unknown relationship {id}; only its page geometry is known", index + 1),
+                )),
+            },
+        }
+        document.push_page(page);
+    }
+    document.report.diagnostics = diagnostics;
+    Ok(document)
+}
+
+/// Locate the presentation part through the package relationships.
+fn main_part(package: &mut Package<'_>) -> Result<String, PptxError> {
+    let relations = package.relations("")?;
+    if let Some(relation) = relations
+        .values()
+        .find(|relation| relation.kind.ends_with("/officeDocument") && !relation.external)
+        && package.contains(&relation.target)
+    {
+        return Ok(relation.target.clone());
+    }
+    // A package without a usable root relationship is common in hand-made files;
+    // fall back to the conventional location before giving up.
+    let fallback = "ppt/presentation.xml";
+    if package.contains(fallback) {
+        return Ok(fallback.to_owned());
+    }
+    Err(PptxError::Structure(
+        "the package has no presentation part".to_owned(),
+    ))
+}
+
+/// The parts of `presentation.xml` this slice needs.
+struct PresentationParts {
+    /// Slide size in millimetres.
+    size: Size,
+    /// Slide relationship ids, in presentation order; `None` when `p:sldId` had no
+    /// `r:id`.
+    slides: Vec<Option<String>>,
+    /// Diagnostics collected while reading.
+    diagnostics: Vec<Diagnostic>,
+}
+
+fn parse_presentation(text: &str) -> Result<PresentationParts, PptxError> {
+    let mut reader = crate::xml::XmlReader::from_str(text);
+    let mut cx: Option<i64> = None;
+    let mut cy: Option<i64> = None;
+    let mut slides: Vec<Option<String>> = Vec::new();
+    loop {
+        match reader.read_event().map_err(crate::xml::xml_error)? {
+            quick_xml::events::Event::Start(element) | quick_xml::events::Event::Empty(element) => {
+                if crate::xml::is_element(&element, "sldSz") {
+                    cx = crate::xml::attr_u64(&element, "cx")
+                        .and_then(|value| i64::try_from(value).ok());
+                    cy = crate::xml::attr_u64(&element, "cy")
+                        .and_then(|value| i64::try_from(value).ok());
+                } else if crate::xml::is_element(&element, "sldId") {
+                    slides.push(crate::xml::attr_prefixed(&element, "id"));
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    let mut diagnostics = Vec::new();
+    let size = slide_size(cx, cy, &mut diagnostics);
+    Ok(PresentationParts {
+        size,
+        slides,
+        diagnostics,
+    })
+}
+
+/// Resolve the slide size, falling back to 16:9 and clamping to PowerPoint's limits.
+fn slide_size(cx: Option<i64>, cy: Option<i64>, diagnostics: &mut Vec<Diagnostic>) -> Size {
+    let (cx, cy) = match (cx, cy) {
+        (Some(cx), Some(cy)) if cx > 0 && cy > 0 => (cx, cy),
+        _ => {
+            diagnostics.push(Diagnostic::warning(
+                DiagnosticCode::Geometry,
+                format!(
+                    "the slide size is missing or invalid; assuming the 16:9 default of {DEFAULT_CX}x{DEFAULT_CY} EMU"
+                ),
+            ));
+            (DEFAULT_CX, DEFAULT_CY)
+        }
+    };
+    Size::new(
+        emu_to_mm(clamp_extent(cx, "width", diagnostics)),
+        emu_to_mm(clamp_extent(cy, "height", diagnostics)),
+    )
+}
+
+/// Clamp one slide extent into the range PowerPoint can open.
+fn clamp_extent(value: i64, axis: &str, diagnostics: &mut Vec<Diagnostic>) -> i64 {
+    let clamped = value.clamp(MIN_EMU, MAX_EMU);
+    if clamped != value {
+        diagnostics.push(Diagnostic::warning(
+            DiagnosticCode::Geometry,
+            format!(
+                "the slide {axis} of {value} EMU is outside the 1in..56in range; clamped to {clamped} EMU"
+            ),
+        ));
+    }
+    clamped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_CX, DEFAULT_CY, emu_to_mm, mm_to_emu, parse_presentation};
+
+    #[test]
+    fn emu_millimetre_round_trip_is_exact() {
+        for emu in [0_i64, 1, 36_000, 914_400, 12_192_000, 51_206_400, -3_600_000] {
+            assert_eq!(mm_to_emu(emu_to_mm(emu)), emu, "round trip of {emu} EMU");
+        }
+        assert!((emu_to_mm(36_000) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_slide_size_and_slide_ids() {
+        let xml = r#"<p:presentation xmlns:p="p" xmlns:r="r">
+            <p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId3"/></p:sldIdLst>
+            <p:sldSz cx="12192000" cy="6858000"/>
+        </p:presentation>"#;
+        let parts = parse_presentation(xml).expect("parse");
+        assert_eq!(parts.slides, vec![
+            Some("rId2".to_owned()),
+            Some("rId3".to_owned())
+        ]);
+        assert!((parts.size.width - 338.666_666).abs() < 0.001);
+        assert!((parts.size.height - 190.5).abs() < 0.001);
+        assert!(parts.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn missing_size_falls_back_to_16_9_with_a_diagnostic() {
+        let xml = r#"<p:presentation xmlns:p="p"><p:sldIdLst/></p:presentation>"#;
+        let parts = parse_presentation(xml).expect("parse");
+        assert!((parts.size.width - emu_to_mm(DEFAULT_CX)).abs() < 1e-9);
+        assert!((parts.size.height - emu_to_mm(DEFAULT_CY)).abs() < 1e-9);
+        assert_eq!(parts.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn an_oversized_slide_is_clamped_and_reported() {
+        let xml = r#"<p:presentation xmlns:p="p"><p:sldSz cx="999999999" cy="6858000"/></p:presentation>"#;
+        let parts = parse_presentation(xml).expect("parse");
+        assert!((parts.size.width - 1422.4).abs() < 0.01, "{}", parts.size.width);
+        assert_eq!(parts.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn a_slide_id_without_a_relationship_id_is_kept() {
+        let xml = r#"<p:presentation xmlns:p="p"><p:sldIdLst><p:sldId id="256"/></p:sldIdLst></p:presentation>"#;
+        let parts = parse_presentation(xml).expect("parse");
+        assert_eq!(parts.slides, vec![None]);
+    }
+}

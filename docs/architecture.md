@@ -11,6 +11,7 @@ ofdbox-folio                façade: format probing, Reader, creation API, conve
 ├─ ofdbox-folio-ofd        OFD read/write        → ofdbox-core
 ├─ ofdbox-folio-pdf        PDF read/write        → hayro-syntax (lopdf opt-in)
 ├─ ofdbox-folio-docx       DOCX read/write       → zip + quick-xml
+├─ ofdbox-folio-pptx       PPTX read → Composed IR → zip + quick-xml
 ├─ ofdbox-folio-layout     Flow → Fixed layout, Composed → Fixed typesetting
 ├─ ofdbox-folio-render     Fixed → bitmap, CPU/GPU rendering and caching
 └─ ofdbox-folio-ir         Flow IR, Composed IR, Fixed IR, geometry, resources, text layer, Reader contracts
@@ -26,6 +27,7 @@ The dependency direction is fixed: the format adapters, layout and rendering all
 | `ofdbox-folio-ofd` | `OfdDocument` (`DocumentSource`), `write_fixed()` | Does not expose `ofdbox_core` types publicly |
 | `ofdbox-folio-pdf` | `HayroPdfDocument` (`DocumentSource`), `PdfDocument` (`lopdf-pdf`), `write_fixed()` | Does not expose `hayro-syntax` or `lopdf` types publicly |
 | `ofdbox-folio-docx` | `read_flow()`/`read_flow_path()` → Flow, `write_flow()` → DOCX, `probe()` | Does not touch Fixed IR |
+| `ofdbox-folio-pptx` | `read()`/`read_path()` → Composed, `probe()` | Does not touch Flow or Fixed IR |
 | `ofdbox-folio` | `Document::open_bytes()`/`open_path()`, `from_fixed()`/`from_flow()`, creation API, convenience conversions | Unified errors, caching and format dispatch (DOCX → Flow → layout) |
 
 ## How It Works
