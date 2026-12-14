@@ -43,6 +43,44 @@ pub(crate) struct ParseCtx {
     pub skipped_alternate_content: usize,
     /// Number of shapes without a placement of their own.
     pub unplaced_shapes: usize,
+    /// Number of `a:lstStyle` overrides that were not applied.
+    pub unread_list_styles: usize,
+    /// Number of runs that had no explicit size.
+    pub default_text_size_runs: usize,
+    /// Number of runs that referenced a theme font.
+    pub theme_font_runs: usize,
+    /// Number of runs with an explicit baseline shift.
+    pub baseline_shifts: usize,
+    /// Number of runs with explicit letter spacing.
+    pub letter_spacing_runs: usize,
+    /// Number of runs with small caps or all caps.
+    pub small_caps_runs: usize,
+    /// Number of runs with a highlight.
+    pub highlighted_runs: usize,
+    /// Number of runs with a text outline.
+    pub text_outline_runs: usize,
+    /// Number of runs with a text effect list.
+    pub text_effect_runs: usize,
+    /// Number of run-level hyperlinks that were skipped.
+    pub skipped_run_links: usize,
+    /// Number of paragraphs whose spacing was given as a percentage.
+    pub percent_paragraph_spacing: usize,
+    /// Number of paragraphs with a distributed alignment.
+    pub distributed_paragraphs: usize,
+    /// Number of text bodies with a warp.
+    pub text_warps: usize,
+    /// Number of bodies whose anchoring degraded to top.
+    pub approximated_anchors: usize,
+    /// Number of bodies whose writing mode degraded to horizontal.
+    pub approximated_writing_modes: usize,
+    /// Number of bullet pictures.
+    pub bullet_pictures: usize,
+    /// Number of bullets whose colour, size or font was ignored.
+    pub bullet_decoration: usize,
+    /// Number of fields that were skipped.
+    pub skipped_fields: usize,
+    /// Bullet numbering schemes that fell back to arabic numbering.
+    pub unsupported_bullets: BTreeSet<String>,
 }
 
 impl ParseCtx {
@@ -116,6 +154,125 @@ impl ParseCtx {
                 format!(
                     "{} shape(s) inherit their placement from the slide layout, which is not read yet; they were skipped",
                     self.unplaced_shapes
+                ),
+            );
+        }
+        if self.unread_list_styles > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!(
+                    "{} list-style override(s) and the placeholder/master text cascade were not applied yet",
+                    self.unread_list_styles
+                ),
+            );
+        }
+        if self.default_text_size_runs > 0 {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "{} run(s) had no explicit size; PowerPoint's 18 pt text-box default was used",
+                    self.default_text_size_runs
+                ),
+            );
+        }
+        if self.theme_font_runs > 0 {
+            self.warn(
+                DiagnosticCode::Font,
+                format!(
+                    "{} run(s) reference a theme font, which is not read yet; the font provider's default face was used",
+                    self.theme_font_runs
+                ),
+            );
+        }
+        let decorations =
+            self.highlighted_runs + self.text_outline_runs + self.text_effect_runs;
+        if decorations > 0 {
+            self.warn(
+                DiagnosticCode::Paint,
+                format!(
+                    "{decorations} run(s) carry a highlight, outline or text effect that is not drawn"
+                ),
+            );
+        }
+        let metrics = self.letter_spacing_runs + self.small_caps_runs;
+        if metrics > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!(
+                    "{metrics} run(s) set letter spacing or capitals, which are not reproduced"
+                ),
+            );
+        }
+        if self.baseline_shifts > 0 {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "{} run(s) set a baseline shift; only superscript and subscript are reproduced",
+                    self.baseline_shifts
+                ),
+            );
+        }
+        if !self.unsupported_bullets.is_empty() {
+            let names: Vec<&str> = self
+                .unsupported_bullets
+                .iter()
+                .map(String::as_str)
+                .collect();
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "bullet numbering scheme(s) without a formatter were numbered with arabic numerals: {}",
+                    names.join(", ")
+                ),
+            );
+        }
+        if self.bullet_pictures > 0 || self.bullet_decoration > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!(
+                    "{} bullet picture(s) and {} bullet colour/size/font override(s) were ignored",
+                    self.bullet_pictures, self.bullet_decoration
+                ),
+            );
+        }
+        if self.percent_paragraph_spacing > 0 {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "{} paragraph spacing(s) given as a percentage of the line height were dropped",
+                    self.percent_paragraph_spacing
+                ),
+            );
+        }
+        if self.skipped_fields > 0 || self.skipped_run_links > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!(
+                    "{} field(s) and {} run-level hyperlink(s) were skipped",
+                    self.skipped_fields, self.skipped_run_links
+                ),
+            );
+        }
+        if self.text_warps > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!(
+                    "{} text warp(s) were ignored; the text is drawn straight",
+                    self.text_warps
+                ),
+            );
+        }
+        if self.approximated_anchors > 0
+            || self.approximated_writing_modes > 0
+            || self.distributed_paragraphs > 0
+        {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "{} justify/distribute anchor(s), {} writing mode(s) and {} distributed paragraph(s) were approximated",
+                    self.approximated_anchors,
+                    self.approximated_writing_modes,
+                    self.distributed_paragraphs
                 ),
             );
         }
@@ -532,7 +689,7 @@ fn guide_adjust(element: &quick_xml::events::BytesStart<'_>) -> Option<f64> {
         .and_then(|value| value.trim().parse::<f64>().ok())
 }
 
-fn parse_solid_fill(
+pub(crate) fn parse_solid_fill(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     _element: &quick_xml::events::BytesStart<'_>,

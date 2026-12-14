@@ -326,14 +326,16 @@ fn slide_shapes_reach_the_fixed_page() {
         }
         other => panic!("expected a path, got {other:?}"),
     }
-    // The skipped text body is reported, not silently dropped.
-    assert!(
-        document
-            .report
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("text body"))
-    );
+    match &document.pages[0].items[0] {
+        ofdbox_folio_ir::ComposedItem::Shape(shape) => {
+            let text = shape.text.as_ref().expect("the text body should be read");
+            assert!(matches!(
+                text.blocks.first(),
+                Some(ofdbox_folio_ir::Block::Paragraph(_))
+            ));
+        }
+        other => panic!("expected a shape, got {other:?}"),
+    }
 }
 
 #[test]
@@ -501,6 +503,77 @@ fn a_missing_image_part_keeps_the_slide_and_reports_it() {
         "{:?}",
         document.report.diagnostics
     );
+}
+
+/// Provider that always returns the same font bytes.
+struct SystemFonts {
+    bytes: std::sync::Arc<[u8]>,
+}
+
+impl ofdbox_folio_ir::FontProvider for SystemFonts {
+    fn load(
+        &mut self,
+        _request: &ofdbox_folio_ir::FontRequest<'_>,
+    ) -> Result<Option<std::sync::Arc<[u8]>>, ofdbox_folio_ir::FontError> {
+        Ok(Some(std::sync::Arc::clone(&self.bytes)))
+    }
+}
+
+fn fonts() -> Option<SystemFonts> {
+    let path = if cfg!(windows) {
+        "C:/Windows/Fonts/arial.ttf"
+    } else {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    };
+    let bytes = std::fs::read(path).ok()?;
+    Some(SystemFonts {
+        bytes: std::sync::Arc::from(bytes),
+    })
+}
+
+#[test]
+fn text_bodies_are_typeset_selectable_and_searchable() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let body = shape_slide(
+        r#"<p:sp><p:spPr>
+             <a:xfrm><a:off x="914400" y="914400"/><a:ext cx="7315200" cy="1828800"/></a:xfrm>
+             <a:prstGeom prst="rect"/>
+             <a:solidFill><a:srgbClr val="1F4E79"/></a:solidFill>
+           </p:spPr>
+           <p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/>
+             <a:p><a:pPr algn="ctr"/>
+               <a:r><a:rPr sz="2400" b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>
+                 <a:latin typeface="Arial"/></a:rPr><a:t>Hello slide</a:t></a:r></a:p>
+           </p:txBody></p:sp>"#,
+    );
+    let bytes = deck_with_slides(&[body], r#"<p:sldSz cx="12192000" cy="6858000"/>"#);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut fonts).expect("typeset");
+
+    let text = &fixed.pages[0].text;
+    assert_eq!(text.plain_text(), "Hello slide");
+    // 24 pt became 8.47 mm.
+    assert!(
+        (text.items[0].font_size - 24.0 * 25.4 / 72.0).abs() < 0.01,
+        "font size = {}",
+        text.items[0].font_size
+    );
+    // Center anchoring moved the single line below the box top.
+    assert!(text.items[0].bbox.y > 12.7, "y = {}", text.items[0].bbox.y);
+    // Selection and search work on the composed page.
+    let hits = ofdbox_folio_ir::search(
+        text,
+        &ofdbox_folio_ir::SearchQuery {
+            text: "slide".to_owned(),
+            case_sensitive: false,
+            whole_word: false,
+        },
+    );
+    assert_eq!(hits.len(), 1);
+    let selected = ofdbox_folio_ir::selection_text(text, &hits[0].range);
+    assert_eq!(selected, "slide");
 }
 
 #[test]

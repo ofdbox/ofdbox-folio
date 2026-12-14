@@ -19,6 +19,7 @@ use ofdbox_folio_ir::{
 
 use crate::PptxError;
 use crate::shape::{ParseCtx, ShapeProperties, Xfrm, parse_group_properties, parse_sp_pr};
+use crate::text::TextBody;
 use crate::xml::{XmlReader, attr, attr_f64, attr_prefixed, attr_u64, skip_element, xml_error};
 
 /// Maximum nesting depth of `p:grpSp`.
@@ -136,14 +137,12 @@ fn parse_shape(
     ctx: &mut ParseCtx,
 ) -> Result<Option<ComposedItem>, PptxError> {
     let mut properties = ShapeProperties::default();
+    let mut text: Option<TextBody> = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "spPr" => properties = parse_sp_pr(reader, ctx)?,
-                "txBody" => {
-                    ctx.skipped_text += 1;
-                    skip_element(reader, &element)?;
-                }
+                "txBody" => text = Some(crate::text::parse_tx_body(reader, ctx)?),
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(_) => {}
@@ -158,7 +157,7 @@ fn parse_shape(
         ctx.unplaced_shapes += 1;
         return Ok(None);
     }
-    Ok(Some(composed_shape(properties)))
+    Ok(Some(composed_shape(properties, text)))
 }
 
 fn parse_group(
@@ -437,15 +436,16 @@ fn composed_picture(asset: AssetId, crop: Crop, alpha: f32, xfrm: Xfrm) -> Compo
     })
 }
 
-fn composed_shape(properties: ShapeProperties) -> ComposedItem {
+fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> ComposedItem {
     let (geometry, fill, stroke, _approximated) = properties.build();
+    let text = text.map(|body| body.into_flow_box(properties.xfrm.extent));
     ComposedItem::Shape(Box::new(ComposedShape {
         geometry,
         transform: properties.xfrm.matrix(),
         fill,
         stroke,
         rule: FillRule::NonZero,
-        text: None,
+        text,
         link: None,
     }))
 }
