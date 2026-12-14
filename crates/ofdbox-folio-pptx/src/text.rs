@@ -258,6 +258,9 @@ struct ParaDraft {
     bullet: Option<Bullet>,
     level: u8,
     default_run: Option<TextStyle>,
+    /// Whether the paragraph set its own indent, in which case the level's
+    /// indent must not replace it.
+    explicit_indent: bool,
 }
 
 /// Parse a `p:txBody` subtree; the caller has consumed its start tag.
@@ -495,6 +498,15 @@ fn inherit_level_defaults(
     let Some(level) = template.and_then(|template| template.level(draft.level)) else {
         return;
     };
+    // A deeper paragraph that declares no indent of its own takes the level's,
+    // which is what makes a nested bullet step in.
+    if !draft.explicit_indent {
+        draft.style.left_indent = level.paragraph.left_indent;
+        draft.style.first_line_indent = level.paragraph.first_line_indent;
+        if draft.style.tabs.is_empty() {
+            draft.style.tabs = level.paragraph.tabs.clone();
+        }
+    }
     if draft.default_run == inherited.0
         && let Some(run) = &level.run
     {
@@ -604,9 +616,11 @@ fn parse_para_props(
     }
     if let Some(margin) = attr_f64(element, "marL") {
         draft.style.left_indent = Twips::from_mm(emu_to_mm(margin as i64));
+        draft.explicit_indent = true;
     }
     if let Some(indent) = attr_f64(element, "indent") {
         draft.style.first_line_indent = Twips::from_mm(emu_to_mm(indent as i64));
+        draft.explicit_indent = true;
     }
     if let Some(align) = attr(element, "algn") {
         draft.style.align = match align.as_str() {
