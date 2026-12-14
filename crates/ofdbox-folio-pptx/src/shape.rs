@@ -733,16 +733,34 @@ fn parse_prst_geom(
     let preset = attr(element, "prst").unwrap_or_default();
     let mut adjust = None;
     if has_children {
+        // The adjustment list is the only nested child, so a depth counter is
+        // enough to know which end tag closes the geometry itself.
+        let mut depth = 0_usize;
         loop {
             match reader.read_event().map_err(xml_error)? {
-                quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
+                quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                    "avLst" => depth += 1,
+                    "gd" => {
+                        if let Some(value) = guide_adjust(&child) {
+                            adjust = Some(value);
+                        }
+                        skip_element(reader, &child)?;
+                    }
+                    _ => skip_element(reader, &child)?,
+                },
+                quick_xml::events::Event::Empty(child) => {
                     if child.local_name().as_ref() == "gd"
                         && let Some(value) = guide_adjust(&child)
                     {
                         adjust = Some(value);
                     }
                 }
-                quick_xml::events::Event::End(_) => break,
+                quick_xml::events::Event::End(_) => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
                 quick_xml::events::Event::Eof => {
                     return Err(PptxError::Structure("a:prstGeom has no end tag".to_owned()));
                 }

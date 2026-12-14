@@ -49,6 +49,10 @@ png.workspace = true
 lopdf.workspace = true
 
 [[example]]
+name = "pptx_demo"
+required-features = ["pptx", "cpu"]
+
+[[example]]
 name = "render_bench"
 required-features = ["tiny-skia"]
 

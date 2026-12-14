@@ -54,6 +54,8 @@ pub(crate) struct LevelStyle {
     pub paragraph: ParaStyle,
     /// Run properties of that level; `None` when the level sets none.
     pub run: Option<TextStyle>,
+    /// Bullet of that level; `None` when the level declares none.
+    pub bullet: Option<Bullet>,
 }
 
 /// Text properties per outline level, from `p:txStyles`.
@@ -131,6 +133,7 @@ fn parse_level_styles(
                     levels[index] = Some(LevelStyle {
                         paragraph: draft.style,
                         run: draft.default_run,
+                        bullet: draft.bullet,
                     });
                 } else {
                     skip_element(reader, &element)?;
@@ -216,7 +219,7 @@ impl TextBody {
 
 /// A bullet as written by the author, before it becomes marker text.
 #[derive(Clone, Debug, PartialEq)]
-enum Bullet {
+pub(crate) enum Bullet {
     /// No bullet at all.
     None,
     /// A literal bullet character.
@@ -396,6 +399,7 @@ fn parse_paragraph(
             .map(|level| level.paragraph.clone())
             .unwrap_or_default(),
         default_run: level_zero.and_then(|level| level.run.clone()),
+        bullet: level_zero.and_then(|level| level.bullet.clone()),
         ..ParaDraft::default()
     };
     let mut runs: Vec<Inline> = Vec::new();
@@ -403,16 +407,9 @@ fn parse_paragraph(
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "pPr" => {
-                    let inherited = draft.default_run.clone();
+                    let inherited = (draft.default_run.clone(), draft.bullet.clone());
                     parse_para_props(reader, ctx, &element, true, &mut draft)?;
-                    // A paragraph at a deeper level keeps that level's run
-                    // defaults when its own properties set none.
-                    if draft.default_run == inherited
-                        && let Some(level) = template.and_then(|template| template.level(draft.level))
-                        && level.run.is_some()
-                    {
-                        draft.default_run = level.run.clone();
-                    }
+                    inherit_level_defaults(&mut draft, template, inherited);
                 }
                 "r" => {
                     if let Some(inline) = parse_run(reader, ctx, draft.default_run.as_ref())? {
@@ -434,8 +431,12 @@ fn parse_paragraph(
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(element) => {
+                // PowerPoint writes a level-only paragraph as `<a:pPr lvl="1"/>`,
+                // so the empty form has to inherit the level's defaults too.
                 if element.local_name().as_ref() == "pPr" {
+                    let inherited = (draft.default_run.clone(), draft.bullet.clone());
                     parse_para_props(reader, ctx, &element, false, &mut draft)?;
+                    inherit_level_defaults(&mut draft, template, inherited);
                 }
                 if element.local_name().as_ref() == "br" {
                     let style = draft
@@ -482,6 +483,28 @@ fn parse_paragraph(
         // height of the paragraph mark, which takes the paragraph's run defaults.
         mark: draft.default_run,
     })
+}
+
+/// Take the run and bullet defaults of the paragraph's own level when the
+/// paragraph did not set them itself.
+fn inherit_level_defaults(
+    draft: &mut ParaDraft,
+    template: Option<&TemplateText>,
+    inherited: (Option<TextStyle>, Option<Bullet>),
+) {
+    let Some(level) = template.and_then(|template| template.level(draft.level)) else {
+        return;
+    };
+    if draft.default_run == inherited.0
+        && let Some(run) = &level.run
+    {
+        draft.default_run = Some(run.clone());
+    }
+    if draft.bullet == inherited.1
+        && let Some(bullet) = &level.bullet
+    {
+        draft.bullet = Some(bullet.clone());
+    }
 }
 
 /// Build the marker text (including its tab) for a bulleted paragraph.
