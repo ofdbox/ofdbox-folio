@@ -3,6 +3,13 @@
 Status: analysis only, no implementation. Branch `feat/pptx-support`, worktree
 `../folio-pptx`.
 
+> Progress (later than this analysis): Composed IR and `layout_composed` are in
+> `ofdbox-folio-ir`/`ofdbox-folio-layout`, and `ofdbox-folio-pptx` reads the
+> package, the presentation part and the slide shape tree (autoshapes,
+> connectors, groups, solid/gradient fills, strokes). Pictures, tables, charts,
+> text bodies and master/theme resolution are still open. See
+> [composed-ir.md](composed-ir.md) for the model and its contract.
+
 This note answers one question: **what stands between the current Folio IR stack and a
 usable `.pptx` reader/writer, and where are the hard parts?** It inventories what the IR
 already expresses, describes the parts of the PresentationML standard that matter here,

@@ -259,6 +259,54 @@ fn text_inside_a_translucent_group_is_in_page_space() {
 }
 
 #[test]
+fn a_scaled_group_scales_its_children() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    let mut flow = FlowBox::new(
+        Size::new(20.0, 10.0),
+        vec![Block::Paragraph(paragraph("Scaled"))],
+    );
+    flow.transform = Matrix::translate(10.0, 5.0);
+    page.items.push(ComposedItem::Group(ComposedGroup {
+        transform: Matrix::scale(2.0, 2.0),
+        children: vec![ComposedItem::Flow(flow)],
+        ..ComposedGroup::default()
+    }));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let bbox = fixed.pages[0].text.items[0].bbox;
+    // The child sits at (10, 5) inside the group, so it lands at (20, 10).
+    assert!((bbox.x - 20.0).abs() < 1.0, "x = {}", bbox.x);
+    assert!((bbox.y - 10.0).abs() < 2.0, "y = {}", bbox.y);
+}
+
+#[test]
+fn a_rotated_group_rotates_its_children() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    let mut flow = FlowBox::new(
+        Size::new(20.0, 10.0),
+        vec![Block::Paragraph(paragraph("Turned"))],
+    );
+    flow.transform = Matrix::translate(10.0, 0.0);
+    page.items.push(ComposedItem::Group(ComposedGroup {
+        // Rotate a quarter turn about the group origin.
+        transform: Matrix::rotate(std::f64::consts::FRAC_PI_2),
+        children: vec![ComposedItem::Flow(flow)],
+        ..ComposedGroup::default()
+    }));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let bbox = fixed.pages[0].text.items[0].bbox;
+    // Rotating the baseline start (10, 0) by 90 degrees clockwise lands on (0, 10);
+    // the glyph boxes that sat above the baseline now sit to its left.
+    assert!((-8.0..0.0).contains(&bbox.x), "x = {}", bbox.x);
+    assert!((bbox.y - 10.0).abs() < 4.0, "y = {}", bbox.y);
+}
+
+#[test]
 fn overflowing_text_never_adds_a_page() {
     let Some(mut fonts) = fonts() else {
         return;

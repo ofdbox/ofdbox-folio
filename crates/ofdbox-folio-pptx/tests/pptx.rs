@@ -234,6 +234,136 @@ impl ofdbox_folio_ir::FontProvider for NoFonts {
     }
 }
 
+/// Build a deck whose slides are given verbatim.
+fn deck_with_slides(bodies: &[String], size: &str) -> Vec<u8> {
+    let relations: Vec<(String, String)> = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            (
+                format!("rId{}", index + 2),
+                format!("slides/slide{}.xml", index + 1),
+            )
+        })
+        .collect();
+    let pairs: Vec<(&str, &str)> = relations
+        .iter()
+        .map(|(rel, target)| (rel.as_str(), target.as_str()))
+        .collect();
+    let mut parts: Vec<(String, String)> = vec![
+        ("_rels/.rels".to_owned(), root_rels()),
+        ("ppt/presentation.xml".to_owned(), presentation(&pairs, size)),
+        (
+            "ppt/_rels/presentation.xml.rels".to_owned(),
+            presentation_rels(&pairs),
+        ),
+    ];
+    for (index, body) in bodies.iter().enumerate() {
+        parts.push((format!("ppt/slides/slide{}.xml", index + 1), body.clone()));
+    }
+    let owned: Vec<(&str, &str)> = parts
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    package(&owned)
+}
+
+fn shape_slide(inner: &str) -> String {
+    format!(
+        r#"<p:sld xmlns:p="{PRESENTATIONML}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+             <p:cSld><p:spTree>{inner}</p:spTree></p:cSld>
+           </p:sld>"#
+    )
+}
+
+#[test]
+fn slide_shapes_reach_the_fixed_page() {
+    let body = shape_slide(
+        r#"<p:sp><p:spPr>
+             <a:xfrm><a:off x="914400" y="457200"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+             <a:prstGeom prst="rect"/>
+             <a:solidFill><a:srgbClr val="1F4E79"/></a:solidFill>
+           </p:spPr><p:txBody><a:p/></p:txBody></p:sp>"#,
+    );
+    let bytes = deck_with_slides(&[body], r#"<p:sldSz cx="12192000" cy="6858000"/>"#);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    assert_eq!(document.pages.len(), 1);
+    assert_eq!(document.pages[0].items.len(), 1);
+    assert!(document.validate().is_ok());
+
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut NoFonts).expect("typeset");
+    let elements = &fixed.pages[0].content.root.children;
+    assert_eq!(elements.len(), 1);
+    match &elements[0] {
+        ofdbox_folio_ir::Element::Path(path) => {
+            assert_eq!(
+                path.fill,
+                Some(ofdbox_folio_ir::Paint::Color(ofdbox_folio_ir::Rgba::from_rgb(
+                    0x1F, 0x4E, 0x79
+                )))
+            );
+            let origin = path.transform.transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
+            assert!((origin.x - 25.4).abs() < 1e-6, "x = {}", origin.x);
+            assert!((origin.y - 12.7).abs() < 1e-6, "y = {}", origin.y);
+        }
+        other => panic!("expected a path, got {other:?}"),
+    }
+    // The skipped text body is reported, not silently dropped.
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("text body"))
+    );
+}
+
+#[test]
+fn a_slide_group_scales_its_children() {
+    let body = shape_slide(
+        r#"<p:grpSp><p:grpSpPr>
+             <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/>
+               <a:chOff x="0" y="0"/><a:chExt cx="914400" cy="457200"/></a:xfrm>
+           </p:grpSpPr>
+           <p:sp><p:spPr>
+             <a:xfrm><a:off x="914400" y="0"/><a:ext cx="457200" cy="457200"/></a:xfrm>
+             <a:prstGeom prst="ellipse"/>
+           </p:spPr></p:sp>
+         </p:grpSp>"#,
+    );
+    let bytes = deck_with_slides(&[body], r#"<p:sldSz cx="12192000" cy="6858000"/>"#);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut NoFonts).expect("typeset");
+    let elements = &fixed.pages[0].content.root.children;
+    assert_eq!(elements.len(), 1, "{elements:?}");
+    match &elements[0] {
+        ofdbox_folio_ir::Element::Path(path) => {
+            // The child sits at 1 in inside the child space, and the group doubles
+            // it, so its local origin lands at 2 in.
+            let origin = path.transform.transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
+            assert!((origin.x - 50.8).abs() < 1e-6, "x = {}", origin.x);
+        }
+        other => panic!("expected a grouped path, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_slide_with_a_picture_is_reported() {
+    let body = shape_slide(
+        r#"<p:pic><p:nvPicPr/><p:blipFill/><p:spPr/></p:pic>"#,
+    );
+    let bytes = deck_with_slides(&[body], r#"<p:sldSz cx="12192000" cy="6858000"/>"#);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    assert!(document.pages[0].items.is_empty());
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("picture"))
+    );
+}
+
 #[test]
 fn a_slideless_deck_typesets_into_fixed_pages() {
     let document = read(&two_slides(), &PptxReadOptions::default()).expect("read");

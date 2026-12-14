@@ -1,0 +1,1067 @@
+//! Shape properties: transform, geometry, fill and line.
+//!
+//! Everything here works on one `p:sp`'s `p:spPr` subtree and converts EMU to
+//! millimetres on the way out, so the rest of the adapter never sees a DrawingML
+//! unit.
+//!
+//! Approximations, all recorded through [`ParseCtx`] instead of being dropped
+//! silently:
+//!
+//! - a preset geometry this slice does not implement yet falls back to its
+//!   bounding rectangle;
+//! - `a:custGeom` is not read yet;
+//! - theme colours (`a:schemeClr`) need the theme part, which is not read yet;
+//! - line gradients, pattern fills and effect lists are ignored.
+
+use std::collections::BTreeSet;
+
+use ofdbox_folio_ir::{
+    Diagnostic, DiagnosticCode, GradientStop, LinearGradient, Matrix, Paint, Path, Point, Rgba,
+    Size, StrokePaint, StrokeStyle,
+};
+
+use crate::PptxError;
+use crate::presentation::emu_to_mm;
+use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
+
+/// Accumulated state for one part being parsed.
+#[derive(Default)]
+pub(crate) struct ParseCtx {
+    /// Diagnostics collected while parsing.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Preset geometry names that fell back to a rectangle.
+    pub unsupported_presets: BTreeSet<String>,
+    /// Number of shapes whose text body was skipped.
+    pub skipped_text: usize,
+    /// Number of colours that needed the theme.
+    pub theme_colours: usize,
+    /// Number of custom geometries that were skipped.
+    pub skipped_custom_geometry: usize,
+    /// Number of pictures that were skipped.
+    pub skipped_pictures: usize,
+    /// Number of graphic frames (tables, charts, diagrams) that were skipped.
+    pub skipped_frames: usize,
+    /// Number of `mc:AlternateContent` blocks that were skipped.
+    pub skipped_alternate_content: usize,
+    /// Number of shapes without a placement of their own.
+    pub unplaced_shapes: usize,
+}
+
+impl ParseCtx {
+    /// Record a warning.
+    pub fn warn(&mut self, code: DiagnosticCode, message: impl Into<String>) {
+        self.diagnostics
+            .push(Diagnostic::warning(code, message));
+    }
+
+    /// Turn the accumulated counters into one diagnostic per category.
+    pub fn finish(&mut self) {
+        if !self.unsupported_presets.is_empty() {
+            let names: Vec<&str> = self
+                .unsupported_presets
+                .iter()
+                .map(String::as_str)
+                .collect();
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "preset shapes without a geometry yet were drawn as rectangles: {}",
+                    names.join(", ")
+                ),
+            );
+        }
+        if self.skipped_custom_geometry > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!(
+                    "{} custom geometry path(s) were not read and were drawn as rectangles",
+                    self.skipped_custom_geometry
+                ),
+            );
+        }
+        if self.theme_colours > 0 {
+            self.warn(
+                DiagnosticCode::Paint,
+                format!(
+                    "{} shape colour(s) refer to the theme, which is not read yet; those fills are missing",
+                    self.theme_colours
+                ),
+            );
+        }
+        if self.skipped_text > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!("{} text body/bodies were not read yet", self.skipped_text),
+            );
+        }
+        if self.skipped_pictures > 0 {
+            self.warn(
+                DiagnosticCode::UnsupportedObject,
+                format!("{} picture(s) were not read yet", self.skipped_pictures),
+            );
+        }
+        if self.skipped_frames > 0 {
+            self.warn(
+                DiagnosticCode::UnsupportedObject,
+                format!(
+                    "{} table/chart/diagram frame(s) were not read yet",
+                    self.skipped_frames
+                ),
+            );
+        }
+        if self.skipped_alternate_content > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!(
+                    "{} mc:AlternateContent block(s) were skipped to avoid drawing a shape twice",
+                    self.skipped_alternate_content
+                ),
+            );
+        }
+        if self.unplaced_shapes > 0 {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "{} shape(s) inherit their placement from the slide layout, which is not read yet; they were skipped",
+                    self.unplaced_shapes
+                ),
+            );
+        }
+    }
+}
+
+/// A shape transform: placement, size, rotation and flips.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Xfrm {
+    /// Offset from the parent origin, in millimetres.
+    pub offset: Point,
+    /// Extent in millimetres.
+    pub extent: Size,
+    /// Rotation in radians, clockwise, about the shape's centre.
+    pub rotation: f64,
+    /// Horizontal flip about the shape's centre.
+    pub flip_h: bool,
+    /// Vertical flip about the shape's centre.
+    pub flip_v: bool,
+    /// Child coordinate-space offset (`a:chOff`), groups only.
+    pub child_offset: Option<Point>,
+    /// Child coordinate-space extent (`a:chExt`), groups only.
+    pub child_extent: Option<Size>,
+}
+
+impl Xfrm {
+    /// The matrix from the shape's local space to its parent's space.
+    pub fn matrix(&self) -> Matrix {
+        let centre = Point::new(self.extent.width / 2.0, self.extent.height / 2.0);
+        let mut local = Matrix::IDENTITY;
+        if self.flip_h || self.flip_v {
+            let flip = Matrix::scale(
+                if self.flip_h { -1.0 } else { 1.0 },
+                if self.flip_v { -1.0 } else { 1.0 },
+            );
+            local = local.then(about(centre, flip));
+        }
+        if self.rotation != 0.0 {
+            local = local.then(about(centre, Matrix::rotate(self.rotation)));
+        }
+        local.then(Matrix::translate(self.offset.x, self.offset.y))
+    }
+
+    /// The matrix from a group's child space to the group's own parent.
+    pub fn group_matrix(&self) -> Matrix {
+        let (Some(child_offset), Some(child_extent)) = (self.child_offset, self.child_extent) else {
+            return self.matrix();
+        };
+        let scale_x = if child_extent.width > 0.0 {
+            self.extent.width / child_extent.width
+        } else {
+            1.0
+        };
+        let scale_y = if child_extent.height > 0.0 {
+            self.extent.height / child_extent.height
+        } else {
+            1.0
+        };
+        let translate = Matrix::translate(
+            self.offset.x - child_offset.x * scale_x,
+            self.offset.y - child_offset.y * scale_y,
+        );
+        // Scale first, then move into place.
+        let mut matrix = Matrix::scale(scale_x, scale_y).then(translate);
+        if self.rotation != 0.0 {
+            let centre = Point::new(
+                self.offset.x + self.extent.width / 2.0,
+                self.offset.y + self.extent.height / 2.0,
+            );
+            matrix = matrix.then(about(centre, Matrix::rotate(self.rotation)));
+        }
+        matrix
+    }
+
+    /// Whether the transform carries anything that places the shape.
+    pub fn is_placed(&self) -> bool {
+        self.extent.width > 0.0 || self.extent.height > 0.0
+    }
+}
+
+/// A transform that happens about `centre`.
+fn about(centre: Point, operation: Matrix) -> Matrix {
+    Matrix::translate(-centre.x, -centre.y)
+        .then(operation)
+        .then(Matrix::translate(centre.x, centre.y))
+}
+
+/// The geometry of a shape before it is resolved against its extent.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum GeometryKind {
+    /// An axis-aligned rectangle.
+    Rect,
+    /// A rectangle with rounded corners; the value is the corner fraction.
+    RoundRect {
+        /// Corner radius as a fraction of the shorter side.
+        adjust: f64,
+    },
+    /// An ellipse inscribed in the shape box.
+    Ellipse,
+    /// A straight line from the top-left to the bottom-right of the box.
+    Line,
+    /// A preset this slice does not implement.
+    Unsupported(String),
+}
+
+impl GeometryKind {
+    /// Resolve into a geometry and whether it is an approximation.
+    pub fn build(&self, extent: Size) -> (ofdbox_folio_ir::Geometry, bool) {
+        let width = extent.width.max(0.0);
+        let height = extent.height.max(0.0);
+        let rect = ofdbox_folio_ir::Rect::new(0.0, 0.0, width, height);
+        match self {
+            Self::Rect => (ofdbox_folio_ir::Geometry::Rect(rect), false),
+            Self::RoundRect { adjust } => (
+                ofdbox_folio_ir::Geometry::RoundRect {
+                    rect,
+                    radius: adjust.clamp(0.0, 0.5) * width.min(height),
+                },
+                false,
+            ),
+            Self::Ellipse => (ofdbox_folio_ir::Geometry::Ellipse(rect), false),
+            Self::Line => {
+                let mut path = Path::new();
+                path.move_to(Point::new(0.0, 0.0));
+                path.line_to(Point::new(width, height));
+                (ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)), false)
+            }
+            Self::Unsupported(_) => (ofdbox_folio_ir::Geometry::Rect(rect), true),
+        }
+    }
+}
+
+/// The fill of a shape before it is resolved against its extent.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FillSpec {
+    /// A solid colour.
+    Solid(Rgba),
+    /// A linear gradient with an angle in radians; `radial` marks a path
+    /// gradient, which is approximated with a linear one.
+    Gradient {
+        /// Colour stops.
+        stops: Vec<GradientStop>,
+        /// Angle in radians, clockwise from the positive x axis.
+        angle: f64,
+        /// Whether the source was a path gradient.
+        radial: bool,
+    },
+}
+
+impl FillSpec {
+    /// Resolve into a paint over a box of the given extent.
+    pub fn build(&self, extent: Size) -> Paint {
+        match self {
+            Self::Solid(color) => Paint::Color(*color),
+            Self::Gradient { stops, angle, .. } => {
+                if stops.len() < 2 {
+                    return Paint::Color(stops.first().map_or(Rgba::BLACK, |stop| stop.color));
+                }
+                let (start, end) = gradient_line(extent, *angle);
+                Paint::LinearGradient(LinearGradient {
+                    start,
+                    end,
+                    stops: stops.clone(),
+                    extend: ofdbox_folio_ir::GradientExtend::Pad,
+                })
+            }
+        }
+    }
+}
+
+/// The line a gradient of the given angle runs along inside a box.
+///
+/// DrawingML measures the angle clockwise from the positive x axis and stretches
+/// the gradient over the box, so the line is the box's projection onto that
+/// direction.
+fn gradient_line(extent: Size, angle: f64) -> (Point, Point) {
+    let (sin, cos) = angle.sin_cos();
+    let centre = Point::new(extent.width / 2.0, extent.height / 2.0);
+    let half = (extent.width * cos.abs() + extent.height * sin.abs()) / 2.0;
+    (
+        Point::new(centre.x - cos * half, centre.y - sin * half),
+        Point::new(centre.x + cos * half, centre.y + sin * half),
+    )
+}
+
+/// A parsed `p:spPr`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShapeProperties {
+    /// Placement and rotation.
+    pub xfrm: Xfrm,
+    /// Outline.
+    pub geometry: Option<GeometryKind>,
+    /// Fill.
+    pub fill: Option<FillSpec>,
+    /// Stroke, already resolved.
+    pub stroke: Option<StrokePaint>,
+}
+
+impl ShapeProperties {
+    /// Convert into the three pieces of a composed shape.
+    pub fn build(&self) -> (ofdbox_folio_ir::Geometry, Option<Paint>, Option<StrokePaint>, bool) {
+        let (geometry, approximated) = self
+            .geometry
+            .clone()
+            .unwrap_or(GeometryKind::Rect)
+            .build(self.xfrm.extent);
+        let fill = self.fill.as_ref().map(|fill| fill.build(self.xfrm.extent));
+        (geometry, fill, self.stroke.clone(), approximated)
+    }
+}
+
+/// Parse a `p:spPr` subtree; the caller has consumed its start tag.
+pub(crate) fn parse_sp_pr(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<ShapeProperties, PptxError> {
+    let mut properties = ShapeProperties::default();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => {
+                handle_property(reader, ctx, &element, &mut properties, true)?;
+            }
+            quick_xml::events::Event::Empty(element) => {
+                handle_property(reader, ctx, &element, &mut properties, false)?;
+            }
+            quick_xml::events::Event::End(_) => return Ok(properties),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:spPr has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn handle_property(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    properties: &mut ShapeProperties,
+    has_children: bool,
+) -> Result<(), PptxError> {
+    let name = element.local_name().as_ref().to_owned();
+    match name.as_str() {
+        "xfrm" => {
+            properties.xfrm = parse_xfrm(reader, element, has_children)?;
+        }
+        "prstGeom" => {
+            properties.geometry = Some(parse_prst_geom(reader, ctx, element, has_children)?);
+        }
+        "custGeom" => {
+            ctx.skipped_custom_geometry += 1;
+            if has_children {
+                skip_element(reader, element)?;
+            }
+        }
+        "solidFill" => {
+            properties.fill = parse_solid_fill(reader, ctx, element, has_children)?
+                .map(FillSpec::Solid);
+        }
+        "gradFill" => {
+            properties.fill = parse_gradient_fill(reader, ctx, element, has_children)?;
+        }
+        "noFill" | "grpFill" => {
+            properties.fill = None;
+            if has_children {
+                skip_element(reader, element)?;
+            }
+        }
+        "pattFill" | "blipFill" => {
+            ctx.warn(
+                DiagnosticCode::Paint,
+                format!("{name} is not supported on a shape yet; the shape is unfilled"),
+            );
+            properties.fill = None;
+            if has_children {
+                skip_element(reader, element)?;
+            }
+        }
+        "ln" => {
+            properties.stroke = parse_line(reader, ctx, element, has_children)?;
+        }
+        _ => {
+            if has_children {
+                skip_element(reader, element)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_xfrm(
+    reader: &mut XmlReader<'_>,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Xfrm, PptxError> {
+    let mut xfrm = Xfrm::default();
+    if let Some(rotation) = attr_f64(element, "rot") {
+        xfrm.rotation = rotation / 60_000.0 * std::f64::consts::PI / 180.0;
+    }
+    xfrm.flip_h = attr(element, "flipH").as_deref() == Some("1")
+        || attr(element, "flipH").as_deref() == Some("true");
+    xfrm.flip_v = attr(element, "flipV").as_deref() == Some("1")
+        || attr(element, "flipV").as_deref() == Some("true");
+    if !has_children {
+        return Ok(xfrm);
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
+                match child.local_name().as_ref() {
+                    "off" => {
+                        xfrm.offset = Point::new(
+                            attr_u64(&child, "x").map_or(0.0, |value| {
+                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            }),
+                            attr_u64(&child, "y").map_or(0.0, |value| {
+                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            }),
+                        );
+                    }
+                    "ext" => {
+                        xfrm.extent = Size::new(
+                            attr_u64(&child, "cx").map_or(0.0, |value| {
+                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            }),
+                            attr_u64(&child, "cy").map_or(0.0, |value| {
+                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            }),
+                        );
+                    }
+                    "chOff" => {
+                        xfrm.child_offset = Some(Point::new(
+                            attr_u64(&child, "x").map_or(0.0, |value| {
+                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            }),
+                            attr_u64(&child, "y").map_or(0.0, |value| {
+                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            }),
+                        ));
+                    }
+                    "chExt" => {
+                        xfrm.child_extent = Some(Size::new(
+                            attr_u64(&child, "cx").map_or(0.0, |value| {
+                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            }),
+                            attr_u64(&child, "cy").map_or(0.0, |value| {
+                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            }),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(xfrm),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:xfrm has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_prst_geom(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<GeometryKind, PptxError> {
+    let preset = attr(element, "prst").unwrap_or_default();
+    let mut adjust = None;
+    if has_children {
+        loop {
+            match reader.read_event().map_err(xml_error)? {
+                quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
+                    if child.local_name().as_ref() == "gd"
+                        && let Some(value) = guide_adjust(&child)
+                    {
+                        adjust = Some(value);
+                    }
+                }
+                quick_xml::events::Event::End(_) => break,
+                quick_xml::events::Event::Eof => {
+                    return Err(PptxError::Structure("a:prstGeom has no end tag".to_owned()));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(match preset.as_str() {
+        "rect" => GeometryKind::Rect,
+        "roundRect" => GeometryKind::RoundRect {
+            // DrawingML's default corner fraction for roundRect.
+            adjust: adjust.unwrap_or(16_667.0 / 100_000.0),
+        },
+        "ellipse" => GeometryKind::Ellipse,
+        "line" | "straightConnector1" => GeometryKind::Line,
+        other => {
+            ctx.unsupported_presets.insert(other.to_owned());
+            GeometryKind::Unsupported(other.to_owned())
+        }
+    })
+}
+
+/// Read the adjustment value from `a:gd fmla="val 16667"`; returns the raw value.
+fn guide_adjust(element: &quick_xml::events::BytesStart<'_>) -> Option<f64> {
+    let name = attr(element, "name")?;
+    if name != "adj" && name != "adj1" {
+        return None;
+    }
+    let formula = attr(element, "fmla")?;
+    formula
+        .trim()
+        .strip_prefix("val ")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+}
+
+fn parse_solid_fill(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    _element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<Rgba>, PptxError> {
+    if !has_children {
+        return Ok(None);
+    }
+    let color = loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => {
+                break parse_color(reader, ctx, &child, true)?;
+            }
+            quick_xml::events::Event::Empty(child) => {
+                break parse_color(reader, ctx, &child, false)?;
+            }
+            quick_xml::events::Event::End(_) => return Ok(None),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:solidFill has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    };
+    // Consume the rest of the fill element.
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:solidFill has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    Ok(color)
+}
+
+fn parse_gradient_fill(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<FillSpec>, PptxError> {
+    if !has_children {
+        return Ok(None);
+    }
+    let _ = element;
+    let mut stops: Vec<GradientStop> = Vec::new();
+    let mut angle = 0.0;
+    let mut radial = false;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                "gsLst" => parse_gs_list(reader, ctx, &mut stops)?,
+                "lin" => {
+                    angle = attr_f64(&child, "ang").unwrap_or(0.0) / 60_000.0
+                        * std::f64::consts::PI
+                        / 180.0;
+                    skip_element(reader, &child)?;
+                }
+                "path" => {
+                    radial = true;
+                    skip_element(reader, &child)?;
+                }
+                _ => skip_element(reader, &child)?,
+            },
+            quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "lin" => {
+                    angle = attr_f64(&child, "ang").unwrap_or(0.0) / 60_000.0
+                        * std::f64::consts::PI
+                        / 180.0;
+                }
+                "path" => radial = true,
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:gradFill has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    if stops.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(FillSpec::Gradient {
+        stops,
+        angle,
+        radial,
+    }))
+}
+
+/// Read an `a:gsLst` subtree; the caller has consumed its start tag.
+fn parse_gs_list(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    stops: &mut Vec<GradientStop>,
+) -> Result<(), PptxError> {
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => {
+                if child.local_name().as_ref() == "gs" {
+                    let position = attr_f64(&child, "pos").unwrap_or(0.0) / 100_000.0;
+                    if let Some(color) = parse_first_color(reader, ctx)? {
+                        stops.push(GradientStop {
+                            offset: position.clamp(0.0, 1.0),
+                            color,
+                        });
+                    }
+                } else {
+                    skip_element(reader, &child)?;
+                }
+            }
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:gsLst has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read the first colour inside the current element, then consume to its end.
+fn parse_first_color(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<Option<Rgba>, PptxError> {
+    let color = loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => {
+                break parse_color(reader, ctx, &child, true)?;
+            }
+            quick_xml::events::Event::Empty(child) => {
+                break parse_color(reader, ctx, &child, false)?;
+            }
+            quick_xml::events::Event::End(_) => break None,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:gs has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    };
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:gs has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    Ok(color)
+}
+
+/// Parse one DrawingML colour element, including its alpha transform.
+fn parse_color(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<Rgba>, PptxError> {
+    let mut color = color_from_attributes(ctx, element);
+    if !has_children {
+        return Ok(color);
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
+                if child.local_name().as_ref() == "alpha"
+                    && let Some(value) = attr_u64(&child, "val")
+                    && let Some(color) = color.as_mut()
+                {
+                    let factor = (value.min(100_000) as f64 / 100_000.0) * f64::from(color.a);
+                    color.a = factor.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(color),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("colour element has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn color_from_attributes(
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+) -> Option<Rgba> {
+    match element.local_name().as_ref() {
+        "srgbClr" => attr(element, "val").and_then(|value| hex_color(&value)),
+        "sysClr" => attr(element, "lastClr").and_then(|value| hex_color(&value)),
+        "prstClr" => attr(element, "val").and_then(|value| preset_color(&value)),
+        "schemeClr" => {
+            ctx.theme_colours += 1;
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Parse `RRGGBB`.
+fn hex_color(value: &str) -> Option<Rgba> {
+    let value = value.trim();
+    if value.len() != 6 {
+        return None;
+    }
+    let red = u8::from_str_radix(&value[0..2], 16).ok()?;
+    let green = u8::from_str_radix(&value[2..4], 16).ok()?;
+    let blue = u8::from_str_radix(&value[4..6], 16).ok()?;
+    Some(Rgba::from_rgb(red, green, blue))
+}
+
+/// The handful of preset colours that appear outside themes.
+fn preset_color(name: &str) -> Option<Rgba> {
+    Some(match name {
+        "black" => Rgba::from_rgb(0, 0, 0),
+        "white" => Rgba::from_rgb(255, 255, 255),
+        "red" => Rgba::from_rgb(255, 0, 0),
+        "green" => Rgba::from_rgb(0, 128, 0),
+        "blue" => Rgba::from_rgb(0, 0, 255),
+        "yellow" => Rgba::from_rgb(255, 255, 0),
+        "gray" | "grey" => Rgba::from_rgb(128, 128, 128),
+        _ => return None,
+    })
+}
+
+fn parse_line(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<StrokePaint>, PptxError> {
+    let width = attr_u64(element, "w").map_or(0.0, |value| {
+        emu_to_mm(i64::try_from(value).unwrap_or(0))
+    });
+    if width <= 0.0 {
+        // A line of zero width paints nothing.
+        if has_children {
+            skip_element(reader, element)?;
+        }
+        return Ok(None);
+    }
+    let mut paint: Option<Paint> = None;
+    let mut dash: Option<String> = None;
+    let mut cap = ofdbox_folio_ir::LineCap::Butt;
+    let mut join = ofdbox_folio_ir::LineJoin::Miter;
+    if let Some(value) = attr(element, "cap") {
+        cap = match value.as_str() {
+            "rnd" => ofdbox_folio_ir::LineCap::Round,
+            "sq" => ofdbox_folio_ir::LineCap::Square,
+            _ => ofdbox_folio_ir::LineCap::Butt,
+        };
+    }
+    if !has_children {
+        return Ok(None);
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                "solidFill" => {
+                    let color = parse_solid_fill(reader, ctx, &child, true)?;
+                    paint = color.map(Paint::Color);
+                }
+                "noFill" => {
+                    skip_element(reader, &child)?;
+                    return Ok(None);
+                }
+                "prstDash" => {
+                    dash = attr(&child, "val");
+                    skip_element(reader, &child)?;
+                }
+                "round" => {
+                    join = ofdbox_folio_ir::LineJoin::Round;
+                    skip_element(reader, &child)?;
+                }
+                "bevel" => {
+                    join = ofdbox_folio_ir::LineJoin::Bevel;
+                    skip_element(reader, &child)?;
+                }
+                "miter" => {
+                    join = ofdbox_folio_ir::LineJoin::Miter;
+                    skip_element(reader, &child)?;
+                }
+                _ => skip_element(reader, &child)?,
+            },
+            quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "prstDash" => dash = attr(&child, "val"),
+                "round" => join = ofdbox_folio_ir::LineJoin::Round,
+                "bevel" => join = ofdbox_folio_ir::LineJoin::Bevel,
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:ln has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    let paint = paint.unwrap_or(Paint::Color(Rgba::BLACK));
+    Ok(Some(StrokePaint {
+        paint,
+        style: StrokeStyle {
+            width,
+            cap,
+            join,
+            dash: dash_pattern(dash.as_deref(), width),
+            dash_offset: 0.0,
+            miter_limit: 4.0,
+        },
+    }))
+}
+
+/// DrawingML dash presets are multiples of the line width.
+fn dash_pattern(preset: Option<&str>, width: f64) -> Vec<f64> {
+    let multipliers: &[f64] = match preset {
+        Some("solid") | None => &[],
+        Some("dot") | Some("sysDot") => &[1.0, 3.0],
+        Some("dash") => &[4.0, 3.0],
+        Some("lgDash") => &[8.0, 3.0],
+        Some("dashDot") => &[4.0, 3.0, 1.0, 3.0],
+        Some("lgDashDot") => &[8.0, 3.0, 1.0, 3.0],
+        Some("lgDashDotDot") => &[8.0, 3.0, 1.0, 3.0, 1.0, 3.0],
+        Some("sysDash") => &[3.0, 1.0],
+        Some("sysDashDot") => &[3.0, 1.0, 1.0, 1.0],
+        Some("sysDashDotDot") => &[3.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        _ => &[],
+    };
+    multipliers.iter().map(|value| value * width).collect()
+}
+
+/// Parse a `p:grpSpPr` subtree and return the group transform.
+pub(crate) fn parse_group_properties(reader: &mut XmlReader<'_>) -> Result<Xfrm, PptxError> {
+    let mut xfrm = Xfrm::default();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => {
+                if element.local_name().as_ref() == "xfrm" {
+                    xfrm = parse_xfrm(reader, &element, true)?;
+                } else {
+                    skip_element(reader, &element)?;
+                }
+            }
+            quick_xml::events::Event::Empty(element) => {
+                if element.local_name().as_ref() == "xfrm" {
+                    xfrm = parse_xfrm(reader, &element, false)?;
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(xfrm),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:grpSpPr has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Convert millimetres to EMU; kept for symmetry in tests.
+#[cfg(test)]
+fn _unused_mm_to_emu(mm: f64) -> i64 {
+    crate::presentation::mm_to_emu(mm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xml::XmlReader;
+
+    fn parse(fragment: &str) -> (ShapeProperties, ParseCtx) {
+        let mut reader = XmlReader::from_str(fragment);
+        // Consume the spPr start tag.
+        reader.read_event().expect("start");
+        let mut ctx = ParseCtx::default();
+        let properties = parse_sp_pr(&mut reader, &mut ctx).expect("parse");
+        (properties, ctx)
+    }
+
+    #[test]
+    fn reads_offset_extent_and_fill() {
+        let (properties, ctx) = parse(
+            r#"<p:spPr><a:xfrm><a:off x="914400" y="457200"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+               <a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="FF8800"/></a:solidFill></p:spPr>"#,
+        );
+        assert!((properties.xfrm.offset.x - 25.4).abs() < 1e-9);
+        assert!((properties.xfrm.offset.y - 12.7).abs() < 1e-9);
+        assert!((properties.xfrm.extent.width - 50.8).abs() < 1e-9);
+        assert!((properties.xfrm.extent.height - 25.4).abs() < 1e-9);
+        assert_eq!(
+            properties.fill,
+            Some(FillSpec::Solid(Rgba::from_rgb(0xFF, 0x88, 0x00)))
+        );
+        assert!(properties.stroke.is_none());
+        assert!(ctx.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn reads_rotation_and_flips() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:xfrm rot="5400000" flipH="1"><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm></p:spPr>"#,
+        );
+        assert!((properties.xfrm.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert!(properties.xfrm.flip_h);
+        assert!(!properties.xfrm.flip_v);
+    }
+
+    #[test]
+    fn rotation_happens_about_the_shape_centre() {
+        let mut xfrm = Xfrm {
+            offset: Point::new(0.0, 0.0),
+            extent: Size::new(100.0, 50.0),
+            ..Xfrm::default()
+        };
+        xfrm.rotation = std::f64::consts::FRAC_PI_2;
+        let corner = xfrm.matrix().transform_point(Point::new(0.0, 0.0));
+        assert!((corner.x - 75.0).abs() < 1e-9, "x = {}", corner.x);
+        assert!((corner.y + 25.0).abs() < 1e-9, "y = {}", corner.y);
+    }
+
+    #[test]
+    fn group_matrix_maps_the_child_space_onto_the_group_box() {
+        let mut xfrm = Xfrm {
+            offset: Point::new(10.0, 20.0),
+            extent: Size::new(200.0, 100.0),
+            ..Xfrm::default()
+        };
+        xfrm.child_offset = Some(Point::new(0.0, 0.0));
+        xfrm.child_extent = Some(Size::new(100.0, 50.0));
+        let matrix = xfrm.group_matrix();
+        let origin = matrix.transform_point(Point::new(0.0, 0.0));
+        assert!((origin.x - 10.0).abs() < 1e-9);
+        assert!((origin.y - 20.0).abs() < 1e-9);
+        let corner = matrix.transform_point(Point::new(100.0, 50.0));
+        assert!((corner.x - 210.0).abs() < 1e-9);
+        assert!((corner.y - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unknown_presets_fall_back_to_a_rectangle() {
+        let (properties, mut ctx) = parse(
+            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="star5"/></p:spPr>"#,
+        );
+        let (geometry, _, _, approximated) = properties.build();
+        assert!(approximated);
+        assert!(matches!(geometry, ofdbox_folio_ir::Geometry::Rect(_)));
+        ctx.finish();
+        assert_eq!(ctx.diagnostics.len(), 1);
+        assert!(ctx.diagnostics[0].message.contains("star5"));
+    }
+
+    #[test]
+    fn round_rect_reads_its_adjustment() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="457200"/></a:xfrm>
+               <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 50000"/></a:avLst></a:prstGeom></p:spPr>"#,
+        );
+        let (geometry, _, _, approximated) = properties.build();
+        assert!(!approximated);
+        match geometry {
+            ofdbox_folio_ir::Geometry::RoundRect { radius, .. } => {
+                // Half the shorter side, times the 0.5 adjustment fraction.
+                assert!((radius - 6.35).abs() < 1e-6, "radius = {radius}");
+            }
+            other => panic!("expected a round rect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gradient_stops_and_angle_are_read() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:xfrm><a:ext cx="1828800" cy="914400"/></a:xfrm>
+               <a:gradFill><a:gsLst>
+                 <a:gs pos="0"><a:srgbClr val="000000"/></a:gs>
+                 <a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>
+               </a:gsLst><a:lin ang="5400000"/></a:gradFill></p:spPr>"#,
+        );
+        match properties.fill {
+            Some(FillSpec::Gradient { stops, angle, .. }) => {
+                assert_eq!(stops.len(), 2);
+                assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+                assert_eq!(stops[1].color, Rgba::WHITE);
+            }
+            other => panic!("expected a gradient, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn alpha_modifies_the_colour() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:solidFill><a:srgbClr val="FF0000"><a:alpha val="50000"/></a:srgbClr></a:solidFill></p:spPr>"#,
+        );
+        match properties.fill {
+            Some(FillSpec::Solid(color)) => assert_eq!(color.a, 128),
+            other => panic!("expected a solid colour, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn theme_colours_are_counted_not_invented() {
+        let (properties, mut ctx) = parse(
+            r#"<p:spPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:spPr>"#,
+        );
+        assert!(properties.fill.is_none());
+        assert_eq!(ctx.theme_colours, 1);
+        ctx.finish();
+        assert_eq!(ctx.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn line_width_and_dash_are_read() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:prstGeom prst="line"/><a:ln w="25400"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:prstDash val="dash"/></a:ln></p:spPr>"#,
+        );
+        let stroke = properties.stroke.expect("stroke");
+        assert!((stroke.style.width - 25.4 / 36.0).abs() < 1e-9);
+        assert_eq!(stroke.style.dash.len(), 2);
+        assert!((stroke.style.dash[0] - 4.0 * stroke.style.width).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_zero_width_line_is_not_drawn() {
+        let (properties, _) = parse(r#"<p:spPr><a:ln w="0"/></p:spPr>"#);
+        assert!(properties.stroke.is_none());
+    }
+}
