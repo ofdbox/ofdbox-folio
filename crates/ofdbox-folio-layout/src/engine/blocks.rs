@@ -32,8 +32,9 @@ impl<'a> Engine<'a> {
         for (index, block) in blocks.iter().enumerate() {
             self.break_for_keep_with_next(blocks, index, width);
             self.place_block(block);
-            // A picture that owns an otherwise empty paragraph keeps its height, as Word,
-            // LibreOffice and WPS show: the text after it starts below the picture.
+            // A paragraph that holds nothing but an in-front picture keeps the picture's
+            // height, the way Word and LibreOffice lay that anchor out: the picture defines the
+            // line, so the text after it starts below the picture rather than beside the anchor.
             if let Block::Floating(object) = block {
                 let alone = index > 0
                     && matches!(&blocks[index - 1], Block::Paragraph(p) if p.runs.is_empty());

@@ -182,6 +182,20 @@ impl<'a> Builder<'a> {
                     if top && is_element(&element, "sectPr") {
                         let props = parse_section_props(reader, &element)?;
                         self.section_props.merge(&props);
+                    } else if is_element(&element, "p") {
+                        // Word writes an empty paragraph as `<w:p/>`. Dropping it lost the blank
+                        // lines a document uses to separate its blocks, together with the space
+                        // before and after each of them.
+                        let style = self
+                            .styles
+                            .resolve_para(&crate::props::RawParaProps::default())
+                            .to_style();
+                        blocks.push(Block::Paragraph(Paragraph {
+                            style,
+                            runs: Vec::new(),
+                            heading_level: None,
+                            anchor: None,
+                        }));
                     }
                 }
                 quick_xml::events::Event::End(element) => {

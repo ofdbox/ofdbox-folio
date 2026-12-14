@@ -844,6 +844,14 @@ impl<'a> Engine<'a> {
         }
 
         let line_count = lines.len();
+        // An empty paragraph is still a line of text, with the space before and after it, as
+        // Word lays it out.
+        if lines.is_empty() {
+            self.advance_space(style.space_before);
+            self.cursor += 12.0 * 25.4 / 72.0 * 1.2;
+            self.advance_space(style.space_after);
+            return;
+        }
 
         // Square floating objects: paragraphs that vertically overlap the object
         // are re-laid out line by line (each line breaks against the width
