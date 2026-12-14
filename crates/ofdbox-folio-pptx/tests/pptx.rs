@@ -737,6 +737,170 @@ fn a_package_without_a_theme_reports_unresolved_scheme_colours() {
     );
 }
 
+/// A deck with a master, a layout and one slide whose title placeholder has no
+/// placement of its own.
+fn layout_deck() -> Vec<u8> {
+    let slide_layout_rel =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout";
+    let master_rel =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster";
+    let master = format!(
+        r#"<p:sldMaster xmlns:p="{PRESENTATIONML}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+             <p:cSld><p:spTree>
+               <p:sp><p:nvSpPr><p:cNvPr id="2" name="Master Background"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                 <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="6858000"/></a:xfrm>
+                   <a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="101010"/></a:solidFill></p:spPr></p:sp>
+               <p:sp><p:nvSpPr><p:cNvPr id="3" name="Title Placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                 <p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="10000000" cy="1500000"/></a:xfrm></p:spPr>
+                 <p:txBody><a:bodyPr/><a:lstStyle/>
+                   <a:p><a:r><a:t>Click to edit Master title style</a:t></a:r></a:p></p:txBody></p:sp>
+             </p:spTree></p:cSld>
+             <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2"
+               accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6"
+               hlink="hlink" folHlink="folHlink"/>
+             <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
+             <p:txStyles>
+               <p:titleStyle><a:lvl1pPr><a:defRPr sz="4000"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle>
+               <p:bodyStyle><a:lvl1pPr><a:defRPr sz="2000"/></a:lvl1pPr></p:bodyStyle>
+               <p:otherStyle><a:lvl1pPr><a:defRPr sz="1200"/></a:lvl1pPr></p:otherStyle>
+             </p:txStyles>
+           </p:sldMaster>"#
+    );
+    let layout = format!(
+        r#"<p:sldLayout xmlns:p="{PRESENTATIONML}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" type="title">
+             <p:cSld><p:spTree>
+               <p:sp><p:nvSpPr><p:cNvPr id="2" name="Layout Bar"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                 <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="457200"/></a:xfrm>
+                   <a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="CC0000"/></a:solidFill></p:spPr></p:sp>
+               <p:sp><p:nvSpPr><p:cNvPr id="3" name="Title Placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                 <p:spPr><a:xfrm><a:off x="914400" y="457200"/><a:ext cx="10972800" cy="1143000"/></a:xfrm></p:spPr>
+                 <p:txBody><a:bodyPr/><a:lstStyle/>
+                   <a:p><a:r><a:t>Click to edit Master title style</a:t></a:r></a:p></p:txBody></p:sp>
+             </p:spTree></p:cSld>
+           </p:sldLayout>"#
+    );
+    let slide = format!(
+        r#"<p:sld xmlns:p="{PRESENTATIONML}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+             <p:cSld><p:spTree>
+               <p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+                 <p:spPr/>
+                 <p:txBody><a:bodyPr/><a:lstStyle/>
+                   <a:p><a:r><a:rPr lang="en-US"/><a:t>Hello Template</a:t></a:r></a:p></p:txBody></p:sp>
+             </p:spTree></p:cSld>
+           </p:sld>"#
+    );
+    let parts: Vec<(String, Vec<u8>)> = vec![
+        ("_rels/.rels".to_owned(), root_rels().into_bytes()),
+        (
+            "ppt/presentation.xml".to_owned(),
+            format!(
+                r#"<p:presentation xmlns:p="{PRESENTATIONML}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                     <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
+                     <p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>
+                     <p:sldSz cx="12192000" cy="6858000"/>
+                   </p:presentation>"#
+            )
+            .into_bytes(),
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels".to_owned(),
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                     <Relationship Id="rId1" Type="{master_rel}" Target="slideMasters/slideMaster1.xml"/>
+                     <Relationship Id="rId2" Type="{SLIDE}" Target="slides/slide1.xml"/>
+                   </Relationships>"#
+            )
+            .into_bytes(),
+        ),
+        ("ppt/slideMasters/slideMaster1.xml".to_owned(), master.into_bytes()),
+        (
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".to_owned(),
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                     <Relationship Id="rId1" Type="{slide_layout_rel}" Target="../slideLayouts/slideLayout1.xml"/>
+                     <Relationship Id="rId2"
+                       Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"
+                       Target="../theme/theme1.xml"/>
+                   </Relationships>"#
+            )
+            .into_bytes(),
+        ),
+        ("ppt/slideLayouts/slideLayout1.xml".to_owned(), layout.into_bytes()),
+        ("ppt/slides/slide1.xml".to_owned(), slide.into_bytes()),
+        (
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                     <Relationship Id="rId1" Type="{slide_layout_rel}" Target="../slideLayouts/slideLayout1.xml"/>
+                   </Relationships>"#
+            )
+            .into_bytes(),
+        ),
+        ("ppt/theme/theme1.xml".to_owned(), THEME_PART.as_bytes().to_vec()),
+    ];
+    let owned: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_slice()))
+        .collect();
+    package_parts(&owned)
+}
+
+#[test]
+fn a_slide_inherits_its_placeholder_placement_from_the_layout() {
+    let document = read(&layout_deck(), &PptxReadOptions::default()).expect("read");
+    assert_eq!(document.pages[0].items.len(), 3, "{:?}", document.pages[0].items);
+    // The master's shape paints first, then the layout's, then the slide's.
+    let ofdbox_folio_ir::ComposedItem::Shape(title) = &document.pages[0].items[2] else {
+        panic!("expected the title shape");
+    };
+    // Placement comes from the layout: (1 in, 0.5 in), 12 in by 1.25 in.
+    assert!((title.transform.e - 25.4).abs() < 1e-6, "x = {}", title.transform.e);
+    assert!((title.transform.f - 12.7).abs() < 1e-6, "y = {}", title.transform.f);
+    let text = title.text.as_ref().expect("the title carries text");
+    assert!((text.extent.width - 304.8).abs() < 1e-6, "{}", text.extent.width);
+    assert!((text.extent.height - 31.75).abs() < 1e-6, "{}", text.extent.height);
+}
+
+#[test]
+fn a_slide_title_takes_its_run_size_from_the_master_styles() {
+    let document = read(&layout_deck(), &PptxReadOptions::default()).expect("read");
+    let ofdbox_folio_ir::ComposedItem::Shape(title) = &document.pages[0].items[2] else {
+        panic!("expected the title shape");
+    };
+    let text = title.text.as_ref().expect("text");
+    let ofdbox_folio_ir::Block::Paragraph(paragraph) = &text.blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    let ofdbox_folio_ir::Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a run");
+    };
+    assert_eq!(run.style.size, ofdbox_folio_ir::Twips::from_pt(40.0));
+    // tx1 resolves through the master map onto the theme's dark colour.
+    assert_eq!(run.style.color, ofdbox_folio_ir::Rgba::BLACK);
+    assert!(
+        !document
+            .report
+            .warnings()
+            .any(|diagnostic| diagnostic.message.contains("inherit their placement")),
+        "{:?}",
+        document.report.diagnostics
+    );
+}
+
+#[test]
+fn master_and_layout_prompt_text_is_never_drawn() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let document = read(&layout_deck(), &PptxReadOptions::default()).expect("read");
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut fonts).expect("typeset");
+    let text = fixed.pages[0].text.plain_text();
+    assert!(text.contains("Hello Template"), "{text}");
+    assert!(!text.contains("Click to edit"), "{text}");
+    // The master background and the layout bar are on the page too.
+    assert!(fixed.pages[0].content.root.children.len() >= 3);
+}
+
 #[test]
 fn a_slideless_deck_typesets_into_fixed_pages() {
     let document = read(&two_slides(), &PptxReadOptions::default()).expect("read");

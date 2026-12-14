@@ -1,24 +1,27 @@
-//! Slide shape tree parsing: `p:spTree` and the shapes and pictures inside it.
+//! Slide shape tree parsing: `p:spTree` and the shapes, pictures and text inside
+//! it, plus the template mode used for masters and layouts.
 //!
-//! This slice reads what makes a slide recognisable: rectangles, rounded
-//! rectangles, ellipses, lines and connector shapes with their placement,
-//! rotation, flips, solid or gradient fills, strokes and grouping, plus
-//! pictures. Tables, charts, diagrams and text bodies are recognised and
-//! reported, not invented.
+//! A shape's placement, rotation and flips are converted from EMU to millimetres
+//! here, and its own space stays `0,0 .. extent`; the transform carries the rest,
+//! exactly as Fixed IR expects. Text bodies become flow boxes and are typeset by
+//! the page engine.
 //!
-//! Every coordinate is converted from EMU to millimetres here, and a shape's own
-//! space stays `0,0 .. extent`; the transform carries placement, rotation and
-//! flips, exactly as Fixed IR expects.
+//! A placeholder that declares no placement of its own inherits it from the
+//! layout (or master) through [`SlideTemplate`], which is how a real deck's title
+//! and body get their geometry.
 
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AssetId, Clip, ComposedGroup, ComposedImage, ComposedItem, ComposedShape, Diagnostic,
-    DiagnosticCode, FillRule, Matrix, Rect,
+    DiagnosticCode, FillRule, Matrix, Paint, Rect, Size,
 };
 
 use crate::PptxError;
-use crate::shape::{ParseCtx, ShapeProperties, Xfrm, parse_group_properties, parse_sp_pr};
+use crate::shape::{
+    ParseCtx, ShapeProperties, Xfrm, parse_background, parse_group_properties, parse_sp_pr,
+};
+use crate::template::{PlaceholderTemplate, SlideTemplate, role_of};
 use crate::text::TextBody;
 use crate::xml::{XmlReader, attr, attr_f64, attr_prefixed, attr_u64, skip_element, xml_error};
 
@@ -35,8 +38,18 @@ pub(crate) type ImageResolver<'a> = &'a mut dyn FnMut(&str) -> Result<AssetId, S
 pub(crate) struct SlideContent {
     /// Shapes in z-order.
     pub items: Vec<ComposedItem>,
+    /// Page background declared by the slide itself.
+    pub background: Option<Paint>,
     /// Diagnostics collected while reading.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What a master or layout shape tree contributes.
+pub(crate) struct TemplateTree {
+    /// Non-placeholder shapes.
+    pub items: Vec<ComposedItem>,
+    /// Placeholders available for inheritance.
+    pub placeholders: Vec<PlaceholderTemplate>,
 }
 
 /// Parse a `p:sld` part.
@@ -45,9 +58,12 @@ pub(crate) fn read(
     resolve_image: ImageResolver<'_>,
     theme: Option<Arc<crate::theme::Theme>>,
     color_map: crate::theme::ColorMap,
+    template: Option<&SlideTemplate>,
+    page_size: Size,
 ) -> Result<SlideContent, PptxError> {
     let mut reader = XmlReader::from_str(text);
     let mut items = Vec::new();
+    let mut background = None;
     let mut ctx = ParseCtx {
         theme,
         color_map,
@@ -55,11 +71,22 @@ pub(crate) fn read(
     };
     loop {
         match reader.read_event().map_err(xml_error)? {
-            quick_xml::events::Event::Start(element) => {
-                if element.local_name().as_ref() == "spTree" {
-                    parse_shape_tree(&mut reader, &mut items, &mut ctx, 0, resolve_image)?;
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "bg" => {
+                    if let Some(fill) = parse_background(&mut reader, &mut ctx)? {
+                        background = Some(fill.build(page_size));
+                    }
                 }
-            }
+                "spTree" => parse_shape_tree(
+                    &mut reader,
+                    &mut items,
+                    &mut ctx,
+                    0,
+                    resolve_image,
+                    template,
+                )?,
+                _ => {}
+            },
             quick_xml::events::Event::Eof => break,
             _ => {}
         }
@@ -67,6 +94,7 @@ pub(crate) fn read(
     ctx.finish();
     Ok(SlideContent {
         items,
+        background,
         diagnostics: ctx.diagnostics,
     })
 }
@@ -77,11 +105,12 @@ fn parse_shape_tree(
     ctx: &mut ParseCtx,
     depth: u32,
     resolve_image: ImageResolver<'_>,
+    template: Option<&SlideTemplate>,
 ) -> Result<(), PptxError> {
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => {
-                parse_tree_child(reader, items, ctx, depth, &element, resolve_image)?;
+                parse_tree_child(reader, items, ctx, depth, &element, resolve_image, template)?;
             }
             quick_xml::events::Event::Empty(element) => {
                 // A shape with no children carries nothing this slice can use.
@@ -98,6 +127,7 @@ fn parse_shape_tree(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_tree_child(
     reader: &mut XmlReader<'_>,
     items: &mut Vec<ComposedItem>,
@@ -105,15 +135,18 @@ fn parse_tree_child(
     depth: u32,
     element: &quick_xml::events::BytesStart<'_>,
     resolve_image: ImageResolver<'_>,
+    template: Option<&SlideTemplate>,
 ) -> Result<(), PptxError> {
     match element.local_name().as_ref() {
         "sp" | "cxnSp" => {
-            if let Some(item) = parse_shape(reader, ctx)? {
+            if let Some(item) = parse_shape(reader, ctx, template)? {
                 items.push(item);
             }
         }
         "grpSp" => {
-            if let Some(item) = parse_group(reader, ctx, depth, element, resolve_image)? {
+            if let Some(item) =
+                parse_group(reader, ctx, depth, element, resolve_image, template)?
+            {
                 items.push(item);
             }
         }
@@ -141,14 +174,38 @@ fn parse_tree_child(
 fn parse_shape(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
+    template: Option<&SlideTemplate>,
 ) -> Result<Option<ComposedItem>, PptxError> {
     let mut properties = ShapeProperties::default();
     let mut text: Option<TextBody> = None;
+    let mut reference: Option<(String, Option<String>)> = None;
+    let mut matched: Option<&PlaceholderTemplate> = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "nvSpPr" => {
+                    reference = parse_placeholder_reference(reader)?;
+                    matched = reference.as_ref().and_then(|(kind, idx)| {
+                        template?.placeholder(kind, idx.as_deref())
+                    });
+                }
                 "spPr" => properties = parse_sp_pr(reader, ctx)?,
-                "txBody" => text = Some(crate::text::parse_tx_body(reader, ctx)?),
+                "txBody" => {
+                    let role = matched
+                        .map(|placeholder| placeholder.role)
+                        .or_else(|| reference.as_ref().map(|(kind, _)| role_of(kind)));
+                    let text_template = match (template, role) {
+                        (Some(template), Some(role)) => Some(template.text_for(role)),
+                        _ => None,
+                    };
+                    let base = matched.and_then(|placeholder| placeholder.body.as_ref());
+                    text = Some(crate::text::parse_tx_body(
+                        reader,
+                        ctx,
+                        base,
+                        text_template,
+                    )?);
+                }
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(_) => {}
@@ -159,6 +216,11 @@ fn parse_shape(
             _ => {}
         }
     }
+    if !properties.xfrm.is_placed()
+        && let Some(xfrm) = matched.and_then(|placeholder| placeholder.xfrm)
+    {
+        properties.xfrm = xfrm;
+    }
     if !properties.xfrm.is_placed() {
         ctx.unplaced_shapes += 1;
         return Ok(None);
@@ -166,12 +228,71 @@ fn parse_shape(
     Ok(Some(composed_shape(properties, text)))
 }
 
+/// Read `p:nvSpPr`; the caller has consumed its start tag.
+fn parse_placeholder_reference(
+    reader: &mut XmlReader<'_>,
+) -> Result<Option<(String, Option<String>)>, PptxError> {
+    let mut reference = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "nvPr" => reference = parse_non_visual_properties(reader)?,
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => return Ok(reference),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:nvSpPr has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read `p:nvPr` and return the placeholder it declares.
+fn parse_non_visual_properties(
+    reader: &mut XmlReader<'_>,
+) -> Result<Option<(String, Option<String>)>, PptxError> {
+    let mut reference = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => {
+                if element.local_name().as_ref() == "ph" {
+                    reference = Some(placeholder_reference(&element));
+                }
+                skip_element(reader, &element)?;
+            }
+            quick_xml::events::Event::Empty(element) => {
+                if element.local_name().as_ref() == "ph" {
+                    reference = Some(placeholder_reference(&element));
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(reference),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:nvPr has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The `(type, idx)` a `p:ph` declares; the type defaults to `obj`.
+fn placeholder_reference(
+    element: &quick_xml::events::BytesStart<'_>,
+) -> (String, Option<String>) {
+    let kind = attr(element, "type").unwrap_or_else(|| "obj".to_owned());
+    let idx = attr(element, "idx").filter(|value| !value.is_empty() && value != "0");
+    (kind, idx)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_group(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     depth: u32,
     start: &quick_xml::events::BytesStart<'_>,
     resolve_image: ImageResolver<'_>,
+    template: Option<&SlideTemplate>,
 ) -> Result<Option<ComposedItem>, PptxError> {
     if depth >= MAX_GROUP_DEPTH {
         ctx.warn(
@@ -188,12 +309,13 @@ fn parse_group(
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "grpSpPr" => xfrm = Some(parse_group_properties(reader)?),
                 "sp" | "cxnSp" => {
-                    if let Some(item) = parse_shape(reader, ctx)? {
+                    if let Some(item) = parse_shape(reader, ctx, template)? {
                         children.push(item);
                     }
                 }
                 "grpSp" => {
-                    if let Some(item) = parse_group(reader, ctx, depth + 1, &element, resolve_image)?
+                    if let Some(item) =
+                        parse_group(reader, ctx, depth + 1, &element, resolve_image, template)?
                     {
                         children.push(item);
                     }
@@ -227,6 +349,103 @@ fn parse_group(
         opacity: 1.0,
         children,
     })))
+}
+
+/// Parse a master's or layout's `p:spTree`; the caller has consumed its start tag.
+///
+/// Placeholder shapes contribute placement and body properties only, never their
+/// prompt text.
+pub(crate) fn read_template_tree(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    resolve_image: ImageResolver<'_>,
+) -> Result<TemplateTree, PptxError> {
+    let mut tree = TemplateTree {
+        items: Vec::new(),
+        placeholders: Vec::new(),
+    };
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "sp" | "cxnSp" => match parse_template_shape(reader, ctx)? {
+                    Some(TemplateShape::Item(item)) => tree.items.push(item),
+                    Some(TemplateShape::Placeholder(placeholder)) => {
+                        tree.placeholders.push(placeholder);
+                    }
+                    None => {}
+                },
+                "grpSp" => {
+                    if let Some(item) = parse_group(reader, ctx, 0, &element, resolve_image, None)?
+                    {
+                        tree.items.push(item);
+                    }
+                }
+                "pic" => {
+                    if let Some(item) = parse_picture(reader, ctx, resolve_image)? {
+                        tree.items.push(item);
+                    }
+                }
+                "graphicFrame" => {
+                    ctx.skipped_frames += 1;
+                    skip_element(reader, &element)?;
+                }
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => return Ok(tree),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:spTree has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+enum TemplateShape {
+    Item(ComposedItem),
+    Placeholder(PlaceholderTemplate),
+}
+
+fn parse_template_shape(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<Option<TemplateShape>, PptxError> {
+    let mut properties = ShapeProperties::default();
+    let mut body: Option<TextBody> = None;
+    let mut reference: Option<(String, Option<String>)> = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "nvSpPr" => reference = parse_placeholder_reference(reader)?,
+                "spPr" => properties = parse_sp_pr(reader, ctx)?,
+                "txBody" => body = Some(crate::text::parse_tx_body(reader, ctx, None, None)?),
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:sp has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    if let Some((kind, idx)) = reference {
+        let body = body.map(|body| TextBody {
+            blocks: Vec::new(),
+            ..body
+        });
+        return Ok(Some(TemplateShape::Placeholder(PlaceholderTemplate {
+            role: role_of(&kind),
+            kind,
+            idx,
+            xfrm: properties.xfrm.is_placed().then_some(properties.xfrm),
+            body,
+        })));
+    }
+    if !properties.xfrm.is_placed() {
+        return Ok(None);
+    }
+    Ok(Some(TemplateShape::Item(composed_shape(properties, body))))
 }
 
 /// The cropped-away part of a picture, as fractions of the source image.
@@ -329,7 +548,6 @@ fn parse_blip_fill(
                     );
                     skip_element(reader, &element)?;
                 }
-                "stretch" => skip_element(reader, &element)?,
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(element) => match element.local_name().as_ref() {

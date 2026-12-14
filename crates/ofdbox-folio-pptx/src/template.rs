@@ -1,0 +1,223 @@
+//! Masters and layouts: what a slide inherits.
+//!
+//! A slide part carries only what its author changed. Placement, body properties
+//! and text styles come from the slide layout, which itself inherits from the
+//! slide master, so a real deck's title shape often has an empty `p:spPr` and no
+//! run properties at all.
+//!
+//! This module reads a master or layout into a [`TemplatePart`] and combines the
+//! two into a [`SlideTemplate`]: the shapes a slide shows behind its own content,
+//! and the placeholder table it can inherit from.
+//!
+//! Rules, from ECMA-376 Part 1 §19.3:
+//!
+//! - slide to layout: by `p:ph@idx` when it is non-zero (a type-compatible
+//!   placeholder preferred), otherwise by type, with `title` and `ctrTitle`
+//!   matching each other;
+//! - layout to master: by role, where every content type and `subTitle` map onto
+//!   the master's body placeholder;
+//! - a placeholder shape in a layout or master contributes its placement and
+//!   body properties only: its prompt text ("Click to edit Master title style")
+//!   is never drawn.
+
+use ofdbox_folio_ir::{ComposedItem, Paint, Size};
+
+use crate::PptxError;
+use crate::shape::{ParseCtx, Xfrm, parse_background};
+use crate::text::{TemplateText, TextBody, TxTemplates};
+use crate::xml::{XmlReader, xml_error};
+
+/// How a placeholder maps onto the master's text-style roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Title and centre-title placeholders.
+    Title,
+    /// Body, object and other content placeholders.
+    Body,
+    /// Date, footer and slide-number placeholders.
+    Other,
+}
+
+/// The role of a `p:ph@type` value.
+pub(crate) fn role_of(kind: &str) -> Role {
+    match kind {
+        "title" | "ctrTitle" => Role::Title,
+        "body" | "obj" | "subTitle" | "pic" | "tbl" | "chart" | "dgm" | "media" | "clipArt"
+        | "hdr" => Role::Body,
+        _ => Role::Other,
+    }
+}
+
+/// Whether two placeholder types may inherit from each other.
+fn compatible(inherited: &str, wanted: &str) -> bool {
+    if inherited == wanted {
+        return true;
+    }
+    if role_of(inherited) == Role::Title && role_of(wanted) == Role::Title {
+        return true;
+    }
+    role_of(inherited) == Role::Body && role_of(wanted) == Role::Body
+}
+
+/// A placeholder inherited from a layout or master.
+#[derive(Clone, Debug)]
+pub(crate) struct PlaceholderTemplate {
+    /// `p:ph@type`, `obj` when absent.
+    pub kind: String,
+    /// `p:ph@idx`, when it is non-zero.
+    pub idx: Option<String>,
+    /// Text-style role.
+    pub role: Role,
+    /// Placement, when the placeholder declares one.
+    pub xfrm: Option<Xfrm>,
+    /// Body properties from `a:bodyPr`; prompt text is dropped.
+    pub body: Option<TextBody>,
+}
+
+/// A parsed master or layout part.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TemplatePart {
+    /// Shapes the slide shows behind its own content.
+    pub items: Vec<ComposedItem>,
+    /// Placeholders the slide may inherit from.
+    pub placeholders: Vec<PlaceholderTemplate>,
+    /// Page background declared by this part.
+    pub background: Option<Paint>,
+    /// The master's text styles; `None` for layouts.
+    pub text_styles: Option<TxTemplates>,
+}
+
+/// What one slide inherits from its layout and master.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SlideTemplate {
+    /// Master and layout shapes, in paint order.
+    pub items: Vec<ComposedItem>,
+    /// Placeholder table.
+    pub placeholders: Vec<PlaceholderTemplate>,
+    /// Background from the layout, else the master.
+    pub background: Option<Paint>,
+    /// Text styles from the master.
+    pub text: TxTemplates,
+}
+
+impl SlideTemplate {
+    /// Combine a master and one of its layouts.
+    pub fn build(master: &TemplatePart, layout: &TemplatePart) -> Self {
+        let mut items = master.items.clone();
+        items.extend(layout.items.iter().cloned());
+        let mut placeholders = Vec::with_capacity(layout.placeholders.len());
+        for layout_placeholder in &layout.placeholders {
+            let inherited = master
+                .placeholders
+                .iter()
+                .find(|candidate| {
+                    compatible(&candidate.kind, &layout_placeholder.kind)
+                        && candidate.idx == layout_placeholder.idx
+                })
+                .or_else(|| {
+                    master.placeholders.iter().find(|candidate| {
+                        compatible(&candidate.kind, &layout_placeholder.kind)
+                    })
+                });
+            placeholders.push(PlaceholderTemplate {
+                kind: layout_placeholder.kind.clone(),
+                idx: layout_placeholder.idx.clone(),
+                role: layout_placeholder.role,
+                xfrm: layout_placeholder
+                    .xfrm
+                    .or_else(|| inherited.and_then(|placeholder| placeholder.xfrm)),
+                body: layout_placeholder
+                    .body
+                    .clone()
+                    .or_else(|| inherited.and_then(|placeholder| placeholder.body.clone())),
+            });
+        }
+        // A master placeholder the layout does not repeat is still a fallback.
+        for master_placeholder in &master.placeholders {
+            let covered = placeholders.iter().any(|known| {
+                compatible(&known.kind, &master_placeholder.kind)
+                    && known.idx == master_placeholder.idx
+            });
+            if !covered {
+                placeholders.push(master_placeholder.clone());
+            }
+        }
+        Self {
+            items,
+            placeholders,
+            background: layout
+                .background
+                .clone()
+                .or_else(|| master.background.clone()),
+            text: master.text_styles.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Find the placeholder a slide's `p:ph` inherits from.
+    ///
+    /// `idx` wins when present, preferring a type-compatible placeholder; then
+    /// the type is matched.
+    pub fn placeholder(&self, kind: &str, idx: Option<&str>) -> Option<&PlaceholderTemplate> {
+        if let Some(idx) = idx.filter(|value| !value.is_empty() && *value != "0") {
+            if let Some(found) = self.placeholders.iter().find(|placeholder| {
+                placeholder.idx.as_deref() == Some(idx) && compatible(&placeholder.kind, kind)
+            }) {
+                return Some(found);
+            }
+            if let Some(found) = self
+                .placeholders
+                .iter()
+                .find(|placeholder| placeholder.idx.as_deref() == Some(idx))
+            {
+                return Some(found);
+            }
+        }
+        self.placeholders
+            .iter()
+            .find(|placeholder| compatible(&placeholder.kind, kind))
+    }
+
+    /// The text properties of a role.
+    pub fn text_for(&self, role: Role) -> &TemplateText {
+        match role {
+            Role::Title => &self.text.title,
+            Role::Body => &self.text.body,
+            Role::Other => &self.text.other,
+        }
+    }
+}
+
+/// Read a master or layout part.
+pub(crate) fn read_part(
+    text: &str,
+    ctx: &mut ParseCtx,
+    resolve_image: crate::slide::ImageResolver<'_>,
+    page_size: Size,
+) -> Result<TemplatePart, PptxError> {
+    let mut reader = XmlReader::from_str(text);
+    let mut part = TemplatePart::default();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "bg" => {
+                    if let Some(fill) = parse_background(&mut reader, ctx)? {
+                        part.background = Some(fill.build(page_size));
+                    }
+                }
+                "spTree" => {
+                    let tree = crate::slide::read_template_tree(&mut reader, ctx, resolve_image)?;
+                    part.items = tree.items;
+                    part.placeholders = tree.placeholders;
+                }
+                "txStyles" => {
+                    part.text_styles = Some(crate::text::parse_tx_styles(&mut reader, ctx)?);
+                }
+                // Descend through the part: the shapes live under `p:cSld`.
+                _ => {}
+            },
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::Eof => return Ok(part),
+            _ => {}
+        }
+    }
+}
