@@ -40,6 +40,11 @@ pub(crate) fn attr_u64(element: &BytesStart<'_>, name: &str) -> Option<u64> {
     attr(element, name)?.trim().parse().ok()
 }
 
+/// Get a floating-point attribute.
+pub(crate) fn attr_f64(element: &BytesStart<'_>, name: &str) -> Option<f64> {
+    attr(element, name)?.trim().parse().ok()
+}
+
 /// Get the value of an attribute that carries a namespace prefix, matching on its
 /// local name.
 ///

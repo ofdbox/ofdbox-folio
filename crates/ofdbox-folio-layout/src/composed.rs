@@ -178,7 +178,7 @@ impl Builder<'_, '_> {
         parent: Matrix,
         depth: u32,
     ) -> Result<(), LayoutError> {
-        let transform = parent.then(group.transform);
+        let transform = group.transform.then(parent);
         if group.clip.is_none() && group.opacity >= 1.0 {
             for child in &group.children {
                 self.item(child, transform, depth + 1)?;
@@ -214,7 +214,7 @@ impl Builder<'_, '_> {
     }
 
     fn shape(&mut self, shape: &ComposedShape, parent: Matrix) -> Result<(), LayoutError> {
-        let transform = parent.then(shape.transform);
+        let transform = shape.transform.then(parent);
         let path = shape.geometry.to_path();
         let bounds = shape.geometry.bounds();
         self.elements.push(Element::Path(PathElement {
@@ -236,7 +236,7 @@ impl Builder<'_, '_> {
     }
 
     fn image(&mut self, image: &ComposedImage, parent: Matrix) -> Result<(), LayoutError> {
-        let transform = parent.then(image.transform);
+        let transform = image.transform.then(parent);
         let Some(source) = self.document.resources.image(image.asset) else {
             self.warn(
                 DiagnosticCode::Image,
@@ -281,7 +281,7 @@ impl Builder<'_, '_> {
                 "a flow box with wrap = none still breaks at the box width",
             );
         }
-        let box_transform = parent.then(flow.transform);
+        let box_transform = flow.transform.then(parent);
         let box_rect = Rect::new(0.0, 0.0, flow.extent.width, flow.extent.height);
         if flow.blocks.is_empty() {
             if let Some(target) = &flow.link {

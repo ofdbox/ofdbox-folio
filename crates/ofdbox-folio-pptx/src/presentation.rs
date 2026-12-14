@@ -65,15 +65,25 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
             )),
             Some(id) => match relations.get(id) {
                 Some(relation) if !relation.external => {
-                    if !package.contains(&relation.target) {
-                        diagnostics.push(Diagnostic::warning(
+                    match package.read_text(&relation.target)? {
+                        Some(text) => match crate::slide::read(&text) {
+                            Ok(content) => {
+                                page.items = content.items;
+                                diagnostics.extend(content.diagnostics);
+                            }
+                            Err(error) => diagnostics.push(Diagnostic::warning(
+                                DiagnosticCode::CorruptPage,
+                                format!("slide {} could not be read: {error}", index + 1),
+                            )),
+                        },
+                        None => diagnostics.push(Diagnostic::warning(
                             DiagnosticCode::CorruptPage,
                             format!(
                                 "slide {} points at the missing part {}; only its page geometry is known",
                                 index + 1,
                                 relation.target
                             ),
-                        ));
+                        )),
                     }
                 }
                 _ => diagnostics.push(Diagnostic::warning(
