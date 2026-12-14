@@ -4,25 +4,29 @@
 //! composed page per slide, sized in millimetres, ready for
 //! `ofdbox_folio_layout::layout_composed`.
 //!
-//! This slice reads the package, the presentation part (slide size and order)
-//! and the slide shape tree: autoshapes and connectors with their placement,
-//! rotation, flips, groups, solid and gradient fills, and strokes. Pictures,
-//! tables, charts, diagrams, text bodies, and master/layout/theme resolution are
+//! This slice reads the package, the presentation part (slide size and order),
+//! the theme (colour scheme, font scheme and the master's colour map) and the
+//! slide shape tree: autoshapes and connectors with their placement, rotation,
+//! flips, groups, solid and gradient fills, strokes, pictures and text bodies
+//! with their paragraphs, runs and bullets. Scheme colours resolve through the
+//! colour map and theme; theme font references resolve through the font scheme.
+//!
+//! Tables, charts, diagrams, slide layouts and master placeholders are
 //! recognised and reported in the document report rather than invented; see the
-//! crate's `slide` and `shape` modules for the exact coverage.
+//! crate's `slide`, `shape` and `text` modules for the exact coverage.
 //!
 //! # Units
 //!
 //! PresentationML stores every length in EMU (1 in = 914400, 1 mm = 36000). The
 //! adapter converts to millimetres on the way into the IR, so no format unit ever
-//! reaches the model. Text sizes are hundredths of a point and will convert to
-//! twips when text bodies are read.
+//! reaches the model. Text sizes are hundredths of a point and convert to twips.
 
 mod package;
 mod presentation;
 mod shape;
 mod slide;
 mod text;
+mod theme;
 mod xml;
 
 use std::path::Path;

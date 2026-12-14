@@ -14,6 +14,7 @@ use ofdbox_folio_ir::{
 };
 
 use crate::package::{Package, Relation};
+use crate::theme::{ColorMap, Theme};
 use crate::{PptxError, PptxReadOptions};
 
 /// Default 16:9 slide size in EMU (13.333 in by 7.5 in).
@@ -58,6 +59,12 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
     }
     let relations = package.relations(&main)?;
     let mut diagnostics = parts.diagnostics;
+    let (theme, color_map) = load_theme(
+        &mut package,
+        &relations,
+        parts.masters.first().and_then(|id| id.as_deref()),
+        &mut diagnostics,
+    )?;
     let mut document = ComposedDocument::new(Metadata::default());
     let mut media_cache: HashMap<String, AssetId> = HashMap::new();
     for (index, slide) in parts.slides.iter().enumerate() {
@@ -72,6 +79,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                 Some(relation) if !relation.external => match package.read_text(&relation.target)? {
                     Some(text) => {
                         let slide_relations = package.relations(&relation.target)?;
+                        let slide_map = crate::theme::scan_color_map(&text).unwrap_or(color_map);
                         let mut resolve = |rel_id: &str| {
                             resolve_image(
                                 &mut package,
@@ -80,7 +88,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                                 &mut document.resources,
                             )
                         };
-                        match crate::slide::read(&text, &mut resolve) {
+                        match crate::slide::read(&text, &mut resolve, theme.clone(), slide_map) {
                             Ok(content) => {
                                 page.items = content.items;
                                 diagnostics.extend(content.diagnostics);
@@ -110,6 +118,58 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
     }
     document.report.diagnostics = diagnostics;
     Ok(document)
+}
+
+/// Load the deck's theme and the master's colour map.
+///
+/// The theme hangs off the master; a package without one still reads, with
+/// scheme colours reported as unresolved.
+fn load_theme(
+    package: &mut Package<'_>,
+    presentation_relations: &HashMap<String, Relation>,
+    master_id: Option<&str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Option<Arc<Theme>>, ColorMap), PptxError> {
+    let mut color_map = ColorMap::default();
+    let master = master_id
+        .and_then(|id| presentation_relations.get(id))
+        .filter(|relation| !relation.external);
+    let Some(master) = master else {
+        return Ok((None, color_map));
+    };
+    let Some(master_text) = package.read_text(&master.target)? else {
+        return Ok((None, color_map));
+    };
+    if let Some(map) = crate::theme::scan_color_map(&master_text) {
+        color_map = map;
+    }
+    let master_relations = package.relations(&master.target)?;
+    let Some(theme_relation) = master_relations
+        .values()
+        .find(|relation| relation.kind.ends_with("/theme") && !relation.external)
+    else {
+        return Ok((None, color_map));
+    };
+    let Some(theme_text) = package.read_text(&theme_relation.target)? else {
+        diagnostics.push(Diagnostic::warning(
+            DiagnosticCode::Other,
+            format!(
+                "the theme part {} is missing; scheme colours cannot resolve",
+                theme_relation.target
+            ),
+        ));
+        return Ok((None, color_map));
+    };
+    match Theme::parse(&theme_text) {
+        Ok(theme) => Ok((Some(Arc::new(theme)), color_map)),
+        Err(error) => {
+            diagnostics.push(Diagnostic::warning(
+                DiagnosticCode::Other,
+                format!("the theme could not be read: {error}; scheme colours cannot resolve"),
+            ));
+            Ok((None, color_map))
+        }
+    }
 }
 
 /// Resolve a picture's relationship into an image asset, caching by part name.
@@ -178,6 +238,8 @@ struct PresentationParts {
     /// Slide relationship ids, in presentation order; `None` when `p:sldId` had no
     /// `r:id`.
     slides: Vec<Option<String>>,
+    /// Master relationship ids; the first one owns the theme.
+    masters: Vec<Option<String>>,
     /// Diagnostics collected while reading.
     diagnostics: Vec<Diagnostic>,
 }
@@ -187,6 +249,7 @@ fn parse_presentation(text: &str) -> Result<PresentationParts, PptxError> {
     let mut cx: Option<i64> = None;
     let mut cy: Option<i64> = None;
     let mut slides: Vec<Option<String>> = Vec::new();
+    let mut masters: Vec<Option<String>> = Vec::new();
     loop {
         match reader.read_event().map_err(crate::xml::xml_error)? {
             quick_xml::events::Event::Start(element) | quick_xml::events::Event::Empty(element) => {
@@ -197,6 +260,8 @@ fn parse_presentation(text: &str) -> Result<PresentationParts, PptxError> {
                         .and_then(|value| i64::try_from(value).ok());
                 } else if crate::xml::is_element(&element, "sldId") {
                     slides.push(crate::xml::attr_prefixed(&element, "id"));
+                } else if crate::xml::is_element(&element, "sldMasterId") {
+                    masters.push(crate::xml::attr_prefixed(&element, "id"));
                 }
             }
             quick_xml::events::Event::Eof => break,
@@ -208,6 +273,7 @@ fn parse_presentation(text: &str) -> Result<PresentationParts, PptxError> {
     Ok(PresentationParts {
         size,
         slides,
+        masters,
         diagnostics,
     })
 }
