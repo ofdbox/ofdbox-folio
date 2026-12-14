@@ -5,15 +5,17 @@
 //! `ofdbox_folio_layout::layout_composed`.
 //!
 //! This slice reads the package, the presentation part (slide size and order),
-//! the theme (colour scheme, font scheme and the master's colour map) and the
-//! slide shape tree: autoshapes and connectors with their placement, rotation,
-//! flips, groups, solid and gradient fills, strokes, pictures and text bodies
-//! with their paragraphs, runs and bullets. Scheme colours resolve through the
-//! colour map and theme; theme font references resolve through the font scheme.
+//! the theme (colour scheme, font scheme and the master's colour map), the slide
+//! master and its layouts (including placeholder placement and text styles) and
+//! the slide shape tree: autoshapes and connectors with their placement,
+//! rotation, flips, groups, solid and gradient fills, strokes, pictures and text
+//! bodies with their paragraphs, runs and bullets.
 //!
-//! Tables, charts, diagrams, slide layouts and master placeholders are
-//! recognised and reported in the document report rather than invented; see the
-//! crate's `slide`, `shape` and `text` modules for the exact coverage.
+//! A slide shape that declares no placement of its own inherits it from the
+//! layout, which inherits from the master; text properties fall back to the
+//! master's `p:txStyles`. Layout and master placeholder prompt text is never
+//! drawn. Tables, charts, diagrams and the per-placeholder `a:lstStyle` layers
+//! are recognised and reported rather than invented.
 //!
 //! # Units
 //!
@@ -25,6 +27,7 @@ mod package;
 mod presentation;
 mod shape;
 mod slide;
+mod template;
 mod text;
 mod theme;
 mod xml;

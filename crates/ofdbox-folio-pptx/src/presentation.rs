@@ -14,6 +14,7 @@ use ofdbox_folio_ir::{
 };
 
 use crate::package::{Package, Relation};
+use crate::template::SlideTemplate;
 use crate::theme::{ColorMap, Theme};
 use crate::{PptxError, PptxReadOptions};
 
@@ -49,7 +50,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
     let text = package.read_text(&main)?.ok_or_else(|| {
         PptxError::Structure(format!("the presentation part {main} could not be read"))
     })?;
-    let parts = parse_presentation(&text)?;
+    let mut parts = parse_presentation(&text)?;
     if parts.slides.len() > options.max_slides {
         return Err(PptxError::Limit(format!(
             "the presentation has {} slides, over the limit of {}",
@@ -58,7 +59,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
         )));
     }
     let relations = package.relations(&main)?;
-    let mut diagnostics = parts.diagnostics;
+    let mut diagnostics = std::mem::take(&mut parts.diagnostics);
     let (theme, color_map) = load_theme(
         &mut package,
         &relations,
@@ -67,6 +68,16 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
     )?;
     let mut document = ComposedDocument::new(Metadata::default());
     let mut media_cache: HashMap<String, AssetId> = HashMap::new();
+    let templates = load_layouts(
+        &mut package,
+        &relations,
+        &parts,
+        theme.clone(),
+        color_map,
+        &mut document.resources,
+        &mut media_cache,
+        &mut diagnostics,
+    )?;
     for (index, slide) in parts.slides.iter().enumerate() {
         let mut page = ComposedPage::new(parts.size);
         page.label = Some((index + 1).to_string());
@@ -79,6 +90,12 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                 Some(relation) if !relation.external => match package.read_text(&relation.target)? {
                     Some(text) => {
                         let slide_relations = package.relations(&relation.target)?;
+                        let template = slide_relations
+                            .values()
+                            .find(|candidate| {
+                                candidate.kind.ends_with("/slideLayout") && !candidate.external
+                            })
+                            .and_then(|layout| templates.get(&layout.target).cloned());
                         let slide_map = crate::theme::scan_color_map(&text).unwrap_or(color_map);
                         let mut resolve = |rel_id: &str| {
                             resolve_image(
@@ -88,9 +105,26 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                                 &mut document.resources,
                             )
                         };
-                        match crate::slide::read(&text, &mut resolve, theme.clone(), slide_map) {
+                        match crate::slide::read(
+                            &text,
+                            &mut resolve,
+                            theme.clone(),
+                            slide_map,
+                            template.as_deref(),
+                            parts.size,
+                        ) {
                             Ok(content) => {
-                                page.items = content.items;
+                                if let Some(template) = &template {
+                                    page.items = template.items.clone();
+                                    page.background = content
+                                        .background
+                                        .clone()
+                                        .or_else(|| template.background.clone());
+                                }
+                                page.items.extend(content.items);
+                                if content.background.is_some() {
+                                    page.background = content.background;
+                                }
                                 diagnostics.extend(content.diagnostics);
                             }
                             Err(error) => diagnostics.push(Diagnostic::warning(
@@ -170,6 +204,137 @@ fn load_theme(
             Ok((None, color_map))
         }
     }
+}
+
+/// Load every layout template, resolved against its master.
+#[allow(clippy::too_many_arguments)]
+fn load_layouts(
+    package: &mut Package<'_>,
+    presentation_relations: &HashMap<String, Relation>,
+    parts: &PresentationParts,
+    theme: Option<Arc<Theme>>,
+    color_map: ColorMap,
+    resources: &mut ResourceStore,
+    media_cache: &mut HashMap<String, AssetId>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<HashMap<String, Arc<SlideTemplate>>, PptxError> {
+    let mut templates = HashMap::new();
+    for master_id in parts.masters.iter().flatten() {
+        let Some(master_relation) = presentation_relations
+            .get(master_id)
+            .filter(|relation| !relation.external)
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(master_text) = package.read_text(&master_relation.target)? else {
+            diagnostics.push(Diagnostic::warning(
+                DiagnosticCode::Other,
+                format!(
+                    "the master part {} is missing; slides show no inherited content",
+                    master_relation.target
+                ),
+            ));
+            continue;
+        };
+        let master_relations = package.relations(&master_relation.target)?;
+        let master_map = crate::theme::scan_color_map(&master_text).unwrap_or(color_map);
+        let mut ctx = crate::shape::ParseCtx {
+            theme: theme.clone(),
+            color_map: master_map,
+            ..crate::shape::ParseCtx::default()
+        };
+        let master = {
+            let mut resolve = |rel_id: &str| {
+                resolve_image(
+                    package,
+                    master_relations.get(rel_id),
+                    media_cache,
+                    resources,
+                )
+            };
+            match crate::template::read_part(&master_text, &mut ctx, &mut resolve, parts.size) {
+                Ok(part) => part,
+                Err(error) => {
+                    diagnostics.push(Diagnostic::warning(
+                        DiagnosticCode::Other,
+                        format!(
+                            "the master part {} could not be read: {error}",
+                            master_relation.target
+                        ),
+                    ));
+                    continue;
+                }
+            }
+        };
+        diagnostics.extend(std::mem::take(&mut ctx.diagnostics));
+        for layout_part in layout_parts(&master_text, &master_relations) {
+            let Some(layout_text) = package.read_text(&layout_part)? else {
+                continue;
+            };
+            let layout_relations = package.relations(&layout_part)?;
+            let layout_map = crate::theme::scan_color_map(&layout_text).unwrap_or(master_map);
+            let mut ctx = crate::shape::ParseCtx {
+                theme: theme.clone(),
+                color_map: layout_map,
+                ..crate::shape::ParseCtx::default()
+            };
+            let layout = {
+                let mut resolve = |rel_id: &str| {
+                    resolve_image(
+                        package,
+                        layout_relations.get(rel_id),
+                        media_cache,
+                        resources,
+                    )
+                };
+                match crate::template::read_part(&layout_text, &mut ctx, &mut resolve, parts.size) {
+                    Ok(part) => part,
+                    Err(error) => {
+                        diagnostics.push(Diagnostic::warning(
+                            DiagnosticCode::Other,
+                            format!("the layout part {layout_part} could not be read: {error}"),
+                        ));
+                        continue;
+                    }
+                }
+            };
+            diagnostics.extend(std::mem::take(&mut ctx.diagnostics));
+            templates.insert(
+                layout_part,
+                Arc::new(SlideTemplate::build(&master, &layout)),
+            );
+        }
+    }
+    Ok(templates)
+}
+
+/// The layout parts a master references, in order.
+fn layout_parts(
+    master_text: &str,
+    master_relations: &HashMap<String, Relation>,
+) -> Vec<String> {
+    let mut reader = crate::xml::XmlReader::from_str(master_text);
+    let mut ids = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(element))
+            | Ok(quick_xml::events::Event::Empty(element)) => {
+                if element.local_name().as_ref() == "sldLayoutId"
+                    && let Some(id) = crate::xml::attr_prefixed(&element, "id")
+                {
+                    ids.push(id);
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    ids.iter()
+        .filter_map(|id| master_relations.get(id))
+        .filter(|relation| !relation.external)
+        .map(|relation| relation.target.clone())
+        .collect()
 }
 
 /// Resolve a picture's relationship into an image asset, caching by part name.

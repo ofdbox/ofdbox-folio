@@ -47,6 +47,116 @@ fn default_text_style(ctx: &ParseCtx) -> TextStyle {
     }
 }
 
+/// One level of a template's text properties.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LevelStyle {
+    /// Paragraph properties of that level.
+    pub paragraph: ParaStyle,
+    /// Run properties of that level; `None` when the level sets none.
+    pub run: Option<TextStyle>,
+}
+
+/// Text properties per outline level, from `p:txStyles`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TemplateText {
+    /// Level per outline depth, 0-based; a missing level falls back to the
+    /// nearest shallower one.
+    pub levels: Vec<Option<LevelStyle>>,
+}
+
+impl TemplateText {
+    /// The style of a level, falling back to the nearest shallower defined level.
+    pub fn level(&self, level: u8) -> Option<&LevelStyle> {
+        let index = usize::from(level);
+        self.levels
+            .get(index)
+            .and_then(|entry| entry.as_ref())
+            .or_else(|| {
+                self.levels
+                    .iter()
+                    .take(index)
+                    .rev()
+                    .find_map(|entry| entry.as_ref())
+            })
+    }
+}
+
+/// The master's three text-style roles.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TxTemplates {
+    /// Title and centre-title placeholders.
+    pub title: TemplateText,
+    /// Body, object and other content placeholders.
+    pub body: TemplateText,
+    /// Date, footer and slide-number placeholders.
+    pub other: TemplateText,
+}
+
+/// Parse a `p:txStyles` subtree; the caller has consumed its start tag.
+pub(crate) fn parse_tx_styles(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<TxTemplates, PptxError> {
+    let mut templates = TxTemplates::default();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "titleStyle" => templates.title = parse_level_styles(reader, ctx)?,
+                "bodyStyle" => templates.body = parse_level_styles(reader, ctx)?,
+                "otherStyle" => templates.other = parse_level_styles(reader, ctx)?,
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => return Ok(templates),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:txStyles has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_level_styles(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<TemplateText, PptxError> {
+    let mut levels: Vec<Option<LevelStyle>> = vec![None; MAX_LEVEL];
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => {
+                let name = element.local_name().as_ref().to_owned();
+                if let Some(index) = level_index(&name) {
+                    let mut draft = ParaDraft::default();
+                    parse_para_props(reader, ctx, &element, true, &mut draft)?;
+                    levels[index] = Some(LevelStyle {
+                        paragraph: draft.style,
+                        run: draft.default_run,
+                    });
+                } else {
+                    skip_element(reader, &element)?;
+                }
+            }
+            quick_xml::events::Event::Empty(element) => {
+                if let Some(index) = level_index(element.local_name().as_ref()) {
+                    levels[index] = Some(LevelStyle::default());
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(TemplateText { levels }),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:titleStyle has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Index of `lvl1pPr` … `lvl9pPr`, zero-based.
+fn level_index(name: &str) -> Option<usize> {
+    let digits = name.strip_prefix("lvl")?.strip_suffix("pPr")?;
+    let level: usize = digits.parse().ok()?;
+    (1..=MAX_LEVEL).contains(&level).then_some(level - 1)
+}
+
 /// A parsed text body, before it becomes a [`ofdbox_folio_ir::FlowBox`].
 #[derive(Clone, Debug)]
 pub(crate) struct TextBody {
@@ -148,11 +258,22 @@ struct ParaDraft {
 }
 
 /// Parse a `p:txBody` subtree; the caller has consumed its start tag.
+///
+/// `base` supplies the body properties inherited from the slide layout or master
+/// and `template` the text properties of the placeholder's role.
 pub(crate) fn parse_tx_body(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
+    base: Option<&TextBody>,
+    template: Option<&TemplateText>,
 ) -> Result<TextBody, PptxError> {
-    let mut body = TextBody::default();
+    let mut body = match base {
+        Some(base) => TextBody {
+            blocks: Vec::new(),
+            ..base.clone()
+        },
+        None => TextBody::default(),
+    };
     let mut counters = BulletCounters::default();
     loop {
         match reader.read_event().map_err(xml_error)? {
@@ -163,7 +284,7 @@ pub(crate) fn parse_tx_body(
                     skip_element(reader, &element)?;
                 }
                 "p" => {
-                    let paragraph = parse_paragraph(reader, ctx, &mut counters, None)?;
+                    let paragraph = parse_paragraph(reader, ctx, &mut counters, template)?;
                     body.blocks.push(Block::Paragraph(paragraph));
                 }
                 _ => skip_element(reader, &element)?,
@@ -267,17 +388,32 @@ fn parse_paragraph(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     counters: &mut BulletCounters,
-    base: Option<&TextStyle>,
+    template: Option<&TemplateText>,
 ) -> Result<Paragraph, PptxError> {
+    let level_zero = template.and_then(|template| template.level(0));
     let mut draft = ParaDraft {
-        default_run: base.cloned(),
+        style: level_zero
+            .map(|level| level.paragraph.clone())
+            .unwrap_or_default(),
+        default_run: level_zero.and_then(|level| level.run.clone()),
         ..ParaDraft::default()
     };
     let mut runs: Vec<Inline> = Vec::new();
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
-                "pPr" => parse_para_props(reader, ctx, &element, true, &mut draft)?,
+                "pPr" => {
+                    let inherited = draft.default_run.clone();
+                    parse_para_props(reader, ctx, &element, true, &mut draft)?;
+                    // A paragraph at a deeper level keeps that level's run
+                    // defaults when its own properties set none.
+                    if draft.default_run == inherited
+                        && let Some(level) = template.and_then(|template| template.level(draft.level))
+                        && level.run.is_some()
+                    {
+                        draft.default_run = level.run.clone();
+                    }
+                }
                 "r" => {
                     if let Some(inline) = parse_run(reader, ctx, draft.default_run.as_ref())? {
                         runs.push(inline);
@@ -867,7 +1003,7 @@ mod tests {
         let mut reader = XmlReader::from_str(fragment);
         reader.read_event().expect("start");
         let mut ctx = ParseCtx::default();
-        let body = parse_tx_body(&mut reader, &mut ctx).expect("parse");
+        let body = parse_tx_body(&mut reader, &mut ctx, None, None).expect("parse");
         (body, ctx)
     }
 

@@ -594,8 +594,7 @@ pub(crate) fn parse_fill(
 /// Parse a `p:bg` subtree; the caller has consumed its start tag.
 ///
 /// The fill is returned unresolved because a gradient needs the page extent,
-/// which the caller knows. Used by the master/layout reader.
-#[allow(dead_code)]
+/// which the caller knows.
 pub(crate) fn parse_background(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
@@ -623,7 +622,6 @@ pub(crate) fn parse_background(
     }
 }
 
-#[allow(dead_code)]
 fn parse_background_properties(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
