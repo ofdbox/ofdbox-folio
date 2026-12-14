@@ -5,11 +5,15 @@
 //! slide. Shape trees, masters, themes and slide content land in later steps, so
 //! every page currently carries only its geometry and label.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use ofdbox_folio_ir::{
-    ComposedDocument, ComposedPage, Diagnostic, DiagnosticCode, Metadata, Size,
+    AssetId, ComposedDocument, ComposedPage, Diagnostic, DiagnosticCode, ImageAsset, Metadata,
+    ResourceStore, Size, detect_image_format, image_dimensions,
 };
 
-use crate::package::Package;
+use crate::package::{Package, Relation};
 use crate::{PptxError, PptxReadOptions};
 
 /// Default 16:9 slide size in EMU (13.333 in by 7.5 in).
@@ -55,6 +59,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
     let relations = package.relations(&main)?;
     let mut diagnostics = parts.diagnostics;
     let mut document = ComposedDocument::new(Metadata::default());
+    let mut media_cache: HashMap<String, AssetId> = HashMap::new();
     for (index, slide) in parts.slides.iter().enumerate() {
         let mut page = ComposedPage::new(parts.size);
         page.label = Some((index + 1).to_string());
@@ -64,9 +69,18 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                 format!("slide {} has no relationship id; only its page geometry is known", index + 1),
             )),
             Some(id) => match relations.get(id) {
-                Some(relation) if !relation.external => {
-                    match package.read_text(&relation.target)? {
-                        Some(text) => match crate::slide::read(&text) {
+                Some(relation) if !relation.external => match package.read_text(&relation.target)? {
+                    Some(text) => {
+                        let slide_relations = package.relations(&relation.target)?;
+                        let mut resolve = |rel_id: &str| {
+                            resolve_image(
+                                &mut package,
+                                slide_relations.get(rel_id),
+                                &mut media_cache,
+                                &mut document.resources,
+                            )
+                        };
+                        match crate::slide::read(&text, &mut resolve) {
                             Ok(content) => {
                                 page.items = content.items;
                                 diagnostics.extend(content.diagnostics);
@@ -75,17 +89,17 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                                 DiagnosticCode::CorruptPage,
                                 format!("slide {} could not be read: {error}", index + 1),
                             )),
-                        },
-                        None => diagnostics.push(Diagnostic::warning(
-                            DiagnosticCode::CorruptPage,
-                            format!(
-                                "slide {} points at the missing part {}; only its page geometry is known",
-                                index + 1,
-                                relation.target
-                            ),
-                        )),
+                        }
                     }
-                }
+                    None => diagnostics.push(Diagnostic::warning(
+                        DiagnosticCode::CorruptPage,
+                        format!(
+                            "slide {} points at the missing part {}; only its page geometry is known",
+                            index + 1,
+                            relation.target
+                        ),
+                    )),
+                },
                 _ => diagnostics.push(Diagnostic::warning(
                     DiagnosticCode::CorruptPage,
                     format!("slide {} references the unknown relationship {id}; only its page geometry is known", index + 1),
@@ -96,6 +110,44 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
     }
     document.report.diagnostics = diagnostics;
     Ok(document)
+}
+
+/// Resolve a picture's relationship into an image asset, caching by part name.
+fn resolve_image(
+    package: &mut Package<'_>,
+    relation: Option<&Relation>,
+    cache: &mut HashMap<String, AssetId>,
+    resources: &mut ResourceStore,
+) -> Result<AssetId, String> {
+    let relation = relation.ok_or_else(|| "a picture points at an unknown relationship".to_owned())?;
+    if relation.external {
+        return Err(format!(
+            "the linked image {} is not in the package; it was skipped",
+            relation.target
+        ));
+    }
+    if let Some(asset) = cache.get(&relation.target) {
+        return Ok(*asset);
+    }
+    let bytes = package
+        .read(&relation.target)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("the image part {} is missing", relation.target))?;
+    let format = detect_image_format(&bytes).ok_or_else(|| {
+        format!(
+            "the image format of {} is not supported yet; the picture was skipped",
+            relation.target
+        )
+    })?;
+    let (width, height) = image_dimensions(&bytes).ok_or_else(|| {
+        format!(
+            "the dimensions of {} could not be read; the picture was skipped",
+            relation.target
+        )
+    })?;
+    let asset = resources.add_image(ImageAsset::new(format, Arc::from(bytes), width, height));
+    cache.insert(relation.target.clone(), asset);
+    Ok(asset)
 }
 
 /// Locate the presentation part through the package relationships.
