@@ -661,6 +661,10 @@ impl<'a> Engine<'a> {
             }
         }
 
+        // A cell ends the paragraph flow: the spacing owed by its last paragraph belongs to no
+        // following paragraph inside the row, and counting it made every row taller than Word
+        // draws it.
+        self.pending_space_after = 0.0;
         let bottom = self.cursor.max(self.frame_float_bottom);
         self.frame = saved_frame;
         self.cursor = saved_cursor;
