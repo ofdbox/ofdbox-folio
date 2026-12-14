@@ -26,6 +26,24 @@ use crate::xml::{
     skip_element,
 };
 
+/// Give a cell paragraph the spacing its table style declares, unless the paragraph set its own.
+fn apply_cell_spacing(
+    style: &mut ofdbox_folio_ir::ParaStyle,
+    raw: &RawParaProps,
+    target: &ofdbox_folio_ir::ParaStyle,
+    inherited: &ofdbox_folio_ir::ParaStyle,
+) {
+    if raw.line_spacing.is_some() && style.line_spacing == inherited.line_spacing {
+        style.line_spacing = target.line_spacing.clone();
+    }
+    if raw.space_before.is_some() && style.space_before == inherited.space_before {
+        style.space_before = target.space_before;
+    }
+    if raw.space_after.is_some() && style.space_after == inherited.space_after {
+        style.space_after = target.space_after;
+    }
+}
+
 /// Read a DOCX and produce Flow IR.
 pub(crate) fn read(bytes: &[u8], options: &DocxReadOptions) -> Result<FlowDocument, DocxError> {
     Builder::new(bytes, options)?.run()
@@ -853,6 +871,56 @@ impl<'a> Builder<'a> {
                 if let Some(color) = color {
                     for cell in &mut row.cells {
                         cell.shading.get_or_insert(color);
+                    }
+                }
+            }
+        }
+        // A table style carries paragraph properties that apply to every cell paragraph which
+        // does not set spacing itself; the conditional formats override the style. Without them
+        // the cells keep the document defaults (the body's line multiple and space after), and
+        // each row ends up taller than Word draws it.
+        if let Some(style_id) = resolved.style_id.as_deref() {
+            let base = self.styles.table_para(style_id).cloned();
+            let conditional = self.styles.table_conditional(style_id).cloned();
+            if base.is_some() || conditional.is_some() {
+                let inherited = self.styles.inherited_para_style();
+                for (row_index, row) in rows.iter_mut().enumerate() {
+                    let kind = if row_index == 0 {
+                        resolved.first_row.unwrap_or(true).then_some("firstRow")
+                    } else if resolved.band_rows.unwrap_or(true) {
+                        Some(if row_index % 2 == 1 {
+                            "band1Horz"
+                        } else {
+                            "band2Horz"
+                        })
+                    } else {
+                        None
+                    };
+                    let mut para = base.clone();
+                    if let Some(kind) = kind
+                        && let Some(over) = conditional
+                            .as_ref()
+                            .and_then(|map| map.get(kind))
+                            .and_then(|value| value.para.as_ref())
+                    {
+                        match &mut para {
+                            Some(style) => style.merge(over),
+                            None => para = Some(over.clone()),
+                        }
+                    }
+                    let Some(para) = para else { continue };
+                    let target = para.to_style();
+                    for cell in &mut row.cells {
+                        for block in &mut cell.blocks {
+                            if let Block::Paragraph(paragraph) = block {
+                                apply_cell_spacing(
+                                    &mut paragraph.style,
+                                    &para,
+                                    &target,
+                                    &inherited,
+                                );
+                            }
+                        }
                     }
                 }
             }

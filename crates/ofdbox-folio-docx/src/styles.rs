@@ -36,6 +36,8 @@ struct RunStyleDef {
 pub(crate) struct CellConditional {
     /// Conditional cell shading.
     pub shading: Option<Rgba>,
+    /// Paragraph properties of the conditional format (`w:tblStylePr/w:pPr`).
+    pub para: Option<RawParaProps>,
 }
 
 /// Parsed style sheet.
@@ -51,6 +53,9 @@ pub(crate) struct Styles {
     character: HashMap<String, RunStyleDef>,
     /// Named table styles.
     table: HashMap<String, RawTableProps>,
+    /// Paragraph properties declared by a table style itself (`w:style/w:pPr`). Word applies
+    /// them to the paragraphs of every cell unless the paragraph sets its own spacing.
+    table_para: HashMap<String, RawParaProps>,
     /// Conditional table style overrides, keyed by style ID and condition type.
     table_conditional: HashMap<String, HashMap<String, CellConditional>>,
     /// Implicit default paragraph style ID (w:default="1").
@@ -145,6 +150,17 @@ impl Styles {
     /// Conditional overrides of a named table style.
     pub fn table_conditional(&self, id: &str) -> Option<&HashMap<String, CellConditional>> {
         self.table_conditional.get(id)
+    }
+
+    /// Paragraph properties a table style applies to the paragraphs of its cells.
+    pub fn table_para(&self, id: &str) -> Option<&RawParaProps> {
+        self.table_para.get(id)
+    }
+
+    /// The style a paragraph resolves to when it specifies nothing of its own. A cell paragraph
+    /// whose spacing equals this inherited the values and did not set them.
+    pub fn inherited_para_style(&self) -> ofdbox_folio_ir::ParaStyle {
+        self.default_para.to_style()
     }
 
     fn para_chain(&self, id: Option<&str>) -> Vec<&ParaStyleDef> {
@@ -251,10 +267,14 @@ fn parse_style(
     let mut run = RawRunProps::default();
     let mut table = RawTableProps::default();
     let mut conditional: HashMap<String, CellConditional> = HashMap::new();
+    let mut has_para = false;
     loop {
         match reader.read_event().map_err(crate::xml::xml_error)? {
             quick_xml::events::Event::Start(element) => match local_name(&element).as_str() {
-                "pPr" => para = parse_para_props(reader, &element)?,
+                "pPr" => {
+                    has_para = true;
+                    para = parse_para_props(reader, &element)?;
+                }
                 "rPr" => run = parse_run_props(reader, &element)?,
                 "tblPr" => table = parse_table_props(reader, &element)?,
                 "tblStylePr" => {
@@ -308,6 +328,9 @@ fn parse_style(
         "table" => {
             table.style_id = based_on;
             styles.table.insert(id.clone(), table);
+            if has_para {
+                styles.table_para.insert(id.clone(), para);
+            }
             if !conditional.is_empty() {
                 styles.table_conditional.insert(id, conditional);
             }
@@ -328,6 +351,7 @@ fn parse_table_conditional(
         match reader.read_event().map_err(crate::xml::xml_error)? {
             quick_xml::events::Event::Start(element) => match local_name(&element).as_str() {
                 "tcPr" => conditional.shading = parse_conditional_shading(reader)?,
+                "pPr" => conditional.para = Some(crate::props::parse_para_props(reader, &element)?),
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::End(_) => break,
@@ -514,6 +538,35 @@ mod tests {
 #[cfg(test)]
 mod conditional_tests {
     use super::*;
+    use ofdbox_folio_ir::{LineSpacing, Twips};
+
+    #[test]
+    fn reads_the_paragraph_properties_of_a_table_style() {
+        // Word lays table cells out with the style's own spacing: the bundled LightGrid styles
+        // set single line spacing and no space after, and a cell that sets nothing keeps it.
+        let xml = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:style w:type="table" w:styleId="Grid">
+<w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>
+<w:tblPr/>
+<w:tblStylePr w:type="firstRow">
+<w:pPr><w:spacing w:before="20" w:after="40"/></w:pPr>
+</w:tblStylePr>
+</w:style>
+</w:styles>"#;
+        let styles = Styles::parse(xml, ThemeFonts::default()).expect("styles");
+        let para = styles
+            .table_para("Grid")
+            .expect("table paragraph properties");
+        assert_eq!(para.space_after, Some(Twips::default()));
+        assert_eq!(para.line_spacing, Some(LineSpacing::Multiple(1.0)));
+        let conditional = styles
+            .table_conditional("Grid")
+            .and_then(|map| map.get("firstRow"))
+            .and_then(|value| value.para.as_ref())
+            .expect("first row paragraph properties");
+        assert_eq!(conditional.space_before, Some(Twips::from_pt(1.0)));
+        assert_eq!(conditional.space_after, Some(Twips::from_pt(2.0)));
+    }
 
     #[test]
     fn parses_conditional_table_shading() {
