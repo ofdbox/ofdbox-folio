@@ -576,6 +576,167 @@ fn text_bodies_are_typeset_selectable_and_searchable() {
     assert_eq!(selected, "slide");
 }
 
+const THEME_PART: &str = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office">
+  <a:themeElements>
+    <a:clrScheme name="Office">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1F3864"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="Office">
+      <a:majorFont><a:latin typeface="Calibri Light"/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/><a:font script="Hans" typeface="DengXian"/></a:minorFont>
+    </a:fontScheme>
+  </a:themeElements>
+</a:theme>"#;
+
+/// A deck whose master declares a colour map and whose theme supplies the
+/// colours and fonts.
+fn themed_deck(slide_body: &str, with_theme: bool) -> Vec<u8> {
+    let macro_rel =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster";
+    let mut parts: Vec<(String, Vec<u8>)> = vec![
+        ("_rels/.rels".to_owned(), root_rels().into_bytes()),
+        (
+            "ppt/presentation.xml".to_owned(),
+            format!(
+                r#"<p:presentation xmlns:p="{PRESENTATIONML}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                     <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
+                     <p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>
+                     <p:sldSz cx="12192000" cy="6858000"/>
+                   </p:presentation>"#
+            )
+            .into_bytes(),
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels".to_owned(),
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                     <Relationship Id="rId1" Type="{macro_rel}" Target="slideMasters/slideMaster1.xml"/>
+                     <Relationship Id="rId2" Type="{SLIDE}" Target="slides/slide1.xml"/>
+                   </Relationships>"#
+            )
+            .into_bytes(),
+        ),
+        (
+            "ppt/slideMasters/slideMaster1.xml".to_owned(),
+            format!(
+                r#"<p:sldMaster xmlns:p="{PRESENTATIONML}"><p:cSld><p:spTree/></p:cSld>
+                     <p:clrMap bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2"
+                       accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6"
+                       hlink="hlink" folHlink="folHlink"/></p:sldMaster>"#
+            )
+            .into_bytes(),
+        ),
+        (
+            "ppt/slides/slide1.xml".to_owned(),
+            shape_slide(slide_body).into_bytes(),
+        ),
+    ];
+    if with_theme {
+        parts.push((
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".to_owned(),
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                 <Relationship Id="rId1"
+                   Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"
+                   Target="../theme/theme1.xml"/>
+               </Relationships>"#
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push(("ppt/theme/theme1.xml".to_owned(), THEME_PART.as_bytes().to_vec()));
+    }
+    let owned: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_slice()))
+        .collect();
+    package_parts(&owned)
+}
+
+#[test]
+fn scheme_colours_resolve_through_the_theme_and_the_master_map() {
+    let body = r#"<p:sp><p:spPr>
+         <a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm>
+         <a:prstGeom prst="rect"/>
+         <a:solidFill><a:schemeClr val="accent1"><a:alpha val="50000"/></a:schemeClr></a:solidFill>
+       </p:spPr></p:sp>"#;
+    let document = read(&themed_deck(body, true), &PptxReadOptions::default()).expect("read");
+    match &document.pages[0].items[0] {
+        ofdbox_folio_ir::ComposedItem::Shape(shape) => {
+            assert_eq!(
+                shape.fill,
+                Some(ofdbox_folio_ir::Paint::Color(ofdbox_folio_ir::Rgba::new(
+                    0x44, 0x72, 0xC4, 128
+                ))),
+                "accent1 from the theme, half transparent"
+            );
+        }
+        other => panic!("expected a shape, got {other:?}"),
+    }
+    assert!(
+        !document
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("theme")),
+        "{:?}",
+        document.report.diagnostics
+    );
+}
+
+#[test]
+fn theme_fonts_resolve_on_runs() {
+    let body = r#"<p:sp><p:spPr>
+         <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+         <a:prstGeom prst="rect"/>
+       </p:spPr>
+       <p:txBody><a:bodyPr/><a:lstStyle/>
+         <a:p><a:r><a:rPr sz="1800"><a:latin typeface="+mn-lt"/></a:rPr><a:t>Themed</a:t></a:r></a:p>
+       </p:txBody></p:sp>"#;
+    let document = read(&themed_deck(body, true), &PptxReadOptions::default()).expect("read");
+    let ofdbox_folio_ir::ComposedItem::Shape(shape) = &document.pages[0].items[0] else {
+        panic!("expected a shape");
+    };
+    let text = shape.text.as_ref().expect("text");
+    let ofdbox_folio_ir::Block::Paragraph(paragraph) = &text.blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    let ofdbox_folio_ir::Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a run");
+    };
+    assert_eq!(run.style.family.name, "Calibri");
+}
+
+#[test]
+fn a_package_without_a_theme_reports_unresolved_scheme_colours() {
+    let body = r#"<p:sp><p:spPr>
+         <a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm>
+         <a:prstGeom prst="rect"/>
+         <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+       </p:spPr></p:sp>"#;
+    let document = read(&themed_deck(body, false), &PptxReadOptions::default()).expect("read");
+    let ofdbox_folio_ir::ComposedItem::Shape(shape) = &document.pages[0].items[0] else {
+        panic!("expected a shape");
+    };
+    assert!(shape.fill.is_none());
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("could not be resolved"))
+    );
+}
+
 #[test]
 fn a_slideless_deck_typesets_into_fixed_pages() {
     let document = read(&two_slides(), &PptxReadOptions::default()).expect("read");

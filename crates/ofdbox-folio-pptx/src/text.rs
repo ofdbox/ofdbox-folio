@@ -31,11 +31,18 @@ use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
 /// Levels a paragraph can nest to (`a:pPr@lvl` is 0..=8).
 const MAX_LEVEL: usize = 9;
 
-/// PowerPoint's default text size for a text box, used until `defaultTextStyle`
-/// and the master cascade are read.
-fn default_text_style() -> TextStyle {
+/// PowerPoint's default text style for a text box: 18 pt in the theme's minor
+/// Latin face, used until `defaultTextStyle` and the master cascade are read.
+fn default_text_style(ctx: &ParseCtx) -> TextStyle {
+    let family = ctx
+        .theme
+        .as_ref()
+        .and_then(|theme| theme.font("+mn-lt"))
+        .map(FontFamily::new)
+        .unwrap_or_default();
     TextStyle {
         size: Twips::from_pt(18.0),
+        family,
         ..TextStyle::default()
     }
 }
@@ -280,7 +287,7 @@ fn parse_paragraph(
                     let style = draft
                         .default_run
                         .clone()
-                        .unwrap_or_else(default_text_style);
+                        .unwrap_or_else(|| default_text_style(ctx));
                     runs.push(Inline::Text(TextRun::new("\n", style)));
                     skip_element(reader, &element)?;
                 }
@@ -298,7 +305,7 @@ fn parse_paragraph(
                     let style = draft
                         .default_run
                         .clone()
-                        .unwrap_or_else(default_text_style);
+                        .unwrap_or_else(|| default_text_style(ctx));
                     runs.push(Inline::Text(TextRun::new("\n", style)));
                 }
             }
@@ -314,7 +321,7 @@ fn parse_paragraph(
         let style = draft
             .default_run
             .clone()
-            .unwrap_or_else(default_text_style);
+            .unwrap_or_else(|| default_text_style(ctx));
         // The marker occupies the hanging indent and a tab moves the text to the
         // paragraph's left indent, which is where the tab stop is placed.
         if draft.style.left_indent > Twips::ZERO && draft.style.tabs.is_empty() {
@@ -502,7 +509,7 @@ fn parse_para_props(
                     let mut style = draft
                         .default_run
                         .clone()
-                        .unwrap_or_else(default_text_style);
+                        .unwrap_or_else(|| default_text_style(ctx));
                     parse_run_props(reader, ctx, &child, true, &mut style)?;
                     draft.default_run = Some(style);
                 }
@@ -522,7 +529,7 @@ fn parse_para_props(
                     let mut style = draft
                         .default_run
                         .clone()
-                        .unwrap_or_else(default_text_style);
+                        .unwrap_or_else(|| default_text_style(ctx));
                     parse_run_props(reader, ctx, &child, false, &mut style)?;
                     draft.default_run = Some(style);
                 }
@@ -657,7 +664,7 @@ fn parse_run(
     ctx: &mut ParseCtx,
     base: Option<&TextStyle>,
 ) -> Result<Option<Inline>, PptxError> {
-    let mut style = base.cloned().unwrap_or_else(default_text_style);
+    let mut style = base.cloned().unwrap_or_else(|| default_text_style(ctx));
     let mut explicit_size = false;
     let mut text = String::new();
     loop {
@@ -805,8 +812,8 @@ fn parse_run_attributes(
 
 /// Apply `a:latin`/`a:ea`/`a:cs` to the font stack.
 ///
-/// A theme reference (`+mn-lt`) needs the theme part, which is not read yet, so
-/// it is counted and left unresolved.
+/// A theme reference (`+mn-lt`) resolves through the deck's theme; when it cannot
+/// be resolved it is counted and left out.
 fn apply_typeface(
     ctx: &mut ParseCtx,
     style: &mut TextStyle,
@@ -820,20 +827,27 @@ fn apply_typeface(
     if typeface.is_empty() {
         return;
     }
-    if typeface.starts_with('+') {
-        ctx.theme_font_runs += 1;
-        return;
-    }
+    let resolved = if typeface.starts_with('+') {
+        match ctx.theme.as_ref().and_then(|theme| theme.font(typeface)) {
+            Some(name) => name,
+            None => {
+                ctx.theme_font_runs += 1;
+                return;
+            }
+        }
+    } else {
+        typeface.to_owned()
+    };
     if role == "latin" || style.family.name.is_empty() {
         if style.family.name.is_empty() {
-            style.family = FontFamily::new(typeface);
+            style.family = FontFamily::new(resolved);
         } else {
-            style.family.name = typeface.to_owned();
+            style.family.name = resolved;
         }
         return;
     }
-    if !style.family.fallback.iter().any(|known| known == typeface) {
-        style.family.fallback.push(typeface.to_owned());
+    if !style.family.fallback.iter().any(|known| known == &resolved) {
+        style.family.fallback.push(resolved);
     }
 }
 

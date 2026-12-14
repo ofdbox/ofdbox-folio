@@ -14,6 +14,7 @@
 //! - line gradients, pattern fills and effect lists are ignored.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Diagnostic, DiagnosticCode, GradientStop, LinearGradient, Matrix, Paint, Path, Point, Rgba,
@@ -22,6 +23,7 @@ use ofdbox_folio_ir::{
 
 use crate::PptxError;
 use crate::presentation::emu_to_mm;
+use crate::theme::{ColorMap, Theme, apply_color_transform};
 use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
 
 /// Accumulated state for one part being parsed.
@@ -29,6 +31,10 @@ use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
 pub(crate) struct ParseCtx {
     /// Diagnostics collected while parsing.
     pub diagnostics: Vec<Diagnostic>,
+    /// The deck's theme, shared by every part.
+    pub theme: Option<Arc<Theme>>,
+    /// The colour map in effect for this part.
+    pub color_map: ColorMap,
     /// Preset geometry names that fell back to a rectangle.
     pub unsupported_presets: BTreeSet<String>,
     /// Number of shapes whose text body was skipped.
@@ -81,6 +87,8 @@ pub(crate) struct ParseCtx {
     pub skipped_fields: usize,
     /// Bullet numbering schemes that fell back to arabic numbering.
     pub unsupported_bullets: BTreeSet<String>,
+    /// Number of backgrounds that indexed the theme's fill styles.
+    pub background_refs: usize,
 }
 
 impl ParseCtx {
@@ -119,7 +127,7 @@ impl ParseCtx {
             self.warn(
                 DiagnosticCode::Paint,
                 format!(
-                    "{} shape colour(s) refer to the theme, which is not read yet; those fills are missing",
+                    "{} shape colour(s) could not be resolved from the theme; those fills are missing",
                     self.theme_colours
                 ),
             );
@@ -250,6 +258,15 @@ impl ParseCtx {
                 format!(
                     "{} field(s) and {} run-level hyperlink(s) were skipped",
                     self.skipped_fields, self.skipped_run_links
+                ),
+            );
+        }
+        if self.background_refs > 0 {
+            self.warn(
+                DiagnosticCode::Paint,
+                format!(
+                    "{} background(s) reference the theme's fill styles, which are not read yet",
+                    self.background_refs
                 ),
             );
         }
@@ -528,28 +545,8 @@ fn handle_property(
                 skip_element(reader, element)?;
             }
         }
-        "solidFill" => {
-            properties.fill = parse_solid_fill(reader, ctx, element, has_children)?
-                .map(FillSpec::Solid);
-        }
-        "gradFill" => {
-            properties.fill = parse_gradient_fill(reader, ctx, element, has_children)?;
-        }
-        "noFill" | "grpFill" => {
-            properties.fill = None;
-            if has_children {
-                skip_element(reader, element)?;
-            }
-        }
-        "pattFill" | "blipFill" => {
-            ctx.warn(
-                DiagnosticCode::Paint,
-                format!("{name} is not supported on a shape yet; the shape is unfilled"),
-            );
-            properties.fill = None;
-            if has_children {
-                skip_element(reader, element)?;
-            }
+        "solidFill" | "gradFill" | "noFill" | "grpFill" | "pattFill" | "blipFill" => {
+            properties.fill = parse_fill(reader, ctx, element, has_children)?;
         }
         "ln" => {
             properties.stroke = parse_line(reader, ctx, element, has_children)?;
@@ -561,6 +558,100 @@ fn handle_property(
         }
     }
     Ok(())
+}
+
+/// Parse any fill element; the caller has consumed its start tag.
+pub(crate) fn parse_fill(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<FillSpec>, PptxError> {
+    match element.local_name().as_ref() {
+        "solidFill" => Ok(
+            parse_solid_fill(reader, ctx, element, has_children)?.map(FillSpec::Solid),
+        ),
+        "gradFill" => parse_gradient_fill(reader, ctx, element, has_children),
+        "noFill" | "grpFill" => {
+            if has_children {
+                skip_element(reader, element)?;
+            }
+            Ok(None)
+        }
+        other => {
+            ctx.warn(
+                DiagnosticCode::Paint,
+                format!("a:{other} is not supported yet; the area is left unfilled"),
+            );
+            if has_children {
+                skip_element(reader, element)?;
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Parse a `p:bg` subtree; the caller has consumed its start tag.
+///
+/// The fill is returned unresolved because a gradient needs the page extent,
+/// which the caller knows. Used by the master/layout reader.
+#[allow(dead_code)]
+pub(crate) fn parse_background(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<Option<FillSpec>, PptxError> {
+    let mut fill = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "bgPr" => fill = parse_background_properties(reader, ctx)?,
+                "bgRef" => {
+                    // `p:bgRef` indexes the theme's fill style list, which lives
+                    // in the format scheme and is not read yet.
+                    ctx.background_refs += 1;
+                    skip_element(reader, &element)?;
+                }
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => return Ok(fill),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:bg has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn parse_background_properties(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<Option<FillSpec>, PptxError> {
+    let mut fill = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "solidFill" | "gradFill" | "noFill" => {
+                    fill = parse_fill(reader, ctx, &element, true)?;
+                }
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(element) => {
+                if matches!(
+                    element.local_name().as_ref(),
+                    "solidFill" | "gradFill" | "noFill"
+                ) {
+                    fill = parse_fill(reader, ctx, &element, false)?;
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(fill),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:bgPr has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parse_xfrm(
@@ -858,12 +949,22 @@ fn parse_color(
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
-                if child.local_name().as_ref() == "alpha"
-                    && let Some(value) = attr_u64(&child, "val")
-                    && let Some(color) = color.as_mut()
-                {
-                    let factor = (value.min(100_000) as f64 / 100_000.0) * f64::from(color.a);
-                    color.a = factor.round().clamp(0.0, 255.0) as u8;
+                let name = child.local_name().as_ref().to_owned();
+                if let Some(color) = color.as_mut() {
+                    match name.as_str() {
+                        "alpha" | "alphaMod" | "alphaOff" | "lumMod" | "lumOff" | "satMod"
+                        | "satOff" | "hueMod" | "hueOff" | "tint" | "shade" => {
+                            if let Some(value) = attr_u64(&child, "val")
+                                .and_then(|value| i64::try_from(value).ok())
+                            {
+                                *color = apply_color_transform(*color, &name, value);
+                            }
+                        }
+                        "inv" | "gray" => {
+                            *color = apply_color_transform(*color, &name, 100_000);
+                        }
+                        _ => {}
+                    }
                 }
             }
             quick_xml::events::Event::End(_) => return Ok(color),
@@ -884,15 +985,23 @@ fn color_from_attributes(
         "sysClr" => attr(element, "lastClr").and_then(|value| hex_color(&value)),
         "prstClr" => attr(element, "val").and_then(|value| preset_color(&value)),
         "schemeClr" => {
-            ctx.theme_colours += 1;
-            None
+            let name = attr(element, "val").unwrap_or_default();
+            let resolved = ctx.theme.as_ref().and_then(|theme| {
+                ctx.color_map
+                    .slot(&name)
+                    .and_then(|slot| theme.color(slot))
+            });
+            if resolved.is_none() {
+                ctx.theme_colours += 1;
+            }
+            resolved
         }
         _ => None,
     }
 }
 
 /// Parse `RRGGBB`.
-fn hex_color(value: &str) -> Option<Rgba> {
+pub(crate) fn hex_color(value: &str) -> Option<Rgba> {
     let value = value.trim();
     if value.len() != 6 {
         return None;
@@ -904,7 +1013,7 @@ fn hex_color(value: &str) -> Option<Rgba> {
 }
 
 /// The handful of preset colours that appear outside themes.
-fn preset_color(name: &str) -> Option<Rgba> {
+pub(crate) fn preset_color(name: &str) -> Option<Rgba> {
     Some(match name {
         "black" => Rgba::from_rgb(0, 0, 0),
         "white" => Rgba::from_rgb(255, 255, 255),

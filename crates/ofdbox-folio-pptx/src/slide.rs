@@ -43,10 +43,16 @@ pub(crate) struct SlideContent {
 pub(crate) fn read(
     text: &str,
     resolve_image: ImageResolver<'_>,
+    theme: Option<Arc<crate::theme::Theme>>,
+    color_map: crate::theme::ColorMap,
 ) -> Result<SlideContent, PptxError> {
     let mut reader = XmlReader::from_str(text);
     let mut items = Vec::new();
-    let mut ctx = ParseCtx::default();
+    let mut ctx = ParseCtx {
+        theme,
+        color_map,
+        ..ParseCtx::default()
+    };
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => {
