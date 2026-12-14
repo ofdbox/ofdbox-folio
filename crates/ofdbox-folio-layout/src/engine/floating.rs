@@ -403,6 +403,7 @@ impl<'a> Engine<'a> {
 
     /// Begin a new blank page after the current one has already been finished.
     pub(crate) fn start_page_after_finish(&mut self) {
+        self.pending_space_after = 0.0;
         self.page = PageBuffer::new();
         self.column_index = 0;
         self.bottom_inset = 0.0;

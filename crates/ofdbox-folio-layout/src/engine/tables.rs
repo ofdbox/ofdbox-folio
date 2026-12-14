@@ -809,16 +809,26 @@ impl<'a> Engine<'a> {
         }));
     }
 
-    /// Space before a paragraph: dropped at the top of a page.
+    /// Space before a paragraph. Word collapses the space after the previous paragraph and the
+    /// space before this one into the larger of the two, and drops both at the top of a page.
     pub(crate) fn advance_space(&mut self, space: Twips) {
-        let space = space.to_mm().max(0.0);
-        if space <= 0.0 {
+        let gap = self.pending_space_after.max(space.to_mm().max(0.0));
+        self.pending_space_after = 0.0;
+        if gap <= 0.0 {
             return;
         }
         if self.cursor <= self.margins.top + 1e-6 {
             return;
         }
-        self.cursor += space;
+        self.cursor += gap;
+    }
+
+    /// Apply spacing owed by the paragraph just placed, before a block that is not a paragraph.
+    pub(crate) fn flush_pending_space(&mut self) {
+        let gap = std::mem::replace(&mut self.pending_space_after, 0.0);
+        if gap > 0.0 && self.cursor > self.margins.top + 1e-6 {
+            self.cursor += gap;
+        }
     }
 
     pub(crate) fn place_paragraph(&mut self, paragraph: &Paragraph, total_pages: Option<usize>) {
@@ -955,7 +965,7 @@ impl<'a> Engine<'a> {
                 self.new_flow();
             }
         }
-        self.cursor += style.space_after.to_mm().max(0.0);
+        self.pending_space_after = style.space_after.to_mm().max(0.0);
     }
 
     /// Line-by-line wrapping: re-break each line against the width available at
@@ -1037,7 +1047,7 @@ impl<'a> Engine<'a> {
             from = span.end;
             first = false;
         }
-        self.cursor += style.space_after.to_mm().max(0.0);
+        self.pending_space_after = style.space_after.to_mm().max(0.0);
     }
 
     /// How many lines, starting from line `start`, still fit entirely in the
@@ -1143,7 +1153,7 @@ impl<'a> Engine<'a> {
             index += 1;
         }
         if index >= line_count {
-            self.cursor += style.space_after.to_mm().max(0.0);
+            self.pending_space_after = style.space_after.to_mm().max(0.0);
         }
         (index, line_count)
     }
@@ -1224,7 +1234,7 @@ impl<'a> Engine<'a> {
             placed = true;
         }
         if from >= total {
-            self.cursor += style.space_after.to_mm().max(0.0);
+            self.pending_space_after = style.space_after.to_mm().max(0.0);
         }
         (from, total, placed)
     }

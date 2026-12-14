@@ -522,6 +522,8 @@ struct Engine<'a> {
     /// Plans recorded during this pass.
     float_plan_out: Vec<FloatPlan>,
     /// Number of floating objects encountered so far in this pass.
+    /// Space the paragraph just placed still owes, pending the next paragraph.
+    pending_space_after: f64,
     float_seen: usize,
     /// Page and top of the paragraph placed last. `wp:positionV relativeFrom="paragraph"`
     /// counts from that top, but only while the anchor is still on the same page.
@@ -601,6 +603,7 @@ impl<'a> Engine<'a> {
             pending_floats: Vec::new(),
             float_plan_in: None,
             float_plan_out: Vec::new(),
+            pending_space_after: 0.0,
             float_seen: 0,
             last_paragraph_top: None,
             float_replay_needed: false,

@@ -16,9 +16,15 @@ impl<'a> Engine<'a> {
                 self.last_paragraph_top = Some((self.fixed.pages.len(), self.cursor));
                 self.place_paragraph(paragraph, self.total_pages);
             }
-            Block::Image(image) => self.place_image_block(image),
+            Block::Image(image) => {
+                self.flush_pending_space();
+                self.place_image_block(image);
+            }
             Block::PageBreak => self.new_page(),
-            Block::Table(table) => self.place_table(table),
+            Block::Table(table) => {
+                self.flush_pending_space();
+                self.place_table(table);
+            }
             Block::Toc(toc) => self.place_toc(toc),
             Block::Floating(floating) => self.place_floating(floating),
             _ => self.warn("unknown block type; skipped"),
@@ -121,6 +127,8 @@ impl<'a> Engine<'a> {
     /// The page body starts here: mark it and lay out the header.
     pub(crate) fn start_page_body(&mut self) {
         self.page_body = true;
+        // Spacing never survives a page break.
+        self.pending_space_after = 0.0;
         self.begin_body();
     }
 

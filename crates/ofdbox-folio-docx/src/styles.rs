@@ -1,4 +1,4 @@
-﻿//! `styles.xml`, `theme1.xml` and style cascade resolution.
+//! `styles.xml`, `theme1.xml` and style cascade resolution.
 
 use std::collections::HashMap;
 
@@ -188,7 +188,13 @@ fn parse_doc_defaults(reader: &mut XmlReader<'_>, styles: &mut Styles) -> Result
                 "pPrDefault" => styles.default_para = parse_default_para(reader)?,
                 _ => skip_element(reader, &element)?,
             },
-            quick_xml::events::Event::End(_) => break,
+            // Only the end of `w:docDefaults` closes this loop: `w:rPrDefault` ends before
+            // `w:pPrDefault` starts, and breaking there dropped the paragraph defaults.
+            quick_xml::events::Event::End(element) => {
+                if element.local_name().as_ref() == "docDefaults" {
+                    break;
+                }
+            }
             quick_xml::events::Event::Eof => break,
             _ => {}
         }
@@ -462,6 +468,14 @@ mod tests {
         assert_eq!(resolved.align, Some(Align::Center));
         assert_eq!(resolved.outline_level, Some(0));
 
+        // A paragraph without direct spacing inherits the document defaults, which sit before
+        // `pPrDefault` in the file.
+        let plain = styles.resolve_para(&RawParaProps::default());
+        assert_eq!(plain.space_after.map(|value| value.0), Some(200));
+        assert_eq!(
+            plain.line_spacing,
+            Some(ofdbox_folio_ir::LineSpacing::Multiple(1.15))
+        );
         let run = styles.resolve_run(&resolved, &RawRunProps::default());
         let style = run.to_style(&styles.theme);
         assert!(style.bold);
