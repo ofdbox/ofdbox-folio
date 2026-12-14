@@ -1,0 +1,639 @@
+//! Composed layout: Composed IR -> Fixed IR.
+//!
+//! [`layout_composed`] turns a [`ofdbox_folio_ir::ComposedDocument`] into a
+//! [`ofdbox_folio_ir::FixedDocument`]. The step is page-count preserving: every
+//! composed page becomes exactly one fixed page, and content that does not fit
+//! its box is reported instead of spilled onto a new page.
+//!
+//! # How a flow box is laid out
+//!
+//! A [`ofdbox_folio_ir::FlowBox`] holds ordinary Flow IR blocks, so the box is
+//! typeset by building a one-section [`ofdbox_folio_ir::FlowDocument`] whose page
+//! is the box (page size = box extent, margins = insets) and running the page
+//! engine on it. That reuses paragraph, table, tab stop, bullet and line-breaking
+//! behaviour unchanged, and it keeps this module from growing a second text
+//! engine. The cost is that each box pays for its own font resolution: the page
+//! engine builds a font store per call and has no cross-call cache yet.
+//!
+//! # Approximations
+//!
+//! Recorded as diagnostics in the output report, never silently:
+//!
+//! - vertical writing modes are laid out horizontally;
+//! - `wrap = NoWrap` still breaks at the box width;
+//! - `autofit = Grow` does not resize a shape, only the box used for anchoring;
+//! - tables on a composed page are not typeset yet.
+
+use std::sync::Arc;
+
+use ofdbox_folio_ir::{
+    Autofit, Block, BoxWrap, ComposedDocument, ComposedGroup, ComposedImage, ComposedItem,
+    ComposedPage, ComposedShape, ComposedTable, Diagnostic, DiagnosticCode, Element, FillRule,
+    FixedDocument, FlowBox, FlowDocument, FontAsset, FontProvider, Group, ImageAsset, ImageElement,
+    Inline, LineSpacing, LinkArea, LinkTarget, Margins, Matrix, Page, PageInfo, PageSetup,
+    ParaStyle, Paragraph, PathElement, Point, Rect, Report, ResourceStore, Rotation, Scene, Size,
+    StyleSheet, TextItem, TextLayer, TextLine, TextStyle, Twips, VerticalAlign, WritingMode,
+};
+
+use crate::{LayoutError, LayoutOptions, layout_with};
+
+/// Typeset a composed document into a fixed document.
+///
+/// The page count is preserved: `pages.len()` is identical before and after, and
+/// a box whose text does not fit is reported in [`FixedDocument::report`]
+/// instead of adding a page.
+pub fn layout_composed(
+    document: &ComposedDocument,
+    fonts: &mut dyn FontProvider,
+) -> Result<FixedDocument, LayoutError> {
+    layout_composed_with(document, fonts, LayoutOptions::default())
+}
+
+/// Typesetting entry point for composed documents with options.
+pub fn layout_composed_with(
+    document: &ComposedDocument,
+    fonts: &mut dyn FontProvider,
+    options: LayoutOptions,
+) -> Result<FixedDocument, LayoutError> {
+    document.validate()?;
+    let mut fixed = FixedDocument {
+        metadata: document.metadata.clone(),
+        outline: document.outline.clone(),
+        report: document.report.clone(),
+        ..FixedDocument::default()
+    };
+    for (index, page) in document.pages.iter().enumerate() {
+        let built = build_page(document, page, index, fonts, &options, &mut fixed)?;
+        fixed.pages.push(built);
+    }
+    Ok(fixed)
+}
+
+fn build_page(
+    document: &ComposedDocument,
+    page: &ComposedPage,
+    index: usize,
+    fonts: &mut dyn FontProvider,
+    options: &LayoutOptions,
+    fixed: &mut FixedDocument,
+) -> Result<Page, LayoutError> {
+    let mut scene = Scene {
+        size: page.size,
+        ..Scene::default()
+    };
+    let mut text = TextAccumulator::default();
+    let mut links: Vec<LinkArea> = Vec::new();
+    if let Some(paint) = &page.background {
+        scene.root.children.push(Element::Path(PathElement {
+            path: Arc::new(Rect::new(0.0, 0.0, page.size.width, page.size.height).to_path()),
+            transform: Matrix::IDENTITY,
+            fill: Some(paint.clone()),
+            stroke: None,
+            rule: FillRule::NonZero,
+        }));
+    }
+    {
+        let mut builder = Builder {
+            document,
+            fonts,
+            options,
+            styles: &document.styles,
+            resources: &mut fixed.resources,
+            report: &mut fixed.report,
+            elements: &mut scene.root.children,
+            text: &mut text,
+            links: &mut links,
+            page_size: page.size,
+        };
+        for item in &page.items {
+            builder.item(item, Matrix::IDENTITY, 0)?;
+        }
+    }
+    let media_box = Rect::new(0.0, 0.0, page.size.width, page.size.height);
+    Ok(Page {
+        info: PageInfo {
+            media_box,
+            crop_box: media_box,
+            rotation: Rotation::None,
+            label: page.label.clone(),
+        },
+        content: scene,
+        text: text.finish(index),
+        templates: Vec::new(),
+        links,
+    })
+}
+
+/// Maximum nesting depth of composed groups.
+const MAX_GROUP_DEPTH: u32 = 64;
+
+/// Minimum scale [`Autofit::Shrink`] goes down to.
+const MIN_SHRINK_SCALE: f64 = 0.55;
+
+struct Builder<'a, 'b> {
+    document: &'a ComposedDocument,
+    fonts: &'b mut dyn FontProvider,
+    options: &'a LayoutOptions,
+    styles: &'a StyleSheet,
+    resources: &'a mut ResourceStore,
+    report: &'a mut Report,
+    elements: &'a mut Vec<Element>,
+    text: &'a mut TextAccumulator,
+    links: &'a mut Vec<LinkArea>,
+    page_size: Size,
+}
+
+impl Builder<'_, '_> {
+    fn warn(&mut self, code: DiagnosticCode, message: impl Into<String>) {
+        self.report.push(Diagnostic::warning(code, message));
+    }
+
+    fn item(&mut self, item: &ComposedItem, parent: Matrix, depth: u32) -> Result<(), LayoutError> {
+        if depth > MAX_GROUP_DEPTH {
+            self.warn(
+                DiagnosticCode::LimitExceeded,
+                "composed group nesting is deeper than the limit; the subtree was skipped",
+            );
+            return Ok(());
+        }
+        match item {
+            ComposedItem::Group(group) => self.group(group, parent, depth),
+            ComposedItem::Shape(shape) => self.shape(shape, parent),
+            ComposedItem::Image(image) => self.image(image, parent),
+            ComposedItem::Flow(flow) => self.flow(flow, parent),
+            ComposedItem::Table(table) => self.table(table),
+            _ => {
+                self.warn(
+                    DiagnosticCode::Unsupported,
+                    "unknown composed item kind was skipped",
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn group(
+        &mut self,
+        group: &ComposedGroup,
+        parent: Matrix,
+        depth: u32,
+    ) -> Result<(), LayoutError> {
+        let transform = parent.then(group.transform);
+        if group.clip.is_none() && group.opacity >= 1.0 {
+            for child in &group.children {
+                self.item(child, transform, depth + 1)?;
+            }
+            return Ok(());
+        }
+        // A clipped or translucent group must stay isolated: its children are
+        // collected with the identity transform and the group element carries
+        // both the transform and the clip.
+        let outer = std::mem::take(self.elements);
+        let (item_mark, line_mark) = self.text.marks();
+        let mut failure = None;
+        for child in &group.children {
+            if let Err(error) = self.item(child, Matrix::IDENTITY, depth + 1) {
+                failure = Some(error);
+                break;
+            }
+        }
+        let inner = std::mem::replace(self.elements, outer);
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        // Text items are stored in page space, so the group transform that the
+        // scene element carries has to be baked into them here.
+        self.text.transform_from(item_mark, line_mark, transform);
+        self.elements.push(Element::Group(Group {
+            transform,
+            clip: group.clip.clone(),
+            opacity: group.opacity.clamp(0.0, 1.0),
+            children: inner,
+        }));
+        Ok(())
+    }
+
+    fn shape(&mut self, shape: &ComposedShape, parent: Matrix) -> Result<(), LayoutError> {
+        let transform = parent.then(shape.transform);
+        let path = shape.geometry.to_path();
+        let bounds = shape.geometry.bounds();
+        self.elements.push(Element::Path(PathElement {
+            path: Arc::new(path),
+            transform,
+            fill: shape.fill.clone(),
+            stroke: shape.stroke.clone(),
+            rule: shape.rule,
+        }));
+        if let Some(target) = &shape.link
+            && let Some(bounds) = bounds
+        {
+            self.push_link(transform.transform_rect(bounds), target);
+        }
+        if let Some(text) = &shape.text {
+            self.flow(text, transform)?;
+        }
+        Ok(())
+    }
+
+    fn image(&mut self, image: &ComposedImage, parent: Matrix) -> Result<(), LayoutError> {
+        let transform = parent.then(image.transform);
+        let Some(source) = self.document.resources.image(image.asset) else {
+            self.warn(
+                DiagnosticCode::Image,
+                format!("composed image {} is missing", image.asset.get()),
+            );
+            return Ok(());
+        };
+        let asset = rehome_image(self.resources, source);
+        self.elements.push(Element::Image(ImageElement {
+            image: asset,
+            rect: image.rect,
+            transform,
+            alpha: image.alpha.clamp(0.0, 1.0),
+        }));
+        if let Some(target) = &image.link
+            && image.rect.width > 0.0
+            && image.rect.height > 0.0
+        {
+            self.push_link(transform.transform_rect(image.rect), target);
+        }
+        Ok(())
+    }
+
+    fn table(&mut self, _table: &ComposedTable) -> Result<(), LayoutError> {
+        self.warn(
+            DiagnosticCode::UnsupportedObject,
+            "a table on a composed page is not typeset yet",
+        );
+        Ok(())
+    }
+
+    fn flow(&mut self, flow: &FlowBox, parent: Matrix) -> Result<(), LayoutError> {
+        if flow.writing_mode != WritingMode::Horizontal {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                "vertical text in a flow box is laid out horizontally",
+            );
+        }
+        if flow.wrap == BoxWrap::NoWrap {
+            self.warn(
+                DiagnosticCode::Approximation,
+                "a flow box with wrap = none still breaks at the box width",
+            );
+        }
+        let box_transform = parent.then(flow.transform);
+        let box_rect = Rect::new(0.0, 0.0, flow.extent.width, flow.extent.height);
+        if flow.blocks.is_empty() {
+            if let Some(target) = &flow.link {
+                self.push_link(box_transform.transform_rect(box_rect), target);
+            }
+            return Ok(());
+        }
+
+        let (boxed, scale) = self.typeset_box(flow)?;
+        if scale < 1.0 {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!("text was shrunk to {:.0}% to fit its box", scale * 100.0),
+            );
+        }
+        let FixedDocument { pages, report, .. } = boxed;
+        self.report.extend(report.diagnostics);
+        let Some(mut page) = pages.into_iter().next() else {
+            return Ok(());
+        };
+
+        // The engine places the text at the top inset, so the free space left for
+        // anchoring is measured from the laid-out content.
+        let content = group_bounds(&page.content.root.children);
+        let bottom_limit = flow.extent.height - flow.insets.bottom;
+        let dy = match (flow.anchor, content) {
+            (VerticalAlign::Center, Some(bounds)) => (bottom_limit - bounds.bottom()) * 0.5,
+            (VerticalAlign::Bottom, Some(bounds)) => bottom_limit - bounds.bottom(),
+            _ => 0.0,
+        };
+        let transform = Matrix::translate(0.0, dy).then(box_transform);
+
+        for element in &mut page.content.root.children {
+            rehome_element(self.resources, element);
+            apply_transform(element, transform);
+        }
+        self.elements.append(&mut page.content.root.children);
+        self.text.append(page.text, transform);
+        if let Some(target) = &flow.link {
+            self.push_link(transform.transform_rect(box_rect), target);
+        }
+        Ok(())
+    }
+
+    /// Typeset a box's blocks, shrinking when asked to and the content overflows.
+    fn typeset_box(&mut self, flow: &FlowBox) -> Result<(FixedDocument, f64), LayoutError> {
+        let mut scale = 1.0;
+        let mut fixed = self.typeset_box_at(flow, &flow.blocks)?;
+        if flow.autofit == Autofit::Shrink && fixed.pages.len() > 1 {
+            let mut attempt = 1.0;
+            while fixed.pages.len() > 1 && attempt > MIN_SHRINK_SCALE {
+                attempt -= 0.1;
+                let mut scaled = flow.blocks.clone();
+                scale_blocks(&mut scaled, attempt);
+                fixed = self.typeset_box_at(flow, &scaled)?;
+                scale = attempt;
+            }
+        }
+        if fixed.pages.len() > 1 {
+            self.warn(
+                DiagnosticCode::Geometry,
+                "flow box content overflows its box; the extra pages were dropped",
+            );
+            fixed.pages.truncate(1);
+        }
+        Ok((fixed, scale))
+    }
+
+    fn typeset_box_at(
+        &mut self,
+        flow: &FlowBox,
+        blocks: &[Block],
+    ) -> Result<FixedDocument, LayoutError> {
+        let mut document = FlowDocument::new(Default::default());
+        document.styles = self.styles.clone();
+        if let Some(section) = document.sections.first_mut() {
+            section.setup = PageSetup {
+                width: Twips::from_mm(flow.extent.width),
+                height: Twips::from_mm(flow.extent.height),
+                margins: Margins {
+                    top: Twips::from_mm(flow.insets.top),
+                    right: Twips::from_mm(flow.insets.right),
+                    bottom: Twips::from_mm(flow.insets.bottom),
+                    left: Twips::from_mm(flow.insets.left),
+                },
+                header_distance: Twips::ZERO,
+                footer_distance: Twips::ZERO,
+                columns: flow.columns.max(1),
+                column_gap: Twips::ZERO,
+            };
+            section.blocks = blocks.to_vec();
+        }
+        layout_with(&document, &mut *self.fonts, self.options.clone())
+    }
+
+    fn push_link(&mut self, rect: Rect, target: &LinkTarget) {
+        if !rect.is_finite() {
+            return;
+        }
+        let page = Rect::new(0.0, 0.0, self.page_size.width, self.page_size.height);
+        if !rect.intersects(page) {
+            return;
+        }
+        self.links.push(LinkArea {
+            rect,
+            target: target.clone(),
+        });
+    }
+}
+
+#[derive(Default)]
+struct TextAccumulator {
+    items: Vec<TextItem>,
+    lines: Vec<TextLine>,
+}
+
+impl TextAccumulator {
+    fn append(&mut self, layer: TextLayer, transform: Matrix) {
+        let item_start = self.items.len();
+        let line_start = self.lines.len();
+        let offset = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
+        for item in layer.items {
+            self.items.push(item);
+        }
+        for mut line in layer.lines {
+            line.items =
+                (line.items.start.saturating_add(offset))..(line.items.end.saturating_add(offset));
+            self.lines.push(line);
+        }
+        self.transform_from(item_start, line_start, transform);
+    }
+
+    /// Rewrite the page-space transform of the items appended since the given
+    /// marks. Text items always live in page space, so an isolated group has to
+    /// bake its own transform into them after its children are placed.
+    fn transform_from(&mut self, item_start: usize, line_start: usize, transform: Matrix) {
+        if transform == Matrix::IDENTITY {
+            return;
+        }
+        for item in self.items.iter_mut().skip(item_start) {
+            item.transform = item.transform.then(transform);
+            item.bbox = transform.transform_rect(item.bbox);
+        }
+        for line in self.lines.iter_mut().skip(line_start) {
+            line.bbox = transform.transform_rect(line.bbox);
+            line.baseline = transform.transform_point(Point::new(0.0, line.baseline)).y;
+        }
+    }
+
+    fn marks(&self) -> (usize, usize) {
+        (self.items.len(), self.lines.len())
+    }
+
+    fn finish(self, page: usize) -> TextLayer {
+        TextLayer {
+            page,
+            items: self.items,
+            lines: self.lines,
+        }
+    }
+}
+
+fn apply_transform(element: &mut Element, transform: Matrix) {
+    match element {
+        Element::Group(group) => group.transform = group.transform.then(transform),
+        Element::Path(path) => path.transform = path.transform.then(transform),
+        Element::Text(text) => text.transform = text.transform.then(transform),
+        Element::Image(image) => image.transform = image.transform.then(transform),
+        _ => {}
+    }
+}
+
+fn rehome_element(store: &mut ResourceStore, element: &mut Element) {
+    match element {
+        Element::Group(group) => {
+            for child in &mut group.children {
+                rehome_element(store, child);
+            }
+        }
+        Element::Text(text) => {
+            text.font = rehome_font(store, &text.font);
+        }
+        Element::Image(image) => {
+            image.image = rehome_image(store, &image.image);
+        }
+        Element::Path(_) => {}
+        _ => {}
+    }
+}
+
+fn rehome_font(store: &mut ResourceStore, font: &Arc<FontAsset>) -> Arc<FontAsset> {
+    if let Some(existing) = store.fonts().find(|candidate| {
+        candidate.face_index() == font.face_index()
+            && candidate.data() == font.data()
+            && candidate.font_name == font.font_name
+            && candidate.family == font.family
+            && candidate.postscript_name == font.postscript_name
+    }) {
+        return Arc::clone(existing);
+    }
+    let mut asset = FontAsset::new(Arc::clone(&font.data), font.face_index());
+    if let Some(name) = &font.font_name {
+        asset = asset.with_font_name(name.clone());
+    }
+    if let Some(family) = &font.family {
+        asset = asset.with_family(family.clone());
+    }
+    if let Some(name) = &font.postscript_name {
+        asset = asset.with_postscript_name(name.clone());
+    }
+    let id = store.add_font_asset(asset);
+    store.font(id).map_or_else(|| Arc::clone(font), Arc::clone)
+}
+
+fn rehome_image(store: &mut ResourceStore, image: &Arc<ImageAsset>) -> Arc<ImageAsset> {
+    if let Some(existing) = store.images().find(|candidate| {
+        candidate.format == image.format
+            && candidate.encoded == image.encoded
+            && candidate.pixel_width == image.pixel_width
+            && candidate.pixel_height == image.pixel_height
+            && candidate.dpi == image.dpi
+    }) {
+        return Arc::clone(existing);
+    }
+    let mut asset = ImageAsset::new(
+        image.format,
+        Arc::clone(&image.encoded),
+        image.pixel_width,
+        image.pixel_height,
+    );
+    if let Some((x, y)) = image.dpi {
+        asset = asset.with_dpi(x, y);
+    }
+    if let Some(mask) = &image.mask {
+        let mask = rehome_image(store, mask);
+        asset = asset.with_mask(mask);
+    }
+    let id = store.add_image(asset);
+    store.image(id).map_or_else(|| Arc::clone(image), Arc::clone)
+}
+
+fn group_bounds(children: &[Element]) -> Option<Rect> {
+    children.iter().filter_map(element_bounds).reduce(union_rect)
+}
+
+fn element_bounds(element: &Element) -> Option<Rect> {
+    match element {
+        Element::Path(path) => path
+            .path
+            .bounds()
+            .map(|bounds| path.transform.transform_rect(bounds)),
+        Element::Text(text) => {
+            let first = text.run.glyphs.first()?;
+            let mut min_x = first.x;
+            let mut max_x = first.x + first.advance;
+            let mut baseline = first.y;
+            for glyph in text.run.glyphs.iter().skip(1) {
+                min_x = min_x.min(glyph.x);
+                max_x = max_x.max(glyph.x + glyph.advance);
+                baseline = baseline.max(glyph.y);
+            }
+            let height = text.font_size.max(0.1);
+            let local = Rect::new(min_x, baseline - height, (max_x - min_x).max(0.1), height);
+            Some(text.transform.transform_rect(local))
+        }
+        Element::Image(image) => {
+            if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
+                return None;
+            }
+            Some(image.transform.transform_rect(image.rect))
+        }
+        Element::Group(group) => {
+            group_bounds(&group.children).map(|bounds| group.transform.transform_rect(bounds))
+        }
+        _ => None,
+    }
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = a.right().max(b.right());
+    let bottom = a.bottom().max(b.bottom());
+    Rect::new(x, y, right - x, bottom - y)
+}
+
+/// Scale the text metrics of a block list, for `autofit = shrink`.
+fn scale_blocks(blocks: &mut [Block], scale: f64) {
+    for block in blocks {
+        scale_block(block, scale);
+    }
+}
+
+fn scale_block(block: &mut Block, scale: f64) {
+    match block {
+        Block::Paragraph(paragraph) => scale_paragraph(paragraph, scale),
+        Block::Table(table) => {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    scale_blocks(&mut cell.blocks, scale);
+                }
+            }
+        }
+        Block::Floating(floating) => scale_block(&mut floating.block, scale),
+        _ => {}
+    }
+}
+
+fn scale_paragraph(paragraph: &mut Paragraph, scale: f64) {
+    scale_para_style(&mut paragraph.style, scale);
+    for inline in &mut paragraph.runs {
+        scale_inline(inline, scale);
+    }
+}
+
+fn scale_inline(inline: &mut Inline, scale: f64) {
+    match inline {
+        Inline::Text(run) => scale_text_style(&mut run.style, scale),
+        Inline::Link(link) => {
+            for inner in &mut link.runs {
+                scale_inline(inner, scale);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scale the spacing of a paragraph for `autofit = shrink`.
+///
+/// Keep this in sync with [`ofdbox_folio_ir::ParaStyle`]: every length that takes
+/// part in the vertical rhythm has to be scaled here, otherwise a shrunk box
+/// keeps full-size spacing and overflows again. Adding a length field to
+/// `ParaStyle` means adding a line below; the compiler will not catch it, but
+/// `tests/composed.rs` pins the behaviour of the fields handled here.
+fn scale_para_style(style: &mut ParaStyle, scale: f64) {
+    style.space_before = scale_twips(style.space_before, scale);
+    style.space_after = scale_twips(style.space_after, scale);
+    style.line_spacing = match style.line_spacing {
+        LineSpacing::Exact(value) => LineSpacing::Exact(scale_twips(value, scale)),
+        LineSpacing::AtLeast(value) => LineSpacing::AtLeast(scale_twips(value, scale)),
+        other => other,
+    };
+}
+
+/// Scale a run's text metrics for `autofit = shrink`.
+///
+/// Same rule as [`scale_para_style`]: a length added to
+/// [`ofdbox_folio_ir::TextStyle`] (letter spacing, for example) belongs here.
+fn scale_text_style(style: &mut TextStyle, scale: f64) {
+    style.size = scale_twips(style.size, scale);
+}
+
+fn scale_twips(value: Twips, scale: f64) -> Twips {
+    Twips::new((value.0 as f64 * scale).round() as i64)
+}

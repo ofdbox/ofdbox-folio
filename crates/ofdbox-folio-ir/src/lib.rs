@@ -1,8 +1,8 @@
 //! Public IR and reader contracts for OFDBox Folio.
 //!
-//! This crate defines format-neutral types such as Flow IR, Fixed IR, geometry and
-//! paint, resource handles, the text layer, and [`DocumentSource`]. It does not
-//! depend on any document format library and performs no I/O.
+//! This crate defines format-neutral types such as Flow IR, Composed IR, Fixed IR,
+//! geometry and paint, resource handles, the text layer, and [`DocumentSource`]. It
+//! does not depend on any document format library and performs no I/O.
 //!
 //! The current implementation covers the data model, basic geometry operations,
 //! resource deduplication, text hit-testing/selection/search, and page validation;
@@ -10,6 +10,7 @@
 
 pub mod asset;
 pub mod cff;
+pub mod composed;
 pub mod fixed;
 pub mod flow;
 pub mod font;
@@ -25,6 +26,10 @@ pub mod units;
 pub use asset::{
     AnchorId, AssetId, AttachmentId, FontAsset, ImageAsset, ImageFormat, ResourceStore, TemplateId,
     apply_image_mask, detect_image_format, image_dimensions,
+};
+pub use composed::{
+    Autofit, BoxWrap, ComposedDocument, ComposedError, ComposedGroup, ComposedImage, ComposedItem,
+    ComposedPage, ComposedShape, ComposedTable, FlowBox, Geometry, Insets, WritingMode,
 };
 pub use fixed::{
     Clip, Destination, Element, EngineInfo, FixedDocument, FontFingerprint, Group, ImageElement,
