@@ -52,7 +52,7 @@ pub struct HayroPdfDocument {
     pdf: Pdf,
     info: DocumentInfo,
     next_asset_id: Cell<u64>,
-    font_cache: RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+    font_cache: RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>,
     font_provider: Option<Box<dyn FontProvider>>,
 }
 
@@ -840,7 +840,7 @@ fn tiling_pattern(
     size: Size,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
     next_asset_id: &Cell<u64>,
-    font_cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+    font_cache: &RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>,
     font_provider: &mut Option<Box<dyn FontProvider>>,
     depth: usize,
 ) -> Option<Group> {
@@ -1091,7 +1091,7 @@ fn load_font(
     fonts: &Dict<'_>,
     name: &Name<'_>,
     next_asset_id: &Cell<u64>,
-    cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+    cache: &RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>,
     provider: &mut Option<Box<dyn FontProvider>>,
 ) -> Option<Arc<LoadedFont>> {
     let font = fonts.get::<Dict<'_>>(name.as_ref())?;
@@ -1134,10 +1134,14 @@ fn load_font(
         .as_ref()
         .and_then(|stream| stream.dict().get::<Name<'_>>(b"Subtype"))
         .map(|subtype| subtype.as_ref().to_vec());
-    let (data, key): (Arc<[u8]>, (u32, i32)) = match stream {
+    let (data, key): (Arc<[u8]>, (u32, i32, bool)) = match stream {
         Some(stream) => {
             let id = stream.obj_id();
-            let key = (id.obj_number, id.gen_number);
+            // Two fonts of one family can share a single embedded program: the simple face
+            // and the Type0 face of the same font point at the same stream, and a key built
+            // from the stream alone handed the Type0 request the simple font back, which then
+            // decoded its two-byte text one byte at a time.
+            let key = (id.obj_number, id.gen_number, identity);
             if let Some(font) = cache.borrow().get(&key) {
                 return Some(Arc::clone(font));
             }
@@ -1148,7 +1152,7 @@ fn load_font(
             // the text keeps rendering instead of disappearing from the page.
             let bytes = substitute_bytes(provider, base_font.as_deref())?;
             let substitute = font_name_hash(base_font.as_deref().unwrap_or_default());
-            (bytes, (u32::MAX, substitute as i32))
+            (bytes, (u32::MAX, substitute as i32, identity))
         }
     };
 
@@ -2707,7 +2711,7 @@ fn execute(
     scene: &mut Scene,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
     next_asset_id: &Cell<u64>,
-    font_cache: &RefCell<HashMap<(u32, i32), Arc<LoadedFont>>>,
+    font_cache: &RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>,
     font_provider: &mut Option<Box<dyn FontProvider>>,
     depth: usize,
 ) {
