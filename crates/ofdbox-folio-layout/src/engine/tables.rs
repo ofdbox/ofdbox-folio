@@ -811,6 +811,16 @@ impl<'a> Engine<'a> {
 
     /// Space before a paragraph. Word collapses the space after the previous paragraph and the
     /// space before this one into the larger of the two, and drops both at the top of a page.
+    /// Spacing in front of a paragraph: none between paragraphs that ask for contextual
+    /// spacing and follow one that did the same (`w:contextualSpacing`).
+    pub(crate) fn begin_paragraph_spacing(&mut self, style: &ParaStyle) {
+        if style.contextual_spacing && self.last_contextual {
+            self.pending_space_after = 0.0;
+        } else {
+            self.advance_space(style.space_before);
+        }
+        self.last_contextual = style.contextual_spacing;
+    }
     pub(crate) fn advance_space(&mut self, space: Twips) {
         let gap = self.pending_space_after.max(space.to_mm().max(0.0));
         self.pending_space_after = 0.0;
@@ -842,7 +852,7 @@ impl<'a> Engine<'a> {
             inset_left,
         } = laid;
 
-        self.advance_space(style.space_before);
+        self.begin_paragraph_spacing(&style);
 
         if paragraph.heading_level.is_some() {
             let title = paragraph_text(paragraph);
@@ -857,7 +867,7 @@ impl<'a> Engine<'a> {
         // An empty paragraph is still a line of text, with the space before and after it, as
         // Word lays it out.
         if lines.is_empty() {
-            self.advance_space(style.space_before);
+            self.begin_paragraph_spacing(&style);
             self.cursor += 12.0 * 25.4 / 72.0 * 1.2;
             self.advance_space(style.space_after);
             return;
@@ -1124,7 +1134,7 @@ impl<'a> Engine<'a> {
         } = self.lay_out_paragraph(paragraph, self.total_pages);
         let line_count = lines.len();
         if start_line == 0 {
-            self.advance_space(style.space_before);
+            self.begin_paragraph_spacing(&style);
         }
         let mut index = start_line;
         while index < line_count {
@@ -1179,7 +1189,7 @@ impl<'a> Engine<'a> {
         } = self.lay_out_paragraph(paragraph, self.total_pages);
         let total = pieces.len();
         if start_piece == 0 {
-            self.advance_space(style.space_before);
+            self.begin_paragraph_spacing(&style);
         }
         let mut from = start_piece;
         let mut placed = false;

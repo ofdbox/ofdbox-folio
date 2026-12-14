@@ -321,6 +321,9 @@ pub struct ParaStyle {
     pub right_indent: Twips,
     /// Keep with the next paragraph on the same page.
     pub keep_with_next: bool,
+    /// Suppress the space between paragraphs that share this style
+    /// (`w:contextualSpacing`).
+    pub contextual_spacing: bool,
     /// Keep all lines of the paragraph on the same page.
     pub keep_lines_together: bool,
     /// Tab stops (relative to the left edge of the text area), used in ascending `position` order.

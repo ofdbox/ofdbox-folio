@@ -65,6 +65,20 @@ pub(crate) struct RawParaProps {
     /// Section properties embedded in the paragraph (section break at the paragraph
     /// end).
     pub section: Option<RawSectionProps>,
+    /// Space before in hundredths of a line (`w:beforeLines`).
+    pub space_before_lines: Option<f64>,
+    /// Space after in hundredths of a line (`w:afterLines`).
+    pub space_after_lines: Option<f64>,
+    /// Indents in hundredths of a character (`w:leftChars` and friends).
+    pub left_chars: Option<f64>,
+    /// Right indent in hundredths of a character.
+    pub right_chars: Option<f64>,
+    /// First-line indent in hundredths of a character.
+    pub first_line_chars: Option<f64>,
+    /// Hanging indent in hundredths of a character.
+    pub hanging_chars: Option<f64>,
+    /// Suppress the space between paragraphs that share a style (`w:contextualSpacing`).
+    pub contextual_spacing: Option<bool>,
 }
 
 impl RawParaProps {
@@ -93,6 +107,13 @@ impl RawParaProps {
             numbering,
             outline_level,
             section,
+            space_before_lines,
+            space_after_lines,
+            left_chars,
+            right_chars,
+            first_line_chars,
+            hanging_chars,
+            contextual_spacing,
         );
         if let Some(mark) = &over.mark {
             match &mut self.mark {
@@ -103,7 +124,13 @@ impl RawParaProps {
     }
 
     /// Build the Flow IR paragraph style (only non-default values are written).
+    ///
+    /// Character-unit indents and line-unit spacing are converted with the 11 pt body size the
+    /// documents that use them are written with; the flow IR carries no font size per para graph
+    /// to convert against.
     pub fn to_style(&self) -> ParaStyle {
+        let unit = Twips::from_pt(11.0).0 as f64;
+        let line = unit * 1.2;
         let mut style = ParaStyle::default();
         if let Some(align) = self.align {
             style.align = align;
@@ -111,19 +138,43 @@ impl RawParaProps {
         if let Some(spacing) = self.line_spacing {
             style.line_spacing = spacing;
         }
-        if let Some(value) = self.space_before {
+        let space_before = self
+            .space_before_lines
+            .map(|lines| Twips::new((lines * line) as i64))
+            .or(self.space_before);
+        if let Some(value) = space_before {
             style.space_before = value;
         }
-        if let Some(value) = self.space_after {
+        let space_after = self
+            .space_after_lines
+            .map(|lines| Twips::new((lines * line) as i64))
+            .or(self.space_after);
+        if let Some(value) = space_after {
             style.space_after = value;
         }
-        if let Some(value) = self.first_line {
+        let first_line = self
+            .hanging_chars
+            .map(|chars| Twips::new(-(chars * unit) as i64))
+            .or_else(|| {
+                self.first_line_chars
+                    .map(|chars| Twips::new((chars * unit) as i64))
+            })
+            .or(self.first_line);
+        if let Some(value) = first_line {
             style.first_line_indent = value;
         }
-        if let Some(value) = self.left {
+        let left = self
+            .left_chars
+            .map(|chars| Twips::new((chars * unit) as i64))
+            .or(self.left);
+        if let Some(value) = left {
             style.left_indent = value;
         }
-        if let Some(value) = self.right {
+        let right = self
+            .right_chars
+            .map(|chars| Twips::new((chars * unit) as i64))
+            .or(self.right);
+        if let Some(value) = right {
             style.right_indent = value;
         }
         if let Some(value) = self.keep_next {
@@ -135,6 +186,7 @@ impl RawParaProps {
         if let Some(tabs) = &self.tabs {
             style.tabs = tabs.clone();
         }
+        style.contextual_spacing = self.contextual_spacing.unwrap_or(false);
         style
     }
 }
@@ -493,7 +545,10 @@ pub(crate) fn parse_para_props(
                 "keepNext" => props.keep_next = attr_on_off(&element),
                 "keepLines" => props.keep_lines = attr_on_off(&element),
                 "pageBreakBefore" => props.page_break_before = attr_on_off(&element),
-                "contextualSpacing" => {}
+                "contextualSpacing" => {
+                    // `w:val="0"` turns it off; a bare element turns it on.
+                    props.contextual_spacing = Some(attr(&element, "val").as_deref() != Some("0"));
+                }
                 _ => {}
             },
             quick_xml::events::Event::End(_) => break,
@@ -769,6 +824,13 @@ fn apply_spacing(element: &quick_xml::events::BytesStart<'_>, props: &mut RawPar
     if let Some(value) = attr_i32(element, "after") {
         props.space_after = Some(Twips::new(i64::from(value)));
     }
+    // CJK documents often give the spacing in hundredths of a line instead of twips.
+    if let Some(value) = attr(element, "beforeLines").and_then(|text| text.parse::<f64>().ok()) {
+        props.space_before_lines = Some(value / 100.0);
+    }
+    if let Some(value) = attr(element, "afterLines").and_then(|text| text.parse::<f64>().ok()) {
+        props.space_after_lines = Some(value / 100.0);
+    }
     let Some(line) = attr_i32(element, "line") else {
         return;
     };
@@ -796,6 +858,15 @@ fn apply_indent(element: &quick_xml::events::BytesStart<'_>, props: &mut RawPara
     if let Some(value) = right {
         props.right = Some(Twips::new(i64::from(value)));
     }
+    // Character-unit indents are hundredths of a character; they are turned into twips once the
+    // font size they refer to is known.
+    let chars = |name: &str| {
+        attr(element, name).and_then(|text| text.parse::<f64>().ok().map(|value| value / 100.0))
+    };
+    props.left_chars = chars("leftChars").or_else(|| chars("startChars"));
+    props.right_chars = chars("rightChars").or_else(|| chars("endChars"));
+    props.first_line_chars = chars("firstLineChars");
+    props.hanging_chars = chars("hangingChars");
 }
 
 fn apply_fonts(element: &quick_xml::events::BytesStart<'_>, props: &mut RawRunProps) {
@@ -962,6 +1033,29 @@ mod tests {
         let props = parse(r#"<w:pPr><w:ind w:hanging="720" w:left="1440"/></w:pPr>"#);
         assert_eq!(props.first_line, Some(Twips::new(-720)));
         assert_eq!(props.left, Some(Twips::new(1440)));
+    }
+
+    #[test]
+    fn reads_the_character_and_line_units_of_a_cjk_document() {
+        let props = parse(
+            r#"<w:pPr><w:spacing w:beforeLines="50" w:afterLines="100"/><w:ind w:start="720" w:rightChars="200" w:hangingChars="150"/><w:contextualSpacing/></w:pPr>"#,
+        );
+        assert_eq!(props.space_before_lines, Some(0.5));
+        assert_eq!(props.space_after_lines, Some(1.0));
+        // `w:start` is the current name of `w:left`.
+        assert_eq!(props.left, Some(Twips::new(720)));
+        assert_eq!(props.right_chars, Some(2.0));
+        assert_eq!(props.hanging_chars, Some(1.5));
+        assert_eq!(props.contextual_spacing, Some(true));
+
+        // Two characters at the 11 pt body size are 22 pt, and half a line of spacing is 0.5 x
+        // 1.2 x 11 pt.
+        let style = props.to_style();
+        assert_eq!(style.right_indent, Twips::from_pt(22.0));
+        assert_eq!(style.first_line_indent, Twips::from_pt(-16.5));
+        assert_eq!(style.space_before, Twips::from_pt(6.6));
+        assert_eq!(style.space_after, Twips::from_pt(13.2));
+        assert!(style.contextual_spacing);
     }
 
     #[test]
