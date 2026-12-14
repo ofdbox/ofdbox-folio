@@ -11,6 +11,7 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 ├─ ofdbox-folio-ofd        OFD 读取/写出         → ofdbox-core
 ├─ ofdbox-folio-pdf        PDF 读取/写出         → hayro-syntax（lopdf 可选）
 ├─ ofdbox-folio-docx       DOCX 读取/写出        → zip + quick-xml
+├─ ofdbox-folio-pptx       PPTX 读取 → Composed IR → zip + quick-xml
 ├─ ofdbox-folio-layout     Flow → Fixed 排版、Composed → Fixed 组版转换
 ├─ ofdbox-folio-render     Fixed → 位图，CPU/GPU 渲染与缓存
 └─ ofdbox-folio-ir         Flow IR、Composed IR、Fixed IR、几何、资源、文本层、Reader 契约
@@ -26,6 +27,7 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 | `ofdbox-folio-ofd` | `OfdDocument`（`DocumentSource`）、`write_fixed()` | 对外不暴露 `ofdbox_core` 类型 |
 | `ofdbox-folio-pdf` | `HayroPdfDocument`（`DocumentSource`）、`PdfDocument`（`lopdf-pdf`）、`write_fixed()` | 对外不暴露 `hayro-syntax` 或 `lopdf` 类型 |
 | `ofdbox-folio-docx` | `read_flow()`/`read_flow_path()` → Flow、`write_flow()` → DOCX、`probe()` | 不接触 Fixed IR |
+| `ofdbox-folio-pptx` | `read()`/`read_path()` → Composed、`probe()` | 不接触 Flow 与 Fixed IR |
 | `ofdbox-folio` | `Document::open_bytes()`/`open_path()`、`from_fixed()`/`from_flow()`、创建 API、便捷转换 | 统一错误、缓存与格式分发（DOCX → Flow → 排版） |
 
 ## 工作原理

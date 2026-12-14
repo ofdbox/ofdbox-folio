@@ -1,0 +1,24 @@
+[package]
+name = "ofdbox-folio-pptx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "PPTX (PresentationML) read adapter for OFDBox Folio."
+keywords = ["pptx", "presentation", "document", "ooxml"]
+categories = ["text-processing"]
+
+[dependencies]
+ofdbox-folio-ir.workspace = true
+quick-xml.workspace = true
+zip.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ofdbox-folio-layout.workspace = true
+
+[lints]
+workspace = true
