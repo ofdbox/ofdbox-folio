@@ -22,6 +22,7 @@ mod package;
 mod presentation;
 mod shape;
 mod slide;
+mod text;
 mod xml;
 
 use std::path::Path;

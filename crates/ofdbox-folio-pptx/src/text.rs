@@ -1,0 +1,1046 @@
+//! Text body parsing: `p:txBody` into the blocks of a flow box.
+//!
+//! PresentationML text is DrawingML (§21.1): a body with insets, anchoring,
+//! wrapping and an autofit mode, holding paragraphs of runs. This module maps it
+//! onto a [`ofdbox_folio_ir::FlowBox`] of ordinary Flow IR blocks, so the page
+//! engine typesets it: paragraph indents and spacing, line spacing, alignment,
+//! tab stops, bullets as marker runs, and run styles.
+//!
+//! Approximations, all reported:
+//!
+//! - `a:lstStyle` overrides and the placeholder/master cascade are not applied
+//!   yet, so a run without an explicit size uses PowerPoint's 18 pt default;
+//! - a theme font reference (`+mn-lt`, `+mj-ea`) is not resolved yet;
+//! - `just`/`dist` anchoring is drawn as top anchoring, `dist` alignment as
+//!   justified, and paragraph spacing given as a percentage of the line height
+//!   is dropped;
+//! - a baseline shift is reduced to superscript/subscript, and letter spacing,
+//!   small caps, highlight, text outline and text effects are not drawn;
+//! - bullet pictures, bullet colours and fields are skipped.
+
+use ofdbox_folio_ir::{
+    Align, Autofit, Block, BoxWrap, FontFamily, Inline, Insets, LineSpacing, Paragraph, ParaStyle,
+    TabAlign, TabLeader, TabStop, TextRun, TextStyle, Twips, VerticalAlign, WritingMode,
+};
+
+use crate::PptxError;
+use crate::presentation::emu_to_mm;
+use crate::shape::ParseCtx;
+use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
+
+/// Levels a paragraph can nest to (`a:pPr@lvl` is 0..=8).
+const MAX_LEVEL: usize = 9;
+
+/// PowerPoint's default text size for a text box, used until `defaultTextStyle`
+/// and the master cascade are read.
+fn default_text_style() -> TextStyle {
+    TextStyle {
+        size: Twips::from_pt(18.0),
+        ..TextStyle::default()
+    }
+}
+
+/// A parsed text body, before it becomes a [`ofdbox_folio_ir::FlowBox`].
+#[derive(Clone, Debug)]
+pub(crate) struct TextBody {
+    /// Distance the text keeps from the box edges.
+    pub insets: Insets,
+    /// Vertical placement of the text block.
+    pub anchor: VerticalAlign,
+    /// Line wrapping.
+    pub wrap: BoxWrap,
+    /// What to do when the text does not fit.
+    pub autofit: Autofit,
+    /// Writing direction.
+    pub writing_mode: WritingMode,
+    /// Number of text columns.
+    pub columns: u16,
+    /// Paragraphs.
+    pub blocks: Vec<Block>,
+}
+
+impl Default for TextBody {
+    fn default() -> Self {
+        Self {
+            // DrawingML defaults: 2.54 mm left/right, 1.27 mm top/bottom.
+            insets: Insets {
+                left: 2.54,
+                top: 1.27,
+                right: 2.54,
+                bottom: 1.27,
+            },
+            anchor: VerticalAlign::Top,
+            wrap: BoxWrap::Wrap,
+            autofit: Autofit::None,
+            writing_mode: WritingMode::Horizontal,
+            columns: 1,
+            blocks: Vec::new(),
+        }
+    }
+}
+
+impl TextBody {
+    /// Turn the body into a flow box of the shape's extent.
+    ///
+    /// The box's local space is the shape's local space, so the box transform
+    /// stays the identity and the shape's own transform carries placement and
+    /// rotation for both.
+    pub fn into_flow_box(self, extent: ofdbox_folio_ir::Size) -> ofdbox_folio_ir::FlowBox {
+        let mut flow = ofdbox_folio_ir::FlowBox::new(extent, self.blocks);
+        flow.insets = self.insets;
+        flow.anchor = self.anchor;
+        flow.wrap = self.wrap;
+        flow.autofit = self.autofit;
+        flow.writing_mode = self.writing_mode;
+        flow.columns = self.columns;
+        flow
+    }
+}
+
+/// A bullet as written by the author, before it becomes marker text.
+#[derive(Clone, Debug, PartialEq)]
+enum Bullet {
+    /// No bullet at all.
+    None,
+    /// A literal bullet character.
+    Char(String),
+    /// An automatic number of the given scheme.
+    AutoNum {
+        /// DrawingML scheme name, such as `arabicPeriod`.
+        scheme: String,
+        /// First number of the sequence.
+        start: usize,
+    },
+}
+
+/// Per-body counters for automatic numbering.
+#[derive(Default)]
+struct BulletCounters {
+    levels: [usize; MAX_LEVEL],
+}
+
+impl BulletCounters {
+    /// The next number at `level`; deeper levels restart.
+    fn next(&mut self, level: u8) -> usize {
+        let index = usize::from(level).min(MAX_LEVEL - 1);
+        self.levels[index] += 1;
+        for deeper in &mut self.levels[index + 1..] {
+            *deeper = 0;
+        }
+        self.levels[index]
+    }
+}
+
+/// The state of one paragraph while it is parsed.
+#[derive(Default)]
+struct ParaDraft {
+    style: ParaStyle,
+    bullet: Option<Bullet>,
+    level: u8,
+    default_run: Option<TextStyle>,
+}
+
+/// Parse a `p:txBody` subtree; the caller has consumed its start tag.
+pub(crate) fn parse_tx_body(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<TextBody, PptxError> {
+    let mut body = TextBody::default();
+    let mut counters = BulletCounters::default();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "bodyPr" => parse_body_properties(reader, ctx, &element, true, &mut body)?,
+                "lstStyle" => {
+                    ctx.unread_list_styles += 1;
+                    skip_element(reader, &element)?;
+                }
+                "p" => {
+                    let paragraph = parse_paragraph(reader, ctx, &mut counters, None)?;
+                    body.blocks.push(Block::Paragraph(paragraph));
+                }
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(element) => match element.local_name().as_ref() {
+                "bodyPr" => parse_body_properties(reader, ctx, &element, false, &mut body)?,
+                "lstStyle" => ctx.unread_list_styles += 1,
+                "p" => body.blocks.push(Block::Paragraph(Paragraph::default())),
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => return Ok(body),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:txBody has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_body_properties(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+    body: &mut TextBody,
+) -> Result<(), PptxError> {
+    if let Some(value) = attr_f64(element, "lIns") {
+        body.insets.left = emu_to_mm(value as i64);
+    }
+    if let Some(value) = attr_f64(element, "tIns") {
+        body.insets.top = emu_to_mm(value as i64);
+    }
+    if let Some(value) = attr_f64(element, "rIns") {
+        body.insets.right = emu_to_mm(value as i64);
+    }
+    if let Some(value) = attr_f64(element, "bIns") {
+        body.insets.bottom = emu_to_mm(value as i64);
+    }
+    if let Some(anchor) = attr(element, "anchor") {
+        body.anchor = match anchor.as_str() {
+            "ctr" => VerticalAlign::Center,
+            "b" => VerticalAlign::Bottom,
+            "just" | "dist" => {
+                ctx.approximated_anchors += 1;
+                VerticalAlign::Top
+            }
+            _ => VerticalAlign::Top,
+        };
+    }
+    if attr(element, "wrap").as_deref() == Some("none") {
+        body.wrap = BoxWrap::NoWrap;
+    }
+    if let Some(vertical) = attr(element, "vert")
+        && vertical != "horz"
+    {
+        body.writing_mode = match vertical.as_str() {
+            "vert" => WritingMode::Vert90,
+            "vert270" => WritingMode::Vert270,
+            "eaVert" => WritingMode::EastAsianVertical,
+            _ => {
+                ctx.approximated_writing_modes += 1;
+                WritingMode::Horizontal
+            }
+        };
+    }
+    if let Some(columns) = attr_u64(element, "numCol") {
+        body.columns = u16::try_from(columns).unwrap_or(1).clamp(1, 16);
+    }
+    if !has_children {
+        return Ok(());
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                "noAutofit" => body.autofit = Autofit::None,
+                "normAutofit" => body.autofit = Autofit::Shrink,
+                "spAutoFit" => body.autofit = Autofit::Grow,
+                "prstTxWarp" => {
+                    ctx.text_warps += 1;
+                    skip_element(reader, &child)?;
+                }
+                _ => skip_element(reader, &child)?,
+            },
+            quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "noAutofit" => body.autofit = Autofit::None,
+                "normAutofit" => body.autofit = Autofit::Shrink,
+                "spAutoFit" => body.autofit = Autofit::Grow,
+                "prstTxWarp" => ctx.text_warps += 1,
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:bodyPr has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_paragraph(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    counters: &mut BulletCounters,
+    base: Option<&TextStyle>,
+) -> Result<Paragraph, PptxError> {
+    let mut draft = ParaDraft {
+        default_run: base.cloned(),
+        ..ParaDraft::default()
+    };
+    let mut runs: Vec<Inline> = Vec::new();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "pPr" => parse_para_props(reader, ctx, &element, true, &mut draft)?,
+                "r" => {
+                    if let Some(inline) = parse_run(reader, ctx, draft.default_run.as_ref())? {
+                        runs.push(inline);
+                    }
+                }
+                "br" => {
+                    let style = draft
+                        .default_run
+                        .clone()
+                        .unwrap_or_else(default_text_style);
+                    runs.push(Inline::Text(TextRun::new("\n", style)));
+                    skip_element(reader, &element)?;
+                }
+                "fld" => {
+                    ctx.skipped_fields += 1;
+                    skip_element(reader, &element)?;
+                }
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(element) => {
+                if element.local_name().as_ref() == "pPr" {
+                    parse_para_props(reader, ctx, &element, false, &mut draft)?;
+                }
+                if element.local_name().as_ref() == "br" {
+                    let style = draft
+                        .default_run
+                        .clone()
+                        .unwrap_or_else(default_text_style);
+                    runs.push(Inline::Text(TextRun::new("\n", style)));
+                }
+            }
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:p has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(marker) = bullet_marker(draft.bullet.as_ref(), draft.level, counters, ctx) {
+        let style = draft
+            .default_run
+            .clone()
+            .unwrap_or_else(default_text_style);
+        // The marker occupies the hanging indent and a tab moves the text to the
+        // paragraph's left indent, which is where the tab stop is placed.
+        if draft.style.left_indent > Twips::ZERO && draft.style.tabs.is_empty() {
+            draft.style.tabs.push(TabStop::new(
+                draft.style.left_indent,
+                TabAlign::Left,
+                TabLeader::None,
+            ));
+        }
+        runs.insert(0, Inline::Text(TextRun::new(marker, style)));
+    }
+    if draft.style.left_indent.0 + draft.style.first_line_indent.0 < 0 {
+        // A marker must not start left of the box.
+        draft.style.first_line_indent = -draft.style.left_indent;
+    }
+    Ok(Paragraph {
+        style: draft.style,
+        runs,
+        heading_level: None,
+        anchor: None,
+        // An empty text paragraph still occupies a line, and its height is the
+        // height of the paragraph mark, which takes the paragraph's run defaults.
+        mark: draft.default_run,
+    })
+}
+
+/// Build the marker text (including its tab) for a bulleted paragraph.
+fn bullet_marker(
+    bullet: Option<&Bullet>,
+    level: u8,
+    counters: &mut BulletCounters,
+    ctx: &mut ParseCtx,
+) -> Option<String> {
+    match bullet? {
+        Bullet::None => None,
+        Bullet::Char(character) if character.is_empty() => None,
+        Bullet::Char(character) => Some(format!("{character}\t")),
+        Bullet::AutoNum { scheme, start } => {
+            let count = counters.next(level);
+            let number = start.saturating_sub(1) + count;
+            Some(format!("{}\t", auto_number(scheme, number, ctx)))
+        }
+    }
+}
+
+const ROMAN: [(usize, &str); 13] = [
+    (1000, "m"),
+    (900, "cm"),
+    (500, "d"),
+    (400, "cd"),
+    (100, "c"),
+    (90, "xc"),
+    (50, "l"),
+    (40, "xl"),
+    (10, "x"),
+    (9, "ix"),
+    (5, "v"),
+    (4, "iv"),
+    (1, "i"),
+];
+
+/// Format an automatic number in the requested DrawingML scheme.
+fn auto_number(scheme: &str, value: usize, ctx: &mut ParseCtx) -> String {
+    match scheme {
+        "arabicPeriod" => format!("{value}."),
+        "arabicParenR" => format!("{value})"),
+        "arabicPlain" => format!("{value}"),
+        "romanUcPeriod" => format!("{}.", roman(value).to_uppercase()),
+        "romanLcPeriod" => format!("{}.", roman(value)),
+        "alphaUcPeriod" => format!("{}.", alpha(value).to_uppercase()),
+        "alphaLcPeriod" => format!("{}.", alpha(value)),
+        "alphaUcParenR" => format!("{})", alpha(value).to_uppercase()),
+        "alphaLcParenR" => format!("{})", alpha(value)),
+        "alphaLcParenBoth" => format!("({})", alpha(value)),
+        "alphaUcParenBoth" => format!("({})", alpha(value).to_uppercase()),
+        other => {
+            ctx.unsupported_bullets.insert(other.to_owned());
+            format!("{value}.")
+        }
+    }
+}
+
+fn roman(value: usize) -> String {
+    let mut remaining = value;
+    let mut text = String::new();
+    for (amount, numeral) in ROMAN {
+        while remaining >= amount {
+            text.push_str(numeral);
+            remaining -= amount;
+        }
+    }
+    if text.is_empty() {
+        value.to_string()
+    } else {
+        text
+    }
+}
+
+fn alpha(mut value: usize) -> String {
+    if value == 0 {
+        return String::new();
+    }
+    let mut letters = Vec::new();
+    while value > 0 {
+        let index = (value - 1) % 26;
+        letters.push(char::from(b'a' + index as u8));
+        value = (value - 1) / 26;
+    }
+    letters.iter().rev().collect()
+}
+
+fn parse_para_props(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+    draft: &mut ParaDraft,
+) -> Result<(), PptxError> {
+    if let Some(level) = attr_u64(element, "lvl") {
+        draft.level = u8::try_from(level).unwrap_or(0).min(8);
+    }
+    if let Some(margin) = attr_f64(element, "marL") {
+        draft.style.left_indent = Twips::from_mm(emu_to_mm(margin as i64));
+    }
+    if let Some(indent) = attr_f64(element, "indent") {
+        draft.style.first_line_indent = Twips::from_mm(emu_to_mm(indent as i64));
+    }
+    if let Some(align) = attr(element, "algn") {
+        draft.style.align = match align.as_str() {
+            "ctr" => Align::Center,
+            "r" => Align::Right,
+            "just" => Align::Justify,
+            "dist" | "thaiDist" => {
+                ctx.distributed_paragraphs += 1;
+                Align::Justify
+            }
+            _ => Align::Left,
+        };
+    }
+    if !has_children {
+        return Ok(());
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                "lnSpc" => {
+                    if let Some(spacing) = parse_line_spacing(reader, &child, true)? {
+                        draft.style.line_spacing = spacing;
+                    }
+                }
+                "spcBef" => {
+                    if let Some(spacing) = parse_paragraph_space(reader, ctx, &child, true)? {
+                        draft.style.space_before = spacing;
+                    }
+                }
+                "spcAft" => {
+                    if let Some(spacing) = parse_paragraph_space(reader, ctx, &child, true)? {
+                        draft.style.space_after = spacing;
+                    }
+                }
+                "buNone" => {
+                    draft.bullet = Some(Bullet::None);
+                    skip_element(reader, &child)?;
+                }
+                "buChar" => {
+                    draft.bullet = char_bullet(&child);
+                    skip_element(reader, &child)?;
+                }
+                "buAutoNum" => {
+                    draft.bullet = auto_num_bullet(&child);
+                    skip_element(reader, &child)?;
+                }
+                "buBlip" => {
+                    ctx.bullet_pictures += 1;
+                    draft.bullet = Some(Bullet::None);
+                    skip_element(reader, &child)?;
+                }
+                "buFont" | "buClr" | "buSzPct" | "buSzPts" | "buFontTx" | "buClrTx"
+                | "buSzTx" => {
+                    ctx.bullet_decoration += 1;
+                    skip_element(reader, &child)?;
+                }
+                "tabLst" => parse_tab_list(reader, draft)?,
+                "defRPr" => {
+                    let mut style = draft
+                        .default_run
+                        .clone()
+                        .unwrap_or_else(default_text_style);
+                    parse_run_props(reader, ctx, &child, true, &mut style)?;
+                    draft.default_run = Some(style);
+                }
+                _ => skip_element(reader, &child)?,
+            },
+            quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "buNone" => draft.bullet = Some(Bullet::None),
+                "buChar" => draft.bullet = char_bullet(&child),
+                "buAutoNum" => draft.bullet = auto_num_bullet(&child),
+                "buBlip" => {
+                    ctx.bullet_pictures += 1;
+                    draft.bullet = Some(Bullet::None);
+                }
+                "buFont" | "buClr" | "buSzPct" | "buSzPts" | "buFontTx" | "buClrTx"
+                | "buSzTx" => ctx.bullet_decoration += 1,
+                "defRPr" => {
+                    let mut style = draft
+                        .default_run
+                        .clone()
+                        .unwrap_or_else(default_text_style);
+                    parse_run_props(reader, ctx, &child, false, &mut style)?;
+                    draft.default_run = Some(style);
+                }
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:pPr has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The first bullet character of a paragraph marker.
+fn char_bullet(element: &quick_xml::events::BytesStart<'_>) -> Option<Bullet> {
+    let character = attr(element, "char")?;
+    Some(Bullet::Char(character.chars().next()?.to_string()))
+}
+
+fn auto_num_bullet(element: &quick_xml::events::BytesStart<'_>) -> Option<Bullet> {
+    Some(Bullet::AutoNum {
+        scheme: attr(element, "type").unwrap_or_else(|| "arabicPeriod".to_owned()),
+        start: attr_u64(element, "startAt")
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(1),
+    })
+}
+
+fn parse_line_spacing(
+    reader: &mut XmlReader<'_>,
+    _element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<LineSpacing>, PptxError> {
+    if !has_children {
+        return Ok(None);
+    }
+    let mut spacing = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
+                match child.local_name().as_ref() {
+                    "spcPct" => {
+                        if let Some(value) = attr_f64(&child, "val") {
+                            spacing = Some(LineSpacing::Multiple(value / 100_000.0));
+                        }
+                    }
+                    "spcPts" => {
+                        if let Some(value) = attr_f64(&child, "val") {
+                            spacing = Some(LineSpacing::Exact(Twips::from_pt(value / 100.0)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(spacing),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:lnSpc has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_paragraph_space(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    _element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<Twips>, PptxError> {
+    if !has_children {
+        return Ok(None);
+    }
+    let mut spacing = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
+                match child.local_name().as_ref() {
+                    "spcPts" => {
+                        if let Some(value) = attr_f64(&child, "val") {
+                            spacing = Some(Twips::from_pt(value / 100.0));
+                        }
+                    }
+                    "spcPct" => {
+                        // A percentage of the line height cannot become an
+                        // absolute space before the line height is known.
+                        ctx.percent_paragraph_spacing += 1;
+                    }
+                    _ => {}
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(spacing),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("paragraph spacing has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_tab_list(reader: &mut XmlReader<'_>, draft: &mut ParaDraft) -> Result<(), PptxError> {
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
+                if child.local_name().as_ref() == "tab"
+                    && let Some(position) = attr_f64(&child, "pos")
+                {
+                    let align = match attr(&child, "algn").as_deref() {
+                        Some("ctr") => TabAlign::Center,
+                        Some("r") => TabAlign::Right,
+                        Some("dec") => TabAlign::Decimal,
+                        _ => TabAlign::Left,
+                    };
+                    draft.style.tabs.push(TabStop::new(
+                        Twips::from_mm(emu_to_mm(position as i64)),
+                        align,
+                        TabLeader::None,
+                    ));
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:tabLst has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_run(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    base: Option<&TextStyle>,
+) -> Result<Option<Inline>, PptxError> {
+    let mut style = base.cloned().unwrap_or_else(default_text_style);
+    let mut explicit_size = false;
+    let mut text = String::new();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "rPr" => {
+                    if parse_run_props(reader, ctx, &element, true, &mut style)? {
+                        explicit_size = true;
+                    }
+                }
+                "t" => text.push_str(&crate::xml::read_text(reader)?),
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(element) => {
+                if element.local_name().as_ref() == "rPr"
+                    && parse_run_props(reader, ctx, &element, false, &mut style)?
+                {
+                    explicit_size = true;
+                }
+            }
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:r has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    if base.is_none() && !explicit_size {
+        ctx.default_text_size_runs += 1;
+    }
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Inline::Text(TextRun::new(text, style))))
+    }
+}
+
+/// Parse `a:rPr`: its attributes and its children. Returns whether the size was
+/// set explicitly.
+fn parse_run_props(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+    style: &mut TextStyle,
+) -> Result<bool, PptxError> {
+    let explicit_size = parse_run_attributes(ctx, element, style);
+    apply_typeface(ctx, style, element, "latin");
+    if !has_children {
+        return Ok(explicit_size);
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                "solidFill" => {
+                    if let Some(color) = crate::shape::parse_solid_fill(reader, ctx, &child, true)? {
+                        style.color = color;
+                    }
+                }
+                "latin" => {
+                    apply_typeface(ctx, style, &child, "latin");
+                    skip_element(reader, &child)?;
+                }
+                "ea" => {
+                    apply_typeface(ctx, style, &child, "ea");
+                    skip_element(reader, &child)?;
+                }
+                "cs" => {
+                    apply_typeface(ctx, style, &child, "cs");
+                    skip_element(reader, &child)?;
+                }
+                "highlight" => {
+                    ctx.highlighted_runs += 1;
+                    skip_element(reader, &child)?;
+                }
+                "hlinkClick" => {
+                    ctx.skipped_run_links += 1;
+                    skip_element(reader, &child)?;
+                }
+                "ln" => {
+                    ctx.text_outline_runs += 1;
+                    skip_element(reader, &child)?;
+                }
+                "effectLst" => {
+                    ctx.text_effect_runs += 1;
+                    skip_element(reader, &child)?;
+                }
+                _ => skip_element(reader, &child)?,
+            },
+            quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "latin" => apply_typeface(ctx, style, &child, "latin"),
+                "ea" => apply_typeface(ctx, style, &child, "ea"),
+                "cs" => apply_typeface(ctx, style, &child, "cs"),
+                "highlight" => ctx.highlighted_runs += 1,
+                "hlinkClick" => ctx.skipped_run_links += 1,
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => return Ok(explicit_size),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:rPr has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Apply the attributes of `a:rPr` to a run style.
+fn parse_run_attributes(
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    style: &mut TextStyle,
+) -> bool {
+    let mut explicit_size = false;
+    if let Some(size) = attr_f64(element, "sz") {
+        style.size = Twips::from_pt(size / 100.0);
+        explicit_size = true;
+    }
+    if let Some(value) = attr(element, "b") {
+        style.bold = is_on(&value);
+    }
+    if let Some(value) = attr(element, "i") {
+        style.italic = is_on(&value);
+    }
+    if let Some(value) = attr(element, "u") {
+        style.underline = value != "none";
+    }
+    if let Some(value) = attr(element, "strike") {
+        style.strike = value != "noStrike";
+    }
+    if let Some(value) = attr_f64(element, "baseline") {
+        style.superscript = value > 0.0;
+        style.subscript = value < 0.0;
+        ctx.baseline_shifts += 1;
+    }
+    if attr(element, "spc").is_some() {
+        ctx.letter_spacing_runs += 1;
+    }
+    if let Some(value) = attr(element, "cap")
+        && value != "none"
+    {
+        ctx.small_caps_runs += 1;
+    }
+    explicit_size
+}
+
+/// Apply `a:latin`/`a:ea`/`a:cs` to the font stack.
+///
+/// A theme reference (`+mn-lt`) needs the theme part, which is not read yet, so
+/// it is counted and left unresolved.
+fn apply_typeface(
+    ctx: &mut ParseCtx,
+    style: &mut TextStyle,
+    element: &quick_xml::events::BytesStart<'_>,
+    role: &str,
+) {
+    let Some(typeface) = attr(element, "typeface") else {
+        return;
+    };
+    let typeface = typeface.trim();
+    if typeface.is_empty() {
+        return;
+    }
+    if typeface.starts_with('+') {
+        ctx.theme_font_runs += 1;
+        return;
+    }
+    if role == "latin" || style.family.name.is_empty() {
+        if style.family.name.is_empty() {
+            style.family = FontFamily::new(typeface);
+        } else {
+            style.family.name = typeface.to_owned();
+        }
+        return;
+    }
+    if !style.family.fallback.iter().any(|known| known == typeface) {
+        style.family.fallback.push(typeface.to_owned());
+    }
+}
+
+/// Interpret an `ST_OnOff` attribute value.
+fn is_on(value: &str) -> bool {
+    matches!(value.trim(), "1" | "true" | "on")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{auto_number, parse_tx_body};
+    use crate::shape::ParseCtx;
+    use crate::xml::XmlReader;
+    use ofdbox_folio_ir::{Align, Autofit, Block, BoxWrap, Inline, LineSpacing, Twips, VerticalAlign};
+
+    fn parse(fragment: &str) -> (super::TextBody, ParseCtx) {
+        let mut reader = XmlReader::from_str(fragment);
+        reader.read_event().expect("start");
+        let mut ctx = ParseCtx::default();
+        let body = parse_tx_body(&mut reader, &mut ctx).expect("parse");
+        (body, ctx)
+    }
+
+    fn paragraph_text(body: &super::TextBody, index: usize) -> String {
+        match &body.blocks[index] {
+            Block::Paragraph(paragraph) => paragraph
+                .runs
+                .iter()
+                .filter_map(|inline| match inline {
+                    Inline::Text(run) => Some(run.text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            other => panic!("expected a paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn body_properties_map_onto_the_box() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr lIns="0" tIns="0" rIns="0" bIns="0" anchor="ctr" wrap="none" numCol="2">
+                 <a:normAutofit/></a:bodyPr><a:lstStyle/><a:p/></p:txBody>"#,
+        );
+        assert_eq!(body.insets.left, 0.0);
+        assert_eq!(body.anchor, VerticalAlign::Center);
+        assert_eq!(body.wrap, BoxWrap::NoWrap);
+        assert_eq!(body.autofit, Autofit::Shrink);
+        assert_eq!(body.columns, 2);
+        assert_eq!(body.blocks.len(), 1);
+    }
+
+    #[test]
+    fn vertical_text_and_justify_anchor_are_reported() {
+        let (body, mut ctx) = parse(
+            r#"<p:txBody><a:bodyPr vert="vert" anchor="just"/><a:lstStyle/><a:p/></p:txBody>"#,
+        );
+        assert_eq!(
+            body.writing_mode,
+            ofdbox_folio_ir::WritingMode::Vert90
+        );
+        assert_eq!(body.anchor, VerticalAlign::Top);
+        assert_eq!(ctx.approximated_anchors, 1);
+        ctx.finish();
+        assert!(!ctx.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn runs_carry_size_colour_and_style() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr algn="ctr"/>
+                 <a:r><a:rPr sz="2400" b="1" i="1" u="sng"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+                   <a:latin typeface="Arial"/></a:rPr><a:t>Hello</a:t></a:r></a:p></p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(paragraph.style.align, Align::Center);
+        match &paragraph.runs[0] {
+            Inline::Text(run) => {
+                assert_eq!(run.text, "Hello");
+                assert_eq!(run.style.size, Twips::from_pt(24.0));
+                assert!(run.style.bold && run.style.italic && run.style.underline);
+                assert_eq!(
+                    run.style.color,
+                    ofdbox_folio_ir::Rgba::from_rgb(0xFF, 0x00, 0x00)
+                );
+                assert_eq!(run.style.family.name, "Arial");
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn paragraph_indents_spacing_and_line_height_are_read() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/><a:p>
+                 <a:pPr marL="342900" indent="-342900">
+                   <a:lnSpc><a:spcPct val="150000"/></a:lnSpc>
+                   <a:spcBef><a:spcPts val="1200"/></a:spcBef>
+                 </a:pPr>
+                 <a:r><a:t>item</a:t></a:r></a:p></p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        // 0.375 in on both, the indent hanging by the same amount.
+        assert_eq!(paragraph.style.left_indent, Twips::from_mm(9.525));
+        assert_eq!(paragraph.style.first_line_indent, Twips::from_mm(-9.525));
+        assert_eq!(paragraph.style.line_spacing, LineSpacing::Multiple(1.5));
+        assert_eq!(paragraph.style.space_before, Twips::from_pt(12.0));
+    }
+
+    #[test]
+    fn a_bullet_char_becomes_marker_text_and_a_tab_stop() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr marL="342900" indent="-342900"><a:buChar char="•"/></a:pPr>
+                   <a:r><a:t>one</a:t></a:r></a:p>
+                 <a:p><a:pPr marL="342900" indent="-342900"><a:buChar char="•"/></a:pPr>
+                   <a:r><a:t>two</a:t></a:r></a:p></p:txBody>"#,
+        );
+        assert_eq!(paragraph_text(&body, 0), "•\tone");
+        assert_eq!(paragraph_text(&body, 1), "•\ttwo");
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(paragraph.style.tabs.len(), 1);
+        assert_eq!(paragraph.style.tabs[0].position, paragraph.style.left_indent);
+    }
+
+    #[test]
+    fn automatic_numbers_advance_per_level() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr marL="342900" indent="-342900"><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:t>a</a:t></a:r></a:p>
+                 <a:p><a:pPr marL="342900" indent="-342900"><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:t>b</a:t></a:r></a:p>
+                 <a:p><a:pPr lvl="1" marL="685800" indent="-342900"><a:buAutoNum type="alphaLcPeriod"/></a:pPr><a:r><a:t>c</a:t></a:r></a:p>
+                 <a:p><a:pPr marL="342900" indent="-342900"><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:t>d</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        assert_eq!(paragraph_text(&body, 0), "1.\ta");
+        assert_eq!(paragraph_text(&body, 1), "2.\tb");
+        assert_eq!(paragraph_text(&body, 2), "a.\tc");
+        // Returning to level 0 continues its sequence, so the nested level does
+        // not reset it.
+        assert_eq!(paragraph_text(&body, 3), "3.\td");
+    }
+
+    #[test]
+    fn a_marker_never_starts_left_of_the_box() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr indent="-457200"><a:buChar char="•"/></a:pPr><a:r><a:t>x</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(paragraph.style.left_indent, Twips::ZERO);
+        assert_eq!(paragraph.style.first_line_indent, Twips::ZERO);
+    }
+
+    #[test]
+    fn a_soft_break_becomes_a_newline_in_the_run() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:t>first</a:t></a:r><a:br/><a:r><a:t>second</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        assert_eq!(paragraph_text(&body, 0), "first\nsecond");
+    }
+
+    #[test]
+    fn a_run_without_a_size_is_counted() {
+        let (_, mut ctx) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>x</a:t></a:r></a:p></p:txBody>"#,
+        );
+        assert_eq!(ctx.default_text_size_runs, 1);
+        ctx.finish();
+        assert!(
+            ctx.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("18 pt"))
+        );
+    }
+
+    #[test]
+    fn theme_fonts_are_counted() {
+        let (_, mut ctx) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:rPr><a:latin typeface="+mn-lt"/></a:rPr><a:t>x</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        assert_eq!(ctx.theme_font_runs, 1);
+        ctx.finish();
+        assert!(!ctx.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn numbering_schemes_format() {
+        let mut ctx = ParseCtx::default();
+        assert_eq!(auto_number("arabicPeriod", 3, &mut ctx), "3.");
+        assert_eq!(auto_number("alphaLcPeriod", 2, &mut ctx), "b.");
+        assert_eq!(auto_number("alphaUcParenBoth", 27, &mut ctx), "(AA)");
+        assert_eq!(auto_number("romanUcPeriod", 4, &mut ctx), "IV.");
+        assert_eq!(auto_number("romanLcPeriod", 9, &mut ctx), "ix.");
+        assert_eq!(auto_number("circleNumDbPlain", 1, &mut ctx), "1.");
+        assert!(ctx.unsupported_bullets.contains("circleNumDbPlain"));
+    }
+}

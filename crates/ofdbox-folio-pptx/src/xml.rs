@@ -95,6 +95,50 @@ pub(crate) fn skip_element(
     }
 }
 
+/// Read the character content of the current element, resolving character
+/// references; the caller has consumed the element's start tag.
+pub(crate) fn read_text(reader: &mut XmlReader<'_>) -> Result<String, PptxError> {
+    let mut text = String::new();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Text(value) => text.push_str(&value),
+            quick_xml::events::Event::CData(value) => text.push_str(&value),
+            quick_xml::events::Event::GeneralRef(reference) => {
+                if let Some(character) = resolve_reference(&reference) {
+                    text.push(character);
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(text),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "element text has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Resolve a character reference of the form `&name;` or `&#123;`; unknown
+/// entities return `None`.
+pub(crate) fn resolve_reference(raw: &str) -> Option<char> {
+    match raw {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let digits = raw.strip_prefix('#')?;
+            let code = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => digits.parse::<u32>().ok()?,
+            };
+            char::from_u32(code)
+        }
+    }
+}
+
 /// Convert a quick-xml error into a crate error.
 pub(crate) fn xml_error(error: quick_xml::Error) -> PptxError {
     PptxError::Xml(error.to_string())
