@@ -535,6 +535,7 @@ fn parse_picture(
     let mut alpha = 1.0_f32;
     let mut effects: Vec<ofdbox_folio_ir::ImageEffect> = Vec::new();
     let mut xfrm = Xfrm::default();
+    let mut shadow: Option<ofdbox_folio_ir::Shadow> = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
@@ -546,7 +547,11 @@ fn parse_picture(
                     &mut alpha,
                     &mut effects,
                 )?,
-                "spPr" => xfrm = parse_sp_pr(reader, ctx)?.xfrm,
+                "spPr" => {
+                    let properties = parse_sp_pr(reader, ctx)?;
+                    xfrm = properties.xfrm;
+                    shadow = properties.shadow;
+                }
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(_) => {}
@@ -575,7 +580,13 @@ fn parse_picture(
         ctx.unplaced_shapes += 1;
         return Ok(None);
     }
-    Ok(Some(composed_picture(asset, crop.clamped(), alpha, xfrm)))
+    Ok(Some(composed_picture(
+        asset,
+        crop.clamped(),
+        alpha,
+        xfrm,
+        shadow,
+    )))
 }
 
 pub(crate) fn parse_blip_fill(
@@ -723,7 +734,13 @@ fn read_crop(element: &quick_xml::events::BytesStart<'_>, crop: &mut Crop) {
 /// A cropped picture is drawn larger than its visible box and clipped to it: the
 /// renderer has no source rectangle, so the crop is reproduced through the clip
 /// instead of through the image.
-pub(crate) fn composed_picture(asset: AssetId, crop: Crop, alpha: f32, xfrm: Xfrm) -> ComposedItem {
+pub(crate) fn composed_picture(
+    asset: AssetId,
+    crop: Crop,
+    alpha: f32,
+    xfrm: Xfrm,
+    shadow: Option<ofdbox_folio_ir::Shadow>,
+) -> ComposedItem {
     let width = xfrm.extent.width.max(0.0);
     let height = xfrm.extent.height.max(0.0);
     if crop.is_empty() {
@@ -733,6 +750,7 @@ pub(crate) fn composed_picture(asset: AssetId, crop: Crop, alpha: f32, xfrm: Xfr
             transform: xfrm.matrix(),
             alpha,
             link: None,
+            shadow,
         });
     }
     let full_width = width / (1.0 - crop.left - crop.right).max(0.01);
@@ -753,6 +771,7 @@ pub(crate) fn composed_picture(asset: AssetId, crop: Crop, alpha: f32, xfrm: Xfr
             transform: Matrix::translate(-crop.left * full_width, -crop.top * full_height),
             alpha,
             link: None,
+            shadow,
         })],
     })
 }
@@ -763,6 +782,7 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
     // A text box can be smaller than its insets, and a decorative shape can have
     // no area at all; the IR rejects a flow box with no room for text, so those
     // bodies are dropped here instead of failing the whole page.
+    let text_shadow = text.as_ref().and_then(|body| body.text_shadow);
     let text = text
         .filter(|_| extent.width > 0.0 && extent.height > 0.0)
         .map(|body| body.into_flow_box(extent));
@@ -774,6 +794,8 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
         rule: FillRule::NonZero,
         text,
         link: None,
+        shadow: properties.shadow,
+        text_shadow,
     }))
 }
 
@@ -793,7 +815,7 @@ mod tests {
 
     #[test]
     fn an_uncropped_picture_is_a_plain_image() {
-        let item = composed_picture(AssetId::new(1), Crop::default(), 1.0, xfrm());
+        let item = composed_picture(AssetId::new(1), Crop::default(), 1.0, xfrm(), None);
         match item {
             ComposedItem::Image(image) => {
                 assert_eq!(image.rect.width, 40.0);
@@ -810,7 +832,7 @@ mod tests {
             right: 0.25,
             ..Crop::default()
         };
-        let item = composed_picture(AssetId::new(1), crop, 1.0, xfrm());
+        let item = composed_picture(AssetId::new(1), crop, 1.0, xfrm(), None);
         match item {
             ComposedItem::Group(group) => {
                 assert!(group.clip.is_some());

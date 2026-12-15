@@ -15,7 +15,7 @@ use crate::asset::{AssetId, FontAsset, ImageAsset, ResourceStore, TemplateId};
 use crate::flow::{Attachment, LinkTarget};
 use crate::geometry::{Matrix, Point, Rect, Rotation, Size};
 use crate::meta::{Metadata, Report};
-use crate::paint::{BlendMode, FillRule, Paint, StrokePaint};
+use crate::paint::{BlendMode, FillRule, Paint, Shadow, StrokePaint};
 use crate::path::Path;
 use crate::text::{GlyphRun, TextLayer};
 
@@ -194,6 +194,8 @@ pub struct Group {
     pub tiling: Option<Arc<TilingElement>>,
     /// Child elements.
     pub children: Vec<Element>,
+    /// Outer shadow cast by everything in the group.
+    pub shadow: Option<Shadow>,
 }
 
 impl Group {
@@ -209,6 +211,7 @@ impl Group {
             knockout: false,
             tiling: None,
             children: Vec::new(),
+            shadow: None,
         }
     }
 }

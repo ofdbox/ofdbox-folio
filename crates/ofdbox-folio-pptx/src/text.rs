@@ -19,8 +19,9 @@
 //! - bullet pictures, bullet colours and fields are skipped.
 
 use ofdbox_folio_ir::{
-    Align, Autofit, Block, BoxWrap, FontFamily, Inline, Insets, LineSpacing, Paragraph, ParaStyle,
-    Rgba, TabAlign, TabLeader, TabStop, TextRun, TextStyle, Twips, VerticalAlign, WritingMode,
+    Align, Autofit, Block, BoxWrap, DiagnosticCode, FontFamily, Inline, Insets, LineSpacing,
+    Paragraph, ParaStyle, Rgba, Shadow, TabAlign, TabLeader, TabStop, TextRun, TextStyle, Twips,
+    VerticalAlign, WritingMode,
 };
 
 use crate::PptxError;
@@ -65,6 +66,8 @@ pub(crate) struct LevelStyle {
     pub bullet: Option<Bullet>,
     /// How the bullet marker is drawn (font, colour, size).
     pub bullet_style: BulletStyle,
+    /// Outer shadow of the level's text; `None` when the level declares none.
+    pub shadow: Option<Shadow>,
 }
 
 /// Text properties per outline level, from `p:txStyles`.
@@ -144,6 +147,7 @@ fn parse_level_styles(
                         run: draft.default_run,
                         bullet: draft.bullet,
                         bullet_style: draft.bullet_style,
+                        shadow: draft.shadow,
                     });
                 } else {
                     skip_element(reader, &element)?;
@@ -191,6 +195,11 @@ pub(crate) struct TextBody {
     pub columns: u16,
     /// Paragraphs.
     pub blocks: Vec<Block>,
+    /// Outer shadow of the body's runs, if any.
+    ///
+    /// A flow box has no per-run effect slot, so the body keeps the first shadow
+    /// its runs declare and counts the runs that disagree.
+    pub text_shadow: Option<Shadow>,
 }
 
 impl Default for TextBody {
@@ -211,6 +220,7 @@ impl Default for TextBody {
             writing_mode: WritingMode::Horizontal,
             columns: 1,
             blocks: Vec::new(),
+            text_shadow: None,
         }
     }
 }
@@ -319,6 +329,8 @@ struct ParaDraft {
     bullet_style: BulletStyle,
     level: u8,
     default_run: Option<TextStyle>,
+    /// Outer shadow the paragraph's runs get when they declare none of their own.
+    shadow: Option<Shadow>,
     /// Whether the paragraph set its own indent, in which case the level's
     /// indent must not replace it.
     explicit_indent: bool,
@@ -342,6 +354,7 @@ pub(crate) fn parse_tx_body(
         None => TextBody::default(),
     };
     let mut counters = BulletCounters::default();
+    ctx.body_text_shadow = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
@@ -364,6 +377,16 @@ pub(crate) fn parse_tx_body(
             },
             quick_xml::events::Event::End(_) => {
                 apply_autofit_scale(&mut body);
+                body.text_shadow = ctx.body_text_shadow.take();
+                if ctx.conflicting_text_shadows > 0 {
+                    let conflicts = std::mem::take(&mut ctx.conflicting_text_shadows);
+                    ctx.warn(
+                        DiagnosticCode::Approximation,
+                        format!(
+                            "{conflicts} text run(s) carry a shadow that differs from the body's; one shadow is used for the whole body"
+                        ),
+                    );
+                }
                 return Ok(body);
             }
             quick_xml::events::Event::Eof => {
@@ -585,6 +608,7 @@ fn parse_paragraph(
         bullet_style: level_zero
             .map(|level| level.bullet_style.clone())
             .unwrap_or_default(),
+        shadow: level_zero.and_then(|level| level.shadow),
         ..ParaDraft::default()
     };
     let mut runs: Vec<Inline> = Vec::new();
@@ -596,14 +620,19 @@ fn parse_paragraph(
                         draft.default_run.clone(),
                         draft.bullet.clone(),
                         draft.bullet_style.clone(),
+                        draft.shadow,
                     );
                     parse_para_props(reader, ctx, &element, true, &mut draft)?;
                     inherit_level_defaults(&mut draft, template, inherited);
                 }
                 "r" => {
-                    if let Some(inline) = parse_run(reader, ctx, draft.default_run.as_ref())? {
+                    let mut run_shadow = None;
+                    if let Some(inline) =
+                        parse_run(reader, ctx, draft.default_run.as_ref(), &mut run_shadow)?
+                    {
                         runs.push(inline);
                     }
+                    record_text_shadow(ctx, run_shadow.or(draft.shadow));
                 }
                 "br" => {
                     let style = draft
@@ -627,6 +656,7 @@ fn parse_paragraph(
                         draft.default_run.clone(),
                         draft.bullet.clone(),
                         draft.bullet_style.clone(),
+                        draft.shadow,
                     );
                     parse_para_props(reader, ctx, &element, false, &mut draft)?;
                     inherit_level_defaults(&mut draft, template, inherited);
@@ -733,7 +763,7 @@ fn apply_bullet_style(bullet: &BulletStyle, style: &mut TextStyle) {
 fn inherit_level_defaults(
     draft: &mut ParaDraft,
     template: Option<&TemplateText>,
-    inherited: (Option<TextStyle>, Option<Bullet>, BulletStyle),
+    inherited: (Option<TextStyle>, Option<Bullet>, BulletStyle, Option<Shadow>),
 ) {
     let Some(level) = template.and_then(|template| template.level(draft.level)) else {
         return;
@@ -763,6 +793,21 @@ fn inherit_level_defaults(
         // A paragraph that overrode only part of the bullet's decoration still
         // takes the rest from its level.
         draft.bullet_style.fill_missing_from(&level.bullet_style);
+    }
+    if draft.shadow == inherited.3 {
+        draft.shadow = level.shadow;
+    }
+}
+
+/// Keep the first shadow a body's runs declare and count the ones that differ.
+fn record_text_shadow(ctx: &mut ParseCtx, shadow: Option<Shadow>) {
+    let Some(shadow) = shadow else {
+        return;
+    };
+    match &ctx.body_text_shadow {
+        None => ctx.body_text_shadow = Some(shadow),
+        Some(existing) if *existing != shadow => ctx.conflicting_text_shadows += 1,
+        _ => {}
     }
 }
 
@@ -957,6 +1002,9 @@ fn parse_para_props(
                         .clone()
                         .unwrap_or_else(|| default_text_style(ctx));
                     parse_run_props(reader, ctx, &child, true, &mut style)?;
+                    if let Some(shadow) = ctx.text_shadow.take() {
+                        draft.shadow = Some(shadow);
+                    }
                     draft.default_run = Some(style);
                 }
                 _ => skip_element(reader, &child)?,
@@ -994,6 +1042,9 @@ fn parse_para_props(
                         .clone()
                         .unwrap_or_else(|| default_text_style(ctx));
                     parse_run_props(reader, ctx, &child, false, &mut style)?;
+                    if let Some(shadow) = ctx.text_shadow.take() {
+                        draft.shadow = Some(shadow);
+                    }
                     draft.default_run = Some(style);
                 }
                 _ => {}
@@ -1126,6 +1177,7 @@ fn parse_run(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     base: Option<&TextStyle>,
+    shadow: &mut Option<Shadow>,
 ) -> Result<Option<Inline>, PptxError> {
     let mut style = base.cloned().unwrap_or_else(|| default_text_style(ctx));
     let mut explicit_size = false;
@@ -1137,15 +1189,17 @@ fn parse_run(
                     if parse_run_props(reader, ctx, &element, true, &mut style)? {
                         explicit_size = true;
                     }
+                    *shadow = ctx.text_shadow.take();
                 }
                 "t" => text.push_str(&crate::xml::read_text(reader)?),
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(element) => {
-                if element.local_name().as_ref() == "rPr"
-                    && parse_run_props(reader, ctx, &element, false, &mut style)?
-                {
-                    explicit_size = true;
+                if element.local_name().as_ref() == "rPr" {
+                    if parse_run_props(reader, ctx, &element, false, &mut style)? {
+                        explicit_size = true;
+                    }
+                    *shadow = ctx.text_shadow.take();
                 }
             }
             quick_xml::events::Event::End(_) => break,
@@ -1212,8 +1266,9 @@ fn parse_run_props(
                     skip_element(reader, &child)?;
                 }
                 "effectLst" => {
-                    ctx.text_effect_runs += 1;
-                    skip_element(reader, &child)?;
+                    if let Some(shadow) = crate::shape::parse_effect_list(reader, ctx, true)? {
+                        ctx.text_shadow = Some(shadow);
+                    }
                 }
                 _ => skip_element(reader, &child)?,
             },
@@ -1495,6 +1550,33 @@ mod tests {
         };
         assert_eq!(paragraph.style.tabs.len(), 1);
         assert_eq!(paragraph.style.tabs[0].position, paragraph.style.left_indent);
+    }
+
+    #[test]
+    fn a_run_shadow_lands_on_the_text_body() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:rPr sz="2000"><a:effectLst>
+                     <a:outerShdw blurRad="12700" dist="25400" dir="0"><a:srgbClr val="FF0000"/></a:outerShdw>
+                   </a:effectLst></a:rPr><a:t>one</a:t></a:r></a:p>
+               </p:txBody>"#,
+        );
+        let shadow = body.text_shadow.expect("shadow");
+        assert_eq!(shadow.color, Rgba::from_rgb(255, 0, 0));
+        // 12700 EMU is 1 pt of blur, 25400 EMU is 2 pt of offset to the right.
+        assert!((shadow.blur - 0.352778).abs() < 1e-4);
+        assert!((shadow.offset.0 - 0.705556).abs() < 1e-4);
+        assert!(shadow.offset.1.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_body_without_a_shadow_run_has_no_text_shadow() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:rPr lang="en-US"/><a:t>one</a:t></a:r></a:p>
+               </p:txBody>"#,
+        );
+        assert!(body.text_shadow.is_none());
     }
 
     #[test]
