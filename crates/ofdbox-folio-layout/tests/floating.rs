@@ -354,15 +354,17 @@ fn paragraph_relative_anchor_starts_at_the_paragraph_position() {
     let fixed = layout(&flow, &mut fonts).expect("layout");
     let page = &fixed.pages[0];
     let (_, image_y, _, _) = image_rect(page);
-    let paragraph_bottom = page
+    // Word measures `relativeFrom="paragraph"` from the top of the anchor paragraph, so the
+    // picture starts beside that paragraph's first line rather than after its last one.
+    let paragraph_top = page
         .text
         .lines
         .iter()
-        .map(|line| line.bbox.y + line.bbox.height)
-        .fold(0.0_f64, f64::max);
+        .map(|line| line.bbox.y)
+        .fold(f64::INFINITY, f64::min);
     assert!(
-        image_y >= paragraph_bottom - 1.0,
-        "paragraph-relative anchor should start at the anchor position: image_y={image_y} paragraph_bottom={paragraph_bottom}"
+        (image_y - paragraph_top).abs() <= 1.0,
+        "paragraph-relative anchor should start at the paragraph top: image_y={image_y} paragraph_top={paragraph_top}"
     );
 }
 
@@ -401,12 +403,18 @@ fn floating_object_that_does_not_fit_moves_to_next_page() {
         return;
     };
     let mut flow = FlowDocument::new(Metadata::default());
+    // Blank paragraphs push the anchor near the bottom, where a 60 mm picture no longer fits.
+    for _ in 0..39 {
+        flow.push(Block::Paragraph(Paragraph::new(
+            ofdbox_folio_ir::ParaStyle::default(),
+        )));
+    }
     flow.push(Block::Paragraph(paragraph(
-        "A paragraph at the top of the page.",
+        "A paragraph near the bottom of the page.",
     )));
     let mut image = image_block(&mut flow);
     if let Block::Image(block) = &mut image {
-        block.size = Some((Twips::from_mm(20.0), Twips::from_mm(245.0)));
+        block.size = Some((Twips::from_mm(20.0), Twips::from_mm(60.0)));
     }
     let mut floating = FloatingObject::new(Point::new(0.0, 0.0), image);
     floating.position_from = (PositionFrom::Paragraph, PositionFrom::Paragraph);
