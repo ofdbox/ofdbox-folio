@@ -1,4 +1,4 @@
-﻿//! Slide shape tree parsing: `p:spTree` and the shapes, pictures and text inside
+//! Slide shape tree parsing: `p:spTree` and the shapes, pictures and text inside
 //! it, plus the template mode used for masters and layouts.
 //!
 //! A shape's placement, rotation and flips are converted from EMU to millimetres
@@ -206,6 +206,9 @@ fn parse_shape(
                         .or_else(|| reference.as_ref().map(|(kind, _)| role_of(kind)));
                     let text_template = match (template, role) {
                         (Some(template), Some(role)) => Some(template.text_for(role)),
+                        // A shape without a placeholder role still takes the
+                        // master's `otherStyle` for its default text.
+                        (Some(template), None) => Some(template.text_for(crate::template::Role::Other)),
                         _ => None,
                     };
                     let base = matched.and_then(|placeholder| placeholder.body.as_ref());
@@ -354,12 +357,42 @@ fn parse_group(
     if children.is_empty() {
         return Ok(None);
     }
+    let matrix = xfrm.group_matrix();
+    // A group maps its child space onto the slide. PresentationML line widths
+    // are absolute, so a child drawn under a scaled group has to keep its
+    // on-screen width: the transform scales the geometry, not the stroke.
+    let scale = ((matrix.a * matrix.a + matrix.b * matrix.b).sqrt()
+        + (matrix.c * matrix.c + matrix.d * matrix.d).sqrt())
+        / 2.0;
+    if scale > 0.0 && (scale - 1.0).abs() > 1e-9 {
+        compensate_strokes(&mut children, scale);
+    }
     Ok(Some(ComposedItem::Group(ComposedGroup {
-        transform: xfrm.group_matrix(),
+        transform: matrix,
         clip: None,
         opacity: 1.0,
         children,
     })))
+}
+
+/// Divide the stroke widths of a group's descendants by the group's scale, so
+/// the composed transform leaves their drawn width where PresentationML puts it.
+fn compensate_strokes(items: &mut [ComposedItem], scale: f64) {
+    for item in items {
+        match item {
+            ComposedItem::Shape(shape) => {
+                if let Some(stroke) = shape.stroke.as_mut() {
+                    stroke.style.width /= scale;
+                    for dash in &mut stroke.style.dash {
+                        *dash /= scale;
+                    }
+                    stroke.style.dash_offset /= scale;
+                }
+            }
+            ComposedItem::Group(group) => compensate_strokes(&mut group.children, scale),
+            _ => {}
+        }
+    }
 }
 
 /// Parse a master's or layout's `p:spTree`; the caller has consumed its start tag.
