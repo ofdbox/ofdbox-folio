@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use super::*;
+use super::scripts;
 
 /// Per-cell bookkeeping for vertical alignment.
 struct CellAlignMetrics {
@@ -1483,7 +1484,8 @@ impl<'a> Engine<'a> {
     ) {
         let key = FontKey::new(&style.family.name, style.bold, style.italic);
         let size = style.size.to_mm();
-        for ch in text.chars() {
+        let chars: Vec<char> = text.chars().collect();
+        for (position, &ch) in chars.iter().enumerate() {
             if ch == '\n' {
                 pieces.push(Piece::text('\n', 0.0, index));
                 continue;
@@ -1497,11 +1499,32 @@ impl<'a> Engine<'a> {
             // Take the width from the face that will draw the character: the
             // style's own font, then its declared fallbacks, then the generic
             // face. Only when none has it is the character counted as missing.
-            let (width, missing) = self.fonts.advance(&key, ch);
+            // A space that sits next to Chinese text borrows the East Asian
+            // face's width, which is what makes such a space as wide as
+            // PowerPoint draws it.
+            let previous = pieces.last().map(|piece| piece.ch);
+            let next = chars.get(position + 1).copied();
+            let east_asian_space = ch == ' '
+                && (previous.is_some_and(scripts::is_east_asian)
+                    || next.is_some_and(scripts::is_east_asian));
+            let (width, missing) = if east_asian_space {
+                self.fonts.advance_east_asian(&key, ch)
+            } else {
+                self.fonts.advance(&key, ch)
+            };
             if missing {
                 self.missing_chars += 1;
             }
             pieces.push(Piece::text(ch, width * size, index));
+            // East Asian typography puts a gap between Chinese and Latin text.
+            // It belongs to the advance of the character before the boundary, so
+            // the glyphs after it shift and a line break can still drop it.
+            if let Some(previous) = pieces.len().checked_sub(2)
+                && let Some(piece) = pieces.get_mut(previous)
+                && scripts::needs_gap(piece.ch, ch)
+            {
+                piece.width += scripts::gap(size);
+            }
         }
     }
 

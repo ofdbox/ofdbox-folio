@@ -224,6 +224,20 @@ impl FontStore {
         }
     }
 
+    /// The advance of a character that must come from the East Asian face: a
+    /// space that follows Chinese text is as wide as the East Asian face makes
+    /// it, which is much wider than the Latin face's space.
+    pub fn advance_east_asian(&self, key: &FontKey, ch: char) -> (f64, bool) {
+        for fallback in self.chains.get(key).into_iter().flatten() {
+            if let Some(data) = self.get(fallback)
+                && !data.is_missing(ch)
+            {
+                return (data.advance(ch), false);
+            }
+        }
+        self.advance(key, ch)
+    }
+
     fn load(
         &self,
         provider: &mut dyn FontProvider,
