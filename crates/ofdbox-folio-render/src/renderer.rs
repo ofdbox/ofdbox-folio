@@ -1337,6 +1337,45 @@ mod tests {
     }
 
     #[test]
+    fn renders_an_image_inside_a_scaled_group() {
+        // A PowerPoint group keeps its children in child-space coordinates, so
+        // the child's rectangle is tiny and the group matrix scales it up.
+        let image = ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(png_bytes(4, 4, [200, 30, 30, 255])),
+            4,
+            4,
+        );
+        let scene = Scene {
+            size: Size::new(254.0, 190.5),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    transform: Matrix::new(1464.6, 0.0, 0.0, 1586.7, 91.42, 47.0),
+                    children: vec![Element::Image(ImageElement {
+                        image: Arc::new(image),
+                        rect: Rect::new(0.0, 0.0, 0.0228, 0.0782),
+                        transform: Matrix::IDENTITY,
+                        alpha: 1.0,
+                    })],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::new(RenderOptions::default());
+        renderer.render_scene(&scene, &mut target).expect("render");
+        assert!(renderer.report().is_empty(), "{:?}", renderer.report());
+        // The image covers x = 91.42..124.8 mm, y = 47.0..171.1 mm.
+        let width = target.width() as usize;
+        let x = (110.0 / 254.0 * target.width() as f64) as usize;
+        let y = (110.0 / 190.5 * target.height() as f64) as usize;
+        let pixel = &target.data()[(y * width + x) * 4..(y * width + x) * 4 + 4];
+        assert_eq!(pixel, [200, 30, 30, 255], "scaled group image missing");
+    }
+
+    #[test]
     fn renders_mask_of_different_size() {
         // A 25×25 image with a 75×75 mask: after resampling it still renders normally and produces no diagnostic.
         let image = ImageAsset::new(
