@@ -14,8 +14,11 @@
 //! A slide shape that declares no placement of its own inherits it from the
 //! layout, which inherits from the master; text properties fall back to the
 //! master's `p:txStyles`. Layout and master placeholder prompt text is never
-//! drawn. Tables, charts, diagrams and the per-placeholder `a:lstStyle` layers
-//! are recognised and reported rather than invented.
+//! drawn. The presets decks actually use (polygons, arrows, stars, chevrons, the
+//! flowchart shapes, a plus, a minus and a donut) are drawn as their real
+//! outline; the rest fall back to their box. Tables, charts, diagrams and the
+//! per-placeholder `a:lstStyle` layers are recognised and reported rather than
+//! invented.
 //!
 //! # Units
 //!
@@ -25,6 +28,7 @@
 
 mod package;
 mod presentation;
+mod preset;
 mod shape;
 mod slide;
 mod template;
