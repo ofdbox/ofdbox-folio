@@ -167,26 +167,19 @@ pub fn font_candidates(family: &str, bold: bool, italic: bool) -> Vec<String> {
         push(&["simkai.ttf", "simsun.ttc", "DejaVuSerif.ttf"]);
     } else if cjk_hei {
         push(&["simhei.ttf", "msyh.ttc", "simsun.ttc"]);
-    } else if name.contains("times") {
-        push(if bold {
-            &["timesbd.ttf", "times.ttf", "DejaVuSerif-Bold.ttf"]
-        } else {
-            &["times.ttf", "timesbd.ttf", "DejaVuSerif.ttf"]
-        });
-    } else if name.contains("arial") || name.contains("helvetica") {
-        push(if bold {
-            &["arialbd.ttf", "arial.ttf", "DejaVuSans-Bold.ttf"]
-        } else {
-            &["arial.ttf", "arialbd.ttf", "DejaVuSans.ttf"]
-        });
-    } else if name.contains("courier") || name.contains("mono") || name.contains("consol") {
+    } else if name.contains("courier") || name.contains("mono") {
         push(&["cour.ttf", "consola.ttf", "DejaVuSansMono.ttf"]);
-    } else if name.contains("tahoma") {
-        push(&["tahoma.ttf", "tahomabd.ttf"]);
-    } else if name.contains("calibri") || name.contains("cambria") {
-        push(&["calibri.ttf", "cambria.ttc", "arial.ttf"]);
-    } else if name.contains("symbol") || name.contains("wingding") {
-        push(&["wingding.ttf", "DejaVuSans.ttf"]);
+    } else if let Some(faces) = office_faces(&name) {
+        // Pick the bold/italic file when the run asks for it; the regular face
+        // stays as the fallback for families that ship a single file.
+        let chosen = match (bold, italic) {
+            (true, true) => faces[3],
+            (true, false) => faces[1],
+            (false, true) => faces[2],
+            (false, false) => faces[0],
+        };
+        push(&[chosen]);
+        push(&faces);
     }
     if italic && !cjk_serif && !cjk_kai && !cjk_hei {
         // CJK fonts generally have no separate italic file, so insert these only once
@@ -211,6 +204,119 @@ pub fn font_candidates(family: &str, bold: bool, italic: bool) -> Vec<String> {
         "LiberationSans-Regular.ttf",
     ]);
     candidates
+}
+
+/// Regular, bold, italic and bold-italic files of the families PowerPoint decks
+/// use — including the Office fonts (Constantia, Corbel, Candara, ...) that ship
+/// with Office. PowerPoint picks the real face, so a serif theme font must not
+/// fall through to the generic sans fallback first.
+fn office_faces(name: &str) -> Option<[&'static str; 4]> {
+    const TABLE: &[(&[&str], [&str; 4])] = &[
+        (
+            &["constantia"],
+            ["constan.ttf", "constanb.ttf", "constani.ttf", "constanz.ttf"],
+        ),
+        (
+            &["corbel"],
+            ["corbel.ttf", "corbelb.ttf", "corbeli.ttf", "corbelz.ttf"],
+        ),
+        (
+            &["candara"],
+            ["Candara.ttf", "Candarab.ttf", "Candarai.ttf", "Candaraz.ttf"],
+        ),
+        (
+            &["calibri"],
+            ["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"],
+        ),
+        (
+            &["cambria"],
+            ["cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf"],
+        ),
+        (
+            &["segoe"],
+            ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"],
+        ),
+        (
+            &["consolas"],
+            ["consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"],
+        ),
+        (
+            &["book antiqua"],
+            ["BKANT.TTF", "BKANT.TTF", "BKANT.TTF", "BKANT.TTF"],
+        ),
+        (
+            &["bookman"],
+            ["BOOKOS.TTF", "BOOKOSB.TTF", "BOOKOSI.TTF", "BOOKOSBI.TTF"],
+        ),
+        (
+            &["century gothic"],
+            ["GOTHIC.TTF", "GOTHICB.TTF", "GOTHICI.TTF", "GOTHICBI.TTF"],
+        ),
+        (
+            &["garamond"],
+            ["GARA.TTF", "GARABD.TTF", "GARAIT.TTF", "GARABD.TTF"],
+        ),
+        (
+            &["georgia"],
+            ["georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"],
+        ),
+        (
+            &["palatino"],
+            ["pala.ttf", "palab.ttf", "palai.ttf", "palabi.ttf"],
+        ),
+        (
+            &["rockwell"],
+            ["ROCK.TTF", "ROCKB.TTF", "ROCKI.TTF", "ROCKBI.TTF"],
+        ),
+        (
+            &["trebuchet"],
+            ["trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"],
+        ),
+        (
+            &["verdana"],
+            ["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"],
+        ),
+        (
+            &["tahoma"],
+            ["tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"],
+        ),
+        (
+            &["times"],
+            ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"],
+        ),
+        (
+            &["arial"],
+            ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
+        ),
+        (
+            &["courier"],
+            ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"],
+        ),
+        (
+            &["wingdings 2"],
+            ["WINGDNG2.TTF", "WINGDNG2.TTF", "WINGDNG2.TTF", "WINGDNG2.TTF"],
+        ),
+        (
+            &["wingdings 3"],
+            ["WINGDNG3.TTF", "WINGDNG3.TTF", "WINGDNG3.TTF", "WINGDNG3.TTF"],
+        ),
+        (
+            &["wingdings"],
+            ["wingding.ttf", "wingding.ttf", "wingding.ttf", "wingding.ttf"],
+        ),
+        (
+            &["webdings"],
+            ["Webdings.ttf", "Webdings.ttf", "Webdings.ttf", "Webdings.ttf"],
+        ),
+        (
+            &["symbol"],
+            ["symbol.ttf", "symbol.ttf", "symbol.ttf", "symbol.ttf"],
+        ),
+    ];
+    TABLE
+        .iter()
+        .find(|(keys, _)| keys.iter().any(|key| name.contains(key)))
+        .map(|(_, faces)| *faces)
 }
 
 /// Looks files up in the given directories in candidate order; the result is written into `cache`.

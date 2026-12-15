@@ -1,4 +1,4 @@
-//! Renders every page of a document to PNG, whatever its format.
+﻿//! Renders every page of a document to PNG, whatever its format.
 //!
 //! ```text
 //! cargo run -p ofdbox-folio --example document_to_png -- input out/prefix [dpi]
@@ -66,54 +66,14 @@ fn font_roots() -> Vec<PathBuf> {
 }
 
 fn select_font(request: &FontRequest<'_>) -> Option<PathBuf> {
-    let name = format!(
-        "{} {}",
-        request.font_name.unwrap_or_default(),
-        request.family_name.unwrap_or_default()
-    )
-    .to_ascii_lowercase();
-    let mut candidates: Vec<&str> = Vec::new();
-    if name.contains("宋") || name.contains("song") || name.contains("simsun") {
-        candidates.extend(["simsun.ttc", "simsun.ttf"]);
-    } else if name.contains("黑") || name.contains("hei") {
-        candidates.extend(["simhei.ttf", "msyh.ttc"]);
-    } else if name.contains("楷") || name.contains("kai") {
-        candidates.extend(["simkai.ttf", "simsun.ttc"]);
-    } else if name.contains("雅黑") || name.contains("yahei") {
-        candidates.extend(["msyh.ttc", "msyh.ttf"]);
-    } else if name.contains("wingdings 2") {
-        candidates.extend(["WINGDNG2.TTF", "WINGDNG2.ttf"]);
-    } else if name.contains("wingdings 3") {
-        candidates.extend(["WINGDNG3.TTF", "WINGDNG3.ttf"]);
-    } else if name.contains("wingdings") {
-        candidates.extend(["wingding.ttf", "WINGDING.TTF"]);
-    } else if name.contains("webdings") {
-        candidates.extend(["Webdings.ttf", "webdings.ttf"]);
-    } else if name.contains("symbol") {
-        candidates.extend(["symbol.ttf", "SYMBOL.TTF"]);
-    } else if name.contains("times") {
-        candidates.extend(["times.ttf", "timesbd.ttf"]);
-    } else if name.contains("tahoma") {
-        candidates.extend(["tahoma.ttf", "tahomabd.ttf"]);
-    } else if name.contains("courier") || name.contains("cour") {
-        candidates.extend(["cour.ttf", "consola.ttf"]);
-    } else if name.contains("arial") {
-        candidates.extend(["arial.ttf", "arialbd.ttf"]);
-    } else if name.contains("calibri") {
-        candidates.extend(["calibri.ttf", "calibrib.ttf"]);
+    let family = request
+        .family_name
+        .or(request.font_name)
+        .unwrap_or_default();
+    let mut candidates = ofdbox_folio::fonts::font_candidates(family, request.bold, request.italic);
+    if request.fixed_width && !candidates.iter().any(|item| item == "consola.ttf") {
+        candidates.insert(0, "consola.ttf".to_owned());
     }
-    if request.fixed_width {
-        candidates.extend(["consola.ttf", "cour.ttf"]);
-    }
-    candidates.extend([
-        "HarmonyOS_Sans_SC_Regular.ttf",
-        "NotoSansCJK-Regular.ttc",
-        "NotoSansSC-Regular.otf",
-        "arial.ttf",
-        "msyh.ttc",
-        "times.ttf",
-        "simsun.ttc",
-    ]);
     for root in font_roots() {
         for candidate in &candidates {
             let path = root.join(candidate);
@@ -133,7 +93,6 @@ fn select_font(request: &FontRequest<'_>) -> Option<PathBuf> {
     }
     None
 }
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let input = args.next().ok_or("missing input path")?;
