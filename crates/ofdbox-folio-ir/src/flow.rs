@@ -278,6 +278,9 @@ pub struct Paragraph {
     pub heading_level: Option<u8>,
     /// Optional anchor.
     pub anchor: Option<crate::asset::AnchorId>,
+    /// Character style of the paragraph mark. An empty paragraph still occupies a line, and
+    /// that line is the height of the mark, which has no run to take its style from.
+    pub mark: Option<TextStyle>,
 }
 
 impl Paragraph {
@@ -288,6 +291,7 @@ impl Paragraph {
             runs: Vec::new(),
             heading_level: None,
             anchor: None,
+            mark: None,
         }
     }
 
@@ -298,6 +302,7 @@ impl Paragraph {
             runs: vec![Inline::Text(TextRun::new(text, style))],
             heading_level: None,
             anchor: None,
+            mark: None,
         }
     }
 }

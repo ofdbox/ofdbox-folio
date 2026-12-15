@@ -163,6 +163,13 @@ impl Styles {
         self.default_para.to_style()
     }
 
+    /// Character style of a paragraph mark. An empty paragraph still occupies a line whose
+    /// height comes from that mark, which has no run to take the style from.
+    pub fn mark_run_style(&self, paragraph: &RawParaProps) -> ofdbox_folio_ir::TextStyle {
+        let direct = RawRunProps::default();
+        self.resolve_run(paragraph, &direct).to_style(&self.theme)
+    }
+
     fn para_chain(&self, id: Option<&str>) -> Vec<&ParaStyleDef> {
         let mut chain: Vec<&ParaStyleDef> = Vec::new();
         let mut current = id.and_then(|id| self.paragraph.get(id));

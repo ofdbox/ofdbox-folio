@@ -474,6 +474,7 @@ fn round_trips_footnotes_links_and_toc() {
         ))],
         heading_level: None,
         anchor: None,
+        mark: None,
     }));
 
     flow.push(Block::Toc(TocBlock {

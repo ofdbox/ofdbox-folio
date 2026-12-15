@@ -273,6 +273,7 @@ impl<'a> Writer<'a> {
                     })],
                     heading_level: None,
                     anchor: None,
+                    mark: None,
                 };
                 out.push_str(&self.paragraph_xml(&paragraph));
             }

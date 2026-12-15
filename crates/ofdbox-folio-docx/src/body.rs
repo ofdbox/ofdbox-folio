@@ -204,15 +204,14 @@ impl<'a> Builder<'a> {
                         // Word writes an empty paragraph as `<w:p/>`. Dropping it lost the blank
                         // lines a document uses to separate its blocks, together with the space
                         // before and after each of them.
-                        let style = self
-                            .styles
-                            .resolve_para(&crate::props::RawParaProps::default())
-                            .to_style();
+                        let default_props = crate::props::RawParaProps::default();
+                        let style = self.styles.resolve_para(&default_props).to_style();
                         blocks.push(Block::Paragraph(Paragraph {
                             style,
                             runs: Vec::new(),
                             heading_level: None,
                             anchor: None,
+                            mark: Some(self.styles.mark_run_style(&default_props)),
                         }));
                     }
                 }
@@ -335,6 +334,7 @@ impl<'a> Builder<'a> {
                     runs,
                     heading_level,
                     anchor: sink.anchor,
+                    mark: Some(self.styles.mark_run_style(&resolved)),
                 }));
                 pushed = true;
             }

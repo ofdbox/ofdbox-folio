@@ -1364,6 +1364,16 @@ impl<'a> Engine<'a> {
             &mut links,
             &mut images,
         );
+        // An empty paragraph still occupies one line, whose height is that of the paragraph
+        // mark. A zero-width piece carries the mark's character style for the metric
+        // calculation; it names no image, so nothing is drawn for it and no text is emitted.
+        if pieces.is_empty()
+            && let Some(mark) = &paragraph.mark
+        {
+            let style = self.resolve_char_style(mark, None);
+            let index = self.intern_style(&style);
+            pieces.push(Piece::object(0.0, index, usize::MAX));
+        }
         (pieces, links, images)
     }
 

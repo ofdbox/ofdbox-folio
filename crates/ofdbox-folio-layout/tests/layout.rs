@@ -192,6 +192,7 @@ fn honours_justification() {
         ))],
         heading_level: None,
         anchor: None,
+        mark: None,
     }));
 
     let fixed = layout(&flow, &mut fonts).expect("layout");
@@ -307,6 +308,7 @@ fn inherits_named_paragraph_style_through_based_on() {
         ))],
         heading_level: None,
         anchor: None,
+        mark: None,
     }));
 
     let fixed = layout(&flow, &mut fonts).expect("layout");
