@@ -1,4 +1,4 @@
-//! End-to-end tests for the PPTX package and presentation reader.
+﻿//! End-to-end tests for the PPTX package and presentation reader.
 //!
 //! Every fixture is built in memory, so the tests do not depend on a sample deck
 //! being checked in.
@@ -908,4 +908,85 @@ fn a_slideless_deck_typesets_into_fixed_pages() {
     assert_eq!(fixed.pages.len(), 2);
     assert_eq!(fixed.pages[0].info.media_box.width, document.pages[0].size.width);
     assert_eq!(fixed.pages[1].info.label.as_deref(), Some("2"));
+}
+
+/// A table with a header row and a horizontally merged cell.
+fn table_slide() -> String {
+    shape_slide(
+        r#"<p:graphicFrame>
+             <p:nvGraphicFramePr><p:cNvPr id="3" name="Table 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+             <p:xfrm><a:off x="914400" y="914400"/><a:ext cx="5486400" cy="1200000"/></p:xfrm>
+             <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+               <a:tbl>
+                 <a:tblPr firstRow="1"><a:tableStyleId>{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}</a:tableStyleId></a:tblPr>
+                 <a:tblGrid><a:gridCol w="2743200"/><a:gridCol w="2743200"/></a:tblGrid>
+                 <a:tr h="600000">
+                   <a:tc><a:txBody><a:bodyPr/><a:lstStyle/>
+                       <a:p><a:r><a:rPr lang="en-US"/><a:t>Quarter</a:t></a:r></a:p></a:txBody>
+                     <a:tcPr anchor="ctr"><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></a:tcPr></a:tc>
+                   <a:tc><a:txBody><a:bodyPr/><a:lstStyle/>
+                       <a:p><a:r><a:rPr lang="en-US"/><a:t>Revenue</a:t></a:r></a:p></a:txBody>
+                     <a:tcPr anchor="ctr"/></a:tc>
+                 </a:tr>
+                 <a:tr h="400000">
+                   <a:tc gridSpan="2"><a:txBody><a:bodyPr/><a:lstStyle/>
+                       <a:p><a:r><a:rPr lang="en-US"/><a:t>Merged</a:t></a:r></a:p></a:txBody>
+                     <a:tcPr anchor="ctr"/></a:tc>
+                   <a:tc hMerge="1"><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr/></a:tc>
+                 </a:tr>
+               </a:tbl>
+             </a:graphicData></a:graphic>
+           </p:graphicFrame>"#,
+    )
+}
+
+#[test]
+fn a_table_reaches_the_composed_page() {
+    let document = read(
+        &deck_with_slides(&[table_slide()], r#"cx="9144000" cy="6858000""#),
+        &PptxReadOptions::default(),
+    )
+    .expect("read");
+    let page = &document.pages[0];
+    let table = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ofdbox_folio_ir::ComposedItem::Table(table) => Some(table),
+            _ => None,
+        })
+        .expect("a table");
+    assert_eq!(table.table.columns.len(), 2);
+    assert_eq!(table.table.rows.len(), 2);
+    assert_eq!(table.table.header_rows, 1);
+    // The covered cell of the merge is gone; the spanning cell remains.
+    assert_eq!(table.table.rows[1].cells.len(), 1);
+    assert_eq!(table.table.rows[1].cells[0].span, 2);
+    // The style sheet is replaced by a plain grid, and that is reported.
+    assert!(table.table.borders.outer.is_some());
+    assert!(
+        document
+            .report
+            .warnings()
+            .any(|diagnostic| diagnostic.message.contains("table style")),
+        "{:?}",
+        document.report.diagnostics
+    );
+}
+
+#[test]
+fn a_table_typesets_its_cell_text() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let document = read(
+        &deck_with_slides(&[table_slide()], r#"cx="9144000" cy="6858000""#),
+        &PptxReadOptions::default(),
+    )
+    .expect("read");
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut fonts).expect("typeset");
+    let text = fixed.pages[0].text.plain_text();
+    for expected in ["Quarter", "Revenue", "Merged"] {
+        assert!(text.contains(expected), "{expected} is missing from {text:?}");
+    }
 }
