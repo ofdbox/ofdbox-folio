@@ -29,8 +29,6 @@ fn fonts() -> Option<SystemFonts> {
         "C:/Windows/Fonts/arial.ttf"
     } else if cfg!(target_os = "macos") {
         "/System/Library/Fonts/Supplemental/Arial.ttf"
-    } else if cfg!(target_os = "macos") {
-        "/System/Library/Fonts/Supplemental/Arial.ttf"
     } else {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     };
