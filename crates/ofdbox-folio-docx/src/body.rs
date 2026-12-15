@@ -884,6 +884,7 @@ impl<'a> Builder<'a> {
             let conditional = self.styles.table_conditional(style_id).cloned();
             if base.is_some() || conditional.is_some() {
                 let inherited = self.styles.inherited_para_style();
+                let row_count = rows.len();
                 for (row_index, row) in rows.iter_mut().enumerate() {
                     let kind = if row_index == 0 {
                         resolved.first_row.unwrap_or(true).then_some("firstRow")
@@ -910,17 +911,60 @@ impl<'a> Builder<'a> {
                     }
                     let Some(para) = para else { continue };
                     let target = para.to_style();
+                    let column_count = columns.len();
+                    let mut column = 0_usize;
+                    let last_row = row_index + 1 == row_count && resolved.last_row.unwrap_or(false);
                     for cell in &mut row.cells {
+                        let span = usize::try_from(cell.span.max(1)).unwrap_or(1);
+                        // Column and last-row formats apply to the cell as well; their spacing
+                        // overrides the row format, like Word's conditional table styles.
+                        let mut cell_para = para.clone();
+                        let mut merged = false;
+                        if column == 0
+                            && resolved.first_col.unwrap_or(false)
+                            && let Some(over) = conditional
+                                .as_ref()
+                                .and_then(|map| map.get("firstCol"))
+                                .and_then(|value| value.para.as_ref())
+                        {
+                            cell_para.merge(over);
+                            merged = true;
+                        }
+                        if column + span >= column_count
+                            && resolved.last_col.unwrap_or(false)
+                            && let Some(over) = conditional
+                                .as_ref()
+                                .and_then(|map| map.get("lastCol"))
+                                .and_then(|value| value.para.as_ref())
+                        {
+                            cell_para.merge(over);
+                            merged = true;
+                        }
+                        if last_row
+                            && let Some(over) = conditional
+                                .as_ref()
+                                .and_then(|map| map.get("lastRow"))
+                                .and_then(|value| value.para.as_ref())
+                        {
+                            cell_para.merge(over);
+                            merged = true;
+                        }
+                        let cell_target = if merged {
+                            cell_para.to_style()
+                        } else {
+                            target.clone()
+                        };
                         for block in &mut cell.blocks {
                             if let Block::Paragraph(paragraph) = block {
                                 apply_cell_spacing(
                                     &mut paragraph.style,
-                                    &para,
-                                    &target,
+                                    &cell_para,
+                                    &cell_target,
                                     &inherited,
                                 );
                             }
                         }
+                        column += span;
                     }
                 }
             }

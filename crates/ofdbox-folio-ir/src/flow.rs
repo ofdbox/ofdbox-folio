@@ -318,6 +318,12 @@ pub struct ParaStyle {
     pub space_before: Twips,
     /// Space after the paragraph.
     pub space_after: Twips,
+    /// Space before in hundredths of a line (`w:beforeLines`). One line is the single line
+    /// height of the paragraph's own font, which only the layout knows, so the value stays in
+    /// line units until then and takes precedence over `space_before`.
+    pub space_before_lines: Option<f64>,
+    /// Space after in hundredths of a line (`w:afterLines`); takes precedence over `space_after`.
+    pub space_after_lines: Option<f64>,
     /// First-line indent.
     pub first_line_indent: Twips,
     /// Left indent.

@@ -1106,6 +1106,20 @@ impl<'a> Engine<'a> {
         let width = (content - indent_left - indent_right).max(1.0);
         let first_width = (width - style.first_line_indent.to_mm()).max(1.0);
         let lines = linebreak::break_lines(&pieces, first_width, width);
+        // `w:beforeLines` / `w:afterLines` count lines of the paragraph's own font. One line is
+        // its single line height: size times the font's line height, without the paragraph's
+        // line spacing multiple (Word reports 12 pt for 11 pt SimSun where the multiple is 1.15).
+        let mut style = style;
+        if style.space_before_lines.is_some() || style.space_after_lines.is_some() {
+            let empty = LineSpan { start: 0, end: 0 };
+            let single = self.max_size(&pieces, &empty) * self.font_metrics(&pieces, &empty).1;
+            if let Some(lines) = style.space_before_lines {
+                style.space_before = Twips::from_mm(single * lines / 100.0);
+            }
+            if let Some(lines) = style.space_after_lines {
+                style.space_after = Twips::from_mm(single * lines / 100.0);
+            }
+        }
         LaidParagraph {
             style,
             pieces,

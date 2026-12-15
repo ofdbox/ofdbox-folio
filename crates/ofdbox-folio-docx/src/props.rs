@@ -130,7 +130,6 @@ impl RawParaProps {
     /// to convert against.
     pub fn to_style(&self) -> ParaStyle {
         let unit = Twips::from_pt(11.0).0 as f64;
-        let line = unit * 1.2;
         let mut style = ParaStyle::default();
         if let Some(align) = self.align {
             style.align = align;
@@ -138,18 +137,14 @@ impl RawParaProps {
         if let Some(spacing) = self.line_spacing {
             style.line_spacing = spacing;
         }
-        let space_before = self
-            .space_before_lines
-            .map(|lines| Twips::new((lines * line) as i64))
-            .or(self.space_before);
-        if let Some(value) = space_before {
+        if let Some(lines) = self.space_before_lines {
+            style.space_before_lines = Some(lines);
+        } else if let Some(value) = self.space_before {
             style.space_before = value;
         }
-        let space_after = self
-            .space_after_lines
-            .map(|lines| Twips::new((lines * line) as i64))
-            .or(self.space_after);
-        if let Some(value) = space_after {
+        if let Some(lines) = self.space_after_lines {
+            style.space_after_lines = Some(lines);
+        } else if let Some(value) = self.space_after {
             style.space_after = value;
         }
         let first_line = self
@@ -465,6 +460,12 @@ pub(crate) struct RawTableProps {
     pub first_row: Option<bool>,
     /// Whether horizontal row banding is enabled.
     pub band_rows: Option<bool>,
+    /// Whether the last-row conditional format is enabled.
+    pub last_row: Option<bool>,
+    /// Whether the first-column conditional format is enabled.
+    pub first_col: Option<bool>,
+    /// Whether the last-column conditional format is enabled.
+    pub last_col: Option<bool>,
     /// Whether column widths are content-driven (`tblLayout=autofit`).
     pub autofit: Option<bool>,
 }
@@ -501,6 +502,15 @@ impl RawTableProps {
         }
         if over.band_rows.is_some() {
             self.band_rows = over.band_rows;
+        }
+        if over.last_row.is_some() {
+            self.last_row = over.last_row;
+        }
+        if over.first_col.is_some() {
+            self.first_col = over.first_col;
+        }
+        if over.last_col.is_some() {
+            self.last_col = over.last_col;
         }
         if over.autofit.is_some() {
             self.autofit = over.autofit;
@@ -740,6 +750,9 @@ pub(crate) fn parse_table_props(
                     };
                     props.first_row = on(attr(&element, "firstRow"));
                     props.band_rows = on(attr(&element, "noHBand")).map(|no_band| !no_band);
+                    props.last_row = on(attr(&element, "lastRow"));
+                    props.first_col = on(attr(&element, "firstColumn"));
+                    props.last_col = on(attr(&element, "lastColumn"));
                 }
             }
             quick_xml::events::Event::End(_) => break,
@@ -1012,6 +1025,30 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_table_look_flags() {
+        // `tblLook` decides which conditional formats a table style applies; all five flags
+        // are needed to match the style onto the cells.
+        let xml = r#"<w:tblPr><w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="1" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/></w:tblPr>"#;
+        let mut reader = XmlReader::from_str(xml);
+        let props = loop {
+            match reader.read_event().expect("event") {
+                quick_xml::events::Event::Start(element) => {
+                    if crate::xml::is_element(&element, "tblPr") {
+                        break super::parse_table_props(&mut reader, &element).expect("props");
+                    }
+                }
+                quick_xml::events::Event::Eof => panic!("no tblPr"),
+                _ => {}
+            }
+        };
+        assert_eq!(props.first_row, Some(true));
+        assert_eq!(props.last_row, Some(false));
+        assert_eq!(props.first_col, Some(true));
+        assert_eq!(props.last_col, Some(false));
+        assert_eq!(props.band_rows, Some(true));
+    }
+
+    #[test]
     fn parses_common_paragraph_properties() {
         let props = parse(
             r#"<w:pPr><w:pStyle w:val="Body"/><w:spacing w:before="120" w:after="240" w:line="360" w:lineRule="auto"/><w:ind w:firstLine="420" w:left="200" w:right="100"/><w:jc w:val="both"/><w:outlineLvl w:val="1"/><w:keepNext/></w:pPr>"#,
@@ -1048,13 +1085,15 @@ mod tests {
         assert_eq!(props.hanging_chars, Some(1.5));
         assert_eq!(props.contextual_spacing, Some(true));
 
-        // Two characters at the 11 pt body size are 22 pt, and half a line of spacing is 0.5 x
-        // 1.2 x 11 pt.
+        // Two characters at the 11 pt body size are 22 pt. The line units stay unresolved: one
+        // line is the single line height of the paragraph's font, which only the layout knows.
         let style = props.to_style();
         assert_eq!(style.right_indent, Twips::from_pt(22.0));
         assert_eq!(style.first_line_indent, Twips::from_pt(-16.5));
-        assert_eq!(style.space_before, Twips::from_pt(6.6));
-        assert_eq!(style.space_after, Twips::from_pt(13.2));
+        assert_eq!(style.space_before_lines, Some(0.5));
+        assert_eq!(style.space_after_lines, Some(1.0));
+        assert_eq!(style.space_before, Twips::default());
+        assert_eq!(style.space_after, Twips::default());
         assert!(style.contextual_spacing);
     }
 
