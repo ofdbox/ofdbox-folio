@@ -11,6 +11,7 @@ use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment,
     RadialGradient, Report, Rgba, Scene, Size, SoftMaskMode, StrokeStyle, TextElement,
+    apply_image_effects,
 };
 use vello_cpu::kurbo::{
     Affine, Arc as KurboArc, BezPath, Point, Rect as KurboRect, Stroke, SvgArc, Vec2,
@@ -983,6 +984,9 @@ impl CpuRenderer {
             self.options.max_image_pixels,
             max_dim,
         )?;
+        if !element.image.effects.is_empty() {
+            apply_image_effects(&mut decoded.rgba, &element.image.effects);
+        }
         if let Some(mask) = &element.image.mask {
             match decode_image(mask.format, &mask.encoded, self.options.max_image_pixels) {
                 Ok(mask) => {

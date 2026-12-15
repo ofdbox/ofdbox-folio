@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, ImageAsset,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment, Point,
-    Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement,
+    Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
 };
 use owned_ttf_parser::AsFaceRef;
 use tiny_skia::{
@@ -856,6 +856,9 @@ impl TinySkiaRenderer {
             ));
         })
         .ok()?;
+        if !asset.effects.is_empty() {
+            apply_image_effects(&mut decoded.rgba, &asset.effects);
+        }
         if let Some(mask) = &asset.mask
             && let Ok(mask) =
                 decode_image(mask.format, &mask.encoded, self.options.max_image_pixels)

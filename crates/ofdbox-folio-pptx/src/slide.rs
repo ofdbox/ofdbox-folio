@@ -31,8 +31,10 @@ const MAX_GROUP_DEPTH: u32 = 64;
 /// Resolves a picture's relationship id into an image asset.
 ///
 /// The resolver lives in [`crate::presentation`], which owns the package; the
-/// error string is user-facing and ends up in a diagnostic.
-pub(crate) type ImageResolver<'a> = &'a mut dyn FnMut(&str) -> Result<AssetId, String>;
+/// error string is user-facing and ends up in a diagnostic. `effects` are the
+/// `a:blip` colour effects (`a:duotone`, `a:lum`, ...) to bake into the asset.
+pub(crate) type ImageResolver<'a> =
+    &'a mut dyn FnMut(&str, &[ofdbox_folio_ir::ImageEffect]) -> Result<AssetId, String>;
 
 /// What one slide part contributes to its composed page.
 pub(crate) struct SlideContent {
@@ -531,11 +533,19 @@ fn parse_picture(
     let mut embed: Option<String> = None;
     let mut crop = Crop::default();
     let mut alpha = 1.0_f32;
+    let mut effects: Vec<ofdbox_folio_ir::ImageEffect> = Vec::new();
     let mut xfrm = Xfrm::default();
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
-                "blipFill" => parse_blip_fill(reader, ctx, &mut embed, &mut crop, &mut alpha)?,
+                "blipFill" => parse_blip_fill(
+                    reader,
+                    ctx,
+                    &mut embed,
+                    &mut crop,
+                    &mut alpha,
+                    &mut effects,
+                )?,
                 "spPr" => xfrm = parse_sp_pr(reader, ctx)?.xfrm,
                 _ => skip_element(reader, &element)?,
             },
@@ -554,7 +564,7 @@ fn parse_picture(
         );
         return Ok(None);
     };
-    let asset = match resolve_image(&embed) {
+    let asset = match resolve_image(&embed, &effects) {
         Ok(asset) => asset,
         Err(message) => {
             ctx.warn(DiagnosticCode::Image, message);
@@ -574,13 +584,14 @@ pub(crate) fn parse_blip_fill(
     embed: &mut Option<String>,
     crop: &mut Crop,
     alpha: &mut f32,
+    effects: &mut Vec<ofdbox_folio_ir::ImageEffect>,
 ) -> Result<(), PptxError> {
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "blip" => {
                     *embed = image_reference(&element);
-                    parse_blip(reader, ctx, alpha)?;
+                    parse_blip(reader, ctx, alpha, effects)?;
                 }
                 "srcRect" => {
                     read_crop(&element, crop);
@@ -613,6 +624,7 @@ fn parse_blip(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     alpha: &mut f32,
+    effects: &mut Vec<ofdbox_folio_ir::ImageEffect>,
 ) -> Result<(), PptxError> {
     loop {
         match reader.read_event().map_err(xml_error)? {
@@ -621,23 +633,45 @@ fn parse_blip(
                     set_alpha(alpha, &element);
                     skip_element(reader, &element)?;
                 }
-                "duotone" | "biLevel" | "clrChange" => {
+                "duotone" => {
+                    match crate::shape::parse_duotone_effect(reader, ctx, true)? {
+                        Some((dark, light)) => effects.push(
+                            ofdbox_folio_ir::ImageEffect::Duotone { dark, light },
+                        ),
+                        None => ctx.warn(
+                            DiagnosticCode::Paint,
+                            "a:duotone has no readable pair of colours; the picture is drawn unmodified",
+                        ),
+                    }
+                }
+                "lum" => {
+                    effects.push(read_lum_effect(&element));
+                    skip_element(reader, &element)?;
+                }
+                "grayscl" => {
+                    effects.push(ofdbox_folio_ir::ImageEffect::Grayscale);
+                    skip_element(reader, &element)?;
+                }
+                "biLevel" => {
+                    effects.push(read_bilevel_effect(&element));
+                    skip_element(reader, &element)?;
+                }
+                "clrChange" => {
                     ctx.warn(
                         DiagnosticCode::Paint,
-                        format!(
-                            "a:{} on a picture is not supported; the picture is drawn unmodified",
-                            element.local_name().as_ref()
-                        ),
+                        "a:clrChange on a picture is not supported; the picture is drawn unmodified",
                     );
                     skip_element(reader, &element)?;
                 }
                 _ => skip_element(reader, &element)?,
             },
-            quick_xml::events::Event::Empty(element) => {
-                if element.local_name().as_ref() == "alphaModFix" {
-                    set_alpha(alpha, &element);
-                }
-            }
+            quick_xml::events::Event::Empty(element) => match element.local_name().as_ref() {
+                "alphaModFix" => set_alpha(alpha, &element),
+                "lum" => effects.push(read_lum_effect(&element)),
+                "grayscl" => effects.push(ofdbox_folio_ir::ImageEffect::Grayscale),
+                "biLevel" => effects.push(read_bilevel_effect(&element)),
+                _ => {}
+            },
             quick_xml::events::Event::End(_) => return Ok(()),
             quick_xml::events::Event::Eof => {
                 return Err(PptxError::Structure("a:blip has no end tag".to_owned()));
@@ -645,6 +679,24 @@ fn parse_blip(
             _ => {}
         }
     }
+}
+
+/// `a:lum` on a blip: brightness and contrast, each `-1.0..=1.0`.
+fn read_lum_effect(element: &quick_xml::events::BytesStart<'_>) -> ofdbox_folio_ir::ImageEffect {
+    let read = |name: &str| {
+        attr_f64(element, name).map_or(0.0, |value| (value / 100_000.0).clamp(-1.0, 1.0))
+    };
+    ofdbox_folio_ir::ImageEffect::Luminance {
+        brightness: read("bright"),
+        contrast: read("contrast"),
+    }
+}
+
+/// `a:biLevel` on a blip: the luminance threshold, one half by default.
+fn read_bilevel_effect(element: &quick_xml::events::BytesStart<'_>) -> ofdbox_folio_ir::ImageEffect {
+    let threshold = attr_f64(element, "thresh")
+        .map_or(0.5, |value| (value / 100_000.0).clamp(0.0, 1.0));
+    ofdbox_folio_ir::ImageEffect::Threshold { threshold }
 }
 
 /// `r:embed` on `a:blip`; the prefixed form is the relationship id.

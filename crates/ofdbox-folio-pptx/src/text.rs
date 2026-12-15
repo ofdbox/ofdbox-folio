@@ -20,7 +20,7 @@
 
 use ofdbox_folio_ir::{
     Align, Autofit, Block, BoxWrap, FontFamily, Inline, Insets, LineSpacing, Paragraph, ParaStyle,
-    TabAlign, TabLeader, TabStop, TextRun, TextStyle, Twips, VerticalAlign, WritingMode,
+    Rgba, TabAlign, TabLeader, TabStop, TextRun, TextStyle, Twips, VerticalAlign, WritingMode,
 };
 
 use crate::PptxError;
@@ -63,6 +63,8 @@ pub(crate) struct LevelStyle {
     pub run: Option<TextStyle>,
     /// Bullet of that level; `None` when the level declares none.
     pub bullet: Option<Bullet>,
+    /// How the bullet marker is drawn (font, colour, size).
+    pub bullet_style: BulletStyle,
 }
 
 /// Text properties per outline level, from `p:txStyles`.
@@ -141,6 +143,7 @@ fn parse_level_styles(
                         paragraph: draft.style,
                         run: draft.default_run,
                         bullet: draft.bullet,
+                        bullet_style: draft.bullet_style,
                     });
                 } else {
                     skip_element(reader, &element)?;
@@ -275,11 +278,45 @@ impl BulletCounters {
     }
 }
 
+/// How a bullet's marker is drawn, from `a:buFont`, `a:buClr` and
+/// `a:buSzPct`/`a:buSzPts`. Each `None` keeps the text run's own value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct BulletStyle {
+    /// Typeface for the marker character.
+    pub typeface: Option<String>,
+    /// Marker colour.
+    pub color: Option<Rgba>,
+    /// Marker size as a share of the run's size.
+    pub size_percent: Option<f64>,
+    /// Marker size in points; wins over the percentage.
+    pub size_points: Option<f64>,
+}
+
+impl BulletStyle {
+    /// Fill every unset member from `other`, which is what makes a paragraph
+    /// inherit the bullet decoration of its outline level.
+    fn fill_missing_from(&mut self, other: &BulletStyle) {
+        if self.typeface.is_none() {
+            self.typeface = other.typeface.clone();
+        }
+        if self.color.is_none() {
+            self.color = other.color;
+        }
+        if self.size_percent.is_none() {
+            self.size_percent = other.size_percent;
+        }
+        if self.size_points.is_none() {
+            self.size_points = other.size_points;
+        }
+    }
+}
+
 /// The state of one paragraph while it is parsed.
 #[derive(Default)]
 struct ParaDraft {
     style: ParaStyle,
     bullet: Option<Bullet>,
+    bullet_style: BulletStyle,
     level: u8,
     default_run: Option<TextStyle>,
     /// Whether the paragraph set its own indent, in which case the level's
@@ -545,6 +582,9 @@ fn parse_paragraph(
             .unwrap_or_default(),
         default_run: level_zero.and_then(|level| level.run.clone()),
         bullet: level_zero.and_then(|level| level.bullet.clone()),
+        bullet_style: level_zero
+            .map(|level| level.bullet_style.clone())
+            .unwrap_or_default(),
         ..ParaDraft::default()
     };
     let mut runs: Vec<Inline> = Vec::new();
@@ -552,7 +592,11 @@ fn parse_paragraph(
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "pPr" => {
-                    let inherited = (draft.default_run.clone(), draft.bullet.clone());
+                    let inherited = (
+                        draft.default_run.clone(),
+                        draft.bullet.clone(),
+                        draft.bullet_style.clone(),
+                    );
                     parse_para_props(reader, ctx, &element, true, &mut draft)?;
                     inherit_level_defaults(&mut draft, template, inherited);
                 }
@@ -579,7 +623,11 @@ fn parse_paragraph(
                 // PowerPoint writes a level-only paragraph as `<a:pPr lvl="1"/>`,
                 // so the empty form has to inherit the level's defaults too.
                 if element.local_name().as_ref() == "pPr" {
-                    let inherited = (draft.default_run.clone(), draft.bullet.clone());
+                    let inherited = (
+                        draft.default_run.clone(),
+                        draft.bullet.clone(),
+                        draft.bullet_style.clone(),
+                    );
                     parse_para_props(reader, ctx, &element, false, &mut draft)?;
                     inherit_level_defaults(&mut draft, template, inherited);
                 }
@@ -600,10 +648,20 @@ fn parse_paragraph(
     }
 
     if let Some(marker) = bullet_marker(draft.bullet.as_ref(), draft.level, counters, ctx) {
-        let style = draft
-            .default_run
-            .clone()
+        // The marker is its own run and takes the paragraph's text formatting as
+        // its base, so a `buSzPct` is a share of the text size it sits next to.
+        let base = runs
+            .iter()
+            .find_map(|inline| match inline {
+                Inline::Text(run) if !run.text.is_empty() => Some(run.style.clone()),
+                _ => None,
+            })
+            .or_else(|| draft.default_run.clone())
             .unwrap_or_else(|| default_text_style(ctx));
+        let mut style = base;
+        // `a:buFont`, `a:buClr` and the bullet size belong to the marker, not to
+        // the text that follows the tab.
+        apply_bullet_style(&draft.bullet_style, &mut style);
         // The marker occupies the hanging indent and a tab moves the text to the
         // paragraph's left indent, which is where the tab stop is placed.
         if draft.style.left_indent > Twips::ZERO && draft.style.tabs.is_empty() {
@@ -632,10 +690,50 @@ fn parse_paragraph(
 
 /// Take the run and bullet defaults of the paragraph's own level when the
 /// paragraph did not set them itself.
+/// Resolve `a:buFont@typeface` to a family name, following a theme reference.
+fn bullet_typeface(
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+) -> Option<String> {
+    let typeface = attr(element, "typeface")?;
+    let typeface = typeface.trim();
+    if typeface.is_empty() {
+        return None;
+    }
+    if typeface.starts_with('+') {
+        match ctx.theme.as_ref().and_then(|theme| theme.font(typeface)) {
+            Some(name) => Some(name),
+            None => {
+                ctx.theme_font_runs += 1;
+                None
+            }
+        }
+    } else {
+        Some(typeface.to_owned())
+    }
+}
+
+/// Give the bullet marker its own font, colour and size.
+fn apply_bullet_style(bullet: &BulletStyle, style: &mut TextStyle) {
+    if let Some(typeface) = &bullet.typeface {
+        // A symbol bullet (Wingdings and friends) lives in its own face; the
+        // text fallbacks would only turn the code point into a box.
+        style.family = FontFamily::new(typeface.clone());
+    }
+    if let Some(color) = bullet.color {
+        style.color = color;
+    }
+    if let Some(points) = bullet.size_points {
+        style.size = Twips::from_pt(points);
+    } else if let Some(percent) = bullet.size_percent {
+        style.size = Twips::new((style.size.0 as f64 * percent).round() as i64);
+    }
+}
+
 fn inherit_level_defaults(
     draft: &mut ParaDraft,
     template: Option<&TemplateText>,
-    inherited: (Option<TextStyle>, Option<Bullet>),
+    inherited: (Option<TextStyle>, Option<Bullet>, BulletStyle),
 ) {
     let Some(level) = template.and_then(|template| template.level(draft.level)) else {
         return;
@@ -658,6 +756,13 @@ fn inherit_level_defaults(
         && let Some(bullet) = &level.bullet
     {
         draft.bullet = Some(bullet.clone());
+    }
+    if draft.bullet_style == inherited.2 {
+        draft.bullet_style = level.bullet_style.clone();
+    } else {
+        // A paragraph that overrode only part of the bullet's decoration still
+        // takes the rest from its level.
+        draft.bullet_style.fill_missing_from(&level.bullet_style);
     }
 }
 
@@ -814,9 +919,35 @@ fn parse_para_props(
                     draft.bullet = Some(Bullet::None);
                     skip_element(reader, &child)?;
                 }
-                "buFont" | "buClr" | "buSzPct" | "buSzPts" | "buFontTx" | "buClrTx"
-                | "buSzTx" => {
-                    ctx.bullet_decoration += 1;
+                "buFont" => {
+                    draft.bullet_style.typeface = bullet_typeface(ctx, &child);
+                    skip_element(reader, &child)?;
+                }
+                "buClr" => draft.bullet_style.color = crate::shape::parse_first_color(reader, ctx)?,
+                "buSzPct" => {
+                    if let Some(value) = attr_f64(&child, "val") {
+                        draft.bullet_style.size_percent = Some((value / 100_000.0).clamp(0.05, 5.0));
+                        draft.bullet_style.size_points = None;
+                    }
+                    skip_element(reader, &child)?;
+                }
+                "buSzPts" => {
+                    if let Some(value) = attr_f64(&child, "val") {
+                        draft.bullet_style.size_points = Some((value / 100.0).clamp(1.0, 400.0));
+                    }
+                    skip_element(reader, &child)?;
+                }
+                "buFontTx" => {
+                    draft.bullet_style.typeface = None;
+                    skip_element(reader, &child)?;
+                }
+                "buClrTx" => {
+                    draft.bullet_style.color = None;
+                    skip_element(reader, &child)?;
+                }
+                "buSzTx" => {
+                    draft.bullet_style.size_percent = None;
+                    draft.bullet_style.size_points = None;
                     skip_element(reader, &child)?;
                 }
                 "tabLst" => parse_tab_list(reader, draft)?,
@@ -838,8 +969,25 @@ fn parse_para_props(
                     ctx.bullet_pictures += 1;
                     draft.bullet = Some(Bullet::None);
                 }
-                "buFont" | "buClr" | "buSzPct" | "buSzPts" | "buFontTx" | "buClrTx"
-                | "buSzTx" => ctx.bullet_decoration += 1,
+                "buFont" => draft.bullet_style.typeface = bullet_typeface(ctx, &child),
+                "buClr" => draft.bullet_style.color = crate::shape::parse_first_color(reader, ctx)?,
+                "buSzPct" => {
+                    if let Some(value) = attr_f64(&child, "val") {
+                        draft.bullet_style.size_percent = Some((value / 100_000.0).clamp(0.05, 5.0));
+                        draft.bullet_style.size_points = None;
+                    }
+                }
+                "buSzPts" => {
+                    if let Some(value) = attr_f64(&child, "val") {
+                        draft.bullet_style.size_points = Some((value / 100.0).clamp(1.0, 400.0));
+                    }
+                }
+                "buFontTx" => draft.bullet_style.typeface = None,
+                "buClrTx" => draft.bullet_style.color = None,
+                "buSzTx" => {
+                    draft.bullet_style.size_percent = None;
+                    draft.bullet_style.size_points = None;
+                }
                 "defRPr" => {
                     let mut style = draft
                         .default_run
@@ -1176,7 +1324,7 @@ mod tests {
     use super::{auto_number, parse_tx_body};
     use crate::shape::ParseCtx;
     use crate::xml::XmlReader;
-    use ofdbox_folio_ir::{Align, Autofit, Block, BoxWrap, Inline, LineSpacing, Twips, VerticalAlign};
+    use ofdbox_folio_ir::{Align, Autofit, Block, BoxWrap, Inline, LineSpacing, Rgba, Twips, VerticalAlign};
 
     fn parse(fragment: &str) -> (super::TextBody, ParseCtx) {
         let mut reader = XmlReader::from_str(fragment);
@@ -1347,6 +1495,38 @@ mod tests {
         };
         assert_eq!(paragraph.style.tabs.len(), 1);
         assert_eq!(paragraph.style.tabs[0].position, paragraph.style.left_indent);
+    }
+
+    #[test]
+    fn a_bullet_keeps_its_own_font_colour_and_size() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr marL="342900" indent="-342900">
+                     <a:buClr><a:srgbClr val="FF0000"/></a:buClr>
+                     <a:buSzPct val="50000"/>
+                     <a:buFont typeface="Wingdings 2"/>
+                     <a:buChar char="&#xF0A7;"/>
+                   </a:pPr>
+                   <a:r><a:rPr sz="2000"/><a:t>one</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let Inline::Text(marker) = &paragraph.runs[0] else {
+            panic!("expected the marker run");
+        };
+        // The marker is its own run: symbol font, its colour, half the text size.
+        assert_eq!(marker.style.family.name, "Wingdings 2");
+        assert!(marker.style.family.fallback.is_empty());
+        assert_eq!(marker.style.color, Rgba::from_rgb(255, 0, 0));
+        assert_eq!(marker.style.size, Twips::from_pt(10.0));
+        // The text that follows keeps the paragraph's own run style.
+        let Inline::Text(text) = &paragraph.runs[1] else {
+            panic!("expected the text run");
+        };
+        assert_ne!(text.style.family.name, "Wingdings 2");
+        assert_eq!(text.style.size, Twips::from_pt(20.0));
     }
 
     #[test]

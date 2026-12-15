@@ -1,4 +1,4 @@
-//! tables layout.
+﻿//! tables layout.
 
 use std::ops::Range;
 
@@ -2021,7 +2021,7 @@ impl<'a> Engine<'a> {
         &mut self,
         id: ofdbox_folio_ir::AssetId,
     ) -> Option<Arc<ImageAsset>> {
-        let (format, encoded, pixel_width, pixel_height, dpi, mask) = {
+        let (format, encoded, pixel_width, pixel_height, dpi, mask, effects) = {
             let source = self.document.resources.image(id)?;
             (
                 source.format,
@@ -2030,6 +2030,7 @@ impl<'a> Engine<'a> {
                 source.pixel_height,
                 source.dpi,
                 source.mask.clone(),
+                source.effects.clone(),
             )
         };
         let mut asset = ImageAsset::new(format, encoded, pixel_width, pixel_height);
@@ -2038,6 +2039,9 @@ impl<'a> Engine<'a> {
         }
         if let Some(mask) = mask {
             asset = asset.with_mask(mask);
+        }
+        if !effects.is_empty() {
+            asset = asset.with_effects(effects);
         }
         let id = self.fixed.resources.add_image(asset);
         self.fixed.resources.image(id).cloned()

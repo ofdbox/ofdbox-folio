@@ -27,8 +27,10 @@ use crate::slide::PageBackground;
 use crate::theme::{ColorMap, Theme, apply_color_transform};
 use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
 
-/// Resolves a picture's relationship id into an image asset.
-pub(crate) type ImageLookup<'a> = &'a mut dyn FnMut(&str) -> Result<AssetId, String>;
+/// Resolves a picture's relationship id into an image asset, baking the given
+/// `a:blip` colour effects into it (see [`crate::slide::ImageResolver`]).
+pub(crate) type ImageLookup<'a> =
+    &'a mut dyn FnMut(&str, &[ofdbox_folio_ir::ImageEffect]) -> Result<AssetId, String>;
 
 /// Accumulated state for one part being parsed.
 #[derive(Default)]
@@ -87,8 +89,6 @@ pub(crate) struct ParseCtx {
     pub approximated_writing_modes: usize,
     /// Number of bullet pictures.
     pub bullet_pictures: usize,
-    /// Number of bullets whose colour, size or font was ignored.
-    pub bullet_decoration: usize,
     /// Number of fields that were skipped.
     pub skipped_fields: usize,
     /// Bullet numbering schemes that fell back to arabic numbering.
@@ -249,13 +249,10 @@ impl ParseCtx {
                 ),
             );
         }
-        if self.bullet_pictures > 0 || self.bullet_decoration > 0 {
+        if self.bullet_pictures > 0 {
             self.warn(
                 DiagnosticCode::Unsupported,
-                format!(
-                    "{} bullet picture(s) and {} bullet colour/size/font override(s) were ignored",
-                    self.bullet_pictures, self.bullet_decoration
-                ),
+                format!("{} bullet picture(s) were ignored", self.bullet_pictures),
             );
         }
         if self.percent_paragraph_spacing > 0 {
@@ -745,8 +742,9 @@ fn parse_background_picture(
     let mut embed: Option<String> = None;
     let mut crop = crate::slide::Crop::default();
     let mut alpha = 1.0_f32;
+    let mut effects: Vec<ofdbox_folio_ir::ImageEffect> = Vec::new();
     if has_children {
-        crate::slide::parse_blip_fill(reader, ctx, &mut embed, &mut crop, &mut alpha)?;
+        crate::slide::parse_blip_fill(reader, ctx, &mut embed, &mut crop, &mut alpha, &mut effects)?;
     }
     let Some(embed) = embed else {
         ctx.warn(
@@ -755,7 +753,7 @@ fn parse_background_picture(
         );
         return Ok(None);
     };
-    let asset = match resolve_image(&embed) {
+    let asset = match resolve_image(&embed, &effects) {
         Ok(asset) => asset,
         Err(message) => {
             ctx.warn(DiagnosticCode::Image, message);
@@ -770,6 +768,41 @@ fn parse_background_picture(
     Ok(Some(PageBackground::Picture(Box::new(
         crate::slide::composed_picture(asset, crop.clamped(), alpha, xfrm),
     ))))
+}
+
+/// Parse the two colours of an `a:duotone` effect: the first is the colour at
+/// luminance zero, the second the colour at luminance one. The element may be
+/// empty, in which case it names no colours and the caller reports it.
+pub(crate) fn parse_duotone_effect(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    has_children: bool,
+) -> Result<Option<(Rgba, Rgba)>, PptxError> {
+    let mut colors: Vec<Rgba> = Vec::new();
+    if has_children {
+        loop {
+            match reader.read_event().map_err(xml_error)? {
+                quick_xml::events::Event::Start(child) => {
+                    if let Some(color) = parse_color(reader, ctx, &child, true)? {
+                        colors.push(color);
+                    } else {
+                        skip_element(reader, &child)?;
+                    }
+                }
+                quick_xml::events::Event::Empty(child) => {
+                    if let Some(color) = parse_color(reader, ctx, &child, false)? {
+                        colors.push(color);
+                    }
+                }
+                quick_xml::events::Event::End(_) => break,
+                quick_xml::events::Event::Eof => {
+                    return Err(PptxError::Structure("a:duotone has no end tag".to_owned()));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(colors.as_slice().first().zip(colors.get(1)).map(|(dark, light)| (*dark, *light)))
 }
 
 /// A `p:bgRef`: the index names a fill in the theme's format scheme, and the

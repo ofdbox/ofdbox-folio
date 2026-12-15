@@ -24,8 +24,8 @@ pub mod text;
 pub mod units;
 
 pub use asset::{
-    AnchorId, AssetId, AttachmentId, FontAsset, ImageAsset, ImageFormat, ResourceStore, TemplateId,
-    apply_image_mask, detect_image_format, image_dimensions,
+    AnchorId, AssetId, AttachmentId, FontAsset, ImageAsset, ImageEffect, ImageFormat, ResourceStore,
+    TemplateId, apply_image_effects, apply_image_mask, detect_image_format, image_dimensions,
 };
 pub use composed::{
     Autofit, BoxWrap, ComposedDocument, ComposedError, ComposedGroup, ComposedImage, ComposedItem,
