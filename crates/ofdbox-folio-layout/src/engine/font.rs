@@ -4,6 +4,12 @@
 //! [`FontProvider`]. Each "family + bold + italic" combination is parsed once,
 //! caching the glyph ids and widths of the characters used as em ratios, so
 //! later line layout no longer touches the font files.
+//!
+//! A style may declare fallback families (a Latin face for Latin text next to an
+//! East Asian face for CJK, as both DOCX and PPTX do). Each of those families is
+//! resolved as a face of its own, and a character the primary face lacks is taken
+//! from the first family in that order that has it, before the provider's generic
+//! face is used at all.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -31,6 +37,17 @@ impl FontKey {
             italic,
         }
     }
+}
+
+/// Which face of the family chain supplies a character.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GlyphSource {
+    /// The style's own family.
+    Primary,
+    /// A family declared in the style's fallback list.
+    Family(FontKey),
+    /// The provider's generic face, requested without a family name.
+    Generic,
 }
 
 /// Metrics result for a single font.
@@ -88,8 +105,10 @@ impl FontData {
 #[derive(Default)]
 pub(crate) struct FontStore {
     fonts: HashMap<FontKey, Option<FontData>>,
-    /// Per-glyph fallback font: its glyphs are used when the primary font
-    /// lacks a glyph.
+    /// Per-glyph fallbacks of a font, in the order its style declares them.
+    chains: HashMap<FontKey, Vec<FontKey>>,
+    /// The provider's generic face, used only when no declared family has the
+    /// glyph.
     fallback: Option<FontData>,
 }
 
@@ -109,6 +128,44 @@ impl FontStore {
         let bytes = self.load(provider, key, fallbacks);
         let data = bytes.and_then(|bytes| Self::build(bytes, key, chars));
         self.fonts.insert(key.clone(), data);
+        self.prepare_chain(provider, key, fallbacks, chars);
+    }
+
+    /// Resolve the declared fallback families as faces of their own, so a
+    /// character the primary face lacks can be taken from them one at a time.
+    fn prepare_chain(
+        &mut self,
+        provider: &mut dyn FontProvider,
+        key: &FontKey,
+        fallbacks: &[String],
+        chars: &HashSet<char>,
+    ) {
+        let mut chain = Vec::new();
+        for family in fallbacks {
+            if family.is_empty() || family == &key.family {
+                continue;
+            }
+            let fallback_key = FontKey::new(family, key.bold, key.italic);
+            if !self.fonts.contains_key(&fallback_key) {
+                let bytes = Self::load_family(provider, &fallback_key);
+                let data = bytes.and_then(|bytes| Self::build(bytes, &fallback_key, chars));
+                self.fonts.insert(fallback_key.clone(), data);
+            }
+            let (Some(primary), Some(fallback)) = (self.get(key), self.get(&fallback_key)) else {
+                continue;
+            };
+            // A provider may hand back the same program for every family name;
+            // a second face over the same bytes would only split text runs.
+            if Arc::ptr_eq(&primary.bytes, &fallback.bytes) {
+                continue;
+            }
+            // Only keep a face that covers something in use.
+            if chars.iter().all(|ch| fallback.is_missing(*ch)) {
+                continue;
+            }
+            chain.push(fallback_key);
+        }
+        self.chains.insert(key.clone(), chain);
     }
 
     /// Pre-resolve the fallback font: a request without a family name, leaving
@@ -133,6 +190,38 @@ impl FontStore {
     /// Fetch an already resolved font.
     pub fn get(&self, key: &FontKey) -> Option<&FontData> {
         self.fonts.get(key).and_then(Option::as_ref)
+    }
+
+    /// The face that will supply `ch`: the style's own family first, then its
+    /// declared fallbacks in order, then the generic face.
+    pub fn face_for(&self, key: &FontKey, ch: char) -> Option<(&FontData, GlyphSource)> {
+        if let Some(data) = self.get(key)
+            && !data.is_missing(ch)
+        {
+            return Some((data, GlyphSource::Primary));
+        }
+        for fallback in self.chains.get(key).into_iter().flatten() {
+            if let Some(data) = self.get(fallback)
+                && !data.is_missing(ch)
+            {
+                return Some((data, GlyphSource::Family(fallback.clone())));
+            }
+        }
+        if let Some(data) = self.fallback()
+            && !data.is_missing(ch)
+        {
+            return Some((data, GlyphSource::Generic));
+        }
+        None
+    }
+
+    /// The character's em advance in the face that will draw it, and whether no
+    /// face has it.
+    pub fn advance(&self, key: &FontKey, ch: char) -> (f64, bool) {
+        match self.face_for(key, ch) {
+            Some((data, _)) => (data.advance(ch), false),
+            None => (0.5, true),
+        }
     }
 
     fn load(
@@ -162,6 +251,19 @@ impl FontStore {
         // When the family name is unavailable, degrade to "any available font";
         // the caller supplies the fallback.
         let request = FontRequest {
+            bold: key.bold,
+            italic: key.italic,
+            ..FontRequest::default()
+        };
+        provider.load(&request).ok().flatten()
+    }
+
+    /// Ask for exactly this family, without falling through to another one: a
+    /// declared fallback that the provider cannot supply is simply skipped.
+    fn load_family(provider: &mut dyn FontProvider, key: &FontKey) -> Option<Arc<[u8]>> {
+        let request = FontRequest {
+            family_name: Some(key.family.as_str()),
+            font_name: Some(key.family.as_str()),
             bold: key.bold,
             italic: key.italic,
             ..FontRequest::default()

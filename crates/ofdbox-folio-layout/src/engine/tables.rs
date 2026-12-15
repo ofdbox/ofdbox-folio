@@ -1494,22 +1494,14 @@ impl<'a> Engine<'a> {
                 pieces.push(Piece::text('\t', 0.0, index));
                 continue;
             }
-            // Use the fallback font's glyph width when the primary font lacks the
-            // character; only when both lack it is the character counted as
-            // missing.
-            let (width, missing) = match self.fonts.get(&key) {
-                Some(data) if !data.is_missing(ch) => (data.advance(ch) * size, false),
-                _ => match self.fonts.fallback() {
-                    Some(fallback) if !fallback.is_missing(ch) => {
-                        (fallback.advance(ch) * size, false)
-                    }
-                    _ => (0.5 * size, true),
-                },
-            };
+            // Take the width from the face that will draw the character: the
+            // style's own font, then its declared fallbacks, then the generic
+            // face. Only when none has it is the character counted as missing.
+            let (width, missing) = self.fonts.advance(&key, ch);
             if missing {
                 self.missing_chars += 1;
             }
-            pieces.push(Piece::text(ch, width, index));
+            pieces.push(Piece::text(ch, width * size, index));
         }
     }
 
@@ -1874,24 +1866,19 @@ impl<'a> Engine<'a> {
     fn resolve_text_piece(&mut self, piece: Piece) -> Option<(TextStyle, Arc<FontAsset>, u32)> {
         let style = self.styles.get(piece.style).cloned()?;
         let key = FontKey::new(&style.family.name, style.bold, style.italic);
-        // Switch to the fallback font when the primary font lacks this glyph:
-        // setting CJK text in an English style is very common in mixed
-        // Chinese/English layout.
-        let (use_fallback, glyph) = match self.fonts.get(&key) {
-            Some(data) if !data.is_missing(piece.ch) => (false, data.glyph(piece.ch)),
-            _ => match self.fonts.fallback() {
-                Some(fallback) if !fallback.is_missing(piece.ch) => {
-                    (true, fallback.glyph(piece.ch))
-                }
-                // Neither font has this glyph: still write .notdef so the text
-                // layer stays complete.
-                _ => (false, 0),
-            },
+        // Switch to another face when this one lacks the glyph: setting CJK text
+        // in an English style is very common in mixed Chinese/English layout, and
+        // the style's declared fallbacks are where the East Asian face lives.
+        let (glyph, source) = match self.fonts.face_for(&key, piece.ch) {
+            Some((data, source)) => (data.glyph(piece.ch), source),
+            // No face has this glyph: still write .notdef so the text layer stays
+            // complete, and the builder reports the character as missing.
+            None => (0, GlyphSource::Primary),
         };
-        let asset = if use_fallback {
-            self.fallback_asset()
-        } else {
-            self.font_asset(&key)
+        let asset = match source {
+            GlyphSource::Primary => self.font_asset(&key),
+            GlyphSource::Family(family) => self.font_asset(&family),
+            GlyphSource::Generic => self.fallback_asset(),
         }?;
         Some((style, asset, glyph))
     }

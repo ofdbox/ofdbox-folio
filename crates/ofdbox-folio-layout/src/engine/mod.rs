@@ -35,7 +35,7 @@ use ofdbox_folio_ir::{
     TextLayer, TextLine, TextRun, TextStyle, Twips, VerticalAlign,
 };
 
-use font::{FontKey, FontStore};
+use font::{FontKey, FontStore, GlyphSource};
 use linebreak::{LineSpan, Piece};
 
 /// Layout engine version, written into `EngineInfo`.

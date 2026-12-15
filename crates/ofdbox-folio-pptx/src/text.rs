@@ -34,17 +34,24 @@ const MAX_LEVEL: usize = 9;
 /// PowerPoint's default text style for a text box: 18 pt in the theme's minor
 /// Latin face, used until `defaultTextStyle` and the master cascade are read.
 fn default_text_style(ctx: &ParseCtx) -> TextStyle {
-    let family = ctx
-        .theme
-        .as_ref()
-        .and_then(|theme| theme.font("+mn-lt"))
-        .map(FontFamily::new)
-        .unwrap_or_default();
-    TextStyle {
+    let mut style = TextStyle {
         size: Twips::from_pt(18.0),
-        family,
         ..TextStyle::default()
+    };
+    let Some(theme) = ctx.theme.as_ref() else {
+        return style;
+    };
+    if let Some(latin) = theme.font("+mn-lt") {
+        style.family = FontFamily::new(latin);
     }
+    // Text that names no face of its own is set in the theme's minor Latin face,
+    // with the minor East Asian face for the characters it lacks.
+    if let Some(east_asian) = theme.font("+mn-ea")
+        && !style.family.fallback.contains(&east_asian)
+    {
+        style.family.fallback.push(east_asian);
+    }
+    style
 }
 
 /// One level of a template's text properties.
@@ -1056,6 +1063,42 @@ mod tests {
                 .collect(),
             other => panic!("expected a paragraph, got {other:?}"),
         }
+    }
+
+    const THEME: &str = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <a:themeElements><a:fontScheme name="Office">
+          <a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/>
+            <a:font script="Hans" typeface="Microsoft YaHei"/></a:majorFont>
+          <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/>
+            <a:font script="Hans" typeface="Microsoft YaHei"/></a:minorFont>
+        </a:fontScheme></a:themeElements></a:theme>"#;
+
+    #[test]
+    fn text_without_a_face_takes_the_theme_faces_including_east_asian() {
+        let mut reader = XmlReader::from_str(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:t>字形</a:t></a:r></a:p></p:txBody>"#,
+        );
+        reader.read_event().expect("start");
+        let mut ctx = ParseCtx {
+            theme: Some(std::sync::Arc::new(
+                crate::theme::Theme::parse(THEME).expect("theme"),
+            )),
+            ..ParseCtx::default()
+        };
+        let body = parse_tx_body(&mut reader, &mut ctx, None, None).expect("parse");
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let Inline::Text(run) = &paragraph.runs[0] else {
+            panic!("expected a run");
+        };
+        assert_eq!(run.style.family.name, "Calibri");
+        // The East Asian face is what draws the Chinese characters.
+        assert_eq!(
+            run.style.family.fallback,
+            vec!["Microsoft YaHei".to_owned()]
+        );
     }
 
     #[test]
