@@ -206,19 +206,32 @@ fn parse_shape(
                     let role = matched
                         .map(|placeholder| placeholder.role)
                         .or_else(|| reference.as_ref().map(|(kind, _)| role_of(kind)));
-                    let text_template = match (template, role) {
+                    let role_template = match (template, role) {
                         (Some(template), Some(role)) => Some(template.text_for(role)),
                         // A shape without a placeholder role still takes the
                         // master's `otherStyle` for its default text.
-                        (Some(template), None) => Some(template.text_for(crate::template::Role::Other)),
+                        (Some(template), None) => {
+                            Some(template.text_for(crate::template::Role::Other))
+                        }
                         _ => None,
+                    };
+                    // The layout or master placeholder's `a:lstStyle` refines the
+                    // role's text styles; the shape's own `a:lstStyle` refines
+                    // those again inside the text body parser.
+                    let merged = match (
+                        role_template,
+                        matched.and_then(|placeholder| placeholder.list_style.as_ref()),
+                    ) {
+                        (Some(role), Some(list)) => Some(role.merged_with(list)),
+                        (None, Some(list)) => Some(list.clone()),
+                        (role, None) => role.cloned(),
                     };
                     let base = matched.and_then(|placeholder| placeholder.body.as_ref());
                     text = Some(crate::text::parse_tx_body(
                         reader,
                         ctx,
                         base,
-                        text_template,
+                        merged.as_ref(),
                     )?);
                 }
                 _ => skip_element(reader, &element)?,
@@ -477,9 +490,14 @@ fn parse_template_shape(
         }
     }
     if let Some((kind, idx)) = reference {
-        let body = body.map(|body| TextBody {
-            blocks: Vec::new(),
-            ..body
+        let mut list_style = None;
+        let body = body.map(|mut body| {
+            let levels = std::mem::take(&mut body.list_style);
+            list_style = (!levels.is_empty()).then_some(levels);
+            TextBody {
+                blocks: Vec::new(),
+                ..body
+            }
         });
         return Ok(Some(TemplateShape::Placeholder(PlaceholderTemplate {
             role: role_of(&kind),
@@ -487,6 +505,7 @@ fn parse_template_shape(
             idx,
             xfrm: properties.xfrm.is_placed().then_some(properties.xfrm),
             body,
+            list_style,
         })));
     }
     if !properties.xfrm.is_placed() {

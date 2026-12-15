@@ -60,6 +60,19 @@ fn compatible(inherited: &str, wanted: &str) -> bool {
     role_of(inherited) == Role::Body && role_of(wanted) == Role::Body
 }
 
+/// Put the layout placeholder's list style over the master placeholder's.
+fn merge_list_styles(
+    top: Option<&TemplateText>,
+    base: Option<&TemplateText>,
+) -> Option<TemplateText> {
+    match (top, base) {
+        (Some(top), Some(base)) => Some(base.merged_with(top)),
+        (Some(top), None) => Some(top.clone()),
+        (None, Some(base)) => Some(base.clone()),
+        (None, None) => None,
+    }
+}
+
 /// A placeholder inherited from a layout or master.
 #[derive(Clone, Debug)]
 pub(crate) struct PlaceholderTemplate {
@@ -73,6 +86,9 @@ pub(crate) struct PlaceholderTemplate {
     pub xfrm: Option<Xfrm>,
     /// Body properties from `a:bodyPr`; prompt text is dropped.
     pub body: Option<TextBody>,
+    /// The placeholder's own `a:lstStyle` levels, which refine the role's text
+    /// styles for the slides that use it.
+    pub list_style: Option<TemplateText>,
 }
 
 /// A parsed master or layout part.
@@ -131,6 +147,10 @@ impl SlideTemplate {
                     .body
                     .clone()
                     .or_else(|| inherited.and_then(|placeholder| placeholder.body.clone())),
+                list_style: merge_list_styles(
+                    layout_placeholder.list_style.as_ref(),
+                    inherited.and_then(|placeholder| placeholder.list_style.as_ref()),
+                ),
             });
         }
         // A master placeholder the layout does not repeat is still a fallback.
@@ -219,5 +239,60 @@ pub(crate) fn read_part(
             quick_xml::events::Event::Eof => return Ok(part),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlaceholderTemplate, Role, SlideTemplate, TemplatePart};
+    use crate::text::{LevelStyle, ParaOverlay, RunOverlay, TemplateText};
+    use ofdbox_folio_ir::{Align, Twips};
+
+    fn level(align: Align, size: Option<f64>) -> TemplateText {
+        let mut style = LevelStyle {
+            paragraph: ParaOverlay {
+                align: Some(align),
+                ..ParaOverlay::default()
+            },
+            run: RunOverlay::default(),
+            ..LevelStyle::default()
+        };
+        if let Some(points) = size {
+            style.run.size = Some(Twips::from_pt(points));
+        }
+        TemplateText {
+            levels: vec![Some(style)],
+        }
+    }
+
+    fn placeholder(list_style: Option<TemplateText>) -> PlaceholderTemplate {
+        PlaceholderTemplate {
+            kind: "body".to_owned(),
+            idx: None,
+            role: Role::Body,
+            xfrm: None,
+            body: None,
+            list_style,
+        }
+    }
+
+    #[test]
+    fn a_layout_list_style_refines_the_masters_field_by_field() {
+        let master = TemplatePart {
+            placeholders: vec![placeholder(Some(level(Align::Left, Some(20.0))))],
+            ..TemplatePart::default()
+        };
+        let layout = TemplatePart {
+            placeholders: vec![placeholder(Some(level(Align::Center, None)))],
+            ..TemplatePart::default()
+        };
+        let template = SlideTemplate::build(&master, &layout);
+        let style = template.placeholders[0]
+            .list_style
+            .as_ref()
+            .expect("list style");
+        let merged = style.level(0).expect("level");
+        assert_eq!(merged.paragraph.align, Some(Align::Center));
+        assert_eq!(merged.run.size, Some(Twips::from_pt(20.0)));
     }
 }

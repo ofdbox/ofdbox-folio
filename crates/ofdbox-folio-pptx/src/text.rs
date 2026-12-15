@@ -55,13 +55,194 @@ fn default_text_style(ctx: &ParseCtx) -> TextStyle {
     style
 }
 
+/// The paragraph properties a level or a paragraph declares.
+///
+/// Levels cascade: a shape's `a:lstStyle` sits over its layout placeholder's,
+/// which sits over the master placeholder's, which sits over the master's
+/// `p:txStyles`. A field nobody declares keeps the default, so every field is
+/// optional.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ParaOverlay {
+    /// Horizontal alignment.
+    pub align: Option<Align>,
+    /// Line spacing.
+    pub line_spacing: Option<LineSpacing>,
+    /// Space before the paragraph.
+    pub space_before: Option<Twips>,
+    /// Space after the paragraph.
+    pub space_after: Option<Twips>,
+    /// First-line indent.
+    pub first_line_indent: Option<Twips>,
+    /// Left indent.
+    pub left_indent: Option<Twips>,
+    /// Tab stops.
+    pub tabs: Option<Vec<TabStop>>,
+}
+
+impl ParaOverlay {
+    /// Write the declared fields into `style`.
+    pub fn apply(&self, style: &mut ParaStyle) {
+        if let Some(align) = self.align {
+            style.align = align;
+        }
+        if let Some(spacing) = self.line_spacing {
+            style.line_spacing = spacing;
+        }
+        if let Some(value) = self.space_before {
+            style.space_before = value;
+        }
+        if let Some(value) = self.space_after {
+            style.space_after = value;
+        }
+        if let Some(value) = self.first_line_indent {
+            style.first_line_indent = value;
+        }
+        if let Some(value) = self.left_indent {
+            style.left_indent = value;
+        }
+        if let Some(tabs) = &self.tabs {
+            style.tabs = tabs.clone();
+        }
+    }
+
+    /// Take every field `other` declares.
+    fn overlay_from(&mut self, other: &ParaOverlay) {
+        if other.align.is_some() {
+            self.align = other.align;
+        }
+        if other.line_spacing.is_some() {
+            self.line_spacing = other.line_spacing;
+        }
+        if other.space_before.is_some() {
+            self.space_before = other.space_before;
+        }
+        if other.space_after.is_some() {
+            self.space_after = other.space_after;
+        }
+        if other.first_line_indent.is_some() {
+            self.first_line_indent = other.first_line_indent;
+        }
+        if other.left_indent.is_some() {
+            self.left_indent = other.left_indent;
+        }
+        if other.tabs.is_some() {
+            self.tabs = other.tabs.clone();
+        }
+    }
+}
+
+/// The run properties a level or a run declares.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunOverlay {
+    /// Latin face name.
+    pub family: Option<String>,
+    /// East Asian and complex-script faces, in declared order.
+    pub fallbacks: Vec<String>,
+    /// Font size.
+    pub size: Option<Twips>,
+    /// Bold.
+    pub bold: Option<bool>,
+    /// Italic.
+    pub italic: Option<bool>,
+    /// Underline.
+    pub underline: Option<bool>,
+    /// Strikethrough.
+    pub strike: Option<bool>,
+    /// Text colour.
+    pub color: Option<Rgba>,
+    /// Superscript.
+    pub superscript: Option<bool>,
+    /// Subscript.
+    pub subscript: Option<bool>,
+}
+
+impl RunOverlay {
+    /// Write the declared fields into `style`.
+    pub fn apply(&self, style: &mut TextStyle) {
+        if let Some(family) = &self.family {
+            style.family.name = family.clone();
+        } else if style.family.name.is_empty()
+            && let Some(first) = self.fallbacks.first()
+        {
+            // A face declared only for East Asian or complex text becomes the
+            // primary face of a style that has none.
+            style.family.name = first.clone();
+        }
+        for fallback in &self.fallbacks {
+            if !style.family.fallback.contains(fallback) {
+                style.family.fallback.push(fallback.clone());
+            }
+        }
+        if let Some(size) = self.size {
+            style.size = size;
+        }
+        if let Some(value) = self.bold {
+            style.bold = value;
+        }
+        if let Some(value) = self.italic {
+            style.italic = value;
+        }
+        if let Some(value) = self.underline {
+            style.underline = value;
+        }
+        if let Some(value) = self.strike {
+            style.strike = value;
+        }
+        if let Some(color) = self.color {
+            style.color = color;
+        }
+        if let Some(value) = self.superscript {
+            style.superscript = value;
+        }
+        if let Some(value) = self.subscript {
+            style.subscript = value;
+        }
+    }
+
+    /// Take every field `other` declares.
+    fn overlay_from(&mut self, other: &RunOverlay) {
+        if other.family.is_some() {
+            self.family = other.family.clone();
+        }
+        for fallback in &other.fallbacks {
+            if !self.fallbacks.contains(fallback) {
+                self.fallbacks.push(fallback.clone());
+            }
+        }
+        if other.size.is_some() {
+            self.size = other.size;
+        }
+        if other.bold.is_some() {
+            self.bold = other.bold;
+        }
+        if other.italic.is_some() {
+            self.italic = other.italic;
+        }
+        if other.underline.is_some() {
+            self.underline = other.underline;
+        }
+        if other.strike.is_some() {
+            self.strike = other.strike;
+        }
+        if other.color.is_some() {
+            self.color = other.color;
+        }
+        if other.superscript.is_some() {
+            self.superscript = other.superscript;
+        }
+        if other.subscript.is_some() {
+            self.subscript = other.subscript;
+        }
+    }
+}
+
 /// One level of a template's text properties.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LevelStyle {
-    /// Paragraph properties of that level.
-    pub paragraph: ParaStyle,
-    /// Run properties of that level; `None` when the level sets none.
-    pub run: Option<TextStyle>,
+    /// Paragraph properties the level declares.
+    pub paragraph: ParaOverlay,
+    /// Run properties the level declares.
+    pub run: RunOverlay,
     /// Bullet of that level; `None` when the level declares none.
     pub bullet: Option<Bullet>,
     /// How the bullet marker is drawn (font, colour, size).
@@ -70,7 +251,24 @@ pub(crate) struct LevelStyle {
     pub shadow: Option<Shadow>,
 }
 
-/// Text properties per outline level, from `p:txStyles`.
+impl LevelStyle {
+    /// This level with `over` laid on top: a closer level wins field by field.
+    fn merged_with(&self, over: &LevelStyle) -> LevelStyle {
+        let mut merged = self.clone();
+        merged.paragraph.overlay_from(&over.paragraph);
+        merged.run.overlay_from(&over.run);
+        merged.bullet_style.overlay_from(&over.bullet_style);
+        if over.bullet.is_some() {
+            merged.bullet = over.bullet.clone();
+        }
+        if over.shadow.is_some() {
+            merged.shadow = over.shadow;
+        }
+        merged
+    }
+}
+
+/// Text properties per outline level, from `p:txStyles` or an `a:lstStyle`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TemplateText {
     /// Level per outline depth, 0-based; a missing level falls back to the
@@ -92,6 +290,29 @@ impl TemplateText {
                     .rev()
                     .find_map(|entry| entry.as_ref())
             })
+    }
+
+    /// Whether no level is defined.
+    pub fn is_empty(&self) -> bool {
+        self.levels.iter().all(Option::is_none)
+    }
+
+    /// This list with `over` laid on top: the levels of `over` replace or refine
+    /// the levels of `self`, the way a shape's `a:lstStyle` sits over the
+    /// placeholder and master styles it inherits.
+    pub fn merged_with(&self, over: &TemplateText) -> TemplateText {
+        let mut levels: Vec<Option<LevelStyle>> = vec![None; MAX_LEVEL];
+        for (index, slot) in levels.iter_mut().enumerate() {
+            let base = self.levels.get(index).and_then(Option::as_ref);
+            let top = over.levels.get(index).and_then(Option::as_ref);
+            *slot = match (base, top) {
+                (Some(base), Some(top)) => Some(base.merged_with(top)),
+                (Some(base), None) => Some(base.clone()),
+                (None, Some(top)) => Some(top.clone()),
+                (None, None) => None,
+            };
+        }
+        TemplateText { levels }
     }
 }
 
@@ -143,11 +364,11 @@ fn parse_level_styles(
                     let mut draft = ParaDraft::default();
                     parse_para_props(reader, ctx, &element, true, &mut draft)?;
                     levels[index] = Some(LevelStyle {
-                        paragraph: draft.style,
-                        run: draft.default_run,
-                        bullet: draft.bullet,
-                        bullet_style: draft.bullet_style,
-                        shadow: draft.shadow,
+                        paragraph: draft.paragraph,
+                        run: draft.run,
+                        bullet: draft.own_bullet,
+                        bullet_style: draft.own_bullet_style,
+                        shadow: draft.own_shadow,
                     });
                 } else {
                     skip_element(reader, &element)?;
@@ -200,6 +421,11 @@ pub(crate) struct TextBody {
     /// A flow box has no per-run effect slot, so the body keeps the first shadow
     /// its runs declare and counts the runs that disagree.
     pub text_shadow: Option<Shadow>,
+    /// The body's own `a:lstStyle` levels.
+    ///
+    /// A slide's placeholder carries the overrides PowerPoint applies on top of
+    /// the layout's, so the template reader keeps them.
+    pub list_style: TemplateText,
 }
 
 impl Default for TextBody {
@@ -221,6 +447,7 @@ impl Default for TextBody {
             columns: 1,
             blocks: Vec::new(),
             text_shadow: None,
+            list_style: TemplateText::default(),
         }
     }
 }
@@ -303,20 +530,20 @@ pub(crate) struct BulletStyle {
 }
 
 impl BulletStyle {
-    /// Fill every unset member from `other`, which is what makes a paragraph
-    /// inherit the bullet decoration of its outline level.
-    fn fill_missing_from(&mut self, other: &BulletStyle) {
-        if self.typeface.is_none() {
+    /// Take every field `other` declares.
+    fn overlay_from(&mut self, other: &BulletStyle) {
+        if other.typeface.is_some() {
             self.typeface = other.typeface.clone();
         }
-        if self.color.is_none() {
+        if other.color.is_some() {
             self.color = other.color;
         }
-        if self.size_percent.is_none() {
+        if other.size_percent.is_some() {
             self.size_percent = other.size_percent;
-        }
-        if self.size_points.is_none() {
+            self.size_points = None;
+        } else if other.size_points.is_some() {
             self.size_points = other.size_points;
+            self.size_percent = None;
         }
     }
 }
@@ -324,16 +551,30 @@ impl BulletStyle {
 /// The state of one paragraph while it is parsed.
 #[derive(Default)]
 struct ParaDraft {
-    style: ParaStyle,
-    bullet: Option<Bullet>,
-    bullet_style: BulletStyle,
+    /// Paragraph properties the paragraph declares itself.
+    paragraph: ParaOverlay,
+    /// Run properties its `defRPr` declares.
+    run: RunOverlay,
+    /// Bullet the paragraph declares itself.
+    own_bullet: Option<Bullet>,
+    /// Bullet decoration the paragraph declares itself.
+    own_bullet_style: BulletStyle,
+    /// Outer shadow its `defRPr` declares.
+    own_shadow: Option<Shadow>,
+    /// Outline level, zero-based.
     level: u8,
+    /// Resolved paragraph style: its level's with its own on top.
+    style: ParaStyle,
+    /// Resolved run style, the base of the paragraph's runs.
     default_run: Option<TextStyle>,
-    /// Outer shadow the paragraph's runs get when they declare none of their own.
+    /// Whether the resolved run style declares a size of its own.
+    size_declared: bool,
+    /// Resolved bullet: its level's unless the paragraph declares one.
+    bullet: Option<Bullet>,
+    /// Resolved bullet decoration.
+    bullet_style: BulletStyle,
+    /// Resolved outer shadow.
     shadow: Option<Shadow>,
-    /// Whether the paragraph set its own indent, in which case the level's
-    /// indent must not replace it.
-    explicit_indent: bool,
 }
 
 /// Parse a `p:txBody` subtree; the caller has consumed its start tag.
@@ -355,29 +596,37 @@ pub(crate) fn parse_tx_body(
     };
     let mut counters = BulletCounters::default();
     ctx.body_text_shadow = None;
+    // The shape's own `a:lstStyle` refines the levels it inherits.
+    let mut template = template.cloned();
+    let mut list_style = TemplateText::default();
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "bodyPr" => parse_body_properties(reader, ctx, &element, true, &mut body)?,
                 "lstStyle" => {
-                    ctx.unread_list_styles += 1;
-                    skip_element(reader, &element)?;
+                    let over = parse_level_styles(reader, ctx)?;
+                    template = Some(match template {
+                        Some(base) => base.merged_with(&over),
+                        None => over.clone(),
+                    });
+                    list_style = over;
                 }
                 "p" => {
-                    let paragraph = parse_paragraph(reader, ctx, &mut counters, template)?;
+                    let paragraph =
+                        parse_paragraph(reader, ctx, &mut counters, template.as_ref())?;
                     body.blocks.push(Block::Paragraph(paragraph));
                 }
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(element) => match element.local_name().as_ref() {
                 "bodyPr" => parse_body_properties(reader, ctx, &element, false, &mut body)?,
-                "lstStyle" => ctx.unread_list_styles += 1,
                 "p" => body.blocks.push(Block::Paragraph(Paragraph::default())),
                 _ => {}
             },
             quick_xml::events::Event::End(_) => {
                 apply_autofit_scale(&mut body);
                 body.text_shadow = ctx.body_text_shadow.take();
+                body.list_style = list_style;
                 if ctx.conflicting_text_shadows > 0 {
                     let conflicts = std::mem::take(&mut ctx.conflicting_text_shadows);
                     ctx.warn(
@@ -598,38 +847,25 @@ fn parse_paragraph(
     counters: &mut BulletCounters,
     template: Option<&TemplateText>,
 ) -> Result<Paragraph, PptxError> {
-    let level_zero = template.and_then(|template| template.level(0));
-    let mut draft = ParaDraft {
-        style: level_zero
-            .map(|level| level.paragraph.clone())
-            .unwrap_or_default(),
-        default_run: level_zero.and_then(|level| level.run.clone()),
-        bullet: level_zero.and_then(|level| level.bullet.clone()),
-        bullet_style: level_zero
-            .map(|level| level.bullet_style.clone())
-            .unwrap_or_default(),
-        shadow: level_zero.and_then(|level| level.shadow),
-        ..ParaDraft::default()
-    };
+    let mut draft = ParaDraft::default();
+    resolve_paragraph(&mut draft, ctx, template);
     let mut runs: Vec<Inline> = Vec::new();
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "pPr" => {
-                    let inherited = (
-                        draft.default_run.clone(),
-                        draft.bullet.clone(),
-                        draft.bullet_style.clone(),
-                        draft.shadow,
-                    );
                     parse_para_props(reader, ctx, &element, true, &mut draft)?;
-                    inherit_level_defaults(&mut draft, template, inherited);
+                    resolve_paragraph(&mut draft, ctx, template);
                 }
                 "r" => {
                     let mut run_shadow = None;
-                    if let Some(inline) =
-                        parse_run(reader, ctx, draft.default_run.as_ref(), &mut run_shadow)?
-                    {
+                    if let Some(inline) = parse_run(
+                        reader,
+                        ctx,
+                        draft.default_run.as_ref(),
+                        draft.size_declared,
+                        &mut run_shadow,
+                    )? {
                         runs.push(inline);
                     }
                     record_text_shadow(ctx, run_shadow.or(draft.shadow));
@@ -652,14 +888,8 @@ fn parse_paragraph(
                 // PowerPoint writes a level-only paragraph as `<a:pPr lvl="1"/>`,
                 // so the empty form has to inherit the level's defaults too.
                 if element.local_name().as_ref() == "pPr" {
-                    let inherited = (
-                        draft.default_run.clone(),
-                        draft.bullet.clone(),
-                        draft.bullet_style.clone(),
-                        draft.shadow,
-                    );
                     parse_para_props(reader, ctx, &element, false, &mut draft)?;
-                    inherit_level_defaults(&mut draft, template, inherited);
+                    resolve_paragraph(&mut draft, ctx, template);
                 }
                 if element.local_name().as_ref() == "br" {
                     let style = draft
@@ -718,8 +948,6 @@ fn parse_paragraph(
     })
 }
 
-/// Take the run and bullet defaults of the paragraph's own level when the
-/// paragraph did not set them itself.
 /// Resolve `a:buFont@typeface` to a family name, following a theme reference.
 fn bullet_typeface(
     ctx: &mut ParseCtx,
@@ -760,43 +988,25 @@ fn apply_bullet_style(bullet: &BulletStyle, style: &mut TextStyle) {
     }
 }
 
-fn inherit_level_defaults(
-    draft: &mut ParaDraft,
-    template: Option<&TemplateText>,
-    inherited: (Option<TextStyle>, Option<Bullet>, BulletStyle, Option<Shadow>),
-) {
-    let Some(level) = template.and_then(|template| template.level(draft.level)) else {
-        return;
-    };
-    // A deeper paragraph that declares no indent of its own takes the level's,
-    // which is what makes a nested bullet step in.
-    if !draft.explicit_indent {
-        draft.style.left_indent = level.paragraph.left_indent;
-        draft.style.first_line_indent = level.paragraph.first_line_indent;
-        if draft.style.tabs.is_empty() {
-            draft.style.tabs = level.paragraph.tabs.clone();
-        }
-    }
-    if draft.default_run == inherited.0
-        && let Some(run) = &level.run
-    {
-        draft.default_run = Some(run.clone());
-    }
-    if draft.bullet == inherited.1
-        && let Some(bullet) = &level.bullet
-    {
-        draft.bullet = Some(bullet.clone());
-    }
-    if draft.bullet_style == inherited.2 {
-        draft.bullet_style = level.bullet_style.clone();
-    } else {
-        // A paragraph that overrode only part of the bullet's decoration still
-        // takes the rest from its level.
-        draft.bullet_style.fill_missing_from(&level.bullet_style);
-    }
-    if draft.shadow == inherited.3 {
-        draft.shadow = level.shadow;
-    }
+fn resolve_paragraph(draft: &mut ParaDraft, ctx: &ParseCtx, template: Option<&TemplateText>) {
+    let empty = LevelStyle::default();
+    let level = template
+        .and_then(|template| template.level(draft.level))
+        .unwrap_or(&empty);
+    let mut style = ParaStyle::default();
+    let mut run = default_text_style(ctx);
+    level.paragraph.apply(&mut style);
+    level.run.apply(&mut run);
+    draft.paragraph.apply(&mut style);
+    draft.run.apply(&mut run);
+    draft.style = style;
+    draft.default_run = Some(run);
+    draft.size_declared = level.run.size.is_some() || draft.run.size.is_some();
+    draft.bullet = draft.own_bullet.clone().or_else(|| level.bullet.clone());
+    let mut bullet_style = level.bullet_style.clone();
+    bullet_style.overlay_from(&draft.own_bullet_style);
+    draft.bullet_style = bullet_style;
+    draft.shadow = draft.own_shadow.or(level.shadow);
 }
 
 /// Keep the first shadow a body's runs declare and count the ones that differ.
@@ -907,15 +1117,13 @@ fn parse_para_props(
         draft.level = u8::try_from(level).unwrap_or(0).min(8);
     }
     if let Some(margin) = attr_f64(element, "marL") {
-        draft.style.left_indent = Twips::from_mm(emu_to_mm(margin as i64));
-        draft.explicit_indent = true;
+        draft.paragraph.left_indent = Some(Twips::from_mm(emu_to_mm(margin as i64)));
     }
     if let Some(indent) = attr_f64(element, "indent") {
-        draft.style.first_line_indent = Twips::from_mm(emu_to_mm(indent as i64));
-        draft.explicit_indent = true;
+        draft.paragraph.first_line_indent = Some(Twips::from_mm(emu_to_mm(indent as i64)));
     }
     if let Some(align) = attr(element, "algn") {
-        draft.style.align = match align.as_str() {
+        draft.paragraph.align = Some(match align.as_str() {
             "ctr" => Align::Center,
             "r" => Align::Right,
             "just" => Align::Justify,
@@ -924,7 +1132,7 @@ fn parse_para_props(
                 Align::Justify
             }
             _ => Align::Left,
-        };
+        });
     }
     if !has_children {
         return Ok(());
@@ -934,118 +1142,119 @@ fn parse_para_props(
             quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
                 "lnSpc" => {
                     if let Some(spacing) = parse_line_spacing(reader, &child, true)? {
-                        draft.style.line_spacing = spacing;
+                        draft.paragraph.line_spacing = Some(spacing);
                     }
                 }
                 "spcBef" => {
                     if let Some(spacing) = parse_paragraph_space(reader, ctx, &child, true)? {
-                        draft.style.space_before = spacing;
+                        draft.paragraph.space_before = Some(spacing);
                     }
                 }
                 "spcAft" => {
                     if let Some(spacing) = parse_paragraph_space(reader, ctx, &child, true)? {
-                        draft.style.space_after = spacing;
+                        draft.paragraph.space_after = Some(spacing);
                     }
                 }
                 "buNone" => {
-                    draft.bullet = Some(Bullet::None);
+                    draft.own_bullet = Some(Bullet::None);
                     skip_element(reader, &child)?;
                 }
                 "buChar" => {
-                    draft.bullet = char_bullet(&child);
+                    draft.own_bullet = char_bullet(&child);
                     skip_element(reader, &child)?;
                 }
                 "buAutoNum" => {
-                    draft.bullet = auto_num_bullet(&child);
+                    draft.own_bullet = auto_num_bullet(&child);
                     skip_element(reader, &child)?;
                 }
                 "buBlip" => {
                     ctx.bullet_pictures += 1;
-                    draft.bullet = Some(Bullet::None);
+                    draft.own_bullet = Some(Bullet::None);
                     skip_element(reader, &child)?;
                 }
                 "buFont" => {
-                    draft.bullet_style.typeface = bullet_typeface(ctx, &child);
+                    draft.own_bullet_style.typeface = bullet_typeface(ctx, &child);
                     skip_element(reader, &child)?;
                 }
-                "buClr" => draft.bullet_style.color = crate::shape::parse_first_color(reader, ctx)?,
+                "buClr" => {
+                    draft.own_bullet_style.color = crate::shape::parse_first_color(reader, ctx)?;
+                }
                 "buSzPct" => {
                     if let Some(value) = attr_f64(&child, "val") {
-                        draft.bullet_style.size_percent = Some((value / 100_000.0).clamp(0.05, 5.0));
-                        draft.bullet_style.size_points = None;
+                        draft.own_bullet_style.size_percent =
+                            Some((value / 100_000.0).clamp(0.05, 5.0));
+                        draft.own_bullet_style.size_points = None;
                     }
                     skip_element(reader, &child)?;
                 }
                 "buSzPts" => {
                     if let Some(value) = attr_f64(&child, "val") {
-                        draft.bullet_style.size_points = Some((value / 100.0).clamp(1.0, 400.0));
+                        draft.own_bullet_style.size_points =
+                            Some((value / 100.0).clamp(1.0, 400.0));
                     }
                     skip_element(reader, &child)?;
                 }
                 "buFontTx" => {
-                    draft.bullet_style.typeface = None;
+                    draft.own_bullet_style.typeface = None;
                     skip_element(reader, &child)?;
                 }
                 "buClrTx" => {
-                    draft.bullet_style.color = None;
+                    draft.own_bullet_style.color = None;
                     skip_element(reader, &child)?;
                 }
                 "buSzTx" => {
-                    draft.bullet_style.size_percent = None;
-                    draft.bullet_style.size_points = None;
+                    draft.own_bullet_style.size_percent = None;
+                    draft.own_bullet_style.size_points = None;
                     skip_element(reader, &child)?;
                 }
-                "tabLst" => parse_tab_list(reader, draft)?,
+                "tabLst" => {
+                    let tabs = parse_tab_list(reader)?;
+                    draft.paragraph.tabs = Some(tabs);
+                }
                 "defRPr" => {
-                    let mut style = draft
-                        .default_run
-                        .clone()
-                        .unwrap_or_else(|| default_text_style(ctx));
-                    parse_run_props(reader, ctx, &child, true, &mut style)?;
+                    parse_run_props(reader, ctx, &child, true, &mut draft.run)?;
                     if let Some(shadow) = ctx.text_shadow.take() {
-                        draft.shadow = Some(shadow);
+                        draft.own_shadow = Some(shadow);
                     }
-                    draft.default_run = Some(style);
                 }
                 _ => skip_element(reader, &child)?,
             },
             quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
-                "buNone" => draft.bullet = Some(Bullet::None),
-                "buChar" => draft.bullet = char_bullet(&child),
-                "buAutoNum" => draft.bullet = auto_num_bullet(&child),
+                "buNone" => draft.own_bullet = Some(Bullet::None),
+                "buChar" => draft.own_bullet = char_bullet(&child),
+                "buAutoNum" => draft.own_bullet = auto_num_bullet(&child),
                 "buBlip" => {
                     ctx.bullet_pictures += 1;
-                    draft.bullet = Some(Bullet::None);
+                    draft.own_bullet = Some(Bullet::None);
                 }
-                "buFont" => draft.bullet_style.typeface = bullet_typeface(ctx, &child),
-                "buClr" => draft.bullet_style.color = crate::shape::parse_first_color(reader, ctx)?,
+                "buFont" => draft.own_bullet_style.typeface = bullet_typeface(ctx, &child),
+                "buClr" => {
+                    draft.own_bullet_style.color = crate::shape::parse_first_color(reader, ctx)?;
+                }
                 "buSzPct" => {
                     if let Some(value) = attr_f64(&child, "val") {
-                        draft.bullet_style.size_percent = Some((value / 100_000.0).clamp(0.05, 5.0));
-                        draft.bullet_style.size_points = None;
+                        draft.own_bullet_style.size_percent =
+                            Some((value / 100_000.0).clamp(0.05, 5.0));
+                        draft.own_bullet_style.size_points = None;
                     }
                 }
                 "buSzPts" => {
                     if let Some(value) = attr_f64(&child, "val") {
-                        draft.bullet_style.size_points = Some((value / 100.0).clamp(1.0, 400.0));
+                        draft.own_bullet_style.size_points =
+                            Some((value / 100.0).clamp(1.0, 400.0));
                     }
                 }
-                "buFontTx" => draft.bullet_style.typeface = None,
-                "buClrTx" => draft.bullet_style.color = None,
+                "buFontTx" => draft.own_bullet_style.typeface = None,
+                "buClrTx" => draft.own_bullet_style.color = None,
                 "buSzTx" => {
-                    draft.bullet_style.size_percent = None;
-                    draft.bullet_style.size_points = None;
+                    draft.own_bullet_style.size_percent = None;
+                    draft.own_bullet_style.size_points = None;
                 }
                 "defRPr" => {
-                    let mut style = draft
-                        .default_run
-                        .clone()
-                        .unwrap_or_else(|| default_text_style(ctx));
-                    parse_run_props(reader, ctx, &child, false, &mut style)?;
+                    parse_run_props(reader, ctx, &child, false, &mut draft.run)?;
                     if let Some(shadow) = ctx.text_shadow.take() {
-                        draft.shadow = Some(shadow);
+                        draft.own_shadow = Some(shadow);
                     }
-                    draft.default_run = Some(style);
                 }
                 _ => {}
             },
@@ -1144,7 +1353,8 @@ fn parse_paragraph_space(
     }
 }
 
-fn parse_tab_list(reader: &mut XmlReader<'_>, draft: &mut ParaDraft) -> Result<(), PptxError> {
+fn parse_tab_list(reader: &mut XmlReader<'_>) -> Result<Vec<TabStop>, PptxError> {
+    let mut tabs = Vec::new();
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
@@ -1157,14 +1367,14 @@ fn parse_tab_list(reader: &mut XmlReader<'_>, draft: &mut ParaDraft) -> Result<(
                         Some("dec") => TabAlign::Decimal,
                         _ => TabAlign::Left,
                     };
-                    draft.style.tabs.push(TabStop::new(
+                    tabs.push(TabStop::new(
                         Twips::from_mm(emu_to_mm(position as i64)),
                         align,
                         TabLeader::None,
                     ));
                 }
             }
-            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::End(_) => return Ok(tabs),
             quick_xml::events::Event::Eof => {
                 return Err(PptxError::Structure("a:tabLst has no end tag".to_owned()));
             }
@@ -1177,16 +1387,17 @@ fn parse_run(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     base: Option<&TextStyle>,
+    base_declares_size: bool,
     shadow: &mut Option<Shadow>,
 ) -> Result<Option<Inline>, PptxError> {
-    let mut style = base.cloned().unwrap_or_else(|| default_text_style(ctx));
+    let mut run = RunOverlay::default();
     let mut explicit_size = false;
     let mut text = String::new();
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "rPr" => {
-                    if parse_run_props(reader, ctx, &element, true, &mut style)? {
+                    if parse_run_props(reader, ctx, &element, true, &mut run)? {
                         explicit_size = true;
                     }
                     *shadow = ctx.text_shadow.take();
@@ -1196,7 +1407,7 @@ fn parse_run(
             },
             quick_xml::events::Event::Empty(element) => {
                 if element.local_name().as_ref() == "rPr" {
-                    if parse_run_props(reader, ctx, &element, false, &mut style)? {
+                    if parse_run_props(reader, ctx, &element, false, &mut run)? {
                         explicit_size = true;
                     }
                     *shadow = ctx.text_shadow.take();
@@ -1209,9 +1420,11 @@ fn parse_run(
             _ => {}
         }
     }
-    if base.is_none() && !explicit_size {
+    if !explicit_size && !base_declares_size {
         ctx.default_text_size_runs += 1;
     }
+    let mut style = base.cloned().unwrap_or_else(|| default_text_style(ctx));
+    run.apply(&mut style);
     if text.is_empty() {
         Ok(None)
     } else {
@@ -1226,10 +1439,10 @@ fn parse_run_props(
     ctx: &mut ParseCtx,
     element: &quick_xml::events::BytesStart<'_>,
     has_children: bool,
-    style: &mut TextStyle,
+    run: &mut RunOverlay,
 ) -> Result<bool, PptxError> {
-    let explicit_size = parse_run_attributes(ctx, element, style);
-    apply_typeface(ctx, style, element, "latin");
+    let explicit_size = parse_run_attributes(ctx, element, run);
+    apply_typeface(ctx, run, element, "latin");
     if !has_children {
         return Ok(explicit_size);
     }
@@ -1238,19 +1451,19 @@ fn parse_run_props(
             quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
                 "solidFill" => {
                     if let Some(color) = crate::shape::parse_solid_fill(reader, ctx, &child, true)? {
-                        style.color = color;
+                        run.color = Some(color);
                     }
                 }
                 "latin" => {
-                    apply_typeface(ctx, style, &child, "latin");
+                    apply_typeface(ctx, run, &child, "latin");
                     skip_element(reader, &child)?;
                 }
                 "ea" => {
-                    apply_typeface(ctx, style, &child, "ea");
+                    apply_typeface(ctx, run, &child, "ea");
                     skip_element(reader, &child)?;
                 }
                 "cs" => {
-                    apply_typeface(ctx, style, &child, "cs");
+                    apply_typeface(ctx, run, &child, "cs");
                     skip_element(reader, &child)?;
                 }
                 "highlight" => {
@@ -1273,9 +1486,9 @@ fn parse_run_props(
                 _ => skip_element(reader, &child)?,
             },
             quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
-                "latin" => apply_typeface(ctx, style, &child, "latin"),
-                "ea" => apply_typeface(ctx, style, &child, "ea"),
-                "cs" => apply_typeface(ctx, style, &child, "cs"),
+                "latin" => apply_typeface(ctx, run, &child, "latin"),
+                "ea" => apply_typeface(ctx, run, &child, "ea"),
+                "cs" => apply_typeface(ctx, run, &child, "cs"),
                 "highlight" => ctx.highlighted_runs += 1,
                 "hlinkClick" => ctx.skipped_run_links += 1,
                 _ => {}
@@ -1289,32 +1502,32 @@ fn parse_run_props(
     }
 }
 
-/// Apply the attributes of `a:rPr` to a run style.
+/// Apply the attributes of `a:rPr` to a run overlay.
 fn parse_run_attributes(
     ctx: &mut ParseCtx,
     element: &quick_xml::events::BytesStart<'_>,
-    style: &mut TextStyle,
+    run: &mut RunOverlay,
 ) -> bool {
     let mut explicit_size = false;
     if let Some(size) = attr_f64(element, "sz") {
-        style.size = Twips::from_pt(size / 100.0);
+        run.size = Some(Twips::from_pt(size / 100.0));
         explicit_size = true;
     }
     if let Some(value) = attr(element, "b") {
-        style.bold = is_on(&value);
+        run.bold = Some(is_on(&value));
     }
     if let Some(value) = attr(element, "i") {
-        style.italic = is_on(&value);
+        run.italic = Some(is_on(&value));
     }
     if let Some(value) = attr(element, "u") {
-        style.underline = value != "none";
+        run.underline = Some(value != "none");
     }
     if let Some(value) = attr(element, "strike") {
-        style.strike = value != "noStrike";
+        run.strike = Some(value != "noStrike");
     }
     if let Some(value) = attr_f64(element, "baseline") {
-        style.superscript = value > 0.0;
-        style.subscript = value < 0.0;
+        run.superscript = Some(value > 0.0);
+        run.subscript = Some(value < 0.0);
         ctx.baseline_shifts += 1;
     }
     if attr(element, "spc").is_some() {
@@ -1328,13 +1541,13 @@ fn parse_run_attributes(
     explicit_size
 }
 
-/// Apply `a:latin`/`a:ea`/`a:cs` to the font stack.
+/// Apply `a:latin`/`a:ea`/`a:cs` to the run overlay.
 ///
 /// A theme reference (`+mn-lt`) resolves through the deck's theme; when it cannot
 /// be resolved it is counted and left out.
 fn apply_typeface(
     ctx: &mut ParseCtx,
-    style: &mut TextStyle,
+    run: &mut RunOverlay,
     element: &quick_xml::events::BytesStart<'_>,
     role: &str,
 ) {
@@ -1356,16 +1569,12 @@ fn apply_typeface(
     } else {
         typeface.to_owned()
     };
-    if role == "latin" || style.family.name.is_empty() {
-        if style.family.name.is_empty() {
-            style.family = FontFamily::new(resolved);
-        } else {
-            style.family.name = resolved;
-        }
+    if role == "latin" {
+        run.family = Some(resolved);
         return;
     }
-    if !style.family.fallback.iter().any(|known| known == &resolved) {
-        style.family.fallback.push(resolved);
+    if !run.fallbacks.contains(&resolved) {
+        run.fallbacks.push(resolved);
     }
 }
 
@@ -1386,6 +1595,26 @@ mod tests {
         reader.read_event().expect("start");
         let mut ctx = ParseCtx::default();
         let body = parse_tx_body(&mut reader, &mut ctx, None, None).expect("parse");
+        (body, ctx)
+    }
+
+    fn template(fragment: &str) -> super::TemplateText {
+        let mut reader = XmlReader::from_str(fragment);
+        reader.read_event().expect("start");
+        let mut ctx = ParseCtx::default();
+        super::parse_tx_styles(&mut reader, &mut ctx)
+            .expect("parse")
+            .body
+    }
+
+    fn parse_with_template(
+        fragment: &str,
+        template: &super::TemplateText,
+    ) -> (super::TextBody, ParseCtx) {
+        let mut reader = XmlReader::from_str(fragment);
+        reader.read_event().expect("start");
+        let mut ctx = ParseCtx::default();
+        let body = parse_tx_body(&mut reader, &mut ctx, None, Some(template)).expect("parse");
         (body, ctx)
     }
 
@@ -1577,6 +1806,59 @@ mod tests {
                </p:txBody>"#,
         );
         assert!(body.text_shadow.is_none());
+    }
+
+    #[test]
+    fn a_shape_list_style_refines_the_role_style() {
+        let role = template(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr marL="457200" indent="-457200" algn="ctr">
+                 <a:defRPr sz="3200"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:defRPr>
+               </a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let (body, _) = parse_with_template(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr algn="r"><a:defRPr b="1"/></a:lvl1pPr></a:lstStyle>
+                 <a:p><a:r><a:t>one</a:t></a:r></a:p>
+               </p:txBody>"#,
+            &role,
+        );
+        let block = &body.blocks[0];
+        let paragraph = match block {
+            Block::Paragraph(paragraph) => paragraph,
+            other => panic!("expected a paragraph, got {other:?}"),
+        };
+        // Declared only by the role's level.
+        assert_eq!(paragraph.style.left_indent, Twips::from_mm(12.7));
+        assert_eq!(paragraph.style.first_line_indent, Twips::from_mm(-12.7));
+        // Overridden by the shape's list style.
+        assert_eq!(paragraph.style.align, Align::Right);
+        let Inline::Text(run) = &paragraph.runs[0] else {
+            panic!("expected a text run");
+        };
+        assert_eq!(run.style.size, Twips::from_pt(32.0));
+        assert!(run.style.bold);
+        assert_eq!(run.style.color, Rgba::from_rgb(0x11, 0x22, 0x33));
+    }
+
+    #[test]
+    fn a_deeper_level_falls_back_to_a_shallower_one() {
+        let role = template(
+            r#"<p:txStyles><p:bodyStyle><a:lvl1pPr marL="457200" indent="-457200" algn="l">
+                 <a:defRPr sz="2000"/></a:lvl1pPr></p:bodyStyle></p:txStyles>"#,
+        );
+        let (body, _) = parse_with_template(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr lvl="2"/><a:r><a:t>deep</a:t></a:r></a:p>
+               </p:txBody>"#,
+            &role,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(paragraph.style.left_indent, Twips::from_mm(12.7));
+        let Inline::Text(run) = &paragraph.runs[0] else {
+            panic!("expected a text run");
+        };
+        assert_eq!(run.style.size, Twips::from_pt(20.0));
     }
 
     #[test]
