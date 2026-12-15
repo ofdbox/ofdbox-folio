@@ -900,6 +900,9 @@ fn apply_text_direct(base: &mut TextStyle, over: &TextStyle) {
     if over.subscript != direct.subscript {
         base.subscript = over.subscript;
     }
+    if over.letter_spacing != direct.letter_spacing {
+        base.letter_spacing = over.letter_spacing;
+    }
 }
 
 /// Collect the characters that only appear at layout time in the TOC title.

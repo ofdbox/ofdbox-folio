@@ -8,15 +8,14 @@
 //!
 //! Approximations, all reported:
 //!
-//! - `a:lstStyle` overrides and the placeholder/master cascade are not applied
-//!   yet, so a run without an explicit size uses PowerPoint's 18 pt default;
-//! - a theme font reference (`+mn-lt`, `+mj-ea`) is not resolved yet;
+//! - a theme font reference (`+mn-lt`, `+mj-ea`) that the theme cannot resolve
+//!   is counted and the default face is used;
 //! - `just`/`dist` anchoring is drawn as top anchoring, `dist` alignment as
 //!   justified, and paragraph spacing given as a percentage of the line height
 //!   is dropped;
-//! - a baseline shift is reduced to superscript/subscript, and letter spacing,
-//!   small caps, highlight, text outline and text effects are not drawn;
-//! - bullet pictures, bullet colours and fields are skipped.
+//! - a baseline shift is reduced to superscript/subscript, and small caps,
+//!   highlight, text outline and text effects are not drawn;
+//! - bullet pictures and fields are skipped.
 
 use ofdbox_folio_ir::{
     Align, Autofit, Block, BoxWrap, DiagnosticCode, FontFamily, Inline, Insets, LineSpacing,
@@ -154,6 +153,8 @@ pub(crate) struct RunOverlay {
     pub superscript: Option<bool>,
     /// Subscript.
     pub subscript: Option<bool>,
+    /// Letter spacing added after every character.
+    pub letter_spacing: Option<Twips>,
 }
 
 impl RunOverlay {
@@ -197,6 +198,9 @@ impl RunOverlay {
         if let Some(value) = self.subscript {
             style.subscript = value;
         }
+        if let Some(spacing) = self.letter_spacing {
+            style.letter_spacing = spacing;
+        }
     }
 
     /// Take every field `other` declares.
@@ -232,6 +236,9 @@ impl RunOverlay {
         }
         if other.subscript.is_some() {
             self.subscript = other.subscript;
+        }
+        if other.letter_spacing.is_some() {
+            self.letter_spacing = other.letter_spacing;
         }
     }
 }
@@ -1530,8 +1537,9 @@ fn parse_run_attributes(
         run.subscript = Some(value < 0.0);
         ctx.baseline_shifts += 1;
     }
-    if attr(element, "spc").is_some() {
-        ctx.letter_spacing_runs += 1;
+    if let Some(value) = attr_f64(element, "spc") {
+        // `spc` is a hundredth of a point, and may be negative.
+        run.letter_spacing = Some(Twips::from_pt(value / 100.0));
     }
     if let Some(value) = attr(element, "cap")
         && value != "none"
@@ -1859,6 +1867,23 @@ mod tests {
             panic!("expected a text run");
         };
         assert_eq!(run.style.size, Twips::from_pt(20.0));
+    }
+
+    #[test]
+    fn a_negative_letter_spacing_is_read_from_the_run() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:rPr sz="2000" spc="-100"/><a:t>one</a:t></a:r></a:p>
+               </p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let Inline::Text(run) = &paragraph.runs[0] else {
+            panic!("expected a text run");
+        };
+        // `spc` is in hundredths of a point: -100 condenses by one point.
+        assert_eq!(run.style.letter_spacing, Twips::from_pt(-1.0));
     }
 
     #[test]
