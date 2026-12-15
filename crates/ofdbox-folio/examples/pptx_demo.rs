@@ -121,8 +121,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut renderer = CpuRenderer::new(RenderOptions::default());
+    let debug = std::env::var("PPTX_DEMO_DEBUG").is_ok();
     for index in 0..document.page_count() {
         let page = document.page(index)?;
+        if debug {
+            // Which faces the text layer actually references, per page.
+            let mut families: Vec<String> = page
+                .text
+                .items
+                .iter()
+                .filter_map(|item| item.font.family.clone())
+                .collect();
+            families.sort();
+            families.dedup();
+            println!("slide {} fonts: {families:?}", index + 1);
+        }
         let mut target = RasterTarget::from_size(page.display_size(), dpi)?;
         renderer.render_page(&page, &mut target)?;
         let path = directory.join(format!("demo-slide{}.png", index + 1));
