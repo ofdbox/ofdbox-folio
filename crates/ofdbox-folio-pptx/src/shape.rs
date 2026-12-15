@@ -1461,6 +1461,7 @@ fn parse_line(
         return Ok(None);
     }
     let mut paint: Option<Paint> = None;
+    let mut no_fill = false;
     let mut dash: Option<String> = None;
     let mut cap = ofdbox_folio_ir::LineCap::Butt;
     let mut join = ofdbox_folio_ir::LineJoin::Miter;
@@ -1482,8 +1483,8 @@ fn parse_line(
                     paint = color.map(Paint::Color);
                 }
                 "noFill" => {
+                    no_fill = true;
                     skip_element(reader, &child)?;
-                    return Ok(None);
                 }
                 "prstDash" => {
                     dash = attr(&child, "val");
@@ -1504,6 +1505,7 @@ fn parse_line(
                 _ => skip_element(reader, &child)?,
             },
             quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "noFill" => no_fill = true,
                 "prstDash" => dash = attr(&child, "val"),
                 "round" => join = ofdbox_folio_ir::LineJoin::Round,
                 "bevel" => join = ofdbox_folio_ir::LineJoin::Bevel,
@@ -1515,6 +1517,9 @@ fn parse_line(
             }
             _ => {}
         }
+    }
+    if no_fill {
+        return Ok(None);
     }
     let paint = paint.unwrap_or(Paint::Color(Rgba::BLACK));
     Ok(Some(StrokePaint {
@@ -1789,6 +1794,16 @@ mod tests {
     #[test]
     fn a_zero_width_line_is_not_drawn() {
         let (properties, _) = parse(r#"<p:spPr><a:ln w="0"/></p:spPr>"#);
+        assert!(properties.stroke.is_none());
+    }
+
+    #[test]
+    fn a_line_filled_with_no_colour_is_not_drawn() {
+        // PowerPoint writes an empty `a:noFill` for a shape without an outline,
+        // and the shape must not fall back to a black line.
+        let (properties, _) = parse(
+            r#"<p:spPr><a:ln w="9525" algn="ctr"><a:noFill/><a:miter lim="800000"/><a:headEnd/><a:tailEnd/></a:ln></p:spPr>"#,
+        );
         assert!(properties.stroke.is_none());
     }
 
