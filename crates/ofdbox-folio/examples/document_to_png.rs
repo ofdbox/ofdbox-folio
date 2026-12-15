@@ -143,11 +143,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut renderer = CpuRenderer::new(RenderOptions::default());
     let pages = document.page_count();
+    // `DOCUMENT_TO_PNG_BISECT=<page>` renders each element of that page on its
+    // own and prints the centre pixel, so the element that paints the wrong
+    // thing can be found by elimination.
+    if let Ok(page_number) = env::var("DOCUMENT_TO_PNG_BISECT") {
+        let index = page_number.parse::<usize>()?.saturating_sub(1);
+        let page = document.page(index)?;
+        let size = page.content.size;
+        for (position, element) in page.content.root.children.iter().enumerate() {
+            let mut scene = page.content.clone();
+            scene.root.children = vec![element.clone()];
+            let mut target = RasterTarget::from_size(size, dpi)?;
+            renderer.render_scene(&scene, &mut target)?;
+            let width = target.width() as usize;
+            let x = width / 2;
+            let y = target.height() as usize * 55 / 100;
+            let pixel = &target.data()[(y * width + x) * 4..(y * width + x) * 4 + 4];
+            println!("element {position}: centre pixel {pixel:?}");
+        }
+        return Ok(());
+    }
     for index in 0..pages {
         let page = document.page(index)?;
+        if env::var("DOCUMENT_TO_PNG_DEBUG").is_ok() {
+            use ofdbox_folio::ir::Element;
+            eprintln!("page {}: {} elements", index + 1, page.content.root.children.len());
+            for element in &page.content.root.children {
+                match element {
+                    Element::Image(image) => eprintln!(
+                        "  image at ({:.2},{:.2}) scale ({:.3},{:.3}) rect {:.2}x{:.2} {}x{} enc={}",
+                        image.transform.e,
+                        image.transform.f,
+                        image.transform.a,
+                        image.transform.d,
+                        image.rect.width,
+                        image.rect.height,
+                        image.image.pixel_width,
+                        image.image.pixel_height,
+                        image.image.encoded.len()
+                    ),
+                    Element::Path(path) => eprintln!("  path fill={}", path.fill.is_some()),
+                    Element::Text(_) => eprintln!("  text"),
+                    Element::Group(group) => {
+                        eprintln!("  group children={}", group.children.len())
+                    }
+                    _ => eprintln!("  other"),
+                }
+            }
+        }
         let size = page.display_size();
         let mut target = RasterTarget::from_size(size, dpi)?;
         renderer.render_page(&page, &mut target)?;
+        for diagnostic in renderer.take_report().diagnostics {
+            eprintln!("page {} render: {:?}: {}", index + 1, diagnostic.code, diagnostic.message);
+        }
         let path = format!("{prefix}-{:03}.png", index + 1);
         let file = File::create(&path)?;
         let mut encoder = png::Encoder::new(
@@ -160,10 +209,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut writer = encoder.write_header()?;
         writer.write_image_data(target.data())?;
         println!(
-            "{index}\t{path}\t{}x{}\t{} diagnostics",
+            "{index}\t{path}\t{}x{}",
             target.width(),
-            target.height(),
-            document.info().metadata.title.as_deref().unwrap_or("")
+            target.height()
         );
     }
     println!("pages={pages}");
