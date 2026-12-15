@@ -177,6 +177,10 @@ impl Theme {
                     "majorFont" => theme.major = Some(parse_font_set(&mut reader)?),
                     "minorFont" => theme.minor = Some(parse_font_set(&mut reader)?),
                     "fmtScheme" => parse_format_scheme(&mut reader, text, &mut theme)?,
+                    // Theme variants are extra colour schemes and colour maps
+                    // PowerPoint only uses when a slide picks one; the deck's
+                    // own scheme is the one under `a:themeElements`.
+                    "extraClrSchemeLst" => skip_element(&mut reader, &element)?,
                     // Descend without skipping: the scheme and font sets live
                     // under `a:themeElements`, and their handlers consume their
                     // own subtrees.
@@ -676,6 +680,24 @@ mod tests {
             theme.color(ThemeSlot::FolHlink),
             Some(Rgba::from_rgb(0x95, 0x4F, 0x72))
         );
+    }
+
+    #[test]
+    fn theme_variants_do_not_replace_the_colour_scheme() {
+        let text = THEME.replace(
+            "</a:theme>",
+            r#"<a:extraClrSchemeLst><a:extraClrScheme>
+                 <a:clrScheme name="Variant">
+                   <a:dk1><a:srgbClr val="111111"/></a:dk1>
+                   <a:lt1><a:srgbClr val="FFFFCC"/></a:lt1>
+                 </a:clrScheme>
+               </a:extraClrScheme></a:extraClrSchemeLst></a:theme>"#,
+        );
+        let theme = Theme::parse(&text).expect("parse");
+        // The deck's own scheme wins over the variants PowerPoint keeps for
+        // switching a slide's theme.
+        assert_eq!(theme.color(ThemeSlot::Lt1), Some(Rgba::WHITE));
+        assert_eq!(theme.color(ThemeSlot::Accent1), Some(Rgba::from_rgb(0x44, 0x72, 0xC4)));
     }
 
     #[test]
