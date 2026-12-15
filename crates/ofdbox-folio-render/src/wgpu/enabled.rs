@@ -16,6 +16,7 @@ use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
 use ofdbox_folio_ir::{
     FillRule, ImageAsset, ImageElement, Matrix, Paint, Path, PathSegment, Point, Rgba, Scene, Size,
+    apply_image_effects,
 };
 
 use crate::RenderError;
@@ -1976,6 +1977,9 @@ impl WgpuBackend {
         }
         let mut decoded =
             decode_image_tier(image.format, &image.encoded, 64_000_000, max_dim).ok()?;
+        if !image.effects.is_empty() {
+            apply_image_effects(&mut decoded.rgba, &image.effects);
+        }
         if let Some(mask) = &image.mask
             && let Ok(mask) = decode_image(mask.format, &mask.encoded, 64_000_000)
         {

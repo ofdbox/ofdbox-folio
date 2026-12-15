@@ -15,6 +15,7 @@ categories = ["graphics"]
 ofdbox-folio-ir.workspace = true
 bmp.workspace = true
 jpeg-decoder.workspace = true
+gif.workspace = true
 justbig2.workspace = true
 png.workspace = true
 skrifa.workspace = true

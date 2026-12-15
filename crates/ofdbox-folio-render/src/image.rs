@@ -1,7 +1,7 @@
 //! Image decoding.
 //!
 //! Fixed IR only stores encoded bytes; the renderer decodes PNG, JPEG, BMP,
-//! TIFF and JBIG2 to RGBA8 on demand and applies transparency masks.
+//! TIFF, GIF and JBIG2 to RGBA8 on demand and applies transparency masks.
 
 use std::io::Cursor;
 
@@ -54,6 +54,8 @@ pub fn detect_format(data: &[u8]) -> Option<ImageFormat> {
         || data.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
     {
         Some(ImageFormat::Tiff)
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some(ImageFormat::Gif)
     } else {
         None
     }
@@ -71,6 +73,7 @@ pub fn decode_image(
         ImageFormat::Bmp => decode_bmp(data)?,
         ImageFormat::Jbig2 => decode_jbig2(data)?,
         ImageFormat::Tiff => decode_tiff(data, max_pixels)?,
+        ImageFormat::Gif => decode_gif(data, max_pixels)?,
         ImageFormat::Ccitt | ImageFormat::Unknown => {
             return Err(RenderError::Unsupported(format!(
                 "image format: {format:?}"
@@ -381,6 +384,56 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, RenderError> {
     })
 }
 
+/// Decode the first frame of a GIF.
+///
+/// The logical screen is the canvas; a frame may cover only a rectangle of it,
+/// so the remaining pixels stay transparent.
+fn decode_gif(data: &[u8], max_pixels: u64) -> Result<DecodedImage, RenderError> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = options
+        .read_info(Cursor::new(data))
+        .map_err(|error| RenderError::Image(error.to_string()))?;
+    let width = u32::from(decoder.width());
+    let height = u32::from(decoder.height());
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(RenderError::Image(
+            "image pixel count exceeds the limit".to_owned(),
+        ));
+    }
+    let frame = decoder
+        .read_next_frame()
+        .map_err(|error| RenderError::Image(error.to_string()))?
+        .ok_or_else(|| RenderError::Image("the GIF has no frame".to_owned()))?;
+    let canvas_width = width as usize;
+    let canvas_height = height as usize;
+    let mut rgba = vec![0_u8; canvas_width * canvas_height * 4];
+    let left = usize::from(frame.left);
+    let top = usize::from(frame.top);
+    let frame_width = usize::from(frame.width);
+    let frame_height = usize::from(frame.height);
+    for y in 0..frame_height {
+        let target_y = top + y;
+        if target_y >= canvas_height {
+            break;
+        }
+        for x in 0..frame_width {
+            let target_x = left + x;
+            if target_x >= canvas_width {
+                break;
+            }
+            let source = (y * frame_width + x) * 4;
+            let target = (target_y * canvas_width + target_x) * 4;
+            rgba[target..target + 4].copy_from_slice(&frame.buffer[source..source + 4]);
+        }
+    }
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
 fn decode_tiff(data: &[u8], max_pixels: u64) -> Result<DecodedImage, RenderError> {
     let mut decoder = tiff::decoder::Decoder::new(Cursor::new(data))
         .map_err(|error| RenderError::Image(error.to_string()))?;
@@ -657,6 +710,34 @@ mod tests {
             detect_format(&[0x49, 0x49, 0x2A, 0x00]),
             Some(ImageFormat::Tiff)
         );
+        assert_eq!(detect_format(b"GIF89a"), Some(ImageFormat::Gif));
         assert_eq!(detect_format(b"not-an-image"), None);
+    }
+
+    /// A 2×2 GIF: black and white in an alternating pattern.
+    fn tiny_gif() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = gif::Encoder::new(&mut bytes, 2, 2, &[0, 0, 0, 255, 255, 255])
+                .expect("gif encoder");
+            let frame = gif::Frame {
+                width: 2,
+                height: 2,
+                buffer: std::borrow::Cow::Owned(vec![0, 1, 1, 0]),
+                ..gif::Frame::default()
+            };
+            encoder.write_frame(&frame).expect("gif frame");
+        }
+        bytes
+    }
+
+    #[test]
+    fn decodes_the_first_gif_frame() {
+        let image = decode_image(ImageFormat::Gif, &tiny_gif(), 1_000_000).expect("decode");
+        assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(
+            image.rgba,
+            vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255]
+        );
     }
 }

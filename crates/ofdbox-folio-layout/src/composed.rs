@@ -579,6 +579,7 @@ fn rehome_image(store: &mut ResourceStore, image: &Arc<ImageAsset>) -> Arc<Image
             && candidate.pixel_width == image.pixel_width
             && candidate.pixel_height == image.pixel_height
             && candidate.dpi == image.dpi
+            && candidate.effects == image.effects
     }) {
         return Arc::clone(existing);
     }
@@ -594,6 +595,9 @@ fn rehome_image(store: &mut ResourceStore, image: &Arc<ImageAsset>) -> Arc<Image
     if let Some(mask) = &image.mask {
         let mask = rehome_image(store, mask);
         asset = asset.with_mask(mask);
+    }
+    if !image.effects.is_empty() {
+        asset = asset.with_effects(image.effects.clone());
     }
     let id = store.add_image(asset);
     store.image(id).map_or_else(|| Arc::clone(image), Arc::clone)

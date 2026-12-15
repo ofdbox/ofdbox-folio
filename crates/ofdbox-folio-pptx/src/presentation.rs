@@ -97,12 +97,13 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                             })
                             .and_then(|layout| templates.get(&layout.target).cloned());
                         let slide_map = crate::theme::scan_color_map(&text).unwrap_or(color_map);
-                        let mut resolve = |rel_id: &str| {
+                        let mut resolve = |rel_id: &str, effects: &[ofdbox_folio_ir::ImageEffect]| {
                             resolve_image(
                                 &mut package,
                                 slide_relations.get(rel_id),
                                 &mut media_cache,
                                 &mut document.resources,
+                                effects,
                             )
                         };
                         match crate::slide::read(
@@ -255,12 +256,13 @@ fn load_layouts(
             ..crate::shape::ParseCtx::default()
         };
         let master = {
-            let mut resolve = |rel_id: &str| {
+            let mut resolve = |rel_id: &str, effects: &[ofdbox_folio_ir::ImageEffect]| {
                 resolve_image(
                     package,
                     master_relations.get(rel_id),
                     media_cache,
                     resources,
+                    effects,
                 )
             };
             match crate::template::read_part(&master_text, &mut ctx, &mut resolve, parts.size) {
@@ -290,12 +292,13 @@ fn load_layouts(
                 ..crate::shape::ParseCtx::default()
             };
             let layout = {
-                let mut resolve = |rel_id: &str| {
+                let mut resolve = |rel_id: &str, effects: &[ofdbox_folio_ir::ImageEffect]| {
                     resolve_image(
                         package,
                         layout_relations.get(rel_id),
                         media_cache,
                         resources,
+                        effects,
                     )
                 };
                 match crate::template::read_part(&layout_text, &mut ctx, &mut resolve, parts.size) {
@@ -353,6 +356,7 @@ fn resolve_image(
     relation: Option<&Relation>,
     cache: &mut HashMap<String, AssetId>,
     resources: &mut ResourceStore,
+    effects: &[ofdbox_folio_ir::ImageEffect],
 ) -> Result<AssetId, String> {
     let relation = relation.ok_or_else(|| "a picture points at an unknown relationship".to_owned())?;
     if relation.external {
@@ -361,7 +365,11 @@ fn resolve_image(
             relation.target
         ));
     }
-    if let Some(asset) = cache.get(&relation.target) {
+    // Only an unadorned picture can be cached by relationship: the same image can
+    // be used twice with different `a:blip` colour effects.
+    if effects.is_empty()
+        && let Some(asset) = cache.get(&relation.target)
+    {
         return Ok(*asset);
     }
     let bytes = package
@@ -380,8 +388,14 @@ fn resolve_image(
             relation.target
         )
     })?;
-    let asset = resources.add_image(ImageAsset::new(format, Arc::from(bytes), width, height));
-    cache.insert(relation.target.clone(), asset);
+    let mut image = ImageAsset::new(format, Arc::from(bytes), width, height);
+    if !effects.is_empty() {
+        image = image.with_effects(effects.to_vec());
+    }
+    let asset = resources.add_image(image);
+    if effects.is_empty() {
+        cache.insert(relation.target.clone(), asset);
+    }
     Ok(asset)
 }
 

@@ -81,6 +81,16 @@ fn select_font(request: &FontRequest<'_>) -> Option<PathBuf> {
         candidates.extend(["simkai.ttf", "simsun.ttc"]);
     } else if name.contains("雅黑") || name.contains("yahei") {
         candidates.extend(["msyh.ttc", "msyh.ttf"]);
+    } else if name.contains("wingdings 2") {
+        candidates.extend(["WINGDNG2.TTF", "WINGDNG2.ttf"]);
+    } else if name.contains("wingdings 3") {
+        candidates.extend(["WINGDNG3.TTF", "WINGDNG3.ttf"]);
+    } else if name.contains("wingdings") {
+        candidates.extend(["wingding.ttf", "WINGDING.TTF"]);
+    } else if name.contains("webdings") {
+        candidates.extend(["Webdings.ttf", "webdings.ttf"]);
+    } else if name.contains("symbol") {
+        candidates.extend(["symbol.ttf", "SYMBOL.TTF"]);
     } else if name.contains("times") {
         candidates.extend(["times.ttf", "timesbd.ttf"]);
     } else if name.contains("tahoma") {

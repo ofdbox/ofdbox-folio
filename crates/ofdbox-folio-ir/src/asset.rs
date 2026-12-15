@@ -7,6 +7,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::Rgba;
+
 /// Live encoded asset payload statistics, useful for memory diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AssetStats {
@@ -231,6 +233,8 @@ pub enum ImageFormat {
     Bmp,
     /// TIFF.
     Tiff,
+    /// GIF (the first frame is drawn).
+    Gif,
     /// JBIG2.
     Jbig2,
     /// CCITT Group 3/4.
@@ -238,6 +242,91 @@ pub enum ImageFormat {
     /// Unknown format.
     #[default]
     Unknown,
+}
+
+/// A colour effect applied to an image's pixels when it is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageEffect {
+    /// Maps luminance onto a two-colour ramp (`a:duotone`): black becomes
+    /// `dark`, white becomes `light`.
+    Duotone {
+        /// Colour at luminance zero.
+        dark: Rgba,
+        /// Colour at luminance one.
+        light: Rgba,
+    },
+    /// Shifts brightness and scales contrast, each in `-1.0..=1.0` (`a:lum`).
+    Luminance {
+        /// Brightness shift added to every channel.
+        brightness: f64,
+        /// Contrast change around mid-grey.
+        contrast: f64,
+    },
+    /// Drops the colour (`a:grayscl`).
+    Grayscale,
+    /// Splits luminance at `threshold` into black and white (`a:biLevel`).
+    Threshold {
+        /// Luminance threshold in `0.0..=1.0`.
+        threshold: f64,
+    },
+}
+
+/// Apply colour effects to non-premultiplied RGBA8 pixels in place.
+///
+/// Effects compose in the order they are listed, which is the order the DrawingML
+/// blip lists them in; alpha is left alone.
+pub fn apply_image_effects(rgba: &mut [u8], effects: &[ImageEffect]) {
+    if effects.is_empty() {
+        return;
+    }
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let mut red = f64::from(pixel[0]);
+        let mut green = f64::from(pixel[1]);
+        let mut blue = f64::from(pixel[2]);
+        for effect in effects {
+            match effect {
+                ImageEffect::Duotone { dark, light } => {
+                    let luminance = (0.299 * red + 0.587 * green + 0.114 * blue) / 255.0;
+                    red = mix(dark.r, light.r, luminance);
+                    green = mix(dark.g, light.g, luminance);
+                    blue = mix(dark.b, light.b, luminance);
+                }
+                ImageEffect::Luminance {
+                    brightness,
+                    contrast,
+                } => {
+                    let shift = |value: f64| {
+                        ((value / 255.0 - 0.5) * (1.0 + contrast) + 0.5 + brightness).clamp(0.0, 1.0)
+                            * 255.0
+                    };
+                    red = shift(red);
+                    green = shift(green);
+                    blue = shift(blue);
+                }
+                ImageEffect::Grayscale => {
+                    let luminance = 0.299 * red + 0.587 * green + 0.114 * blue;
+                    red = luminance;
+                    green = luminance;
+                    blue = luminance;
+                }
+                ImageEffect::Threshold { threshold } => {
+                    let luminance = (0.299 * red + 0.587 * green + 0.114 * blue) / 255.0;
+                    let value = if luminance >= *threshold { 255.0 } else { 0.0 };
+                    red = value;
+                    green = value;
+                    blue = value;
+                }
+            }
+        }
+        pixel[0] = red.round().clamp(0.0, 255.0) as u8;
+        pixel[1] = green.round().clamp(0.0, 255.0) as u8;
+        pixel[2] = blue.round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Linear blend from `from` to `to` at `t`.
+fn mix(from: u8, to: u8, t: f64) -> f64 {
+    f64::from(from) * (1.0 - t) + f64::from(to) * t
 }
 
 /// An image resource.
@@ -256,6 +345,8 @@ pub struct ImageAsset {
     pub dpi: Option<(f64, f64)>,
     /// Optional transparency mask.
     pub mask: Option<Arc<ImageAsset>>,
+    /// Colour effects applied to the pixels when the image is drawn.
+    pub effects: Vec<ImageEffect>,
 }
 
 impl ImageAsset {
@@ -275,6 +366,7 @@ impl ImageAsset {
             pixel_height,
             dpi: None,
             mask: None,
+            effects: Vec::new(),
         }
     }
 
@@ -287,6 +379,12 @@ impl ImageAsset {
     /// Set the transparency mask.
     pub fn with_mask(mut self, mask: Arc<ImageAsset>) -> Self {
         self.mask = Some(mask);
+        self
+    }
+
+    /// Set the colour effects applied when the image is drawn.
+    pub fn with_effects(mut self, effects: Vec<ImageEffect>) -> Self {
+        self.effects = effects;
         self
     }
 
@@ -429,6 +527,7 @@ fn same_image(a: &ImageAsset, b: &ImageAsset) -> bool {
         && a.pixel_height == b.pixel_height
         && a.dpi == b.dpi
         && a.encoded == b.encoded
+        && a.effects == b.effects
         && match (&a.mask, &b.mask) {
             (None, None) => true,
             (Some(a), Some(b)) => a.format == b.format && a.encoded == b.encoded,
@@ -536,6 +635,8 @@ pub fn detect_image_format(data: &[u8]) -> Option<ImageFormat> {
         || data.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
     {
         Some(ImageFormat::Tiff)
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some(ImageFormat::Gif)
     } else {
         None
     }
@@ -590,6 +691,12 @@ pub fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.starts_with(&[0x4D, 0x4D, 0x00, 0x2A]) {
         return tiff_dimensions(data, false);
     }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        // The logical screen size sits right after the six-byte signature.
+        let width = u32::from(u16::from_le_bytes(data.get(6..8)?.try_into().ok()?));
+        let height = u32::from(u16::from_le_bytes(data.get(8..10)?.try_into().ok()?));
+        return Some((width, height));
+    }
     None
 }
 
@@ -638,8 +745,8 @@ fn tiff_dimensions(data: &[u8], little_endian: bool) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetId, FontAsset, ImageAsset, ImageFormat, ResourceStore, apply_image_mask,
-        detect_image_format, image_dimensions,
+        AssetId, FontAsset, ImageAsset, ImageFormat, ImageEffect, ResourceStore, Rgba,
+        apply_image_effects, apply_image_mask, detect_image_format, image_dimensions,
     };
     use std::sync::Arc;
 
@@ -735,7 +842,56 @@ mod tests {
             detect_image_format(&[0x49, 0x49, 0x2A, 0x00]),
             Some(ImageFormat::Tiff)
         );
+        assert_eq!(detect_image_format(b"GIF89a"), Some(ImageFormat::Gif));
+        assert_eq!(detect_image_format(b"GIF87a"), Some(ImageFormat::Gif));
         assert_eq!(detect_image_format(b"not-an-image"), None);
+    }
+
+    #[test]
+    fn reads_gif_dimensions_from_the_screen_header() {
+        let mut gif = vec![0_u8; 10];
+        gif[..6].copy_from_slice(b"GIF89a");
+        gif[6..8].copy_from_slice(&120_u16.to_le_bytes());
+        gif[8..10].copy_from_slice(&80_u16.to_le_bytes());
+        assert_eq!(image_dimensions(&gif), Some((120, 80)));
+    }
+
+    #[test]
+    fn colour_effects_map_pixels_and_leave_alpha_alone() {
+        // A mid-grey pixel stays grey through grayscale, and alpha survives.
+        let mut pixels = vec![100, 100, 100, 128];
+        apply_image_effects(&mut pixels, &[ImageEffect::Grayscale]);
+        assert_eq!(pixels, vec![100, 100, 100, 128]);
+
+        // Duotone blends from dark to light by luminance; black goes to dark,
+        // white to light.
+        let mut pixels = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        apply_image_effects(
+            &mut pixels,
+            &[ImageEffect::Duotone {
+                dark: Rgba::from_rgb(10, 20, 30),
+                light: Rgba::from_rgb(200, 210, 220),
+            }],
+        );
+        assert_eq!(&pixels[..4], &[10, 20, 30, 255]);
+        assert_eq!(&pixels[4..], &[200, 210, 220, 255]);
+
+        // Positive brightness lifts every channel, negative contrast pulls the
+        // pixel towards mid-grey.
+        let mut pixels = vec![50, 50, 50, 255];
+        apply_image_effects(
+            &mut pixels,
+            &[ImageEffect::Luminance {
+                brightness: 0.5,
+                contrast: 0.0,
+            }],
+        );
+        assert_eq!(&pixels[..3], &[178, 178, 178]);
+
+        // A threshold turns the pixel white when its luminance clears the cut.
+        let mut pixels = vec![200, 200, 200, 255];
+        apply_image_effects(&mut pixels, &[ImageEffect::Threshold { threshold: 0.5 }]);
+        assert_eq!(&pixels[..3], &[255, 255, 255]);
     }
 
     #[test]
