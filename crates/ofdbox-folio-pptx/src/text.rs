@@ -178,6 +178,10 @@ pub(crate) struct TextBody {
     pub wrap: BoxWrap,
     /// What to do when the text does not fit.
     pub autofit: Autofit,
+    /// Font scale a `a:normAutofit` saved (1.0 when absent).
+    pub font_scale: f64,
+    /// Line-spacing reduction a `a:normAutofit` saved (0.0 when absent).
+    pub spacing_reduction: f64,
     /// Writing direction.
     pub writing_mode: WritingMode,
     /// Number of text columns.
@@ -199,6 +203,8 @@ impl Default for TextBody {
             anchor: VerticalAlign::Top,
             wrap: BoxWrap::Wrap,
             autofit: Autofit::None,
+            font_scale: 1.0,
+            spacing_reduction: 0.0,
             writing_mode: WritingMode::Horizontal,
             columns: 1,
             blocks: Vec::new(),
@@ -319,7 +325,10 @@ pub(crate) fn parse_tx_body(
                 "p" => body.blocks.push(Block::Paragraph(Paragraph::default())),
                 _ => {}
             },
-            quick_xml::events::Event::End(_) => return Ok(body),
+            quick_xml::events::Event::End(_) => {
+                apply_autofit_scale(&mut body);
+                return Ok(body);
+            }
             quick_xml::events::Event::Eof => {
                 return Err(PptxError::Structure("p:txBody has no end tag".to_owned()));
             }
@@ -328,8 +337,123 @@ pub(crate) fn parse_tx_body(
     }
 }
 
-fn parse_body_properties(
-    reader: &mut XmlReader<'_>,
+/// A `a:normAutofit` carries the font scale and line-spacing reduction that
+/// PowerPoint settled on and renders as-is, so the body is scaled once here
+/// instead of being shrunk again by the layout.
+fn read_norm_autofit(element: &quick_xml::events::BytesStart<'_>, body: &mut TextBody) {
+    body.autofit = Autofit::None;
+    if let Some(scale) = attr_f64(element, "fontScale") {
+        body.font_scale = (scale / 100_000.0).clamp(0.05, 1.0);
+    }
+    if let Some(reduction) = attr_f64(element, "lnSpcReduction") {
+        body.spacing_reduction = (reduction / 100_000.0).clamp(0.0, 0.9);
+    }
+}
+
+/// Apply the font scale and line-spacing reduction saved for this body.
+fn apply_autofit_scale(body: &mut TextBody) {
+    let scale = body.font_scale;
+    let reduction = body.spacing_reduction;
+    if (scale - 1.0).abs() < 1e-9 && reduction <= 0.0 {
+        return;
+    }
+    if (scale - 1.0).abs() >= 1e-9 {
+        scale_blocks(&mut body.blocks, scale);
+    }
+    reduce_line_spacing(&mut body.blocks, reduction);
+}
+
+fn scale_blocks(blocks: &mut [Block], scale: f64) {
+    for block in blocks {
+        scale_block(block, scale);
+    }
+}
+
+fn scale_block(block: &mut Block, scale: f64) {
+    match block {
+        Block::Paragraph(paragraph) => {
+            paragraph.style.space_before = scale_twips(paragraph.style.space_before, scale);
+            paragraph.style.space_after = scale_twips(paragraph.style.space_after, scale);
+            paragraph.style.line_spacing = match paragraph.style.line_spacing {
+                LineSpacing::Exact(value) => LineSpacing::Exact(scale_twips(value, scale)),
+                LineSpacing::AtLeast(value) => LineSpacing::AtLeast(scale_twips(value, scale)),
+                other => other,
+            };
+            for inline in &mut paragraph.runs {
+                scale_inline(inline, scale);
+            }
+            if let Some(mark) = paragraph.mark.as_mut() {
+                mark.size = scale_twips(mark.size, scale);
+            }
+        }
+        Block::Table(table) => {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    scale_blocks(&mut cell.blocks, scale);
+                }
+            }
+        }
+        Block::Floating(floating) => scale_block(&mut floating.block, scale),
+        _ => {}
+    }
+}
+
+fn scale_inline(inline: &mut Inline, scale: f64) {
+    match inline {
+        Inline::Text(run) => run.style.size = scale_twips(run.style.size, scale),
+        Inline::Link(link) => {
+            for inner in &mut link.runs {
+                scale_inline(inner, scale);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scale_twips(value: Twips, scale: f64) -> Twips {
+    Twips::new((value.0 as f64 * scale).round() as i64)
+}
+
+/// `lnSpcReduction` removes a fraction of the line spacing a paragraph asks
+/// for: a proportional spacing scales, an exact one shrinks, and single
+/// spacing becomes a multiple.
+fn reduce_line_spacing(blocks: &mut [Block], reduction: f64) {
+    if reduction <= 0.0 {
+        return;
+    }
+    for block in blocks {
+        match block {
+            Block::Paragraph(paragraph) => {
+                paragraph.style.line_spacing = match paragraph.style.line_spacing {
+                    LineSpacing::Single => LineSpacing::Multiple(1.0 - reduction),
+                    LineSpacing::Multiple(value) => {
+                        LineSpacing::Multiple((value * (1.0 - reduction)).max(0.1))
+                    }
+                    LineSpacing::Exact(value) => {
+                        LineSpacing::Exact(scale_twips(value, 1.0 - reduction))
+                    }
+                    LineSpacing::AtLeast(value) => {
+                        LineSpacing::AtLeast(scale_twips(value, 1.0 - reduction))
+                    }
+                    other => other,
+                };
+            }
+            Block::Table(table) => {
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        reduce_line_spacing(&mut cell.blocks, reduction);
+                    }
+                }
+            }
+            Block::Floating(floating) => {
+                reduce_line_spacing(std::slice::from_mut(&mut floating.block), reduction);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_body_properties(    reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     element: &quick_xml::events::BytesStart<'_>,
     has_children: bool,
@@ -384,7 +508,7 @@ fn parse_body_properties(
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
                 "noAutofit" => body.autofit = Autofit::None,
-                "normAutofit" => body.autofit = Autofit::Shrink,
+                "normAutofit" => read_norm_autofit(&child, body),
                 "spAutoFit" => body.autofit = Autofit::Grow,
                 "prstTxWarp" => {
                     ctx.text_warps += 1;
@@ -394,7 +518,7 @@ fn parse_body_properties(
             },
             quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
                 "noAutofit" => body.autofit = Autofit::None,
-                "normAutofit" => body.autofit = Autofit::Shrink,
+                "normAutofit" => read_norm_autofit(&child, body),
                 "spAutoFit" => body.autofit = Autofit::Grow,
                 "prstTxWarp" => ctx.text_warps += 1,
                 _ => {}
@@ -1121,9 +1245,29 @@ mod tests {
         assert_eq!(body.insets.left, 0.0);
         assert_eq!(body.anchor, VerticalAlign::Center);
         assert_eq!(body.wrap, BoxWrap::NoWrap);
-        assert_eq!(body.autofit, Autofit::Shrink);
+        // A `normAutofit` is applied from its saved scale, so the box is not
+        // asked to shrink the text again.
+        assert_eq!(body.autofit, Autofit::None);
+        assert_eq!(body.font_scale, 1.0);
         assert_eq!(body.columns, 2);
         assert_eq!(body.blocks.len(), 1);
+    }
+
+    #[test]
+    fn a_saved_font_scale_scales_the_runs() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr><a:normAutofit fontScale="80000" lnSpcReduction="20000"/></a:bodyPr>
+                 <a:lstStyle/><a:p><a:r><a:rPr sz="2000"/><a:t>Scaled</a:t></a:r></a:p></p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let Inline::Text(run) = &paragraph.runs[0] else {
+            panic!("expected a run");
+        };
+        // 20 pt at 80 %.
+        assert_eq!(run.style.size, Twips::from_pt(16.0));
+        assert_eq!(paragraph.style.line_spacing, LineSpacing::Multiple(0.8));
     }
 
     #[test]

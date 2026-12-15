@@ -96,15 +96,29 @@ pub(crate) fn break_lines(pieces: &[Piece], first_width: f64, width: f64) -> Vec
     let mut available = first_width.max(1.0);
 
     while start < pieces.len() {
-        // Skip forced breaks and whitespace at the line start (a tab at the
-        // line start is meaningless, so it is dropped as well).
-        while start < pieces.len()
-            && (pieces[start].is_break() || pieces[start].is_space() || pieces[start].is_tab())
-        {
+        // Skip whitespace at the line start (a tab at the line start is
+        // meaningless, so it is dropped as well).
+        while start < pieces.len() && (pieces[start].is_space() || pieces[start].is_tab()) {
             start += 1;
         }
         if start >= pieces.len() {
             break;
+        }
+        // A forced break at the start of the paragraph is dropped: PowerPoint
+        // and Word show no empty line above text that starts with breaks. One
+        // that starts a later line is an empty line.
+        if pieces[start].is_break() {
+            if lines.is_empty() {
+                start += 1;
+                continue;
+            }
+            lines.push(LineSpan {
+                start,
+                end: start,
+            });
+            start += 1;
+            available = width.max(1.0);
+            continue;
         }
 
         let mut end = start;
@@ -161,7 +175,13 @@ pub(crate) fn break_lines(pieces: &[Piece], first_width: f64, width: f64) -> Vec
             end: trimmed,
         });
 
-        start = end;
+        // The forced break that ended this line is consumed; a break left at the
+        // start of the next line belongs to that line (it makes it empty).
+        if end < pieces.len() && pieces[end].is_break() {
+            start = end + 1;
+        } else {
+            start = end;
+        }
         available = width.max(1.0);
     }
 
@@ -316,6 +336,24 @@ mod tests {
         let pieces = text(&[('a', 1.0), ('\n', 0.0), ('b', 1.0)]);
         let lines = break_lines(&pieces, 10.0, 10.0);
         assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), 1);
+    }
+
+    #[test]
+    fn a_run_of_breaks_leaves_empty_lines() {
+        let pieces = text(&[('a', 1.0), ('\n', 0.0), ('\n', 0.0), ('b', 1.0)]);
+        let lines = break_lines(&pieces, 10.0, 10.0);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        // The middle line is empty.
+        assert_eq!(lines[1].start, lines[1].end);
+        assert_eq!(lines[2].len(), 1);
+    }
+
+    #[test]
+    fn leading_breaks_are_dropped() {
+        let pieces = text(&[('\n', 0.0), ('\n', 0.0), ('a', 1.0)]);
+        let lines = break_lines(&pieces, 10.0, 10.0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].len(), 1);
     }
 
