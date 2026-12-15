@@ -156,8 +156,9 @@ fn parse_tree_child(
             }
         }
         "graphicFrame" => {
-            ctx.skipped_frames += 1;
-            skip_element(reader, element)?;
+            if let Some(item) = crate::table::read_frame(reader, ctx)? {
+                items.push(item);
+            }
         }
         "AlternateContent" => {
             // `mc:Choice` and `mc:Fallback` describe the same shape twice; the
@@ -326,8 +327,9 @@ fn parse_group(
                     }
                 }
                 "graphicFrame" => {
-                    ctx.skipped_frames += 1;
-                    skip_element(reader, &element)?;
+                    if let Some(item) = crate::table::read_frame(reader, ctx)? {
+                        children.push(item);
+                    }
                 }
                 _ => skip_element(reader, &element)?,
             },
@@ -386,8 +388,9 @@ pub(crate) fn read_template_tree(
                     }
                 }
                 "graphicFrame" => {
-                    ctx.skipped_frames += 1;
-                    skip_element(reader, &element)?;
+                    if let Some(item) = crate::table::read_frame(reader, ctx)? {
+                        tree.items.push(item);
+                    }
                 }
                 _ => skip_element(reader, &element)?,
             },

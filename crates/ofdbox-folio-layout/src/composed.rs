@@ -22,17 +22,19 @@
 //! - vertical writing modes are laid out horizontally;
 //! - `wrap = NoWrap` still breaks at the box width;
 //! - `autofit = Grow` does not resize a shape, only the box used for anchoring;
-//! - tables on a composed page are not typeset yet.
+//! - a table is typeset as one flow block in a box the size of its grid, so a
+//!   table taller than its declared rows reports an overflow.
 
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Autofit, Block, BoxWrap, ComposedDocument, ComposedGroup, ComposedImage, ComposedItem,
-    ComposedPage, ComposedShape, ComposedTable, Diagnostic, DiagnosticCode, Element, FillRule,
-    FixedDocument, FlowBox, FlowDocument, FontAsset, FontProvider, Group, ImageAsset, ImageElement,
-    Inline, LineSpacing, LinkArea, LinkTarget, Margins, Matrix, Page, PageInfo, PageSetup,
-    ParaStyle, Paragraph, PathElement, Point, Rect, Report, ResourceStore, Rotation, Scene, Size,
-    StyleSheet, TextItem, TextLayer, TextLine, TextStyle, Twips, VerticalAlign, WritingMode,
+    Autofit, Block, BoxWrap, ColumnWidth, ComposedDocument, ComposedGroup, ComposedImage,
+    ComposedItem, ComposedPage, ComposedShape, ComposedTable, Diagnostic, DiagnosticCode, Element,
+    FillRule, FixedDocument, FlowBox, FlowDocument, FontAsset, FontProvider, Group, ImageAsset,
+    ImageElement, Inline, Insets, LineSpacing, LinkArea, LinkTarget, Margins, Matrix, Page,
+    PageInfo, PageSetup, ParaStyle, Paragraph, PathElement, Point, Rect, Report, ResourceStore,
+    Rotation, Scene, Size, StyleSheet, Table, TextItem, TextLayer, TextLine, TextStyle, Twips,
+    VerticalAlign, WritingMode,
 };
 
 use crate::{LayoutError, LayoutOptions, layout_with};
@@ -130,6 +132,33 @@ const MAX_GROUP_DEPTH: u32 = 64;
 /// Minimum scale [`Autofit::Shrink`] goes down to.
 const MIN_SHRINK_SCALE: f64 = 0.55;
 
+/// Height assumed for a table row that declares none, in millimetres.
+const DEFAULT_ROW_MM: f64 = 8.0;
+
+/// Slack added to a table's height so its last border is not cut off.
+const TABLE_SLACK_MM: f64 = 1.0;
+
+/// The size a table needs, from its column widths and declared row heights.
+fn table_extent(table: &Table) -> Size {
+    let width: f64 = table
+        .columns
+        .iter()
+        .map(|column| match column.width {
+            ColumnWidth::Twips(width) => width.to_mm(),
+            _ => 0.0,
+        })
+        .sum();
+    let height: f64 = table
+        .rows
+        .iter()
+        .map(|row| row.height.map_or(DEFAULT_ROW_MM, |height| height.to_mm()))
+        .sum();
+    Size::new(
+        width.max(DEFAULT_ROW_MM),
+        height.max(DEFAULT_ROW_MM) + TABLE_SLACK_MM,
+    )
+}
+
 struct Builder<'a, 'b> {
     document: &'a ComposedDocument,
     fonts: &'b mut dyn FontProvider,
@@ -161,7 +190,7 @@ impl Builder<'_, '_> {
             ComposedItem::Shape(shape) => self.shape(shape, parent),
             ComposedItem::Image(image) => self.image(image, parent),
             ComposedItem::Flow(flow) => self.flow(flow, parent),
-            ComposedItem::Table(table) => self.table(table),
+            ComposedItem::Table(table) => self.table(table, parent),
             _ => {
                 self.warn(
                     DiagnosticCode::Unsupported,
@@ -260,11 +289,34 @@ impl Builder<'_, '_> {
         Ok(())
     }
 
-    fn table(&mut self, _table: &ComposedTable) -> Result<(), LayoutError> {
-        self.warn(
-            DiagnosticCode::UnsupportedObject,
-            "a table on a composed page is not typeset yet",
-        );
+    fn table(&mut self, table: &ComposedTable, parent: Matrix) -> Result<(), LayoutError> {
+        let transform = table.transform.then(parent);
+        // A composed table is one flow block in a box the size of its own grid,
+        // so cells, borders, shading and cell text reuse the page engine.
+        let flow = FlowBox {
+            extent: table_extent(&table.table),
+            transform: Matrix::IDENTITY,
+            insets: Insets::default(),
+            anchor: VerticalAlign::Top,
+            wrap: BoxWrap::Wrap,
+            autofit: Autofit::None,
+            writing_mode: WritingMode::Horizontal,
+            columns: 1,
+            blocks: vec![Block::Table(table.table.clone())],
+            link: None,
+        };
+        let (boxed, _scale) = self.typeset_box(&flow)?;
+        let FixedDocument { pages, report, .. } = boxed;
+        self.report.extend(report.diagnostics);
+        let Some(mut page) = pages.into_iter().next() else {
+            return Ok(());
+        };
+        for element in &mut page.content.root.children {
+            rehome_element(self.resources, element);
+            apply_transform(element, transform);
+        }
+        self.elements.append(&mut page.content.root.children);
+        self.text.append(page.text, transform);
         Ok(())
     }
 

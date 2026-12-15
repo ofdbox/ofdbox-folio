@@ -6,11 +6,11 @@
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Align, Autofit, Block, ComposedDocument, ComposedGroup, ComposedImage, ComposedItem,
-    ComposedPage, ComposedShape, ComposedTable, DiagnosticCode, Element, FlowBox, FontError,
-    FontProvider, FontRequest, Geometry, ImageAsset, ImageFormat, Inline, Insets, Matrix, Metadata,
-    Paint, ParaStyle, Paragraph, Rect, Rgba, Rotation, Size, Table, TextRun, TextStyle, Twips,
-    VerticalAlign,
+    Align, Autofit, Block, Cell, Column, ColumnWidth, ComposedDocument, ComposedGroup,
+    ComposedImage, ComposedItem, ComposedPage, ComposedShape, ComposedTable, DiagnosticCode,
+    Element, FlowBox, FontError, FontProvider, FontRequest, Geometry, ImageAsset, ImageFormat,
+    Inline, Insets, Matrix, Metadata, Paint, ParaStyle, Paragraph, Rect, Rgba, Rotation, Row, Size,
+    Table, TextRun, TextStyle, Twips, VerticalAlign,
 };
 use ofdbox_folio_layout::{LayoutError, layout_composed};
 
@@ -413,22 +413,41 @@ fn a_missing_picture_is_reported() {
 }
 
 #[test]
-fn table_is_reported_instead_of_silently_dropped() {
+fn a_table_is_typeset_at_its_own_origin() {
     let Some(mut fonts) = fonts() else {
         return;
     };
     let mut page = slide(Size::new(100.0, 60.0));
-    page.items.push(ComposedItem::Table(ComposedTable::new(
-        Table::default(),
-    )));
+    let mut table = Table::new(vec![
+        Column {
+            width: ColumnWidth::Twips(Twips::from_mm(40.0)),
+        },
+        Column {
+            width: ColumnWidth::Twips(Twips::from_mm(40.0)),
+        },
+    ]);
+    table.rows.push(Row::new(vec![
+        Cell::new(vec![Block::Paragraph(paragraph("左"))]),
+        Cell::new(vec![Block::Paragraph(paragraph("右"))]),
+    ]));
+    table.rows[0].height = Some(Twips::from_mm(10.0));
+    let mut composed = ComposedTable::new(table);
+    composed.transform = Matrix::translate(20.0, 15.0);
+    page.items.push(ComposedItem::Table(composed));
+
     let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
-    assert!(fixed.pages[0].content.root.children.is_empty());
+    // Both cells were drawn and their text reached the text layer.
+    assert!(!fixed.pages[0].content.root.children.is_empty());
+    let text = fixed.pages[0].text.plain_text();
+    assert!(text.contains('左') && text.contains('右'), "{text}");
     assert!(
-        fixed
+        !fixed
             .report
             .diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == DiagnosticCode::UnsupportedObject)
+            .any(|diagnostic| diagnostic.code == DiagnosticCode::UnsupportedObject),
+        "{:?}",
+        fixed.report.diagnostics
     );
 }
 

@@ -1,4 +1,4 @@
-//! PPTX (PresentationML) adaptation layer for OFDBox Folio.
+﻿//! PPTX (PresentationML) adaptation layer for OFDBox Folio.
 //!
 //! Reads a `.pptx` package into [`ofdbox_folio_ir::ComposedDocument`]: one
 //! composed page per slide, sized in millimetres, ready for
@@ -31,6 +31,7 @@ mod presentation;
 mod preset;
 mod shape;
 mod slide;
+mod table;
 mod template;
 mod text;
 mod theme;

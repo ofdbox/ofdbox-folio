@@ -1,4 +1,4 @@
-# Composed IR
+﻿# Composed IR
 
 Status: implemented in `crates/ofdbox-folio-ir/src/composed.rs`, typeset by
 `ofdbox_folio_layout::layout_composed`. Branch `feat/pptx-support`.
@@ -106,7 +106,7 @@ ComposedItem = Group | Shape | Image | Flow | Table
   Shape  { geometry, transform, fill, stroke, rule, text: Option<FlowBox>, link }
   Image  { asset, rect (source crop, mm), transform, alpha, link }
   Flow   (FlowBox)
-  Table  { table, transform }                    # not typeset yet
+  Table  { table, transform }                    # a flow::Table at an origin
 
 FlowBox
   extent (mm), transform, insets, anchor, wrap, autofit, writing_mode,
@@ -166,7 +166,7 @@ Known costs and side effects:
 | `p:sp` | `Shape` (geometry from `prstGeom`/`custGeom`, `text` from `p:txBody`) |
 | `p:pic` | `Image` (crop from `a:srcRect`) |
 | `p:grpSp` | `Group` (`chOff`/`chExt` → transform) |
-| `p:graphicFrame` / `a:tbl` | `Table` (not typeset yet) |
+| `p:graphicFrame` / `a:tbl` | `Table` |
 | `p:txBody` | `FlowBox` (`bodyPr` → extent/insets/anchor/wrap/autofit, `a:p` → blocks) |
 | `a:hlinkClick` | `Shape::link` / `FlowBox::link` (run-level links stay `flow::Inline::Link`) |
 | master, layout, theme, `clrMap`, `txStyles`, `p:style` | resolved by the adapter; nothing reaches the model |

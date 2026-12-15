@@ -113,7 +113,7 @@ cargo run -p ofdbox-folio --example docx_to_ofd -- input.docx output.ofd
 - GPU 后端覆盖实色填充、描边、线性渐变、裁剪、atlas 文字和 RGBA 图片；径向渐变和混合模式仅 CPU 支持。
 - OFD 的 Pattern/Mesh 填充尚未写出；PDF 的平铺 Pattern 和 JPEG2000 尚未读取。
 - DOCX 在打开时立即排版，页数与排版耗时都在打开阶段支付；页面缓存缓存的是排版后的页面，而不是延迟解析。PPTX 同理，组版后立即排版。
-- PPTX 读取是对 PowerPoint 的近似：除 rect/roundRect/ellipse/line 外的预设几何退化为外接矩形，表格、图表与图示只记诊断不绘制，动画忽略。主题色与主题字体已解析；版式/母版的占位符定位与 `p:txStyles` 级联已生效。
+- PPTX 读取是对 PowerPoint 的近似：已实现的多边形、箭头、星形、chevron、加减号、圆环与流程图形状之外的预设几何退化为外接矩形，表格样式表以普通网格代替，图表与图示只记诊断不绘制，动画忽略。主题色与主题字体已解析；版式/母版的占位符定位与 `p:txStyles` 级联已生效。
 - DOCX 排版只是近似 Word（不保证逐行一致）；表格、页眉页脚的保真度仍在打磨。
 
 ## 状态与路线图

@@ -1,4 +1,4 @@
-//! Shape properties: transform, geometry, fill and line.
+﻿//! Shape properties: transform, geometry, fill and line.
 //!
 //! Everything here works on one `p:sp`'s `p:spPr` subtree and converts EMU to
 //! millimetres on the way out, so the rest of the adapter never sees a DrawingML
@@ -43,8 +43,10 @@ pub(crate) struct ParseCtx {
     pub theme_colours: usize,
     /// Number of custom geometries that were skipped.
     pub skipped_custom_geometry: usize,
-    /// Number of graphic frames (tables, charts, diagrams) that were skipped.
+    /// Number of graphic frames (charts, diagrams) that were skipped.
     pub skipped_frames: usize,
+    /// Number of tables whose style sheet was replaced by a plain grid.
+    pub table_styles_ignored: usize,
     /// Number of `mc:AlternateContent` blocks that were skipped.
     pub skipped_alternate_content: usize,
     /// Number of shapes without a placement of their own.
@@ -142,8 +144,17 @@ impl ParseCtx {
             self.warn(
                 DiagnosticCode::UnsupportedObject,
                 format!(
-                    "{} table/chart/diagram frame(s) were not read yet",
+                    "{} chart/diagram frame(s) were not read yet",
                     self.skipped_frames
+                ),
+            );
+        }
+        if self.table_styles_ignored > 0 {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "{} table style(s) were not applied; a plain grid was drawn instead",
+                    self.table_styles_ignored
                 ),
             );
         }
@@ -664,7 +675,7 @@ fn parse_background_properties(
     }
 }
 
-fn parse_xfrm(
+pub(crate) fn parse_xfrm(
     reader: &mut XmlReader<'_>,
     element: &quick_xml::events::BytesStart<'_>,
     has_children: bool,
@@ -938,7 +949,7 @@ fn parse_gs_list(
 }
 
 /// Read the first colour inside the current element, then consume to its end.
-fn parse_first_color(
+pub(crate) fn parse_first_color(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
 ) -> Result<Option<Rgba>, PptxError> {

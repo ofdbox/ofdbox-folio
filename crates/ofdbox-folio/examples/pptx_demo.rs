@@ -1,4 +1,4 @@
-//! Builds a small presentation, opens it through the reader and renders every
+﻿//! Builds a small presentation, opens it through the reader and renders every
 //! slide to PNG.
 //!
 //! ```text
@@ -292,6 +292,82 @@ fn shapes_slide() -> String {
     )
 }
 
+/// A table: a header row, a banded body, a horizontal merge and a vertical one.
+fn table_slide() -> String {
+    let header = ["季度", "收入", "成本", "利润"];
+    let body = [
+        ["2023 Q1", "120", "80", "40"],
+        ["2023 Q2", "135", "88", "47"],
+        ["2023 Q3", "128", "84", "44"],
+    ];
+    let mut rows = String::new();
+    rows.push_str(r#"<a:tr h="620000">"#);
+    for title in header {
+        rows.push_str(&format!(
+            r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="zh-CN" sz="1600" b="1">
+                   <a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:rPr>
+                   <a:t>{title}</a:t></a:r></a:p></a:txBody>
+               <a:tcPr anchor="ctr"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:tcPr></a:tc>"#
+        ));
+    }
+    rows.push_str("</a:tr>");
+    for (index, values) in body.iter().enumerate() {
+        rows.push_str(r#"<a:tr h="480000">"#);
+        for (column, value) in values.iter().enumerate() {
+            let align = if column == 0 { "l" } else { "r" };
+            rows.push_str(&format!(
+                r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>
+                     <a:p><a:pPr algn="{align}"/><a:r><a:rPr lang="zh-CN" sz="1400"/><a:t>{value}</a:t></a:r></a:p></a:txBody>
+                   <a:tcPr anchor="ctr"/></a:tc>"#
+            ));
+        }
+        rows.push_str("</a:tr>");
+        // The first data cell of the first two rows is merged vertically.
+        if index == 1 {
+            continue;
+        }
+    }
+    // A row with a cell spanning two columns, and a vertically merged pair.
+    rows.push_str(
+        r#"<a:tr h="480000">
+             <a:tc gridSpan="2"><a:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="zh-CN" sz="1400"/><a:t>合并两列</a:t></a:r></a:p></a:txBody>
+               <a:tcPr anchor="ctr"><a:solidFill><a:srgbClr val="E7E6E6"/></a:solidFill></a:tcPr></a:tc>
+             <a:tc><a:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="zh-CN" sz="1400"/><a:t>普通</a:t></a:r></a:p></a:txBody>
+               <a:tcPr anchor="ctr"/></a:tc>
+             <a:tc><a:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="zh-CN" sz="1400"/><a:t>普通</a:t></a:r></a:p></a:txBody>
+               <a:tcPr anchor="ctr"/></a:tc>
+           </a:tr>"#,
+    );
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="{P}" xmlns:a="{A}" xmlns:r="{R}">
+  <p:cSld><p:spTree>
+    <p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:lstStyle/>
+        <a:p><a:r><a:rPr lang="zh-CN"/><a:t>表格</a:t></a:r></a:p></p:txBody></p:sp>
+    <p:graphicFrame>
+      <p:nvGraphicFramePr><p:cNvPr id="20" name="Table 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+      <p:xfrm><a:off x="914400" y="1700000"/><a:ext cx="10972800" cy="2600000"/></p:xfrm>
+      <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+        <a:tbl>
+          <a:tblPr firstRow="1"><a:tableStyleId>{{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}}</a:tableStyleId></a:tblPr>
+          <a:tblGrid>
+            <a:gridCol w="2743200"/><a:gridCol w="2743200"/>
+            <a:gridCol w="2743200"/><a:gridCol w="2743200"/>
+          </a:tblGrid>{rows}
+        </a:tbl>
+      </a:graphicData></a:graphic>
+    </p:graphicFrame>
+  </p:spTree></p:cSld>
+</p:sld>"#
+    )
+}
+
 fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let theme = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -464,6 +540,7 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
   <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
   <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
   <Override PartName="/ppt/slides/slide3.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slides/slide4.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
   <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
 </Types>"#;
 
@@ -471,7 +548,7 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:p="{P}" xmlns:a="{A}" xmlns:r="{R}">
   <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
-  <p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId3"/><p:sldId id="258" r:id="rId4"/></p:sldIdLst>
+  <p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId3"/><p:sldId id="258" r:id="rId4"/><p:sldId id="259" r:id="rId5"/></p:sldIdLst>
   <p:sldSz cx="12192000" cy="6858000"/>
   <p:notesSz cx="6858000" cy="9144000"/>
 </p:presentation>"#
@@ -491,6 +568,7 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
   <Relationship Id="rId2" Type="{R}/slide" Target="slides/slide1.xml"/>
   <Relationship Id="rId3" Type="{R}/slide" Target="slides/slide2.xml"/>
   <Relationship Id="rId4" Type="{R}/slide" Target="slides/slide3.xml"/>
+  <Relationship Id="rId5" Type="{R}/slide" Target="slides/slide4.xml"/>
 </Relationships>"#
     );
 
@@ -551,6 +629,11 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             text(&slide_two_rels),
         ),
         ("ppt/slides/slide3.xml", text(&shapes_slide())),
+        ("ppt/slides/slide4.xml", text(&table_slide())),
+        (
+            "ppt/slides/_rels/slide4.xml.rels",
+            text(&slide_one_rels),
+        ),
         (
             "ppt/slides/_rels/slide3.xml.rels",
             text(&slide_one_rels),
