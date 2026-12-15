@@ -113,7 +113,7 @@ cargo run -p ofdbox-folio --example docx_to_ofd -- input.docx output.ofd
 - GPU 后端覆盖实色填充、描边、线性渐变、裁剪、atlas 文字和 RGBA 图片；径向渐变和混合模式仅 CPU 支持。
 - OFD 的 Pattern/Mesh 填充尚未写出；PDF 的平铺 Pattern 和 JPEG2000 尚未读取。
 - DOCX 在打开时立即排版，页数与排版耗时都在打开阶段支付；页面缓存缓存的是排版后的页面，而不是延迟解析。PPTX 同理，组版后立即排版。
-- PPTX 读取是对 PowerPoint 的近似：已实现的多边形、箭头、星形、chevron、加减号、圆环与流程图形状之外的预设几何退化为外接矩形，表格样式表以普通网格代替，图表、图示与 WMF/EMF 图片只记诊断不绘制，`a:lstStyle` 覆盖与阴影尚未生效，动画忽略。主题色与主题字体、版式/母版的占位符定位与 `p:txStyles` 级联、主题背景填充（`p:bgRef`）与图片背景均已解析；项目符号保留自身的字体、颜色与字号；图片的颜色效果（`a:duotone`、`a:lum`、`a:grayscl`、`a:biLevel`）会绘制，但当 `a:duotone` 同时带 tint 与饱和度修饰时，配色与 PowerPoint 略有出入。真实样例可用 `scripts/pptx-compare.ps1` 与 PowerPoint 逐页对比。
+- PPTX 读取是对 PowerPoint 的近似：已实现的多边形、箭头、星形、chevron、加减号、圆环与流程图形状之外的预设几何退化为外接矩形，表格样式表以普通网格代替，图表、图示与 WMF/EMF 图片只记诊断不绘制，`a:lstStyle` 覆盖与内阴影、发光、倒影尚未生效，动画忽略。主题色与主题字体、版式/母版的占位符定位与 `p:txStyles` 级联、主题背景填充（`p:bgRef`）与图片背景均已解析；项目符号保留自身的字体、颜色与字号；图片的颜色效果（`a:duotone`、`a:lum`、`a:grayscl`、`a:biLevel`）会绘制，形状、图片与文字 run 的 `a:outerShdw` 外阴影由 CPU 渲染器绘制（tiny-skia 与 wgpu 后端暂未绘制）。当 `a:duotone` 同时带 tint 与饱和度修饰时，配色与 PowerPoint 略有出入。真实样例可用 `scripts/pptx-compare.ps1` 与 PowerPoint 逐页对比。
 - DOCX 排版只是近似 Word（不保证逐行一致）；表格、页眉页脚的保真度仍在打磨。
 
 ## 状态与路线图
