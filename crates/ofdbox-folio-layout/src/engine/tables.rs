@@ -1,4 +1,4 @@
-﻿//! tables layout.
+//! tables layout.
 
 use std::ops::Range;
 
@@ -1493,6 +1493,7 @@ impl<'a> Engine<'a> {
     ) {
         let key = FontKey::new(&style.family.name, style.bold, style.italic);
         let size = style.size.to_mm();
+        let tracking = style.letter_spacing.to_mm();
         let chars: Vec<char> = text.chars().collect();
         for (position, &ch) in chars.iter().enumerate() {
             if ch == '\n' {
@@ -1524,7 +1525,9 @@ impl<'a> Engine<'a> {
             if missing {
                 self.missing_chars += 1;
             }
-            pieces.push(Piece::text(ch, width * size, index));
+            // The run's tracking is an absolute amount, so it is added to the
+            // face advance rather than scaled with the font size.
+            pieces.push(Piece::text(ch, width * size + tracking, index));
             // East Asian typography puts a gap between Chinese and Latin text.
             // It belongs to the advance of the character before the boundary, so
             // the glyphs after it shift and a line break can still drop it.

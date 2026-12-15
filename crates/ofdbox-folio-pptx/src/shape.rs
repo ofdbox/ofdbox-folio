@@ -63,8 +63,6 @@ pub(crate) struct ParseCtx {
     pub theme_font_runs: usize,
     /// Number of runs with an explicit baseline shift.
     pub baseline_shifts: usize,
-    /// Number of runs with explicit letter spacing.
-    pub letter_spacing_runs: usize,
     /// Number of runs with small caps or all caps.
     pub small_caps_runs: usize,
     /// Number of runs with a highlight.
@@ -223,12 +221,12 @@ impl ParseCtx {
                 ),
             );
         }
-        let metrics = self.letter_spacing_runs + self.small_caps_runs;
-        if metrics > 0 {
+        if self.small_caps_runs > 0 {
             self.warn(
                 DiagnosticCode::Unsupported,
                 format!(
-                    "{metrics} run(s) set letter spacing or capitals, which are not reproduced"
+                    "{} run(s) set capitals, which are not reproduced",
+                    self.small_caps_runs
                 ),
             );
         }
@@ -489,42 +487,79 @@ impl FillSpec {
     }
 }
 
-/// A DrawingML path gradient: concentric ellipses around a focus, reaching the
-/// farthest corner of the box at the last stop.
+/// A DrawingML path gradient: concentric circles around a focus.
+///
+/// PowerPoint reaches the last stop at the box's farthest corner and measures
+/// its ramp by the squared distance from the focus (`t = (distance / reach)²`
+/// in the pixels its renderer produces), while the IR's radial gradient is
+/// linear in the distance. The ramp is therefore resampled over the distance so
+/// that the squared parameter is drawn as a piecewise-linear one.
 fn radial_gradient(
     stops: &[GradientStop],
     extent: Size,
     focus_x: f64,
     focus_y: f64,
 ) -> Paint {
-    let centre = Point::new(focus_x * extent.width, focus_y * extent.height);
-    let reach = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
-        .iter()
-        .map(|(x, y)| ((x - focus_x).powi(2) + (y - focus_y).powi(2)).sqrt())
-        .fold(0.0_f64, f64::max);
     let width = extent.width.max(0.0);
     let height = extent.height.max(0.0);
-    let major = reach * width.max(height);
-    let minor = reach * width.min(height);
-    let (eccentricity, angle) = if major > 0.0 {
-        let ratio = (minor / major).clamp(0.0, 1.0);
-        (
-            (1.0 - ratio * ratio).max(0.0).sqrt(),
-            if width >= height { 0.0 } else { 90.0 },
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    let centre = Point::new(focus_x * width, focus_y * height);
+    let reach = [(0.0, 0.0), (width, 0.0), (0.0, height), (width, height)]
+        .iter()
+        .map(|(x, y)| ((x - centre.x).powi(2) + (y - centre.y).powi(2)).sqrt())
+        .fold(0.0_f64, f64::max);
+    if reach <= 0.0 || stops.is_empty() {
+        return Paint::Color(stops.first().map_or(Rgba::BLACK, |stop| stop.color));
+    }
+    const STEPS: usize = 32;
+    let mut sampled = Vec::with_capacity(STEPS + 1);
+    for step in 0..=STEPS {
+        let distance = step as f64 / STEPS as f64;
+        sampled.push(GradientStop {
+            offset: distance,
+            color: stop_color(stops, distance * distance),
+        });
+    }
     Paint::RadialGradient(RadialGradient {
         start_center: centre,
         start_radius: 0.0,
         end_center: centre,
-        end_radius: major,
-        stops: stops.to_vec(),
+        end_radius: reach,
+        stops: sampled,
         extend: ofdbox_folio_ir::GradientExtend::Pad,
-        eccentricity,
-        angle,
+        eccentricity: 0.0,
+        angle: 0.0,
     })
+}
+
+/// The colour of a stop list at `offset`, linearly interpolated between stops.
+fn stop_color(stops: &[GradientStop], offset: f64) -> Rgba {
+    let Some(first) = stops.first() else {
+        return Rgba::BLACK;
+    };
+    if offset <= first.offset {
+        return first.color;
+    }
+    for pair in stops.windows(2) {
+        let (from, to) = (&pair[0], &pair[1]);
+        if offset <= to.offset {
+            let span = to.offset - from.offset;
+            let t = if span <= 0.0 {
+                1.0
+            } else {
+                (offset - from.offset) / span
+            };
+            let mix = |a: u8, b: u8| {
+                (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8
+            };
+            return Rgba::new(
+                mix(from.color.r, to.color.r),
+                mix(from.color.g, to.color.g),
+                mix(from.color.b, to.color.b),
+                mix(from.color.a, to.color.a),
+            );
+        }
+    }
+    stops[stops.len() - 1].color
 }
 
 /// The line a gradient of the given angle runs along inside a box.
@@ -1687,6 +1722,35 @@ mod tests {
             }
             other => panic!("expected a gradient, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_path_gradient_measures_its_ramp_by_squared_distance() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:xfrm><a:ext cx="1828800" cy="914400"/></a:xfrm>
+               <a:gradFill><a:gsLst>
+                 <a:gs pos="0"><a:srgbClr val="000000"/></a:gs>
+                 <a:gs pos="100000"><a:srgbClr val="FFFFFF"/></a:gs>
+               </a:gsLst><a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path></a:gradFill></p:spPr>"#,
+        );
+        let fill = properties.fill.expect("fill");
+        let ofdbox_folio_ir::Paint::RadialGradient(radial) = fill.build(Size::new(50.8, 25.4)) else {
+            panic!("expected a radial gradient");
+        };
+        // The focus is the centre, so the farthest corner is
+        // sqrt(25.4² + 12.7²) mm away.
+        let reach = (25.4_f64.powi(2) + 12.7_f64.powi(2)).sqrt();
+        assert!((radial.end_radius - reach).abs() < 1e-9);
+        assert_eq!(radial.eccentricity, 0.0);
+        assert_eq!(radial.stops[0].color, Rgba::BLACK);
+        assert_eq!(radial.stops[radial.stops.len() - 1].color, Rgba::WHITE);
+        // Halfway out, the ramp is a quarter of the way to white.
+        let half = radial
+            .stops
+            .iter()
+            .find(|stop| (stop.offset - 0.5).abs() < 1e-9)
+            .expect("a stop at half the radius");
+        assert!((i32::from(half.color.r) - 64).abs() <= 1, "{half:?}");
     }
 
     #[test]

@@ -483,6 +483,9 @@ pub struct TextStyle {
     pub superscript: bool,
     /// Subscript.
     pub subscript: bool,
+    /// Extra advance added after every character, in twips; negative values
+    /// condense the text.
+    pub letter_spacing: Twips,
 }
 
 impl Default for TextStyle {
@@ -497,6 +500,7 @@ impl Default for TextStyle {
             color: Rgba::BLACK,
             superscript: false,
             subscript: false,
+            letter_spacing: Twips::ZERO,
         }
     }
 }

@@ -740,9 +740,10 @@ fn scale_para_style(style: &mut ParaStyle, scale: f64) {
 /// Scale a run's text metrics for `autofit = shrink`.
 ///
 /// Same rule as [`scale_para_style`]: a length added to
-/// [`ofdbox_folio_ir::TextStyle`] (letter spacing, for example) belongs here.
+/// [`ofdbox_folio_ir::TextStyle`] belongs here.
 fn scale_text_style(style: &mut TextStyle, scale: f64) {
     style.size = scale_twips(style.size, scale);
+    style.letter_spacing = scale_twips(style.letter_spacing, scale);
 }
 
 fn scale_twips(value: Twips, scale: f64) -> Twips {

@@ -577,6 +577,35 @@ fn a_shape_shadow_wraps_the_shape_and_its_text() {
 }
 
 #[test]
+fn letter_spacing_adds_tracking_after_every_character() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let build = |spacing: f64| {
+        let mut page = slide(Size::new(100.0, 60.0));
+        let style = TextStyle {
+            size: Twips::from_pt(12.0),
+            letter_spacing: Twips::from_pt(spacing),
+            ..TextStyle::default()
+        };
+        page.items.push(ComposedItem::Flow(FlowBox::new(
+            Size::new(90.0, 20.0),
+            vec![Block::Paragraph(Paragraph::plain("abcd", style))],
+        )));
+        page
+    };
+    let plain = layout_composed(&deck(build(0.0)), &mut fonts).expect("layout");
+    let tracked = layout_composed(&deck(build(2.0)), &mut fonts).expect("layout");
+    let plain_width = plain.pages[0].text.items[0].bbox.width;
+    let tracked_width = tracked.pages[0].text.items[0].bbox.width;
+    // Four characters, two points of tracking each.
+    assert!(
+        (tracked_width - plain_width - Twips::from_pt(8.0).to_mm()).abs() < 1e-9,
+        "plain {plain_width}, tracked {tracked_width}"
+    );
+}
+
+#[test]
 fn text_align_is_honoured_inside_the_box() {
     let Some(mut fonts) = fonts() else {
         return;
