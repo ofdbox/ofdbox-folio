@@ -4,6 +4,53 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0] - 2026-12-15
+
+The first release where flow layout and the DOCX reader follow the OOXML rules Word 2021
+applies, and where Word-exported CJK PDFs decode their Type0 text correctly.
+
+### Added
+
+- **DOCX**: character-unit indents (`w:leftChars`, `w:rightChars`, `w:firstLineChars`,
+  `w:hangingChars`) and the newer `w:start`/`w:end` names; line-unit spacing (`w:beforeLines`,
+  `w:afterLines`) resolved against the paragraph's own single line height; `w:contextualSpacing`.
+- **DOCX**: table style paragraph spacing (`w:style/w:pPr`) and conditional formats
+  (`w:tblStylePr/w:pPr`, selected through `w:tblLook`, including first/last column and last
+  row) applied to the cells.
+- **IR**: `FloatingObject::align` (`wp:align`), `text_distance` (`distL`/`distR`/`distT`/`distB`),
+  `Paragraph::mark` (paragraph-mark character style) and `ParaStyle::space_before_lines` /
+  `space_after_lines`; `wrapTight`/`wrapThrough` are laid out as square wrapping.
+- **OFD**: equivalent code points (em dash, fullwidth hyphen, presentation forms) so a glyph the
+  font only knows under another code point is drawn.
+- **Reader**: format detection by content signature instead of the file extension.
+- **CI**: manual macOS and HarmonyOS workflows; the release workflow verifies before publishing
+  and a manual dispatch runs against an explicit tag.
+
+### Fixed
+
+- **PDF**: the font cache is keyed by the font's identity as well as its embedded program. Word
+  reuses one SimSun program through a simple font and a Type0 font; the shared cache made CJK
+  text decode one byte at a time ("Sd,/EK/EG BRA/E" instead of "THINKING BRAIN").
+- **Layout**: anchors follow the OOXML rules: paragraph-relative offsets start at the paragraph
+  top for every wrap mode, `wp:align` positions the object, text distances widen the wrap band,
+  a paragraph and its anchored picture move together, square pictures are pre-placed before the
+  page flows so their exclusion areas exist while paragraphs break, a paragraph that reaches a
+  float continues through the wrapped path, planned floats are recomputed after reflow and drawn
+  once, a table cell closes the paragraph flow so its trailing space no longer inflates the row,
+  and an empty paragraph line is measured with the paragraph mark's font.
+- **DOCX**: `w:docDefaults` is read up to its own end tag instead of stopping at
+  `w:rPrDefault`; empty paragraphs (`<w:p/>`) and their spacing are kept; adjacent paragraph
+  spacing collapses to the larger value; anchored images stay with the paragraph that carries
+  them; an image reference written on a start tag is found.
+- **CI**: the tree passes fmt, clippy and the workspace tests on macOS too; the layout tests
+  find the system faces there instead of skipping.
+
+### Notes
+
+- `Paragraph` gained `mark` and `ParaStyle` gained `space_before_lines`/`space_after_lines`;
+  struct literals need the new fields (`Paragraph::new` and `Paragraph::plain` set them).
+- MSRV stays 1.89 for the default feature set; `hayro-syntax` still needs 1.92.
+
 ## [0.0.2] - 2026-12-13
 
 The first release with the standalone `hayro-syntax` backend next to the `lopdf` one, and the
@@ -59,5 +106,6 @@ first where a password-protected document opens in both.
 Initial publish of the workspace: IR, layout, render, OFD/PDF adapters and the `ofdbox-folio`
 facade.
 
+[0.1.0]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.1.0
 [0.0.2]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.0.2
 [0.0.1]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.0.1
