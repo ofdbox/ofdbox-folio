@@ -220,6 +220,78 @@ fn picture() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(png)
 }
 
+/// The presets the third slide puts on one page.
+const SHAPES: &[&str] = &[
+    "triangle",
+    "rtTriangle",
+    "diamond",
+    "parallelogram",
+    "trapezoid",
+    "hexagon",
+    "pentagon",
+    "octagon",
+    "chevron",
+    "rightArrow",
+    "leftArrow",
+    "upArrow",
+    "downArrow",
+    "leftRightArrow",
+    "upDownArrow",
+    "star4",
+    "star5",
+    "star6",
+    "plus",
+    "minus",
+    "donut",
+    "flowChartTerminator",
+    "flowChartData",
+    "flowChartDecision",
+];
+
+/// A grid of preset geometries, one per cell, labelled with its preset name.
+fn shapes_slide() -> String {
+    let mut shapes = String::new();
+    for (index, preset) in SHAPES.iter().enumerate() {
+        let column = (index % 6) as i64;
+        let row = (index / 6) as i64;
+        let x = 720_000 + column * 1_980_000;
+        let y = 900_000 + row * 1_460_000;
+        let width = 1_620_000;
+        let height = 1_150_000;
+        let id = index + 10;
+        // A double arrow with both heads at their default size has no body left
+        // in a box this shape, so give it a visible shaft.
+        let adjustments = if matches!(*preset, "leftRightArrow" | "upDownArrow") {
+            r#"<a:avLst><a:gd name="adj1" fmla="val 25000"/></a:avLst>"#
+        } else {
+            ""
+        };
+        shapes.push_str(&format!(
+            r#"
+    <p:sp><p:nvSpPr><p:cNvPr id="{id}" name="{preset}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{width}" cy="{height}"/></a:xfrm>
+        <a:prstGeom prst="{preset}">{adjustments}</a:prstGeom>
+        <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+        <a:ln w="12700"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:ln></p:spPr>
+      <p:txBody><a:bodyPr anchor="ctr" lIns="0" tIns="0" rIns="0" bIns="0"/><a:lstStyle/>
+        <a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="800">
+          <a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:rPr>
+          <a:t>{preset}</a:t></a:r></a:p></p:txBody></p:sp>"#
+        ));
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="{P}" xmlns:a="{A}" xmlns:r="{R}">
+  <p:cSld><p:spTree>
+    <p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+      <p:spPr/>
+      <p:txBody><a:bodyPr/><a:lstStyle/>
+        <a:p><a:r><a:rPr lang="zh-CN"/><a:t>预设几何</a:t></a:r></a:p></p:txBody></p:sp>{shapes}
+  </p:spTree></p:cSld>
+</p:sld>"#
+    )
+}
+
 fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let theme = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -391,6 +463,7 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
   <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
   <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
   <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slides/slide3.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
   <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
 </Types>"#;
 
@@ -398,7 +471,7 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:p="{P}" xmlns:a="{A}" xmlns:r="{R}">
   <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
-  <p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId3"/></p:sldIdLst>
+  <p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId3"/><p:sldId id="258" r:id="rId4"/></p:sldIdLst>
   <p:sldSz cx="12192000" cy="6858000"/>
   <p:notesSz cx="6858000" cy="9144000"/>
 </p:presentation>"#
@@ -417,6 +490,7 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
   <Relationship Id="rId1" Type="{R}/slideMaster" Target="slideMasters/slideMaster1.xml"/>
   <Relationship Id="rId2" Type="{R}/slide" Target="slides/slide1.xml"/>
   <Relationship Id="rId3" Type="{R}/slide" Target="slides/slide2.xml"/>
+  <Relationship Id="rId4" Type="{R}/slide" Target="slides/slide3.xml"/>
 </Relationships>"#
     );
 
@@ -475,6 +549,11 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         (
             "ppt/slides/_rels/slide2.xml.rels",
             text(&slide_two_rels),
+        ),
+        ("ppt/slides/slide3.xml", text(&shapes_slide())),
+        (
+            "ppt/slides/_rels/slide3.xml.rels",
+            text(&slide_one_rels),
         ),
         ("ppt/media/image1.png", picture()?),
     ])

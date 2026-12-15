@@ -391,6 +391,13 @@ pub(crate) enum GeometryKind {
     Ellipse,
     /// A straight line from the top-left to the bottom-right of the box.
     Line,
+    /// A preset that [`crate::preset`] draws as a path.
+    Preset {
+        /// The `prst` name.
+        name: String,
+        /// Its guides, in hundred-thousandths.
+        adjust: crate::preset::Adjust,
+    },
     /// A preset this slice does not implement.
     Unsupported(String),
 }
@@ -418,6 +425,11 @@ impl GeometryKind {
                 (ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)), false)
             }
             Self::Unsupported(_) => (ofdbox_folio_ir::Geometry::Rect(rect), true),
+            Self::Preset { name, adjust } => match crate::preset::build(name, width, height, adjust)
+            {
+                Some(path) => (ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)), false),
+                None => (ofdbox_folio_ir::Geometry::Rect(rect), true),
+            },
         }
     }
 }
@@ -731,7 +743,7 @@ fn parse_prst_geom(
     has_children: bool,
 ) -> Result<GeometryKind, PptxError> {
     let preset = attr(element, "prst").unwrap_or_default();
-    let mut adjust = None;
+    let mut guides: crate::preset::Adjust = Vec::new();
     if has_children {
         // The adjustment list is the only nested child, so a depth counter is
         // enough to know which end tag closes the geometry itself.
@@ -741,8 +753,8 @@ fn parse_prst_geom(
                 quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
                     "avLst" => depth += 1,
                     "gd" => {
-                        if let Some(value) = guide_adjust(&child) {
-                            adjust = Some(value);
+                        if let Some(guide) = guide_value(&child) {
+                            guides.push(guide);
                         }
                         skip_element(reader, &child)?;
                     }
@@ -750,9 +762,9 @@ fn parse_prst_geom(
                 },
                 quick_xml::events::Event::Empty(child) => {
                     if child.local_name().as_ref() == "gd"
-                        && let Some(value) = guide_adjust(&child)
+                        && let Some(guide) = guide_value(&child)
                     {
-                        adjust = Some(value);
+                        guides.push(guide);
                     }
                 }
                 quick_xml::events::Event::End(_) => {
@@ -772,10 +784,18 @@ fn parse_prst_geom(
         "rect" => GeometryKind::Rect,
         "roundRect" => GeometryKind::RoundRect {
             // DrawingML's default corner fraction for roundRect.
-            adjust: adjust.unwrap_or(16_667.0 / 100_000.0),
+            adjust: guides
+                .iter()
+                .find(|(name, _)| name == "adj")
+                .map(|(_, value)| *value / 100_000.0)
+                .unwrap_or(16_667.0 / 100_000.0),
         },
         "ellipse" => GeometryKind::Ellipse,
         "line" | "straightConnector1" => GeometryKind::Line,
+        other if crate::preset::is_supported(other) => GeometryKind::Preset {
+            name: other.to_owned(),
+            adjust: guides,
+        },
         other => {
             ctx.unsupported_presets.insert(other.to_owned());
             GeometryKind::Unsupported(other.to_owned())
@@ -783,19 +803,15 @@ fn parse_prst_geom(
     })
 }
 
-/// Read the adjustment value from `a:gd fmla="val 16667"` and return it as a
-/// fraction; guide values are in hundred-thousandths.
-fn guide_adjust(element: &quick_xml::events::BytesStart<'_>) -> Option<f64> {
+/// Read one `a:gd` guide, keeping its raw hundred-thousandths value.
+fn guide_value(element: &quick_xml::events::BytesStart<'_>) -> Option<(String, f64)> {
     let name = attr(element, "name")?;
-    if name != "adj" && name != "adj1" {
-        return None;
-    }
     let formula = attr(element, "fmla")?;
-    formula
+    let value = formula
         .trim()
         .strip_prefix("val ")
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .map(|value| value / 100_000.0)
+        .and_then(|value| value.trim().parse::<f64>().ok())?;
+    Some((name, value))
 }
 
 pub(crate) fn parse_solid_fill(
@@ -1256,14 +1272,36 @@ mod tests {
     #[test]
     fn unknown_presets_fall_back_to_a_rectangle() {
         let (properties, mut ctx) = parse(
-            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="star5"/></p:spPr>"#,
+            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="moon"/></p:spPr>"#,
         );
         let (geometry, _, _, approximated) = properties.build();
         assert!(approximated);
         assert!(matches!(geometry, ofdbox_folio_ir::Geometry::Rect(_)));
         ctx.finish();
         assert_eq!(ctx.diagnostics.len(), 1);
-        assert!(ctx.diagnostics[0].message.contains("star5"));
+        assert!(ctx.diagnostics[0].message.contains("moon"));
+    }
+
+    #[test]
+    fn a_known_preset_becomes_a_path() {
+        let (properties, mut ctx) = parse(
+            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm>
+               <a:prstGeom prst="star5"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom></p:spPr>"#,
+        );
+        let (geometry, _, _, approximated) = properties.build();
+        assert!(!approximated);
+        let ofdbox_folio_ir::Geometry::Path(path) = geometry else {
+            panic!("expected a path");
+        };
+        // Five tips and five valleys.
+        let corners = path
+            .segments()
+            .iter()
+            .filter(|segment| matches!(segment, ofdbox_folio_ir::PathSegment::LineTo(_)))
+            .count();
+        assert_eq!(corners, 9);
+        ctx.finish();
+        assert!(ctx.diagnostics.is_empty(), "{:?}", ctx.diagnostics);
     }
 
     #[test]
