@@ -34,7 +34,7 @@ fn apply_cell_spacing(
     inherited: &ofdbox_folio_ir::ParaStyle,
 ) {
     if raw.line_spacing.is_some() && style.line_spacing == inherited.line_spacing {
-        style.line_spacing = target.line_spacing.clone();
+        style.line_spacing = target.line_spacing;
     }
     if raw.space_before.is_some() && style.space_before == inherited.space_before {
         style.space_before = target.space_before;

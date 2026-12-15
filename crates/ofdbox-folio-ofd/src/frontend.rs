@@ -2896,11 +2896,6 @@ fn glyph_for(face: &ttf_parser::Face<'_>, character: char) -> Option<ttf_parser:
     })
 }
 
-/// Code points another font may use for the same mark.
-fn glyph_equivalents(character: char) -> &'static [char] {
-    ofdbox_folio_ir::equivalent_codepoints(character)
-}
-
 fn template_order_text(value: &str) -> TemplateOrder {
     if value.eq_ignore_ascii_case("Foreground") {
         TemplateOrder::Foreground
