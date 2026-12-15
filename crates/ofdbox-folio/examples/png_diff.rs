@@ -1,4 +1,4 @@
-﻿//! Compares two directories of PNG renders page by page.
+//! Compares two directories of PNG renders page by page.
 //!
 //! ```text
 //! cargo run -p ofdbox-folio --example png_diff -- ours/ theirs/ [width]
@@ -24,7 +24,9 @@ struct Image {
 }
 
 fn load(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
-    let decoder = png::Decoder::new(BufReader::new(File::open(path)?));
+    let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
+    // Expand palettes and 16-bit samples so every render lands in RGB8 or RGBA8.
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info()?;
     let mut buffer = vec![0; reader.output_buffer_size().ok_or("image too large")?];
     let info = reader.next_frame(&mut buffer)?;

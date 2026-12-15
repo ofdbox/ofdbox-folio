@@ -1,4 +1,4 @@
-﻿//! Shape properties: transform, geometry, fill and line.
+//! Shape properties: transform, geometry, fill and line.
 //!
 //! Everything here works on one `p:sp`'s `p:spPr` subtree and converts EMU to
 //! millimetres on the way out, so the rest of the adapter never sees a DrawingML
@@ -17,14 +17,18 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Diagnostic, DiagnosticCode, GradientStop, LinearGradient, Matrix, Paint, Path, Point, Rgba,
-    Size, StrokePaint, StrokeStyle,
+    AssetId, Diagnostic, DiagnosticCode, GradientStop, LinearGradient, Matrix, Paint, Path, Point,
+    Rgba, Size, StrokePaint, StrokeStyle,
 };
 
 use crate::PptxError;
 use crate::presentation::emu_to_mm;
+use crate::slide::PageBackground;
 use crate::theme::{ColorMap, Theme, apply_color_transform};
 use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
+
+/// Resolves a picture's relationship id into an image asset.
+pub(crate) type ImageLookup<'a> = &'a mut dyn FnMut(&str) -> Result<AssetId, String>;
 
 /// Accumulated state for one part being parsed.
 #[derive(Default)]
@@ -89,8 +93,8 @@ pub(crate) struct ParseCtx {
     pub skipped_fields: usize,
     /// Bullet numbering schemes that fell back to arabic numbering.
     pub unsupported_bullets: BTreeSet<String>,
-    /// Number of backgrounds that indexed the theme's fill styles.
-    pub background_refs: usize,
+    /// Colour bound to `phClr` while a theme fill style is parsed.
+    pub placeholder_colour: Option<Rgba>,
 }
 
 impl ParseCtx {
@@ -269,15 +273,6 @@ impl ParseCtx {
                 format!(
                     "{} field(s) and {} run-level hyperlink(s) were skipped",
                     self.skipped_fields, self.skipped_run_links
-                ),
-            );
-        }
-        if self.background_refs > 0 {
-            self.warn(
-                DiagnosticCode::Paint,
-                format!(
-                    "{} background(s) reference the theme's fill styles, which are not read yet",
-                    self.background_refs
                 ),
             );
         }
@@ -616,27 +611,34 @@ pub(crate) fn parse_fill(
 
 /// Parse a `p:bg` subtree; the caller has consumed its start tag.
 ///
-/// The fill is returned unresolved because a gradient needs the page extent,
-/// which the caller knows.
+/// A background is a fill over the page (`p:bgPr`), a reference into the
+/// theme's fill styles (`p:bgRef`), or a picture; the geometry is resolved here
+/// because a gradient and a picture both need the page extent.
 pub(crate) fn parse_background(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
-) -> Result<Option<FillSpec>, PptxError> {
-    let mut fill = None;
+    resolve_image: ImageLookup<'_>,
+    page_size: Size,
+) -> Result<Option<PageBackground>, PptxError> {
+    let mut background = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
-                "bgPr" => fill = parse_background_properties(reader, ctx)?,
+                "bgPr" => {
+                    background =
+                        parse_background_properties(reader, ctx, resolve_image, page_size)?;
+                }
                 "bgRef" => {
-                    // `p:bgRef` indexes the theme's fill style list, which lives
-                    // in the format scheme and is not read yet.
-                    ctx.background_refs += 1;
-                    skip_element(reader, &element)?;
+                    background = parse_background_ref(reader, &element, true, ctx, page_size)?;
                 }
                 _ => skip_element(reader, &element)?,
             },
-            quick_xml::events::Event::Empty(_) => {}
-            quick_xml::events::Event::End(_) => return Ok(fill),
+            quick_xml::events::Event::Empty(element) => {
+                if element.local_name().as_ref() == "bgRef" {
+                    background = parse_background_ref(reader, &element, false, ctx, page_size)?;
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(background),
             quick_xml::events::Event::Eof => {
                 return Err(PptxError::Structure("p:bg has no end tag".to_owned()));
             }
@@ -648,31 +650,145 @@ pub(crate) fn parse_background(
 fn parse_background_properties(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
-) -> Result<Option<FillSpec>, PptxError> {
-    let mut fill = None;
+    resolve_image: ImageLookup<'_>,
+    page_size: Size,
+) -> Result<Option<PageBackground>, PptxError> {
+    let mut background = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "solidFill" | "gradFill" | "noFill" => {
-                    fill = parse_fill(reader, ctx, &element, true)?;
+                    let fill = parse_fill(reader, ctx, &element, true)?;
+                    background = fill.map(|fill| PageBackground::Paint(fill.build(page_size)));
+                }
+                "blipFill" => {
+                    background = parse_background_picture(
+                        reader,
+                        ctx,
+                        true,
+                        resolve_image,
+                        page_size,
+                    )?;
                 }
                 _ => skip_element(reader, &element)?,
             },
-            quick_xml::events::Event::Empty(element) => {
-                if matches!(
-                    element.local_name().as_ref(),
-                    "solidFill" | "gradFill" | "noFill"
-                ) {
-                    fill = parse_fill(reader, ctx, &element, false)?;
+            quick_xml::events::Event::Empty(element) => match element.local_name().as_ref() {
+                "solidFill" | "gradFill" | "noFill" => {
+                    let fill = parse_fill(reader, ctx, &element, false)?;
+                    background = fill.map(|fill| PageBackground::Paint(fill.build(page_size)));
                 }
-            }
-            quick_xml::events::Event::End(_) => return Ok(fill),
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => return Ok(background),
             quick_xml::events::Event::Eof => {
                 return Err(PptxError::Structure("p:bgPr has no end tag".to_owned()));
             }
             _ => {}
         }
     }
+}
+
+/// A `p:bgPr/a:blipFill`: the picture is stretched over the whole page.
+fn parse_background_picture(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    has_children: bool,
+    resolve_image: ImageLookup<'_>,
+    page_size: Size,
+) -> Result<Option<PageBackground>, PptxError> {
+    let mut embed: Option<String> = None;
+    let mut crop = crate::slide::Crop::default();
+    let mut alpha = 1.0_f32;
+    if has_children {
+        crate::slide::parse_blip_fill(reader, ctx, &mut embed, &mut crop, &mut alpha)?;
+    }
+    let Some(embed) = embed else {
+        ctx.warn(
+            DiagnosticCode::Image,
+            "a picture background has no embedded image reference; it was skipped",
+        );
+        return Ok(None);
+    };
+    let asset = match resolve_image(&embed) {
+        Ok(asset) => asset,
+        Err(message) => {
+            ctx.warn(DiagnosticCode::Image, message);
+            return Ok(None);
+        }
+    };
+    let xfrm = Xfrm {
+        offset: Point::new(0.0, 0.0),
+        extent: page_size,
+        ..Xfrm::default()
+    };
+    Ok(Some(PageBackground::Picture(Box::new(
+        crate::slide::composed_picture(asset, crop.clamped(), alpha, xfrm),
+    ))))
+}
+
+/// A `p:bgRef`: the index names a fill in the theme's format scheme, and the
+/// child colour is substituted for the style's `phClr`.
+fn parse_background_ref(
+    reader: &mut XmlReader<'_>,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+    ctx: &mut ParseCtx,
+    page_size: Size,
+) -> Result<Option<PageBackground>, PptxError> {
+    let index = attr_u64(element, "idx").unwrap_or(0);
+    let mut colour = None;
+    if has_children {
+        loop {
+            match reader.read_event().map_err(xml_error)? {
+                quick_xml::events::Event::Start(child) => {
+                    if is_colour_element(&child) {
+                        colour = parse_color(reader, ctx, &child, true)?;
+                    } else {
+                        skip_element(reader, &child)?;
+                    }
+                }
+                quick_xml::events::Event::Empty(child) => {
+                    if is_colour_element(&child) {
+                        colour = parse_color(reader, ctx, &child, false)?;
+                    }
+                }
+                quick_xml::events::Event::End(_) => break,
+                quick_xml::events::Event::Eof => {
+                    return Err(PptxError::Structure("p:bgRef has no end tag".to_owned()));
+                }
+                _ => {}
+            }
+        }
+    }
+    let raw = ctx
+        .theme
+        .clone()
+        .and_then(|theme| theme.fill_style(index).map(str::to_owned));
+    let Some(raw) = raw else {
+        ctx.warn(
+            DiagnosticCode::Paint,
+            "a background references a theme fill style that the theme does not define",
+        );
+        return Ok(None);
+    };
+    let previous = ctx.placeholder_colour;
+    ctx.placeholder_colour = colour;
+    let mut fragment = XmlReader::from_str(raw.as_str());
+    let parsed = match fragment.read_event().map_err(xml_error)? {
+        quick_xml::events::Event::Start(fill) => parse_fill(&mut fragment, ctx, &fill, true)?,
+        quick_xml::events::Event::Empty(fill) => parse_fill(&mut fragment, ctx, &fill, false)?,
+        _ => None,
+    };
+    ctx.placeholder_colour = previous;
+    Ok(parsed.map(|fill| PageBackground::Paint(fill.build(page_size))))
+}
+
+/// Whether an element is one of the DrawingML colour choices.
+fn is_colour_element(element: &quick_xml::events::BytesStart<'_>) -> bool {
+    matches!(
+        element.local_name().as_ref(),
+        "srgbClr" | "scrgbClr" | "hslClr" | "sysClr" | "prstClr" | "schemeClr"
+    )
 }
 
 pub(crate) fn parse_xfrm(
@@ -1031,6 +1147,11 @@ fn color_from_attributes(
         "prstClr" => attr(element, "val").and_then(|value| preset_color(&value)),
         "schemeClr" => {
             let name = attr(element, "val").unwrap_or_default();
+            if name == "phClr" {
+                // A theme fill style leaves its main colour open; the `p:bgRef`
+                // that references it supplies the value.
+                return ctx.placeholder_colour;
+            }
             let resolved = ctx.theme.as_ref().and_then(|theme| {
                 ctx.color_map
                     .slot(&name)
