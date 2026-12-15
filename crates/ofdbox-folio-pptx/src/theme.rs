@@ -468,8 +468,11 @@ pub(crate) fn scan_color_map(text: &str) -> Option<ColorMap> {
 
 /// Apply one DrawingML colour transform to a colour.
 ///
-/// Transforms are defined in HSL terms for luminance and saturation and in the
-/// RGB cube for tint and shade, which is what this follows.
+/// PowerPoint blends tint and shade towards white or black in linear light,
+/// while the HSL transforms work on the sRGB colour: `lumMod`/`lumOff` move its
+/// lightness, `satMod`/`satOff` scale the channels around that lightness, and a
+/// saturation beyond full clamps each channel rather than the saturation.
+/// The expected values in the tests come from PowerPoint's own rendering.
 pub(crate) fn apply_color_transform(color: Rgba, name: &str, value: i64) -> Rgba {
     let amount = value as f64 / 100_000.0;
     match name {
@@ -485,29 +488,38 @@ pub(crate) fn apply_color_transform(color: Rgba, name: &str, value: i64) -> Rgba
             color.b,
             ((f64::from(color.a) + amount * 255.0).round() as u8).clamp(0, 255),
         ),
-        "lumMod" | "lumOff" | "satMod" | "satOff" | "hueMod" | "hueOff" => {
-            let (mut hue, mut saturation, mut luminance) = rgb_to_hsl(color);
+        "lumMod" | "lumOff" | "hueMod" | "hueOff" => {
+            let (mut hue, saturation, mut luminance) = rgb_to_hsl(color);
             match name {
-                "lumMod" => luminance *= amount,
+                "lumMod" => luminance *= amount.max(0.0),
                 "lumOff" => luminance += amount,
-                "satMod" => saturation *= amount,
-                "satOff" => saturation += amount,
                 "hueMod" => hue *= amount,
                 "hueOff" => hue += amount,
                 _ => {}
             }
-            hsl_to_rgb(hue, saturation, luminance, color.a)
+            hsl_to_rgb(hue, saturation, luminance.clamp(0.0, 1.0), color.a)
+        }
+        "satMod" => scale_saturation(color, amount.max(0.0)),
+        "satOff" => {
+            let (_, saturation, _) = rgb_to_hsl(color);
+            let target = (saturation + amount).clamp(0.0, 1.0);
+            let factor = if saturation > 0.0 {
+                target / saturation
+            } else {
+                1.0
+            };
+            scale_saturation(color, factor)
         }
         "tint" => {
-            // `tint` adds white: the amount is the share of white in the result,
-            // so 100 % is white and 0 % leaves the colour unchanged.
+            // The value is the share of the original colour that is kept; the
+            // rest is white, blended in linear light.
             let blend = |channel: u8| {
-                (f64::from(channel) * (1.0 - amount) + 255.0 * amount).round() as u8
+                linear_to_srgb(srgb_to_linear(channel) * amount + (1.0 - amount))
             };
             Rgba::new(blend(color.r), blend(color.g), blend(color.b), color.a)
         }
         "shade" => {
-            let darken = |channel: u8| (f64::from(channel) * amount).round() as u8;
+            let darken = |channel: u8| linear_to_srgb(srgb_to_linear(channel) * amount);
             Rgba::new(darken(color.r), darken(color.g), darken(color.b), color.a)
         }
         "inv" => Rgba::new(255 - color.r, 255 - color.g, 255 - color.b, color.a),
@@ -518,6 +530,39 @@ pub(crate) fn apply_color_transform(color: Rgba, name: &str, value: i64) -> Rgba
         }
         _ => color,
     }
+}
+
+/// Scale a colour's channels around its HSL lightness by `factor`.
+fn scale_saturation(color: Rgba, factor: f64) -> Rgba {
+    let maximum = f64::from(color.r.max(color.g).max(color.b)) / 255.0;
+    let minimum = f64::from(color.r.min(color.g).min(color.b)) / 255.0;
+    let lightness = (maximum + minimum) / 2.0;
+    let scale = |channel: u8| {
+        let value = lightness + (f64::from(channel) / 255.0 - lightness) * factor;
+        (value * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    Rgba::new(scale(color.r), scale(color.g), scale(color.b), color.a)
+}
+
+/// Decode one sRGB channel to linear light, in `0.0..=1.0`.
+fn srgb_to_linear(channel: u8) -> f64 {
+    let value = f64::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Encode linear light back to an sRGB channel.
+fn linear_to_srgb(value: f64) -> u8 {
+    let value = value.clamp(0.0, 1.0);
+    let encoded = if value <= 0.0031308 {
+        12.92 * value
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Convert to hue, saturation and luminance, each in `0.0..=1.0`.
@@ -673,6 +718,56 @@ mod tests {
         let alpha = apply_color_transform(color, "alpha", 50_000);
         assert_eq!(alpha.a, 128);
         assert_eq!(apply_color_transform(color, "inv", 100_000).r, 255 - color.r);
+    }
+
+    /// The transforms are applied in document order, the way a colour element
+    /// lists them; these expectations are the pixels PowerPoint draws.
+    fn transformed(base: (u8, u8, u8), steps: &[(&str, i64)]) -> (u8, u8, u8) {
+        let mut color = Rgba::from_rgb(base.0, base.1, base.2);
+        for (name, value) in steps {
+            color = apply_color_transform(color, name, *value);
+        }
+        (color.r, color.g, color.b)
+    }
+
+    fn assert_close(actual: (u8, u8, u8), expected: (u8, u8, u8)) {
+        let close = |a: u8, b: u8| a.abs_diff(b) <= 1;
+        assert!(
+            close(actual.0, expected.0) && close(actual.1, expected.1) && close(actual.2, expected.2),
+            "{actual:?} is not within one of {expected:?}"
+        );
+    }
+
+    #[test]
+    fn colour_transforms_match_powerpoints_rendering() {
+        // Accent 1 of the probe theme. A channel that lands on a half step may
+        // round either way against PowerPoint's floating point arithmetic, so the
+        // comparisons allow one step.
+        let accent = (0x4F, 0x81, 0xBD);
+        let black = (0, 0, 0);
+        assert_close(transformed(black, &[("tint", 75_000)]), (137, 137, 137));
+        assert_close(transformed(black, &[("tint", 25_000)]), (225, 225, 225));
+        assert_close(transformed(black, &[("shade", 50_000)]), (0, 0, 0));
+        assert_close(transformed(accent, &[("tint", 50_000)]), (194, 205, 225));
+        assert_close(transformed(accent, &[("shade", 50_000)]), (56, 93, 138));
+        assert_close(transformed(accent, &[("lumMod", 50_000)]), (37, 64, 97));
+        assert_close(transformed(accent, &[("lumMod", 130_000)]), (137, 171, 211));
+        assert_close(transformed(accent, &[("lumOff", 20_000)]), (153, 182, 217));
+        assert_close(
+            transformed(accent, &[("lumMod", 50_000), ("lumOff", 25_000)]),
+            (74, 126, 187),
+        );
+        assert_close(
+            transformed(accent, &[("lumMod", 50_000), ("lumOff", 50_000)]),
+            (167, 192, 222),
+        );
+        assert_close(transformed(accent, &[("satMod", 400_000)]), (0, 114, 255));
+        assert_close(transformed(accent, &[("satMod", 150_000)]), (52, 127, 216));
+        assert_close(transformed(accent, &[("satOff", 30_000)]), (43, 126, 225));
+        assert_close(
+            transformed(accent, &[("tint", 50_000), ("satMod", 200_000)]),
+            (178, 200, 241),
+        );
     }
 
     #[test]
