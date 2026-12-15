@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "ofdbox-folio-pptx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ofdbox-folio-ir",
  "ofdbox-folio-layout",

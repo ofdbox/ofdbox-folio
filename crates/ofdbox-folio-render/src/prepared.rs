@@ -16,6 +16,17 @@ use ofdbox_folio_ir::{
     TextLayer, TilingElement,
 };
 
+/// A drop shadow to draw beneath a command's content, in page space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowPaint {
+    /// Shadow colour, alpha included.
+    pub color: Rgba,
+    /// Offset from the drawn content, x to the right and y down, in millimetres.
+    pub offset: (f64, f64),
+    /// Blur radius in millimetres.
+    pub blur: f64,
+}
+
 /// A clip path resolved into page space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderClip {
@@ -212,6 +223,8 @@ pub enum RenderCommand {
         rule: FillRule,
         /// Page-space bounds.
         bounds: Rect,
+        /// Shadow to draw beneath the fill.
+        shadow: Option<ShadowPaint>,
     },
     /// Stroke a path.
     StrokePath {
@@ -223,6 +236,8 @@ pub enum RenderCommand {
         stroke: StrokePaint,
         /// Page-space bounds.
         bounds: Rect,
+        /// Shadow to draw beneath the stroke.
+        shadow: Option<ShadowPaint>,
     },
     /// Draw an image.
     DrawImage {
@@ -236,6 +251,8 @@ pub enum RenderCommand {
         alpha: f32,
         /// Page-space bounds.
         bounds: Rect,
+        /// Shadow to draw beneath the picture.
+        shadow: Option<ShadowPaint>,
     },
     /// Draw a shaped text run.
     DrawText {
@@ -253,6 +270,8 @@ pub enum RenderCommand {
         stroke: Option<StrokePaint>,
         /// Page-space bounds.
         bounds: Rect,
+        /// Shadow to draw beneath the glyphs.
+        shadow: Option<ShadowPaint>,
     },
 }
 
@@ -421,12 +440,14 @@ pub(crate) fn coverage_commands(commands: &[RenderCommand]) -> Vec<RenderCommand
                 paint: white.clone(),
                 rule: *rule,
                 bounds: *bounds,
+                shadow: None,
             },
             RenderCommand::StrokePath {
                 path,
                 transform,
                 stroke,
                 bounds,
+                ..
             } => RenderCommand::StrokePath {
                 path: Arc::clone(path),
                 transform: *transform,
@@ -435,6 +456,7 @@ pub(crate) fn coverage_commands(commands: &[RenderCommand]) -> Vec<RenderCommand
                     style: stroke.style.clone(),
                 },
                 bounds: *bounds,
+                shadow: None,
             },
             RenderCommand::DrawImage {
                 image,
@@ -448,6 +470,7 @@ pub(crate) fn coverage_commands(commands: &[RenderCommand]) -> Vec<RenderCommand
                 transform: *transform,
                 alpha: 1.0,
                 bounds: *bounds,
+                shadow: None,
             },
             RenderCommand::DrawText {
                 font,
@@ -457,6 +480,7 @@ pub(crate) fn coverage_commands(commands: &[RenderCommand]) -> Vec<RenderCommand
                 fill,
                 stroke,
                 bounds,
+                ..
             } => RenderCommand::DrawText {
                 font: Arc::clone(font),
                 font_size: *font_size,
@@ -468,6 +492,7 @@ pub(crate) fn coverage_commands(commands: &[RenderCommand]) -> Vec<RenderCommand
                     style: stroke.style.clone(),
                 }),
                 bounds: *bounds,
+                shadow: None,
             },
         })
         .collect()
@@ -881,6 +906,36 @@ fn tiling_bounds(tiling: &TilingElement) -> Option<Rect> {
 
 fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) {
     let transform = group.transform.then(parent);
+    if let Some(shadow) = &group.shadow {
+        // The shadow of a group is the silhouette of everything the group paints,
+        // so the group's commands are emitted twice: once wearing the shadow and
+        // once as themselves.
+        let mut inner = Vec::new();
+        walk_group_body(group, transform, &mut inner);
+        let scale = (transform.a * transform.d - transform.b * transform.c)
+            .abs()
+            .sqrt();
+        let paint = ShadowPaint {
+            color: shadow.color,
+            offset: (
+                transform.a * shadow.offset.0 + transform.c * shadow.offset.1,
+                transform.b * shadow.offset.0 + transform.d * shadow.offset.1,
+            ),
+            blur: shadow.blur * scale,
+        };
+        let start = commands.len();
+        commands.extend(inner.iter().cloned());
+        for command in &mut commands[start..] {
+            command.add_shadow(paint);
+        }
+        commands.append(&mut inner);
+        return;
+    }
+    walk_group_body(group, transform, commands);
+}
+
+/// Emit the commands of a group's children, between its layer markers.
+fn walk_group_body(group: &Group, transform: Matrix, commands: &mut Vec<RenderCommand>) {
     if let Some(tiling) = &group.tiling {
         let cell_group = Group {
             transform: Matrix::IDENTITY,
@@ -976,6 +1031,7 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
                     paint: paint.clone(),
                     rule: path.rule,
                     bounds: path_bounds(&path.path, transform, 0.0),
+                    shadow: None,
                 });
             }
             if let Some(stroke) = &path.stroke {
@@ -985,6 +1041,7 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
                     transform,
                     stroke: stroke.clone(),
                     bounds: path_bounds(&path.path, transform, width),
+                    shadow: None,
                 });
             }
         }
@@ -994,6 +1051,7 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
             transform: image.transform.then(transform),
             alpha: image.alpha.clamp(0.0, 1.0),
             bounds: image_bounds(image, image.transform.then(transform)),
+            shadow: None,
         }),
         Element::Text(text) => commands.push(RenderCommand::DrawText {
             font: Arc::clone(&text.font),
@@ -1003,8 +1061,49 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
             fill: text.fill.clone(),
             stroke: text.stroke.clone(),
             bounds: text_bounds(text, text.transform.then(transform)),
+            shadow: None,
         }),
         _ => {}
+    }
+}
+
+impl RenderCommand {
+    /// Wears a shadow: the command keeps its content but gets the drop shadow
+    /// drawn beneath it, and its bounds grow so the blur is not culled.
+    fn add_shadow(&mut self, shadow: ShadowPaint) {
+        let blur = 3.0 * shadow.blur;
+        let (pad_x, pad_y) = (shadow.offset.0.abs() + blur, shadow.offset.1.abs() + blur);
+        match self {
+            Self::FillPath {
+                shadow: slot,
+                bounds,
+                ..
+            }
+            | Self::StrokePath {
+                shadow: slot,
+                bounds,
+                ..
+            }
+            | Self::DrawImage {
+                shadow: slot,
+                bounds,
+                ..
+            }
+            | Self::DrawText {
+                shadow: slot,
+                bounds,
+                ..
+            } => {
+                *slot = Some(shadow);
+                *bounds = Rect::new(
+                    bounds.x - pad_x,
+                    bounds.y - pad_y,
+                    bounds.width + 2.0 * pad_x,
+                    bounds.height + 2.0 * pad_y,
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1040,6 +1139,21 @@ fn hash_group(group: &Group, hasher: &mut impl Hasher) {
         .tiling
         .as_ref()
         .map(|tiling| Arc::as_ptr(tiling) as usize)
+        .hash(hasher);
+    group
+        .shadow
+        .as_ref()
+        .map(|shadow| {
+            (
+                shadow.color.r,
+                shadow.color.g,
+                shadow.color.b,
+                shadow.color.a,
+                shadow.offset.0.to_bits(),
+                shadow.offset.1.to_bits(),
+                shadow.blur.to_bits(),
+            )
+        })
         .hash(hasher);
     group
         .clip

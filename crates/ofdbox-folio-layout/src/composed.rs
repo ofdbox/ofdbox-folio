@@ -33,8 +33,8 @@ use ofdbox_folio_ir::{
     FillRule, FixedDocument, FlowBox, FlowDocument, FontAsset, FontProvider, Group, ImageAsset,
     ImageElement, Inline, Insets, LineSpacing, LinkArea, LinkTarget, Margins, Matrix, Page,
     PageInfo, PageSetup, ParaStyle, Paragraph, PathElement, Point, Rect, Report, ResourceStore,
-    Rotation, Scene, Size, StyleSheet, Table, TextItem, TextLayer, TextLine, TextStyle, Twips,
-    VerticalAlign, WritingMode,
+    Rotation, Scene, Shadow, Size, StyleSheet, Table, TextItem, TextLayer, TextLine, TextStyle,
+    Twips, VerticalAlign, WritingMode,
 };
 
 use crate::{LayoutError, LayoutOptions, layout_with};
@@ -134,6 +134,18 @@ const MIN_SHRINK_SCALE: f64 = 0.55;
 
 /// Room a growable text box gets so its content never paginates, in millimetres.
 const GROW_HEADROOM_MM: f64 = 2000.0;
+
+/// Wraps `children` in an untransformed group that casts `shadow`, so the renderer
+/// draws one shadow from the silhouette of everything in it.
+fn shadowed(children: Vec<Element>, shadow: Shadow) -> Element {
+    Element::Group(Group {
+        transform: Matrix::IDENTITY,
+        clip: None,
+        opacity: 1.0,
+        children,
+        shadow: Some(shadow),
+    })
+}
 
 /// Height assumed for a table row that declares none, in millimetres.
 const DEFAULT_ROW_MM: f64 = 8.0;
@@ -241,6 +253,7 @@ impl Builder<'_, '_> {
             clip: group.clip.clone(),
             opacity: group.opacity.clamp(0.0, 1.0),
             children: inner,
+            shadow: None,
         }));
         Ok(())
     }
@@ -249,20 +262,33 @@ impl Builder<'_, '_> {
         let transform = shape.transform.then(parent);
         let path = shape.geometry.to_path();
         let bounds = shape.geometry.bounds();
-        self.elements.push(Element::Path(PathElement {
+        let element = Element::Path(PathElement {
             path: Arc::new(path),
             transform,
             fill: shape.fill.clone(),
             stroke: shape.stroke.clone(),
             rule: shape.rule,
-        }));
+        });
+        let element = match shape.shadow {
+            Some(shadow) => shadowed(vec![element], shadow.in_space(parent)),
+            None => element,
+        };
+        self.elements.push(element);
         if let Some(target) = &shape.link
             && let Some(bounds) = bounds
         {
             self.push_link(transform.transform_rect(bounds), target);
         }
         if let Some(text) = &shape.text {
+            let start = self.elements.len();
             self.flow(text, transform)?;
+            if let Some(shadow) = shape.text_shadow {
+                let children = self.elements.split_off(start);
+                if !children.is_empty() {
+                    self.elements
+                        .push(shadowed(children, shadow.in_space(parent)));
+                }
+            }
         }
         Ok(())
     }
@@ -277,12 +303,17 @@ impl Builder<'_, '_> {
             return Ok(());
         };
         let asset = rehome_image(self.resources, source);
-        self.elements.push(Element::Image(ImageElement {
+        let element = Element::Image(ImageElement {
             image: asset,
             rect: image.rect,
             transform,
             alpha: image.alpha.clamp(0.0, 1.0),
-        }));
+        });
+        let element = match image.shadow {
+            Some(shadow) => shadowed(vec![element], shadow.in_space(parent)),
+            None => element,
+        };
+        self.elements.push(element);
         if let Some(target) = &image.link
             && image.rect.width > 0.0
             && image.rect.height > 0.0

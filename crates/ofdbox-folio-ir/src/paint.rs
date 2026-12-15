@@ -4,7 +4,38 @@
 //! such as CMYK and ICC are converted by the format adapter and recorded as
 //! diagnostics. Stroke widths are expressed in millimeters.
 
-use crate::geometry::Point;
+use crate::geometry::{Matrix, Point};
+
+/// An outer drop shadow cast beneath an element.
+///
+/// The offset and blur are in the element's parent space, in millimetres; the
+/// colour's alpha is the shadow's opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    /// Shadow colour, alpha included.
+    pub color: Rgba,
+    /// Offset from the drawn element, x to the right and y down.
+    pub offset: (f64, f64),
+    /// Blur radius.
+    pub blur: f64,
+}
+
+impl Shadow {
+    /// The shadow seen through a parent transform: the offset moves with the
+    /// transform's linear part and the blur scales with it.
+    pub fn in_space(&self, transform: Matrix) -> Self {
+        let (dx, dy) = self.offset;
+        let scale = (transform.a * transform.d - transform.b * transform.c).abs().sqrt();
+        Self {
+            offset: (
+                transform.a * dx + transform.c * dy,
+                transform.b * dx + transform.d * dy,
+            ),
+            blur: self.blur * scale,
+            ..*self
+        }
+    }
+}
 
 /// An 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -246,7 +277,8 @@ impl Default for Paint {
 
 #[cfg(test)]
 mod tests {
-    use super::{GradientExtend, LineCap, Paint, Rgba, StrokeStyle};
+    use super::{GradientExtend, LineCap, Paint, Rgba, Shadow, StrokeStyle};
+    use crate::geometry::Matrix;
 
     #[test]
     fn defaults_use_black_solid_stroke() {
@@ -259,5 +291,27 @@ mod tests {
     #[test]
     fn gradient_extend_defaults_to_pad() {
         assert_eq!(GradientExtend::default(), GradientExtend::Pad);
+    }
+
+    #[test]
+    fn a_shadow_follows_a_parent_space() {
+        let shadow = Shadow {
+            color: Rgba::new(0, 0, 0, 110),
+            offset: (1.0, 2.0),
+            blur: 3.0,
+        };
+        // Translate only: the offset is unchanged and so is the blur.
+        let moved = shadow.in_space(Matrix::translate(10.0, 20.0));
+        assert_eq!(moved.offset, (1.0, 2.0));
+        assert_eq!(moved.blur, 3.0);
+        // A quarter turn turns the offset and keeps its length.
+        let turned = shadow.in_space(Matrix::rotate(std::f64::consts::FRAC_PI_2));
+        assert!((turned.offset.0 + 2.0).abs() < 1e-9);
+        assert!((turned.offset.1 - 1.0).abs() < 1e-9);
+        // Scaling scales both the offset and the blur.
+        let scaled = shadow.in_space(Matrix::scale(2.0, 2.0));
+        assert_eq!(scaled.offset, (2.0, 4.0));
+        assert_eq!(scaled.blur, 6.0);
+        assert_eq!(scaled.color, shadow.color);
     }
 }

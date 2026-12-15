@@ -35,7 +35,7 @@ use crate::fixed::{Clip, OutlineItem};
 use crate::flow::{Block, LinkTarget, StyleSheet, Table, VerticalAlign};
 use crate::geometry::{Matrix, Point, Rect, Size};
 use crate::meta::{Metadata, Report};
-use crate::paint::{FillRule, Paint, StrokePaint};
+use crate::paint::{FillRule, Paint, Shadow, StrokePaint};
 use crate::path::Path;
 
 /// A document whose pages are already composed.
@@ -194,6 +194,13 @@ pub struct ComposedShape {
     pub text: Option<FlowBox>,
     /// Hyperlink covering the shape.
     pub link: Option<LinkTarget>,
+    /// Outer shadow cast by the shape's geometry.
+    pub shadow: Option<Shadow>,
+    /// Outer shadow cast by the shape's text.
+    ///
+    /// PowerPoint lets a shadow sit on the runs of a text body; the composed IR
+    /// keeps one shadow per body because a flow box has no per-run effect slot.
+    pub text_shadow: Option<Shadow>,
 }
 
 impl ComposedShape {
@@ -207,6 +214,8 @@ impl ComposedShape {
             rule: FillRule::default(),
             text: None,
             link: None,
+            shadow: None,
+            text_shadow: None,
         }
     }
 
@@ -242,6 +251,8 @@ pub struct ComposedImage {
     pub alpha: f32,
     /// Hyperlink covering the picture.
     pub link: Option<LinkTarget>,
+    /// Outer shadow cast by the picture.
+    pub shadow: Option<Shadow>,
 }
 
 impl ComposedImage {
@@ -253,6 +264,7 @@ impl ComposedImage {
             transform: Matrix::IDENTITY,
             alpha: 1.0,
             link: None,
+            shadow: None,
         }
     }
 }

@@ -52,7 +52,7 @@ pub use meta::{
 };
 pub use paint::{
     BlendMode, FillRule, GradientExtend, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
-    RadialGradient, Rgba, StrokePaint, StrokeStyle,
+    RadialGradient, Rgba, Shadow, StrokePaint, StrokeStyle,
 };
 pub use path::{Path, PathBuilder, PathSegment};
 pub use source::{

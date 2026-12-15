@@ -375,6 +375,7 @@ fn pictures_are_rehomed_into_the_document_resources() {
         transform: Matrix::translate(5.0, 5.0),
         alpha: 1.0,
         link: None,
+        shadow: None,
     }));
     document.push_page(page);
 
@@ -400,6 +401,7 @@ fn a_missing_picture_is_reported() {
         transform: Matrix::IDENTITY,
         alpha: 1.0,
         link: None,
+        shadow: None,
     }));
     let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
     assert!(fixed.pages[0].content.root.children.is_empty());
@@ -526,6 +528,52 @@ fn shape_text_rotates_with_the_shape() {
     assert!(fixed.pages[0].text.plain_text().contains("Shape text"));
     // The shape itself and its text are both on the page.
     assert_eq!(fixed.pages[0].content.root.children.len(), 2);
+}
+
+#[test]
+fn a_shape_shadow_wraps_the_shape_and_its_text() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 100.0));
+    let shape_shadow = ofdbox_folio_ir::Shadow {
+        color: Rgba::new(0, 0, 0, 110),
+        offset: (1.0, 2.0),
+        blur: 3.0,
+    };
+    let text_shadow = ofdbox_folio_ir::Shadow {
+        color: Rgba::new(0, 0, 0, 200),
+        offset: (0.5, 0.5),
+        blur: 1.0,
+    };
+    let mut shape = ComposedShape::new(Geometry::Rect(Rect::new(0.0, 0.0, 50.0, 20.0)))
+        .with_fill(Paint::Color(Rgba::from_rgb(255, 0, 0)));
+    shape.transform = Matrix::translate(10.0, 10.0);
+    shape.shadow = Some(shape_shadow);
+    shape.text_shadow = Some(text_shadow);
+    shape.text = Some(FlowBox::new(
+        Size::new(50.0, 20.0),
+        vec![Block::Paragraph(paragraph("Shape text"))],
+    ));
+    page.items.push(ComposedItem::Shape(Box::new(shape)));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let children = &fixed.pages[0].content.root.children;
+    // The shape's geometry and its text are wrapped in separate shadow groups.
+    let Element::Group(text_group) = &children[1] else {
+        panic!("expected the text shadow group, got {:?}", children[1]);
+    };
+    assert_eq!(text_group.shadow, Some(text_shadow));
+    assert!(
+        text_group
+            .children
+            .iter()
+            .all(|child| matches!(child, Element::Text(_)))
+    );
+    let Element::Group(shape_group) = &children[0] else {
+        panic!("expected the shape shadow group, got {:?}", children[0]);
+    };
+    assert_eq!(shape_group.shadow, Some(shape_shadow));
+    assert!(matches!(shape_group.children[0], Element::Path(_)));
 }
 
 #[test]

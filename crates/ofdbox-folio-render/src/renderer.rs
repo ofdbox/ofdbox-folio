@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment,
-    RadialGradient, Report, Rgba, Scene, Size, SoftMaskMode, StrokeStyle, TextElement,
-    apply_image_effects,
+    RadialGradient, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint, StrokeStyle,
+    TextElement, apply_image_effects,
 };
+use vello_cpu::filter_effects::{Filter, FilterFunction};
 use vello_cpu::kurbo::{
     Affine, Arc as KurboArc, BezPath, Point, Rect as KurboRect, Stroke, SvgArc, Vec2,
 };
@@ -31,8 +32,8 @@ use crate::error::RenderError;
 use crate::image::{decode_image, decode_image_tier};
 use crate::options::RenderOptions;
 use crate::prepared::{
-    PreparedCommand, PreparedScene, RenderClip, RenderCommand, RenderMask, coverage_commands,
-    scene_fingerprint,
+    PreparedCommand, PreparedScene, RenderClip, RenderCommand, RenderMask, ShadowPaint,
+    coverage_commands, scene_fingerprint,
 };
 
 /// Backend-neutral renderer cache statistics.
@@ -239,6 +240,38 @@ pub struct CpuRenderer {
 
 fn pixmap_bytes(pixmap: &Pixmap) -> u64 {
     u64::from(pixmap.width()) * u64::from(pixmap.height()) * 4
+}
+
+/// Pushes the layer a shadow is drawn in: whatever is painted until the matching
+/// pop is blurred by the shadow radius and composited back.
+fn push_shadow_layer(context: &mut RenderContext, shadow: &ShadowPaint, device: Matrix) {
+    let scale = device.a.abs().max(device.d.abs());
+    // `blurRad` is the radius of the blur, which maps to the blur's standard deviation.
+    let sigma = shadow.blur * scale;
+    let filter =
+        (sigma > 0.01).then(|| Filter::from_function(FilterFunction::Blur { radius: sigma as f32 }));
+    context.push_layer(None, None, None, None, filter);
+}
+
+/// The silhouette of an image in the shadow colour: its alpha kept, its colour
+/// replaced. The pixmap is premultiplied.
+fn shadow_pixmap(pixmap: &Pixmap, color: Rgba) -> Pixmap {
+    let mut data = pixmap.data_as_u8_slice().to_vec();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        let channel = |value: u8| -> u8 {
+            u8::try_from((u32::from(value) * alpha + 127) / 255).unwrap_or(255)
+        };
+        pixel[0] = channel(color.r);
+        pixel[1] = channel(color.g);
+        pixel[2] = channel(color.b);
+    }
+    Pixmap::from_parts(
+        data,
+        pixmap.width(),
+        pixmap.height(),
+        PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, true),
+    )
 }
 
 impl CpuRenderer {
@@ -555,11 +588,26 @@ impl CpuRenderer {
                     transform,
                     paint,
                     rule,
+                    shadow,
                     ..
                 } => {
+                    let full = (*transform).then(device);
+                    if let Some(shadow) = shadow {
+                        push_shadow_layer(context, shadow, device);
+                        let element = PathElement {
+                            path: Arc::clone(path),
+                            transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
+                                .then(full),
+                            fill: Some(Paint::Color(shadow.color)),
+                            stroke: None,
+                            rule: *rule,
+                        };
+                        self.draw_path(context, &element, Matrix::IDENTITY)?;
+                        context.pop_layer();
+                    }
                     let element = PathElement {
                         path: Arc::clone(path),
-                        transform: (*transform).then(device),
+                        transform: full,
                         fill: Some(paint.clone()),
                         stroke: None,
                         rule: *rule,
@@ -570,11 +618,29 @@ impl CpuRenderer {
                     path,
                     transform,
                     stroke,
+                    shadow,
                     ..
                 } => {
+                    let full = (*transform).then(device);
+                    if let Some(shadow) = shadow {
+                        push_shadow_layer(context, shadow, device);
+                        let element = PathElement {
+                            path: Arc::clone(path),
+                            transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
+                                .then(full),
+                            fill: None,
+                            stroke: Some(StrokePaint {
+                                paint: Paint::Color(shadow.color),
+                                style: stroke.style.clone(),
+                            }),
+                            rule: FillRule::NonZero,
+                        };
+                        self.draw_path(context, &element, Matrix::IDENTITY)?;
+                        context.pop_layer();
+                    }
                     let element = PathElement {
                         path: Arc::clone(path),
-                        transform: (*transform).then(device),
+                        transform: full,
                         fill: None,
                         stroke: Some(stroke.clone()),
                         rule: FillRule::NonZero,
@@ -586,14 +652,44 @@ impl CpuRenderer {
                     rect,
                     transform,
                     alpha,
+                    shadow,
                     ..
                 } => {
+                    let full = (*transform).then(device);
                     let element = ImageElement {
                         image: Arc::clone(image),
                         rect: *rect,
-                        transform: (*transform).then(device),
+                        transform: full,
                         alpha: *alpha,
                     };
+                    if let Some(shadow) = shadow {
+                        let max_dim = image_tier(&element, full);
+                        match self.pixmap(&element, max_dim) {
+                            Ok(pixmap) => {
+                                push_shadow_layer(context, shadow, device);
+                                let silhouette =
+                                    Arc::new(shadow_pixmap(&pixmap, shadow.color));
+                                let shadowed = ImageElement {
+                                    transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
+                                        .then(full),
+                                    ..element.clone()
+                                };
+                                self.paint_image(
+                                    context,
+                                    &shadowed,
+                                    Matrix::IDENTITY,
+                                    &silhouette,
+                                );
+                                context.pop_layer();
+                            }
+                            Err(error) => {
+                                self.warn(format!(
+                                    "image could not be drawn, skipping it: {error}"
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     self.draw_image(context, &element, Matrix::IDENTITY)?;
                 }
                 PreparedCommand::DrawText {
@@ -603,12 +699,28 @@ impl CpuRenderer {
                     run,
                     fill,
                     stroke,
+                    shadow,
                     ..
                 } => {
+                    let full = (*transform).then(device);
+                    if let Some(shadow) = shadow {
+                        push_shadow_layer(context, shadow, device);
+                        let element = TextElement {
+                            font: Arc::clone(font),
+                            font_size: *font_size,
+                            transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
+                                .then(full),
+                            run: Arc::clone(run),
+                            fill: Some(Paint::Color(shadow.color)),
+                            stroke: None,
+                        };
+                        self.draw_text(context, &element, Matrix::IDENTITY)?;
+                        context.pop_layer();
+                    }
                     let element = TextElement {
                         font: Arc::clone(font),
                         font_size: *font_size,
-                        transform: (*transform).then(device),
+                        transform: full,
                         run: Arc::clone(run),
                         fill: fill.clone(),
                         stroke: stroke.clone(),
@@ -920,6 +1032,18 @@ impl CpuRenderer {
                 return Ok(());
             }
         };
+        self.paint_image(context, element, parent, &pixmap);
+        Ok(())
+    }
+
+    /// Draws an already decoded image through the element's rectangle.
+    fn paint_image(
+        &self,
+        context: &mut RenderContext,
+        element: &ImageElement,
+        parent: Matrix,
+        pixmap: &Arc<Pixmap>,
+    ) {
         // The local rectangle keeps the image's pixel size even when the pixmap was decoded at a
         // smaller display tier: the brush stretches it over the rectangle, while the fallback to
         // the pixmap size would shrink the quad by the tier ratio.
@@ -940,7 +1064,7 @@ impl CpuRenderer {
         let target = element.transform.then(parent);
         context.set_transform(affine(target));
         let image = ImageBrush {
-            image: ImageSource::Pixmap(Arc::clone(&pixmap)),
+            image: ImageSource::Pixmap(Arc::clone(pixmap)),
             sampler: ImageSampler {
                 alpha: element.alpha.clamp(0.0, 1.0),
                 ..Default::default()
@@ -955,7 +1079,6 @@ impl CpuRenderer {
         context.set_paint(Brush::Image(image));
         context.fill_rect(&KurboRect::new(0.0, 0.0, width, height));
         context.set_paint_transform(Affine::IDENTITY);
-        Ok(())
     }
 
     fn font_data(&mut self, font: &FontAsset) -> Option<FontData> {
@@ -1750,6 +1873,55 @@ mod tests {
             .render_scene(&compacted, &mut after)
             .expect("render after");
         assert_eq!(before.data(), after.data());
+    }
+
+    #[test]
+    fn a_group_shadow_is_drawn_beneath_its_shape() {
+        let mut path = Path::new();
+        path.move_to(Point::new(0.0, 0.0));
+        path.line_to(Point::new(10.0, 0.0));
+        path.line_to(Point::new(10.0, 10.0));
+        path.line_to(Point::new(0.0, 10.0));
+        path.close();
+        let scene = Scene {
+            size: Size::new(40.0, 40.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    children: vec![Element::Path(PathElement {
+                        path: Arc::new(path),
+                        transform: Matrix::translate(5.0, 5.0),
+                        fill: Some(Paint::Color(Rgba::from_rgb(255, 0, 0))),
+                        stroke: None,
+                        rule: FillRule::NonZero,
+                    })],
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::new(0, 0, 0, 255),
+                        offset: (4.0, 4.0),
+                        blur: 0.0,
+                    }),
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let mut target = RasterTarget::from_size(Size::new(40.0, 40.0), 96.0).expect("target");
+        let mut renderer = CpuRenderer::new(RenderOptions::default());
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let pixel = |x_mm: f64, y_mm: f64| -> [u8; 4] {
+            let scale = 96.0 / 25.4;
+            let x = (x_mm * scale) as usize;
+            let y = (y_mm * scale) as usize;
+            let start = (y * width + x) * 4;
+            let bytes = &target.data()[start..start + 4];
+            [bytes[0], bytes[1], bytes[2], bytes[3]]
+        };
+        // The red square sits at (5,5)-(15,15) mm; the shadow is the same square
+        // moved to (9,9)-(19,19), so (17,17) is shadow only and (5,17) is empty.
+        assert_eq!(pixel(10.0, 10.0), [255, 0, 0, 255]);
+        assert_eq!(pixel(17.0, 17.0), [0, 0, 0, 255]);
+        assert_eq!(pixel(2.0, 2.0), [255, 255, 255, 255]);
     }
 
     #[test]

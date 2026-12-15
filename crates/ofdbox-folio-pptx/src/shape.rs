@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AssetId, Diagnostic, DiagnosticCode, GradientStop, LinearGradient, Matrix, Paint, Path, Point,
-    RadialGradient, Rgba, Size, StrokePaint, StrokeStyle,
+    RadialGradient, Rgba, Shadow, Size, StrokePaint, StrokeStyle,
 };
 
 use crate::PptxError;
@@ -95,6 +95,14 @@ pub(crate) struct ParseCtx {
     pub unsupported_bullets: BTreeSet<String>,
     /// Colour bound to `phClr` while a theme fill style is parsed.
     pub placeholder_colour: Option<Rgba>,
+    /// Outer shadow declared by the last `a:rPr` or `a:defRPr` parsed.
+    pub text_shadow: Option<Shadow>,
+    /// Outer shadow the text body being parsed carries.
+    pub body_text_shadow: Option<Shadow>,
+    /// Number of text runs whose shadow differs from the body's.
+    pub conflicting_text_shadows: usize,
+    /// Number of shape effects that are not drawn yet.
+    pub unsupported_effects: usize,
 }
 
 impl ParseCtx {
@@ -106,6 +114,15 @@ impl ParseCtx {
 
     /// Turn the accumulated counters into one diagnostic per category.
     pub fn finish(&mut self) {
+        if self.unsupported_effects > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!(
+                    "{} inner-shadow, glow, reflection or soft-edge effect(s) are not drawn yet",
+                    self.unsupported_effects
+                ),
+            );
+        }
         if !self.unsupported_presets.is_empty() {
             let names: Vec<&str> = self
                 .unsupported_presets
@@ -547,6 +564,8 @@ pub(crate) struct ShapeProperties {
     pub fill: Option<FillSpec>,
     /// Stroke, already resolved.
     pub stroke: Option<StrokePaint>,
+    /// Outer shadow of the shape, if any.
+    pub shadow: Option<Shadow>,
 }
 
 impl ShapeProperties {
@@ -612,6 +631,11 @@ fn handle_property(
         "ln" => {
             properties.stroke = parse_line(reader, ctx, element, has_children)?;
         }
+        "effectLst" => {
+            if let Some(shadow) = parse_effect_list(reader, ctx, has_children)? {
+                properties.shadow = Some(shadow);
+            }
+        }
         _ => {
             if has_children {
                 skip_element(reader, element)?;
@@ -650,6 +674,87 @@ pub(crate) fn parse_fill(
             Ok(None)
         }
     }
+}
+
+/// Parse an `a:effectLst` subtree; the caller has consumed its start tag.
+///
+/// Only an outer shadow is drawn; the other effects are counted and reported once
+/// per part. The shadow's offset and blur are in millimetres.
+pub(crate) fn parse_effect_list(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    has_children: bool,
+) -> Result<Option<Shadow>, PptxError> {
+    let mut shadow = None;
+    if !has_children {
+        return Ok(None);
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                "outerShdw" => {
+                    shadow = parse_outer_shadow(reader, ctx, &child, true)?;
+                }
+                _ => {
+                    ctx.unsupported_effects += 1;
+                    skip_element(reader, &child)?;
+                }
+            },
+            quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "outerShdw" => {
+                    shadow = parse_outer_shadow(reader, ctx, &child, false)?;
+                }
+                _ => ctx.unsupported_effects += 1,
+            },
+            quick_xml::events::Event::End(_) => return Ok(shadow),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:effectLst has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parse an `a:outerShdw` element: `blurRad` and `dist` are EMU, `dir` is in
+/// 1/60000 degree and the colour child carries the shadow's colour and alpha.
+fn parse_outer_shadow(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<Shadow>, PptxError> {
+    let blur = attr_f64(element, "blurRad").map_or(0.0, |value| emu_to_mm(value as i64).max(0.0));
+    let dist = attr_f64(element, "dist").map_or(0.0, |value| emu_to_mm(value as i64).max(0.0));
+    let angle = attr_f64(element, "dir").unwrap_or(0.0).to_radians() / 60_000.0;
+    let mut color = Rgba::new(0, 0, 0, 102);
+    if has_children {
+        loop {
+            match reader.read_event().map_err(xml_error)? {
+                quick_xml::events::Event::Start(child) => {
+                    if let Some(parsed) = parse_color(reader, ctx, &child, true)? {
+                        color = parsed;
+                    } else {
+                        skip_element(reader, &child)?;
+                    }
+                }
+                quick_xml::events::Event::Empty(child) => {
+                    if let Some(parsed) = parse_color(reader, ctx, &child, false)? {
+                        color = parsed;
+                    }
+                }
+                quick_xml::events::Event::End(_) => break,
+                quick_xml::events::Event::Eof => {
+                    return Err(PptxError::Structure("a:outerShdw has no end tag".to_owned()));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Some(Shadow {
+        color,
+        offset: (dist * angle.cos(), dist * angle.sin()),
+        blur,
+    }))
 }
 
 /// Parse a `p:bg` subtree; the caller has consumed its start tag.
@@ -766,7 +871,7 @@ fn parse_background_picture(
         ..Xfrm::default()
     };
     Ok(Some(PageBackground::Picture(Box::new(
-        crate::slide::composed_picture(asset, crop.clamped(), alpha, xfrm),
+        crate::slide::composed_picture(asset, crop.clamped(), alpha, xfrm, None),
     ))))
 }
 
@@ -1632,5 +1737,35 @@ mod tests {
     fn a_zero_width_line_is_not_drawn() {
         let (properties, _) = parse(r#"<p:spPr><a:ln w="0"/></p:spPr>"#);
         assert!(properties.stroke.is_none());
+    }
+
+    #[test]
+    fn an_outer_shadow_is_read_from_the_effect_list() {
+        let (properties, ctx) = parse(
+            r#"<p:spPr><a:effectLst><a:outerShdw blurRad="38100" dist="38100" dir="2700000">
+                 <a:srgbClr val="000000"><a:alpha val="50000"/></a:srgbClr>
+               </a:outerShdw></a:effectLst></p:spPr>"#,
+        );
+        let shadow = properties.shadow.expect("shadow");
+        // 38100 EMU is 3 pt: a 1.0583 mm blur and offset along 45 degrees.
+        assert!((shadow.blur - 1.0583333).abs() < 1e-6);
+        assert!((shadow.offset.0 - 0.748358).abs() < 1e-5);
+        assert!((shadow.offset.1 - 0.748358).abs() < 1e-5);
+        assert_eq!(shadow.color, Rgba::new(0, 0, 0, 128));
+        assert_eq!(ctx.unsupported_effects, 0);
+    }
+
+    #[test]
+    fn other_effects_are_counted_and_reported() {
+        let (_properties, mut ctx) = parse(
+            r#"<p:spPr><a:effectLst><a:glow rad="12700"/><a:softEdge rad="12700"/></a:effectLst></p:spPr>"#,
+        );
+        assert_eq!(ctx.unsupported_effects, 2);
+        ctx.finish();
+        assert!(
+            ctx.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("not drawn yet"))
+        );
     }
 }
