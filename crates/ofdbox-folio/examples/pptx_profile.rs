@@ -14,8 +14,39 @@ use std::time::Instant;
 use ofdbox_folio::fonts::SystemFonts;
 use ofdbox_folio::ir::FontProvider;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let input = env::args().nth(1).ok_or("missing input path")?;
+/// Print the fixed page's elements: images with the transform that places them,
+/// and groups one level deeper.
+fn walk_elements(prefix: &str, elements: &[ofdbox_folio::ir::Element], depth: usize) {
+    use ofdbox_folio::ir::Element;
+    if depth > 8 {
+        return;
+    }
+    for element in elements {
+        match element {
+            Element::Image(image) => eprintln!(
+                "{prefix}image at ({:.2},{:.2}) scale ({:.3},{:.3}) rect {:.2}x{:.2} alpha {:.2} {}x{}",
+                image.transform.e,
+                image.transform.f,
+                image.transform.a,
+                image.transform.d,
+                image.rect.width,
+                image.rect.height,
+                image.alpha,
+                image.image.pixel_width,
+                image.image.pixel_height
+            ),
+            Element::Group(group) => {
+                eprintln!("{prefix}group");
+                walk_elements(&format!("{prefix}  "), &group.children, depth + 1);
+            }
+            Element::Path(_) => eprintln!("{prefix}path"),
+            Element::Text(_) => eprintln!("{prefix}text"),
+            _ => eprintln!("{prefix}other"),
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {    let input = env::args().nth(1).ok_or("missing input path")?;
     let bytes = fs::read(&input)?;
     let started = Instant::now();
     let composed = ofdbox_folio::pptx::read(&bytes, &ofdbox_folio::pptx::PptxReadOptions::default())?;
@@ -25,6 +56,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         composed.pages.len(),
         composed.report.diagnostics.len()
     );
+    // `PPTX_PROFILE_DIAGNOSTICS` prints what the reader reported, grouped by
+    // message, and skips typesetting: the quickest way to see where a folder of
+    // decks still loses content.
+    if env::var("PPTX_PROFILE_DIAGNOSTICS").is_ok() {
+        let mut counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for diagnostic in &composed.report.diagnostics {
+            *counts.entry(diagnostic.message.as_str()).or_default() += 1;
+        }
+        for (message, count) in counts {
+            println!("{count}\t{message}");
+        }
+        return Ok(());
+    }
     let mut fonts: Box<dyn FontProvider> = Box::new(SystemFonts::new());
     let debug = env::var("PPTX_PROFILE_DEBUG").is_ok();
     let only = env::var("PPTX_PROFILE_PAGE")
@@ -34,10 +79,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if debug {
             use ofdbox_folio::ir::ComposedItem;
             eprintln!("page {}: {} items", index + 1, page.items.len());
+            eprintln!("  background: {:?}", page.background);
             for item in &page.items {
                 match item {
                     ComposedItem::Shape(shape) => eprintln!(
-                        "  shape extent={:?} fill={:?} stroke={:?} text={:?}",
+                        "  shape at ({:.2},{:.2}) extent={:?} fill={} stroke={} text={:?}",
+                        shape.transform.e,
+                        shape.transform.f,
                         shape.geometry.extent(),
                         shape.fill.is_some(),
                         shape.stroke.is_some(),
@@ -96,13 +144,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         single.pages = vec![page.clone()];
         let started = Instant::now();
         match ofdbox_folio::layout::layout_composed(&single, fonts.as_mut()) {
-            Ok(fixed) => eprintln!(
-                "page {}: {:?}, {} elements, {} text items",
-                index + 1,
-                started.elapsed(),
-                fixed.pages[0].content.root.children.len(),
-                fixed.pages[0].text.items.len()
-            ),
+            Ok(fixed) => {
+                eprintln!(
+                    "page {}: {:?}, {} elements, {} text items",
+                    index + 1,
+                    started.elapsed(),
+                    fixed.pages[0].content.root.children.len(),
+                    fixed.pages[0].text.items.len()
+                );
+                if debug {
+                    for item in &fixed.pages[0].text.items {
+                        eprintln!(
+                            "  text at ({:.2},{:.2}) {:.2}x{:.2} size {:.2} '{}'",
+                            item.bbox.x,
+                            item.bbox.y,
+                            item.bbox.width,
+                            item.bbox.height,
+                            item.font_size,
+                            item.run.text.chars().take(28).collect::<String>()
+                        );
+                    }
+                    walk_elements("  ", &fixed.pages[0].content.root.children, 0);
+                }
+            }
             Err(error) => eprintln!("page {}: error {error}", index + 1),
         }
     }
