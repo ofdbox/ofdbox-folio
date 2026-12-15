@@ -100,12 +100,36 @@ pub(crate) struct Theme {
     pub major: Option<ThemeFontSet>,
     /// Minor font set.
     pub minor: Option<ThemeFontSet>,
+    /// Raw `a:fillStyleLst` entries of the format scheme.
+    pub fill_styles: Vec<String>,
+    /// Raw `a:bgFillStyleLst` entries of the format scheme.
+    pub background_fill_styles: Vec<String>,
 }
 
 impl Theme {
     /// The colour of a slot.
     pub fn color(&self, slot: ThemeSlot) -> Option<Rgba> {
         self.colors[slot.index()]
+    }
+
+    /// The fill a style-matrix index names, as the XML of its element.
+    ///
+    /// `1` to `999` index `a:fillStyleLst`; `1001` to `1003` index
+    /// `a:bgFillStyleLst`. The fill is returned as source XML because a style
+    /// leaves its main colour open (`phClr`) until a `p:bgRef` supplies one.
+    pub fn fill_style(&self, index: u64) -> Option<&str> {
+        let list = if index >= 1001 {
+            &self.background_fill_styles
+        } else {
+            &self.fill_styles
+        };
+        let offset = if index >= 1001 {
+            index - 1001
+        } else {
+            index.checked_sub(1)?
+        };
+        list.get(usize::try_from(offset).ok()?)
+            .map(String::as_str)
     }
 
     /// Resolve a theme font reference such as `+mn-lt` or `+mj-ea`.
@@ -152,6 +176,7 @@ impl Theme {
                     "clrScheme" => parse_color_scheme(&mut reader, &mut theme)?,
                     "majorFont" => theme.major = Some(parse_font_set(&mut reader)?),
                     "minorFont" => theme.minor = Some(parse_font_set(&mut reader)?),
+                    "fmtScheme" => parse_format_scheme(&mut reader, text, &mut theme)?,
                     // Descend without skipping: the scheme and font sets live
                     // under `a:themeElements`, and their handlers consume their
                     // own subtrees.
@@ -165,6 +190,62 @@ impl Theme {
                 quick_xml::events::Event::Eof => return Ok(theme),
                 _ => {}
             }
+        }
+    }
+}
+
+/// Read `a:fmtScheme`, keeping the two fill lists as source XML.
+fn parse_format_scheme(
+    reader: &mut XmlReader<'_>,
+    text: &str,
+    theme: &mut Theme,
+) -> Result<(), PptxError> {
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "fillStyleLst" => parse_fill_style_list(reader, text, &mut theme.fill_styles)?,
+                "bgFillStyleLst" => {
+                    parse_fill_style_list(reader, text, &mut theme.background_fill_styles)?
+                }
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "a:fmtScheme has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Record each fill element of a style list verbatim.
+fn parse_fill_style_list(
+    reader: &mut XmlReader<'_>,
+    text: &str,
+    fills: &mut Vec<String>,
+) -> Result<(), PptxError> {
+    loop {
+        // `buffer_position` before the read is the offset of this tag's `<`.
+        let start = reader.buffer_position() as usize;
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => {
+                skip_element(reader, &element)?;
+                let end = reader.buffer_position() as usize;
+                fills.push(text[start..end].to_owned());
+            }
+            quick_xml::events::Event::Empty(_) => {
+                let end = reader.buffer_position() as usize;
+                fills.push(text[start..end].to_owned());
+            }
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "a:fillStyleLst has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
         }
     }
 }

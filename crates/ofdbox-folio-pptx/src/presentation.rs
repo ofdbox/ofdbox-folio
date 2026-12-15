@@ -116,14 +116,24 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                             Ok(content) => {
                                 if let Some(template) = &template {
                                     page.items = template.items.clone();
-                                    page.background = content
-                                        .background
-                                        .clone()
-                                        .or_else(|| template.background.clone());
                                 }
                                 page.items.extend(content.items);
-                                if content.background.is_some() {
-                                    page.background = content.background;
+                                // The slide's own background hides the layout's
+                                // and the master's; a picture sits behind every
+                                // shape, including the inherited ones.
+                                let background = content.background.or_else(|| {
+                                    template
+                                        .as_ref()
+                                        .and_then(|template| template.background.clone())
+                                });
+                                match background {
+                                    Some(crate::slide::PageBackground::Paint(paint)) => {
+                                        page.background = Some(paint);
+                                    }
+                                    Some(crate::slide::PageBackground::Picture(picture)) => {
+                                        page.items.insert(0, *picture);
+                                    }
+                                    None => {}
                                 }
                                 diagnostics.extend(content.diagnostics);
                             }

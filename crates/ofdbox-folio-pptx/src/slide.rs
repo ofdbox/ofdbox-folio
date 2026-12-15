@@ -1,4 +1,4 @@
-//! Slide shape tree parsing: `p:spTree` and the shapes, pictures and text inside
+﻿//! Slide shape tree parsing: `p:spTree` and the shapes, pictures and text inside
 //! it, plus the template mode used for masters and layouts.
 //!
 //! A shape's placement, rotation and flips are converted from EMU to millimetres
@@ -39,9 +39,19 @@ pub(crate) struct SlideContent {
     /// Shapes in z-order.
     pub items: Vec<ComposedItem>,
     /// Page background declared by the slide itself.
-    pub background: Option<Paint>,
+    pub background: Option<PageBackground>,
     /// Diagnostics collected while reading.
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A part's background: a fill over the page, or a picture behind everything.
+#[derive(Clone, Debug)]
+pub(crate) enum PageBackground {
+    /// Solid or gradient fill over the whole page.
+    Paint(Paint),
+    /// A picture stretched over the whole page; a cropped one arrives as a
+    /// clipped group.
+    Picture(Box<ComposedItem>),
 }
 
 /// What a master or layout shape tree contributes.
@@ -73,9 +83,8 @@ pub(crate) fn read(
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "bg" => {
-                    if let Some(fill) = parse_background(&mut reader, &mut ctx)? {
-                        background = Some(fill.build(page_size));
-                    }
+                    background =
+                        parse_background(&mut reader, &mut ctx, resolve_image, page_size)?;
                 }
                 "spTree" => parse_shape_tree(
                     &mut reader,
@@ -453,7 +462,7 @@ fn parse_template_shape(
 
 /// The cropped-away part of a picture, as fractions of the source image.
 #[derive(Clone, Copy, Debug, Default)]
-struct Crop {
+pub(crate) struct Crop {
     left: f64,
     top: f64,
     right: f64,
@@ -466,7 +475,7 @@ impl Crop {
     }
 
     /// Clamp into a range that still leaves a picture to show.
-    fn clamped(self) -> Self {
+    pub(crate) fn clamped(self) -> Self {
         let edge = 0.999;
         let left = self.left.clamp(0.0, edge);
         let top = self.top.clamp(0.0, edge);
@@ -526,7 +535,7 @@ fn parse_picture(
     Ok(Some(composed_picture(asset, crop.clamped(), alpha, xfrm)))
 }
 
-fn parse_blip_fill(
+pub(crate) fn parse_blip_fill(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     embed: &mut Option<String>,
@@ -629,7 +638,7 @@ fn read_crop(element: &quick_xml::events::BytesStart<'_>, crop: &mut Crop) {
 /// A cropped picture is drawn larger than its visible box and clipped to it: the
 /// renderer has no source rectangle, so the crop is reproduced through the clip
 /// instead of through the image.
-fn composed_picture(asset: AssetId, crop: Crop, alpha: f32, xfrm: Xfrm) -> ComposedItem {
+pub(crate) fn composed_picture(asset: AssetId, crop: Crop, alpha: f32, xfrm: Xfrm) -> ComposedItem {
     let width = xfrm.extent.width.max(0.0);
     let height = xfrm.extent.height.max(0.0);
     if crop.is_empty() {

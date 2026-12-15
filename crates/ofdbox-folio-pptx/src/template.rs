@@ -20,10 +20,11 @@
 //!   body properties only: its prompt text ("Click to edit Master title style")
 //!   is never drawn.
 
-use ofdbox_folio_ir::{ComposedItem, Paint, Size};
+use ofdbox_folio_ir::{ComposedItem, Size};
 
 use crate::PptxError;
 use crate::shape::{ParseCtx, Xfrm, parse_background};
+use crate::slide::PageBackground;
 use crate::text::{TemplateText, TextBody, TxTemplates};
 use crate::xml::{XmlReader, xml_error};
 
@@ -82,7 +83,7 @@ pub(crate) struct TemplatePart {
     /// Placeholders the slide may inherit from.
     pub placeholders: Vec<PlaceholderTemplate>,
     /// Page background declared by this part.
-    pub background: Option<Paint>,
+    pub background: Option<PageBackground>,
     /// The master's text styles; `None` for layouts.
     pub text_styles: Option<TxTemplates>,
 }
@@ -95,7 +96,7 @@ pub(crate) struct SlideTemplate {
     /// Placeholder table.
     pub placeholders: Vec<PlaceholderTemplate>,
     /// Background from the layout, else the master.
-    pub background: Option<Paint>,
+    pub background: Option<PageBackground>,
     /// Text styles from the master.
     pub text: TxTemplates,
 }
@@ -200,9 +201,8 @@ pub(crate) fn read_part(
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "bg" => {
-                    if let Some(fill) = parse_background(&mut reader, ctx)? {
-                        part.background = Some(fill.build(page_size));
-                    }
+                    part.background =
+                        parse_background(&mut reader, ctx, resolve_image, page_size)?;
                 }
                 "spTree" => {
                     let tree = crate::slide::read_template_tree(&mut reader, ctx, resolve_image)?;
