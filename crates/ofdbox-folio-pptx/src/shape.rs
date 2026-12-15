@@ -57,8 +57,6 @@ pub(crate) struct ParseCtx {
     pub skipped_alternate_content: usize,
     /// Number of shapes without a placement of their own.
     pub unplaced_shapes: usize,
-    /// Number of `a:lstStyle` overrides that were not applied.
-    pub unread_list_styles: usize,
     /// Number of runs that had no explicit size.
     pub default_text_size_runs: usize,
     /// Number of runs that referenced a theme font.
@@ -194,15 +192,6 @@ impl ParseCtx {
                 format!(
                     "{} shape(s) inherit their placement from the slide layout, which is not read yet; they were skipped",
                     self.unplaced_shapes
-                ),
-            );
-        }
-        if self.unread_list_styles > 0 {
-            self.warn(
-                DiagnosticCode::Unsupported,
-                format!(
-                    "{} list-style override(s) and the placeholder/master text cascade were not applied yet",
-                    self.unread_list_styles
                 ),
             );
         }
