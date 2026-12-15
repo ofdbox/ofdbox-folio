@@ -401,6 +401,8 @@ mod tests {
     fn subsets_real_system_fonts() {
         let path = if cfg!(windows) {
             "C:/Windows/Fonts/simsun.ttc"
+        } else if cfg!(target_os = "macos") {
+            "/System/Library/Fonts/Supplemental/Arial.ttf"
         } else {
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
         };

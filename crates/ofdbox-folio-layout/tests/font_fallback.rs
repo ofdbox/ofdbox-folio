@@ -40,6 +40,7 @@ fn latin_font() -> Option<Arc<[u8]>> {
     read_font(&[
         "C:/Windows/Fonts/arial.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
     ])
 }
 
@@ -51,6 +52,7 @@ fn cjk_font() -> Option<Arc<[u8]>> {
         "C:/Windows/Fonts/msyh.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
     ])
 }
 

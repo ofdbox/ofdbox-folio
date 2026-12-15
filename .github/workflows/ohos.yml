@@ -1,0 +1,34 @@
+name: HarmonyOS (manual)
+
+# Compile check for the HarmonyOS target. There is no HarmonyOS application in this workspace
+# yet; this verifies that the crates still build for OHOS when a front end is added. Run it by
+# hand from the Actions tab - it is not part of the push CI.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ohos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: check (ohos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ohos
+      - run: cargo check --workspace --locked --target aarch64-unknown-linux-ohos
