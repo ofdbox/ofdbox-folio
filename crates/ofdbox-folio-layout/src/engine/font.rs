@@ -17,6 +17,31 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{FontAsset, FontProvider, FontRequest};
 use ttf_parser::Face;
 
+/// The glyph that draws `ch`: the Unicode cmap when the face has one, otherwise
+/// the Windows symbol cmap of a symbol face (Wingdings and friends), where the
+/// glyphs live at U+F020..U+F0FF while a deck names a symbol by its low code
+/// point (`U+009F` is the bullet of a Wingdings list).
+fn glyph_of(face: &Face, ch: char) -> Option<ttf_parser::GlyphId> {
+    if let Some(glyph) = face.glyph_index(ch) {
+        return Some(glyph);
+    }
+    let code = u32::from(ch);
+    let code = if code <= 0xFF { 0xF000 + code } else { code };
+    let cmap = face.tables().cmap?;
+    for subtable in cmap.subtables {
+        if subtable.is_unicode() {
+            continue;
+        }
+        if subtable.platform_id == ttf_parser::PlatformId::Windows
+            && subtable.encoding_id == 0
+            && let Some(glyph) = subtable.glyph_index(code)
+        {
+            return Some(glyph);
+        }
+    }
+    None
+}
+
 /// Font key: family name + bold + italic.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FontKey {
@@ -299,7 +324,7 @@ impl FontStore {
             let mut glyphs = HashMap::with_capacity(chars.len());
             let mut missing = HashSet::new();
             for ch in chars {
-                match face.glyph_index(*ch) {
+                match glyph_of(&face, *ch) {
                     Some(glyph) => {
                         let advance = face
                             .glyph_hor_advance(glyph)
@@ -331,3 +356,22 @@ impl FontStore {
 
 /// Always take the first face in a font collection.
 const FACE_INDEX: u32 = 0;
+
+#[cfg(test)]
+mod tests {
+    use super::{Face, glyph_of};
+
+    /// A Wingdings list names its bullet by a low code point (`U+009F`); the
+    /// glyph lives at U+F09F in the symbol font. The test only runs where the
+    /// font is installed, which is the case for the Windows samples.
+    #[test]
+    fn a_symbol_font_maps_low_code_points() {
+        let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\wingding.ttf") else {
+            return;
+        };
+        let face = Face::parse(&bytes, 0).expect("wingdings");
+        assert!(glyph_of(&face, '\u{9F}').is_some());
+        assert!(glyph_of(&face, '\u{D8}').is_some());
+        assert!(glyph_of(&face, '\u{F09F}').is_some());
+    }
+}
