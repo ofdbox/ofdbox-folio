@@ -499,8 +499,10 @@ pub(crate) fn apply_color_transform(color: Rgba, name: &str, value: i64) -> Rgba
             hsl_to_rgb(hue, saturation, luminance, color.a)
         }
         "tint" => {
+            // `tint` adds white: the amount is the share of white in the result,
+            // so 100 % is white and 0 % leaves the colour unchanged.
             let blend = |channel: u8| {
-                (f64::from(channel) * amount + 255.0 * (1.0 - amount)).round() as u8
+                (f64::from(channel) * (1.0 - amount) + 255.0 * amount).round() as u8
             };
             Rgba::new(blend(color.r), blend(color.g), blend(color.b), color.a)
         }

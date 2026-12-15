@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AssetId, Diagnostic, DiagnosticCode, GradientStop, LinearGradient, Matrix, Paint, Path, Point,
-    Rgba, Size, StrokePaint, StrokeStyle,
+    RadialGradient, Rgba, Size, StrokePaint, StrokeStyle,
 };
 
 use crate::PptxError;
@@ -445,15 +445,16 @@ impl GeometryKind {
 pub(crate) enum FillSpec {
     /// A solid colour.
     Solid(Rgba),
-    /// A linear gradient with an angle in radians; `radial` marks a path
-    /// gradient, which is approximated with a linear one.
+    /// A gradient: linear with an angle, or a path gradient whose focus is a
+    /// point in fractions of the box.
     Gradient {
         /// Colour stops.
         stops: Vec<GradientStop>,
         /// Angle in radians, clockwise from the positive x axis.
         angle: f64,
-        /// Whether the source was a path gradient.
-        radial: bool,
+        /// Focus of a path gradient (`a:path`) in fractions of the box; `None`
+        /// for a linear one.
+        radial: Option<(f64, f64)>,
     },
 }
 
@@ -462,9 +463,16 @@ impl FillSpec {
     pub fn build(&self, extent: Size) -> Paint {
         match self {
             Self::Solid(color) => Paint::Color(*color),
-            Self::Gradient { stops, angle, .. } => {
+            Self::Gradient {
+                stops,
+                angle,
+                radial,
+            } => {
                 if stops.len() < 2 {
                     return Paint::Color(stops.first().map_or(Rgba::BLACK, |stop| stop.color));
+                }
+                if let Some((focus_x, focus_y)) = *radial {
+                    return radial_gradient(stops, extent, focus_x, focus_y);
                 }
                 let (start, end) = gradient_line(extent, *angle);
                 Paint::LinearGradient(LinearGradient {
@@ -476,6 +484,44 @@ impl FillSpec {
             }
         }
     }
+}
+
+/// A DrawingML path gradient: concentric ellipses around a focus, reaching the
+/// farthest corner of the box at the last stop.
+fn radial_gradient(
+    stops: &[GradientStop],
+    extent: Size,
+    focus_x: f64,
+    focus_y: f64,
+) -> Paint {
+    let centre = Point::new(focus_x * extent.width, focus_y * extent.height);
+    let reach = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .iter()
+        .map(|(x, y)| ((x - focus_x).powi(2) + (y - focus_y).powi(2)).sqrt())
+        .fold(0.0_f64, f64::max);
+    let width = extent.width.max(0.0);
+    let height = extent.height.max(0.0);
+    let major = reach * width.max(height);
+    let minor = reach * width.min(height);
+    let (eccentricity, angle) = if major > 0.0 {
+        let ratio = (minor / major).clamp(0.0, 1.0);
+        (
+            (1.0 - ratio * ratio).max(0.0).sqrt(),
+            if width >= height { 0.0 } else { 90.0 },
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    Paint::RadialGradient(RadialGradient {
+        start_center: centre,
+        start_radius: 0.0,
+        end_center: centre,
+        end_radius: major,
+        stops: stops.to_vec(),
+        extend: ofdbox_folio_ir::GradientExtend::Pad,
+        eccentricity,
+        angle,
+    })
 }
 
 /// The line a gradient of the given angle runs along inside a box.
@@ -990,7 +1036,7 @@ fn parse_gradient_fill(
     let _ = element;
     let mut stops: Vec<GradientStop> = Vec::new();
     let mut angle = 0.0;
-    let mut radial = false;
+    let mut radial: Option<(f64, f64)> = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
@@ -1002,8 +1048,14 @@ fn parse_gradient_fill(
                     skip_element(reader, &child)?;
                 }
                 "path" => {
-                    radial = true;
-                    skip_element(reader, &child)?;
+                    radial = Some((0.5, 0.5));
+                    if attr(&child, "path").as_deref().is_some_and(|kind| kind != "circle") {
+                        ctx.warn(
+                            DiagnosticCode::Approximation,
+                            "a rectangular or shape gradient path is drawn as a circular one",
+                        );
+                    }
+                    parse_gradient_path(reader, &mut radial)?;
                 }
                 _ => skip_element(reader, &child)?,
             },
@@ -1013,7 +1065,7 @@ fn parse_gradient_fill(
                         * std::f64::consts::PI
                         / 180.0;
                 }
-                "path" => radial = true,
+                "path" => radial = Some((0.5, 0.5)),
                 _ => {}
             },
             quick_xml::events::Event::End(_) => break,
@@ -1031,6 +1083,44 @@ fn parse_gradient_fill(
         angle,
         radial,
     }))
+}
+
+/// Read the `a:path` children of a path gradient: only `a:fillToRect` moves the
+/// focus away from the centre of the box.
+fn parse_gradient_path(
+    reader: &mut XmlReader<'_>,
+    radial: &mut Option<(f64, f64)>,
+) -> Result<(), PptxError> {
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => {
+                if child.local_name().as_ref() == "fillToRect" {
+                    *radial = Some(focus_of_fill_to_rect(&child));
+                }
+                skip_element(reader, &child)?;
+            }
+            quick_xml::events::Event::Empty(child) => {
+                if child.local_name().as_ref() == "fillToRect" {
+                    *radial = Some(focus_of_fill_to_rect(&child));
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "a:path gradient has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The focus a `a:fillToRect` names: the centre of the inset rectangle, in
+/// fractions of the box.
+fn focus_of_fill_to_rect(element: &quick_xml::events::BytesStart<'_>) -> (f64, f64) {
+    let inset = |name: &str| attr_f64(element, name).unwrap_or(0.0) / 100_000.0;
+    let (left, top, right, bottom) = (inset("l"), inset("t"), inset("r"), inset("b"));
+    ((left + (1.0 - right)) * 0.5, (top + (1.0 - bottom)) * 0.5)
 }
 
 /// Read an `a:gsLst` subtree; the caller has consumed its start tag.
