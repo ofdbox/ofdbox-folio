@@ -116,7 +116,7 @@ Known limits:
 - OFD pattern/mesh fills are not written yet; PDF tiling patterns are approximate and mesh
   shadings are not read yet.
 - DOCX is laid out eagerly when opened, so its page count and layout cost are paid up front; the page cache then caches laid-out pages instead of deferring parsing. PPTX is composed and typeset eagerly for the same reason.
-- PPTX reading approximates PowerPoint: preset geometries outside the implemented set (polygons, arrows, stars, chevrons, plus, minus, donut and the flowchart shapes) fall back to their bounding box, table style sheets are replaced by a plain grid, charts and diagrams are reported rather than drawn, and animation is ignored. Scheme colours and fonts resolve through the theme; layout and master placeholder placement and the `p:txStyles` cascade are applied.
+- PPTX reading approximates PowerPoint: preset geometries outside the implemented set (polygons, arrows, stars, chevrons, plus, minus, donut and the flowchart shapes) fall back to their bounding box, table style sheets are replaced by a plain grid, charts, diagrams and WMF/EMF pictures are reported rather than drawn, list-style overrides and shadows are not applied yet, and animation is ignored. Scheme colours and fonts resolve through the theme; layout and master placeholder placement and the `p:txStyles` cascade are applied, including the theme background fills (`p:bgRef`) and picture backgrounds. Real decks are compared against PowerPoint page by page with `scripts/pptx-compare.ps1`.
 - DOCX layout approximates Word (no line-by-line fidelity); table and header/footer fidelity is still being hardened.
 
 ## Status & Roadmap
