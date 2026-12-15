@@ -943,14 +943,17 @@ impl<'a> Engine<'a> {
             } else {
                 self.lines_that_fit(&style, &pieces, &images, &lines, index, self.bottom())
             };
+            let at_top = self.cursor <= self.frame.top + 0.01;
             if fit == 0 && !self.in_frame && self.page_body {
                 // Not even one line fits: move to the next column / page and
-                // recompute.
-                self.new_flow();
-                continue;
+                // recompute. At the top of a page a new flow would never make
+                // progress, so the line is placed overflowing instead.
+                if !at_top {
+                    self.new_flow();
+                    continue;
+                }
             }
             let mut take = fit.max(1);
-            let at_top = self.cursor <= self.frame.top + 0.01;
             // Widow: only 1 line fits on this page while more content follows,
             // and this is not the top of the page → move the whole paragraph.
             if !self.in_frame && self.page_body && take == 1 && index + 1 < line_count && !at_top {
@@ -1049,7 +1052,13 @@ impl<'a> Engine<'a> {
                 break;
             }
             let line_box = self.line_box(style, pieces, images, &span);
-            if self.cursor + line_box.height > self.bottom() + 1e-6 && self.page_body {
+            // A line taller than the text area moves to the next page, unless we
+            // are already at the top of one: then it overflows, or the loop would
+            // never end.
+            if self.cursor + line_box.height > self.bottom() + 1e-6
+                && self.page_body
+                && self.cursor > self.frame.top + 0.01
+            {
                 self.new_flow();
                 continue;
             }

@@ -665,7 +665,13 @@ fn composed_picture(asset: AssetId, crop: Crop, alpha: f32, xfrm: Xfrm) -> Compo
 
 fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> ComposedItem {
     let (geometry, fill, stroke, _approximated) = properties.build();
-    let text = text.map(|body| body.into_flow_box(properties.xfrm.extent));
+    let extent = properties.xfrm.extent;
+    // A text box can be smaller than its insets, and a decorative shape can have
+    // no area at all; the IR rejects a flow box with no room for text, so those
+    // bodies are dropped here instead of failing the whole page.
+    let text = text
+        .filter(|_| extent.width > 0.0 && extent.height > 0.0)
+        .map(|body| body.into_flow_box(extent));
     ComposedItem::Shape(Box::new(ComposedShape {
         geometry,
         transform: properties.xfrm.matrix(),

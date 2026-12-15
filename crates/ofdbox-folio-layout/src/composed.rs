@@ -132,6 +132,9 @@ const MAX_GROUP_DEPTH: u32 = 64;
 /// Minimum scale [`Autofit::Shrink`] goes down to.
 const MIN_SHRINK_SCALE: f64 = 0.55;
 
+/// Room a growable text box gets so its content never paginates, in millimetres.
+const GROW_HEADROOM_MM: f64 = 2000.0;
+
 /// Height assumed for a table row that declares none, in millimetres.
 const DEFAULT_ROW_MM: f64 = 8.0;
 
@@ -409,10 +412,18 @@ impl Builder<'_, '_> {
     ) -> Result<FixedDocument, LayoutError> {
         let mut document = FlowDocument::new(Default::default());
         document.styles = self.styles.clone();
+        // A growable box takes whatever height its text needs: typeset into a
+        // page with room to spare so nothing paginates, and let the text extend
+        // past the declared box, which is what PowerPoint does when the shape
+        // grows to fit its text.
+        let height = match flow.autofit {
+            Autofit::Grow => flow.extent.height + GROW_HEADROOM_MM,
+            _ => flow.extent.height,
+        };
         if let Some(section) = document.sections.first_mut() {
             section.setup = PageSetup {
                 width: Twips::from_mm(flow.extent.width),
-                height: Twips::from_mm(flow.extent.height),
+                height: Twips::from_mm(height),
                 margins: Margins {
                     top: Twips::from_mm(flow.insets.top),
                     right: Twips::from_mm(flow.insets.right),
