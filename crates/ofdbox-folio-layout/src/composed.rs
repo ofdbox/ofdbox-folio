@@ -384,23 +384,29 @@ impl Builder<'_, '_> {
     /// Typeset a box's blocks, shrinking when asked to and the content overflows.
     fn typeset_box(&mut self, flow: &FlowBox) -> Result<(FixedDocument, f64), LayoutError> {
         let mut scale = 1.0;
-        let mut fixed = self.typeset_box_at(flow, &flow.blocks)?;
+        // The last attempt's blocks, so an unfittable shrink keeps its scale.
+        let mut blocks = flow.blocks.clone();
+        let mut fixed = self.typeset_box_at(flow, &blocks)?;
         if flow.autofit == Autofit::Shrink && fixed.pages.len() > 1 {
             let mut attempt = 1.0;
             while fixed.pages.len() > 1 && attempt > MIN_SHRINK_SCALE {
                 attempt -= 0.1;
                 let mut scaled = flow.blocks.clone();
                 scale_blocks(&mut scaled, attempt);
-                fixed = self.typeset_box_at(flow, &scaled)?;
+                blocks = scaled;
+                fixed = self.typeset_box_at(flow, &blocks)?;
                 scale = attempt;
             }
         }
         if fixed.pages.len() > 1 {
+            // Content that still does not fit keeps flowing past the box, the way
+            // PowerPoint and Word draw overflow; a flow box is an anchor area,
+            // not a clip. Re-typeset on one tall page so nothing is dropped.
             self.warn(
                 DiagnosticCode::Geometry,
-                "flow box content overflows its box; the extra pages were dropped",
+                "flow box content overflows its box; the overflow is drawn beyond it",
             );
-            fixed.pages.truncate(1);
+            fixed = self.typeset_box_to(flow, &blocks, flow.extent.height + GROW_HEADROOM_MM)?;
         }
         Ok((fixed, scale))
     }
@@ -410,16 +416,23 @@ impl Builder<'_, '_> {
         flow: &FlowBox,
         blocks: &[Block],
     ) -> Result<FixedDocument, LayoutError> {
-        let mut document = FlowDocument::new(Default::default());
-        document.styles = self.styles.clone();
-        // A growable box takes whatever height its text needs: typeset into a
-        // page with room to spare so nothing paginates, and let the text extend
-        // past the declared box, which is what PowerPoint does when the shape
-        // grows to fit its text.
+        // A growable box takes whatever height its text needs, so it is typeset
+        // into a page with room to spare and never paginates.
         let height = match flow.autofit {
             Autofit::Grow => flow.extent.height + GROW_HEADROOM_MM,
             _ => flow.extent.height,
         };
+        self.typeset_box_to(flow, blocks, height)
+    }
+
+    fn typeset_box_to(
+        &mut self,
+        flow: &FlowBox,
+        blocks: &[Block],
+        height: f64,
+    ) -> Result<FixedDocument, LayoutError> {
+        let mut document = FlowDocument::new(Default::default());
+        document.styles = self.styles.clone();
         if let Some(section) = document.sections.first_mut() {
             section.setup = PageSetup {
                 width: Twips::from_mm(flow.extent.width),
