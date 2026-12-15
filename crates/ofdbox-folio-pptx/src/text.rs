@@ -214,7 +214,18 @@ impl TextBody {
     /// rotation for both.
     pub fn into_flow_box(self, extent: ofdbox_folio_ir::Size) -> ofdbox_folio_ir::FlowBox {
         let mut flow = ofdbox_folio_ir::FlowBox::new(extent, self.blocks);
-        flow.insets = self.insets;
+        // A tiny shape can be smaller than its own insets; keep a quarter of the
+        // box free on each side rather than producing a box with no text area.
+        let mut insets = self.insets;
+        if insets.left + insets.right >= extent.width {
+            insets.left = extent.width / 4.0;
+            insets.right = extent.width / 4.0;
+        }
+        if insets.top + insets.bottom >= extent.height {
+            insets.top = extent.height / 4.0;
+            insets.bottom = extent.height / 4.0;
+        }
+        flow.insets = insets;
         flow.anchor = self.anchor;
         flow.wrap = self.wrap;
         flow.autofit = self.autofit;
