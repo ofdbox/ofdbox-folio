@@ -220,18 +220,11 @@ impl<'a> Engine<'a> {
             ofdbox_folio_ir::PositionFrom::Margin => page.top,
             ofdbox_folio_ir::PositionFrom::Column => self.frame.top,
             ofdbox_folio_ir::PositionFrom::Paragraph => match self.last_paragraph_top {
-                // The anchor is still on this page: its offset counts from the paragraph top.
-                // Once the paragraph ended on an earlier page the flow cursor is the only
-                // position left to measure from.
-                // Only a top-and-bottom picture is laid out as its own band; a square or
-                // overlay one is measured from the flow, because its paragraphs are already
-                // broken around the place it ends up.
-                Some((page, top))
-                    if page == self.fixed.pages.len()
-                        && matches!(floating.wrap, ofdbox_folio_ir::WrapMode::TopBottom) =>
-                {
-                    top
-                }
+                // The anchor is still on this page: its offset counts from the paragraph top,
+                // for every wrap mode. Word measures `relativeFrom="paragraph"` from the top of
+                // the paragraph that holds the anchor, so a square picture begins beside that
+                // paragraph's first line rather than after its last one.
+                Some((page, top)) if page == self.fixed.pages.len() => top,
                 _ => self.cursor,
             },
             _ => page.top,
@@ -366,7 +359,15 @@ impl<'a> Engine<'a> {
             .filter(|plan| plan.page == page_index)
             .collect();
         plans.sort_by_key(|plan| matches!(plan.wrap, ofdbox_folio_ir::WrapMode::None));
-        for plan in plans.into_iter().filter(|plan| plan.deferred) {
+        // Everything that changes the body flow is placed before the body starts. A deferred
+        // object always moves here; a square or tight picture is pre-placed too, otherwise the
+        // text of its anchor paragraph (already laid out before the block is reached) runs under
+        // it. The planned y is absolute, so placing it at page start keeps the position the
+        // previous pass measured from the anchor paragraph.
+        for plan in plans
+            .into_iter()
+            .filter(|plan| plan.deferred || matches!(plan.wrap, ofdbox_folio_ir::WrapMode::Square))
+        {
             self.place_planned(plan);
         }
     }
