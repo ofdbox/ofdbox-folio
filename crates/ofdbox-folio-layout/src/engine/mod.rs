@@ -18,6 +18,7 @@ mod linebreak;
 mod notes;
 mod outline;
 mod pages;
+mod scripts;
 mod styles;
 mod tables;
 mod toc;
