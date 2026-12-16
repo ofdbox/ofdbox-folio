@@ -359,6 +359,7 @@ fn resolve_in(
     // fonts that are not installed.
     let found = indexed_family(dirs, index, family, bold, italic)
         .or_else(|| find_font(dirs, &font_candidates(family, bold, italic)));
+
     cache
         .lock()
         .expect("font resolution cache")
@@ -432,9 +433,11 @@ fn build_font_index(dirs: &[PathBuf]) -> FontIndex {
             let italic = face.is_italic() || face.is_oblique();
             let mut names: Vec<String> = Vec::new();
             for name in face.names() {
-                if name.name_id != ttf_parser::name_id::FAMILY
-                    && name.name_id != ttf_parser::name_id::TYPOGRAPHIC_FAMILY
-                {
+                // Only the legacy family name (ID 1) is indexed: a
+                // typographic-family record can borrow a broader family's name
+                // (Arial Narrow's points at "Arial"), which would make a
+                // request for "Arial" resolve to a Narrow face.
+                if name.name_id != ttf_parser::name_id::FAMILY {
                     continue;
                 }
                 let Some(text) = name.to_string() else {
@@ -548,6 +551,46 @@ mod tests {
         // Unknown Latin family names also rank after the CJK fallback.
         let candidates = font_candidates("SomeUnknownFace", false, false);
         assert_eq!(candidates[0], "simsun.ttc");
+    }
+
+    #[test]
+    fn a_condensed_face_does_not_shadow_its_broader_family() {
+        let source = PathBuf::from("C:/Windows/Fonts");
+        let find = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| source.join(name))
+                .find(|path| path.is_file())
+        };
+        let (Some(regular), Some(bold), Some(narrow)) = (
+            find(&["arial.ttf"]),
+            find(&["arialbd.ttf"]),
+            find(&["arialn.ttf"]),
+        ) else {
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("ofdbox-fonts-narrow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create directory");
+        std::fs::copy(&regular, dir.join("regular.ttf")).expect("copy regular");
+        std::fs::copy(&bold, dir.join("bold.ttf")).expect("copy bold");
+        std::fs::copy(&narrow, dir.join("narrow.ttf")).expect("copy narrow");
+        let fonts = SystemFonts::with_dirs(vec![dir.clone()]);
+        assert_eq!(fonts.resolve("Arial"), Some(dir.join("regular.ttf")));
+        assert_eq!(fonts.resolve("Arial Narrow"), Some(dir.join("narrow.ttf")));
+        let mut fonts = SystemFonts::with_dirs(vec![dir.clone()]);
+        let loaded = fonts
+            .load(&FontRequest {
+                family_name: Some("Arial"),
+                bold: true,
+                italic: false,
+                ..FontRequest::default()
+            })
+            .expect("load");
+        assert!(loaded.is_some());
+        assert_eq!(fonts.used_fonts()[0].path, dir.join("bold.ttf"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

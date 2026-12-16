@@ -835,6 +835,11 @@ impl<'a> Engine<'a> {
         if self.cursor <= self.margins.top + 1e-6 {
             return;
         }
+        // Space before the first paragraph of a table cell (or another text
+        // frame) is dropped, as Word and PowerPoint do at the top of a frame.
+        if self.in_frame && self.cursor <= self.frame.top + 1e-6 {
+            return;
+        }
         self.cursor += gap;
     }
 
@@ -1292,6 +1297,10 @@ impl<'a> Engine<'a> {
             LineSpacing::Single => single,
             LineSpacing::Multiple(factor) if factor.is_finite() && factor > 0.0 => single * factor,
             LineSpacing::Multiple(_) => single,
+            LineSpacing::MultipleEm(factor) if factor.is_finite() && factor > 0.0 => {
+                single.max(size * 1.2) * factor
+            }
+            LineSpacing::MultipleEm(_) => single,
             LineSpacing::Exact(value) => value.to_mm().max(0.1),
             LineSpacing::AtLeast(value) => value.to_mm().max(single),
             _ => single,

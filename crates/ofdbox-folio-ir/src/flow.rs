@@ -418,6 +418,10 @@ pub enum LineSpacing {
     Single,
     /// Multiple spacing.
     Multiple(f64),
+    /// Spacing as a multiple of PowerPoint's single line, where single is the
+    /// larger of the font's own line height and 1.2 times the font size.
+    /// Like [`LineSpacing::Multiple`] the factor is applied after that base.
+    MultipleEm(f64),
     /// Exact spacing.
     Exact(Twips),
     /// Minimum spacing.
