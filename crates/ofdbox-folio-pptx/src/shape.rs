@@ -27,13 +27,9 @@ use crate::slide::PageBackground;
 use crate::theme::{ColorMap, Theme, apply_color_transform};
 use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
 
-/// Resolves a picture's relationship id into an image, baking the given
-/// `a:blip` colour effects into a raster image (see
+/// Resolves the relationship ids a part points at into images and charts (see
 /// [`crate::slide::ImageResolver`]).
-pub(crate) type ImageLookup<'a> = &'a mut dyn FnMut(
-    &str,
-    &[ofdbox_folio_ir::ImageEffect],
-) -> Result<crate::slide::ImageSource, String>;
+pub(crate) type ImageLookup<'a> = crate::slide::ImageResolver<'a>;
 
 /// Accumulated state for one part being parsed.
 #[derive(Default)]
@@ -56,6 +52,10 @@ pub(crate) struct ParseCtx {
     pub skipped_frames: usize,
     /// Number of tables whose style sheet was replaced by a plain grid.
     pub table_styles_ignored: usize,
+    /// Chart kinds this reader does not draw yet.
+    pub unsupported_charts: BTreeSet<String>,
+    /// Chart features drawn in an approximated form.
+    pub approximated_charts: BTreeSet<String>,
     /// Number of `mc:AlternateContent` blocks that were skipped.
     pub skipped_alternate_content: usize,
     /// Number of shapes without a placement of their own.
@@ -164,8 +164,34 @@ impl ParseCtx {
             self.warn(
                 DiagnosticCode::UnsupportedObject,
                 format!(
-                    "{} chart/diagram frame(s) were not read yet",
+                    "{} chart/diagram frame(s) could not be drawn",
                     self.skipped_frames
+                ),
+            );
+        }
+        if !self.unsupported_charts.is_empty() {
+            self.warn(
+                DiagnosticCode::UnsupportedObject,
+                format!(
+                    "chart kind(s) not drawn yet: {}",
+                    self.unsupported_charts
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+        if !self.approximated_charts.is_empty() {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "chart feature(s) drawn approximately: {}",
+                    self.approximated_charts
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ),
             );
         }
@@ -885,12 +911,22 @@ fn parse_background_picture(
         );
         return Ok(None);
     };
-    let asset = match resolve_image(&embed, &effects) {
-        Ok(crate::slide::ImageSource::Raster(asset)) => asset,
-        Ok(crate::slide::ImageSource::Metafile(_)) => {
+    let asset = match resolve_image(crate::slide::PartRequest::Image {
+        rel_id: &embed,
+        effects: &effects,
+    }) {
+        Ok(crate::slide::Part::Image(crate::slide::ImageSource::Raster(asset))) => asset,
+        Ok(crate::slide::Part::Image(crate::slide::ImageSource::Metafile(_))) => {
             ctx.warn(
                 DiagnosticCode::Image,
                 "a vector metafile background picture is not drawn yet",
+            );
+            return Ok(None);
+        }
+        Ok(crate::slide::Part::Chart(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a picture background's relationship names a chart; it was skipped",
             );
             return Ok(None);
         }
@@ -1356,6 +1392,17 @@ pub(crate) fn parse_first_color(
         }
     }
     Ok(color)
+}
+
+/// Resolve a scheme colour name such as `accent1` through the part's colour map
+/// and the deck's theme.
+pub(crate) fn scheme_color(ctx: &ParseCtx, name: &str) -> Option<Rgba> {
+    let theme = ctx.theme.as_ref()?;
+    let slot = ctx
+        .color_map
+        .slot(name)
+        .or_else(|| crate::theme::ThemeSlot::from_name(name))?;
+    theme.color(slot)
 }
 
 /// Parse one DrawingML colour element, including its alpha transform.

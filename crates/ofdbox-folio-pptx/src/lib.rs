@@ -1,4 +1,4 @@
-﻿//! PPTX (PresentationML) adaptation layer for OFDBox Folio.
+//! PPTX (PresentationML) adaptation layer for OFDBox Folio.
 //!
 //! Reads a `.pptx` package into [`ofdbox_folio_ir::ComposedDocument`]: one
 //! composed page per slide, sized in millimetres, ready for
@@ -16,9 +16,11 @@
 //! master's `p:txStyles`. Layout and master placeholder prompt text is never
 //! drawn. The presets decks actually use (polygons, arrows, stars, chevrons, the
 //! flowchart shapes, a plus, a minus and a donut) are drawn as their real
-//! outline; the rest fall back to their box. Tables, charts, diagrams and the
-//! per-placeholder `a:lstStyle` layers are recognised and reported rather than
-//! invented.
+//! outline; the rest fall back to their box. Tables (including PowerPoint's
+//! built-in `Medium Style 2 - Accent 1` style) and charts (column and bar,
+//! line and pie, with date axes and manual layouts) are read; other chart
+//! kinds, diagrams and the per-placeholder `a:lstStyle` layers are recognised
+//! and reported rather than invented.
 //!
 //! # Units
 //!
@@ -26,6 +28,7 @@
 //! adapter converts to millimetres on the way into the IR, so no format unit ever
 //! reaches the model. Text sizes are hundredths of a point and convert to twips.
 
+mod chart;
 mod package;
 mod presentation;
 mod preset;
