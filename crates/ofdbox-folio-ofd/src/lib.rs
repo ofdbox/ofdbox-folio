@@ -11,6 +11,7 @@
 
 mod attachments;
 mod frontend;
+mod image;
 mod lenient;
 mod outline;
 mod package;

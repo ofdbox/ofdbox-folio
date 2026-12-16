@@ -366,6 +366,9 @@ fn decode_jpeg(data: &[u8], max_pixels: u64) -> Result<DecodedImage, RenderError
 }
 
 fn decode_bmp(data: &[u8]) -> Result<DecodedImage, RenderError> {
+    if let Some(decoded) = decode_bmp32(data) {
+        return Ok(decoded);
+    }
     let image = bmp::from_reader(&mut Cursor::new(data))
         .map_err(|error| RenderError::Image(error.to_string()))?;
     let width = image.get_width();
@@ -378,6 +381,51 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, RenderError> {
         }
     }
     Ok(DecodedImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Decode an uncompressed 32-bit BMP; the `bmp` crate only reads 1, 4, 8 and
+/// 24 bits per pixel. The fourth byte of a BI_RGB pixel is unused, so the
+/// output is opaque.
+fn decode_bmp32(data: &[u8]) -> Option<DecodedImage> {
+    if data.len() < 54 || &data[..2] != b"BM" {
+        return None;
+    }
+    let u32_at = |offset: usize| -> Option<u32> {
+        let slice = data.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let pixel_offset = u32_at(10)? as usize;
+    if u32_at(14)? < 40 {
+        return None;
+    }
+    let width = i32::from_le_bytes(data.get(18..22)?.try_into().ok()?);
+    let raw_height = i32::from_le_bytes(data.get(22..26)?.try_into().ok()?);
+    let bpp = u16::from_le_bytes(data.get(28..30)?.try_into().ok()?);
+    let compression = u32_at(30)?;
+    if bpp != 32 || compression != 0 || width <= 0 || raw_height == 0 {
+        return None;
+    }
+    let top_down = raw_height < 0;
+    let width = width as u32;
+    let height = raw_height.unsigned_abs();
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
+    let end = pixel_offset.checked_add(row_bytes.checked_mul(height as usize)?)?;
+    if end > data.len() {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height {
+        let source_row = if top_down { row } else { height - 1 - row };
+        let start = pixel_offset + source_row as usize * row_bytes;
+        for pixel in data[start..start + row_bytes].as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+    }
+    Some(DecodedImage {
         width,
         height,
         rgba,
@@ -712,6 +760,28 @@ mod tests {
         );
         assert_eq!(detect_format(b"GIF89a"), Some(ImageFormat::Gif));
         assert_eq!(detect_format(b"not-an-image"), None);
+    }
+
+    #[test]
+    fn a_32_bit_bmp_decodes_with_opaque_alpha() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"BM");
+        bytes.extend_from_slice(&(54u32 + 8).to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&54u32.to_le_bytes());
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&32u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 16]);
+        // Two BGRA pixels whose fourth byte is unused.
+        bytes.extend_from_slice(&[30, 20, 10, 0, 60, 50, 40, 0]);
+        let image = decode_image(ImageFormat::Bmp, &bytes, 1_000_000).expect("decode");
+        assert_eq!((image.width, image.height), (2, 1));
+        assert_eq!(image.rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
     }
 
     /// A 2×2 GIF: black and white in an alternating pattern.

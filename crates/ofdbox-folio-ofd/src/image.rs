@@ -1,0 +1,264 @@
+//! Image normalisation for OFD output: bake `a:blip` colour effects into the
+//! pixels and re-encode bit depths the OFD BMP decoder cannot read.
+//!
+//! OFD has no place for DrawingML colour effects (`a:duotone`, `a:lum`,
+//! `a:grayscl`, `a:biLevel`). The Fixed renderer applies them as it draws, so
+//! a written OFD has to carry the finished pixels instead of the effects.
+//! The same rewrite turns 32-bit (and other unsupported) BMPs into PNG so the
+//! OFD reader can decode them again.
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use ofdbox_folio_ir::{ImageAsset, ImageFormat, apply_image_effects};
+
+/// The replacement format and bytes for an image the writer must process, or
+/// `None` when the asset can be written as it is.
+pub(crate) fn bake(image: &ImageAsset) -> Option<(ImageFormat, Arc<[u8]>)> {
+    let effects = !image.effects.is_empty();
+    let bmp = image.format == ImageFormat::Bmp && bmp_needs_rewrite(&image.encoded);
+    if !effects && !bmp {
+        return None;
+    }
+    let (width, height, mut rgba) = decode_rgba(image)?;
+    if effects {
+        apply_image_effects(&mut rgba, &image.effects);
+    }
+    let bytes = encode_png(width, height, &rgba)?;
+    Some((ImageFormat::Png, Arc::from(bytes.into_boxed_slice())))
+}
+
+/// Whether a BMP has a bit depth the renderer's BMP decoder cannot read.
+fn bmp_needs_rewrite(data: &[u8]) -> bool {
+    if data.len() < 54 || &data[..2] != b"BM" {
+        return false;
+    }
+    let bpp = u16::from_le_bytes([data[28], data[29]]);
+    !matches!(bpp, 1 | 4 | 8 | 24)
+}
+
+fn decode_rgba(image: &ImageAsset) -> Option<(u32, u32, Vec<u8>)> {
+    match image.format {
+        ImageFormat::Png => decode_png(&image.encoded),
+        ImageFormat::Jpeg => decode_jpeg(&image.encoded),
+        ImageFormat::Bmp => decode_bmp(&image.encoded),
+        _ => None,
+    }
+}
+
+fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size().unwrap_or(0).max(1)];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    buffer.truncate(info.buffer_size());
+    let pixels = match info.color_type {
+        png::ColorType::Rgba => buffer,
+        png::ColorType::Rgb => buffer
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => buffer
+            .iter()
+            .flat_map(|value| [*value, *value, *value, 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => buffer
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
+            .collect(),
+        _ => return None,
+    };
+    Some((info.width, info.height, pixels))
+}
+
+fn decode_jpeg(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    let data = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let pixels = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect(),
+        jpeg_decoder::PixelFormat::L8 => data
+            .iter()
+            .flat_map(|value| [*value, *value, *value, 255])
+            .collect(),
+        jpeg_decoder::PixelFormat::CMYK32 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| {
+                let c = u32::from(pixel[0]);
+                let m = u32::from(pixel[1]);
+                let y = u32::from(pixel[2]);
+                let k = u32::from(pixel[3]);
+                [
+                    ((255 - c) * (255 - k) / 255) as u8,
+                    ((255 - m) * (255 - k) / 255) as u8,
+                    ((255 - y) * (255 - k) / 255) as u8,
+                    255,
+                ]
+            })
+            .collect(),
+        _ => return None,
+    };
+    Some((u32::from(info.width), u32::from(info.height), pixels))
+}
+
+fn decode_bmp(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if let Ok(image) = bmp::from_reader(&mut Cursor::new(bytes)) {
+        let width = image.get_width();
+        let height = image.get_height();
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let pixel = image.get_pixel(x, y);
+                rgba.extend_from_slice(&[pixel.r, pixel.g, pixel.b, 255]);
+            }
+        }
+        return Some((width, height, rgba));
+    }
+    decode_bmp32(bytes)
+}
+
+/// Decode an uncompressed 32-bit BMP; the `bmp` crate does not read them.
+fn decode_bmp32(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 54 || &bytes[..2] != b"BM" {
+        return None;
+    }
+    let u32_at = |offset: usize| -> Option<u32> {
+        let slice = bytes.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let pixel_offset = u32_at(10)? as usize;
+    let header_size = u32_at(14)?;
+    if header_size < 40 {
+        return None;
+    }
+    let width = i32::from_le_bytes(bytes.get(18..22)?.try_into().ok()?);
+    let raw_height = i32::from_le_bytes(bytes.get(22..26)?.try_into().ok()?);
+    let bpp = u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?);
+    let compression = u32_at(30)?;
+    if bpp != 32 || compression != 0 || width <= 0 || raw_height == 0 {
+        return None;
+    }
+    let top_down = raw_height < 0;
+    let width = width as u32;
+    let height = raw_height.unsigned_abs();
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
+    let end = pixel_offset.checked_add(row_bytes.checked_mul(height as usize)?)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height {
+        let source_row = if top_down { row } else { height - 1 - row };
+        let start = pixel_offset + source_row as usize * row_bytes;
+        for pixel in bytes[start..start + row_bytes].as_chunks::<4>().0 {
+            // BI_RGB leaves the fourth byte unused; the colour channels are
+            // blue, green, red.
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+    }
+    Some((width, height, rgba))
+}
+
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255);
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(if opaque {
+            png::ColorType::Rgb
+        } else {
+            png::ColorType::Rgba
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        if opaque {
+            let rgb = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect::<Vec<u8>>();
+            writer.write_image_data(&rgb).ok()?;
+        } else {
+            writer.write_image_data(rgba).ok()?;
+        }
+    }
+    Some(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ofdbox_folio_ir::ImageEffect;
+
+    fn tiny_png(pixel: [u8; 4]) -> ImageAsset {
+        let rgba = pixel.repeat(4);
+        let bytes = encode_png(2, 2, &rgba).expect("encode");
+        ImageAsset::new(ImageFormat::Png, Arc::from(bytes.as_slice()), 2, 2)
+    }
+
+    fn tiny_bmp32() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"BM");
+        bytes.extend_from_slice(&(54u32 + 8).to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&54u32.to_le_bytes());
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&32u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 16]);
+        // Two pixels: BGRA (30, 20, 10) and (60, 50, 40).
+        bytes.extend_from_slice(&[30, 20, 10, 255, 60, 50, 40, 255]);
+        bytes
+    }
+
+    #[test]
+    fn an_unaffected_image_is_left_alone() {
+        let image = tiny_png([10, 20, 30, 255]);
+        assert!(bake(&image).is_none());
+    }
+
+    #[test]
+    fn a_duotone_effect_is_baked_into_the_pixels() {
+        let image =
+            tiny_png([255, 255, 255, 255]).with_effects(vec![ImageEffect::Duotone {
+                dark: ofdbox_folio_ir::Rgba::from_rgb(0, 0, 0),
+                light: ofdbox_folio_ir::Rgba::from_rgb(20, 200, 40),
+            }]);
+        let (format, bytes) = bake(&image).expect("baked");
+        assert_eq!(format, ImageFormat::Png);
+        let (width, height, pixels) = decode_png(&bytes).expect("decode");
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(&pixels[0..4], &[20, 200, 40, 255]);
+    }
+
+    #[test]
+    fn a_32_bit_bmp_is_rewritten_as_png() {
+        let bytes = tiny_bmp32();
+        assert!(bmp_needs_rewrite(&bytes));
+        let image = ImageAsset::new(ImageFormat::Bmp, Arc::from(bytes.as_slice()), 2, 1);
+        let (format, baked) = bake(&image).expect("baked");
+        assert_eq!(format, ImageFormat::Png);
+        let (width, height, pixels) = decode_png(&baked).expect("decode");
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(&pixels[0..8], &[10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+}

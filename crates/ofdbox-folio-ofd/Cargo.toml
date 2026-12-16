@@ -19,6 +19,9 @@ quick-xml.workspace = true
 ttf-parser.workspace = true
 zip.workspace = true
 thiserror.workspace = true
+png.workspace = true
+jpeg-decoder.workspace = true
+bmp.workspace = true
 
 [dev-dependencies]
 ofdbox-folio-render.workspace = true

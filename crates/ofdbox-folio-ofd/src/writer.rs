@@ -580,14 +580,18 @@ impl PageWriter<'_> {
             return *id;
         }
         let id = self.state.alloc();
-        let extension = image_extension(image.format);
+        // OFD cannot carry DrawingML blip effects and its BMP decoder only
+        // reads 1/4/8/24-bit files, so those assets are baked into a PNG.
+        let (format, bytes) = crate::image::bake(image)
+            .unwrap_or_else(|| (image.format, Arc::clone(&image.encoded)));
+        let extension = image_extension(format);
         let file = format!("Image_{id}.{extension}");
         self.state.images.insert(key, id);
         self.state.image_entries.push(ImageEntry {
             id,
-            format: image.format,
+            format,
             file,
-            bytes: Arc::clone(&image.encoded),
+            bytes,
         });
         id
     }
