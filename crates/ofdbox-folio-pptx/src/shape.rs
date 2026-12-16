@@ -42,6 +42,8 @@ pub(crate) struct ParseCtx {
     pub color_map: ColorMap,
     /// Preset geometry names that fell back to a rectangle.
     pub unsupported_presets: BTreeSet<String>,
+    /// Preset shapes skipped because their geometry has no outline here.
+    pub skipped_presets: BTreeSet<String>,
     /// Number of shapes whose text body was skipped.
     pub skipped_text: usize,
     /// Number of colours that needed the theme.
@@ -135,6 +137,20 @@ impl ParseCtx {
                 DiagnosticCode::Approximation,
                 format!(
                     "preset shapes without a geometry yet were drawn as rectangles: {}",
+                    names.join(", ")
+                ),
+            );
+        }
+        if !self.skipped_presets.is_empty() {
+            let names: Vec<&str> = self
+                .skipped_presets
+                .iter()
+                .map(String::as_str)
+                .collect();
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "preset shapes without a usable outline were skipped: {}",
                     names.join(", ")
                 ),
             );
@@ -954,6 +970,13 @@ fn parse_background_picture(
             );
             return Ok(None);
         }
+        Ok(crate::slide::Part::DiagramDrawing(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a picture background's relationship names a diagram; it was skipped",
+            );
+            return Ok(None);
+        }
         Err(message) => {
             ctx.warn(DiagnosticCode::Image, message);
             return Ok(None);
@@ -1197,6 +1220,13 @@ fn parse_prst_geom(
         },
         "ellipse" => GeometryKind::Ellipse,
         "line" | "straightConnector1" => GeometryKind::Line,
+        // A SmartArt ring arrow has no simple outline here; painting its
+        // bounding rectangle over the diagram would hide the layout, so the
+        // shape is skipped instead.
+        "circularArrow" => {
+            ctx.skipped_presets.insert(preset);
+            GeometryKind::Unsupported("circularArrow".to_owned())
+        }
         other if crate::preset::is_supported(other) => GeometryKind::Preset {
             name: other.to_owned(),
             adjust: guides,
@@ -1206,6 +1236,82 @@ fn parse_prst_geom(
             GeometryKind::Unsupported(other.to_owned())
         }
     })
+}
+
+/// Text defaults a shape's `p:style` declares for its text.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StyleText {
+    /// Theme face named by the `a:fontRef` index (`major` / `minor`).
+    pub family: Option<String>,
+    /// Colour of the `a:fontRef`.
+    pub color: Option<Rgba>,
+}
+
+/// Read a `p:style` element; only its `a:fontRef` text defaults are used.
+///
+/// A shape that does not sit in a placeholder takes its default text face and
+/// colour from here (SmartArt's stored drawings rely on it), above the master's
+/// `otherStyle` and below the shape's own `a:lstStyle` and run properties.
+pub(crate) fn parse_style_text(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<StyleText, PptxError> {
+    let mut style = StyleText::default();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "fontRef" => {
+                    let index = attr(&element, "idx").unwrap_or_default();
+                    style.family = font_reference(ctx, &index);
+                    loop {
+                        match reader.read_event().map_err(xml_error)? {
+                            quick_xml::events::Event::Start(child) => {
+                                if let Some(color) = parse_color(reader, ctx, &child, true)? {
+                                    style.color = Some(color);
+                                } else {
+                                    skip_element(reader, &child)?;
+                                }
+                            }
+                            quick_xml::events::Event::Empty(child) => {
+                                if let Some(color) = parse_color(reader, ctx, &child, false)? {
+                                    style.color = Some(color);
+                                }
+                            }
+                            quick_xml::events::Event::End(_) => break,
+                            quick_xml::events::Event::Eof => {
+                                return Err(PptxError::Structure(
+                                    "a:fontRef has no end tag".to_owned(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(element) => {
+                if element.local_name().as_ref() == "fontRef" {
+                    let index = attr(&element, "idx").unwrap_or_default();
+                    style.family = font_reference(ctx, &index);
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(style),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:style has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The theme Latin face a `fontRef idx` selects.
+fn font_reference(ctx: &ParseCtx, index: &str) -> Option<String> {
+    let reference = match index {
+        "major" => "+mj-lt",
+        "minor" => "+mn-lt",
+        _ => return None,
+    };
+    ctx.theme.as_ref()?.font(reference)
 }
 
 /// Read one `a:gd` guide, keeping its raw hundred-thousandths value.
@@ -1485,11 +1591,9 @@ fn color_from_attributes(
                 // that references it supplies the value.
                 return ctx.placeholder_colour;
             }
-            let resolved = ctx.theme.as_ref().and_then(|theme| {
-                ctx.color_map
-                    .slot(&name)
-                    .and_then(|slot| theme.color(slot))
-            });
+            // `schemeClr` may name a colour-map slot (`tx1`) or a theme slot
+            // directly (`dk1`); only the former goes through the colour map.
+            let resolved = scheme_color(ctx, &name);
             if resolved.is_none() {
                 ctx.theme_colours += 1;
             }

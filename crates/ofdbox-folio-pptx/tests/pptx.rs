@@ -966,6 +966,107 @@ fn a_slide_title_takes_its_run_size_from_the_master_styles() {
 }
 
 #[test]
+fn a_shape_font_reference_sets_default_text_face_and_colour() {
+    let body = r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Box 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+         <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+           <a:prstGeom prst="rect"/></p:spPr>
+         <p:style><a:lnRef idx="0"/><a:fillRef idx="0"/><a:effectRef idx="0"/>
+           <a:fontRef idx="minor"><a:schemeClr val="dk2"/></a:fontRef></p:style>
+         <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Styled</a:t></a:r></a:p></p:txBody></p:sp>"#;
+    let document = read(&themed_deck(body, true), &PptxReadOptions::default()).expect("read");
+    let ofdbox_folio_ir::ComposedItem::Shape(shape) = &document.pages[0].items[0] else {
+        panic!("expected a shape");
+    };
+    let text = shape.text.as_ref().expect("text");
+    let ofdbox_folio_ir::Block::Paragraph(paragraph) = &text.blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    let ofdbox_folio_ir::Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a run");
+    };
+    assert_eq!(run.style.family.name, "Calibri");
+    // `dk2` is a direct theme slot name, not a colour-map name.
+    assert_eq!(
+        run.style.color,
+        ofdbox_folio_ir::Rgba::from_rgb(0x1F, 0x38, 0x64)
+    );
+}
+
+#[test]
+fn a_smartart_diagram_is_drawn_from_its_stored_drawing() {
+    let body = shape_slide(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Diagram 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+             <p:xfrm><a:off x="914400" y="457200"/><a:ext cx="4572000" cy="2743200"/></p:xfrm>
+             <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+               <dgm:relIds r:dm="rId2" r:lo="rId4" r:qs="rId5" r:cs="rId6"/>
+             </a:graphicData></a:graphic></p:graphicFrame>"#,
+    );
+    let slide_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+         <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/>
+         <Relationship Id="rId7" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/drawing1.xml"/>
+       </Relationships>"#;
+    let drawing = r#"<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree>
+         <dsp:sp><dsp:nvSpPr><dsp:cNvPr id="1" name=""/><dsp:cNvSpPr/></dsp:nvSpPr>
+           <dsp:spPr><a:xfrm><a:off x="0" y="914400"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+             <a:prstGeom prst="roundRect"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></dsp:spPr>
+           <dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1400">
+             <a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:latin typeface="Calibri"/></a:rPr>
+             <a:t>Step one</a:t></a:r></a:p></dsp:txBody></dsp:sp>
+       </dsp:spTree></dsp:drawing>"#;
+    let pairs = [("rId2", "slides/slide1.xml")];
+    let parts: Vec<(String, Vec<u8>)> = vec![
+        ("_rels/.rels".to_owned(), root_rels().into_bytes()),
+        (
+            "ppt/presentation.xml".to_owned(),
+            presentation(&pairs, r#"<p:sldSz cx="12192000" cy="6858000"/>"#).into_bytes(),
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels".to_owned(),
+            presentation_rels(&pairs).into_bytes(),
+        ),
+        ("ppt/slides/slide1.xml".to_owned(), body.into_bytes()),
+        (
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            slide_rels.as_bytes().to_vec(),
+        ),
+        (
+            "ppt/diagrams/drawing1.xml".to_owned(),
+            drawing.as_bytes().to_vec(),
+        ),
+    ];
+    let owned: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, part)| (name.as_str(), part.as_slice()))
+        .collect();
+    let bytes = package_parts(&owned);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    let ofdbox_folio_ir::ComposedItem::Group(group) = &document.pages[0].items[0] else {
+        panic!("expected the diagram group, got {:?}", document.pages[0].items);
+    };
+    assert!((group.transform.e - 25.4).abs() < 1e-6, "{:?}", group.transform);
+    assert!((group.transform.f - 12.7).abs() < 1e-6, "{:?}", group.transform);
+    let ofdbox_folio_ir::ComposedItem::Shape(shape) = &group.children[0] else {
+        panic!("expected a diagram shape");
+    };
+    assert!(
+        matches!(
+            shape.fill,
+            Some(ofdbox_folio_ir::Paint::Color(color)) if color == ofdbox_folio_ir::Rgba::from_rgb(0, 255, 0)
+        ),
+        "{:?}",
+        shape.fill
+    );
+    let text = shape.text.as_ref().expect("diagram text");
+    let ofdbox_folio_ir::Block::Paragraph(paragraph) = &text.blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    let ofdbox_folio_ir::Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a run");
+    };
+    assert_eq!(run.text, "Step one");
+}
+
+#[test]
 fn a_shape_inherits_the_presentation_default_text_style() {
     let body = shape_slide(
         r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="TextBox 1"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>

@@ -63,6 +63,7 @@ pub(crate) fn read_frame_scaled(
     let mut xfrm: Option<crate::shape::Xfrm> = None;
     let mut table = None;
     let mut chart_rel: Option<String> = None;
+    let mut diagram_rel: Option<String> = None;
     // An embedded OLE object (`p:oleObj`) has no drawing of its own here; the
     // `<mc:Fallback>` branch carries a preview `p:pic` for viewers that cannot
     // activate the object. Draw that picture when there is one.
@@ -98,15 +99,24 @@ pub(crate) fn read_frame_scaled(
                     chart_rel = chart_reference(&element);
                     skip_element(reader, &element)?;
                 }
-                "diagram" | "relIds" => {
-                    ctx.skipped_frames += 1;
+                "diagram" => skip_element(reader, &element)?,
+                "relIds" => {
+                    diagram_rel = diagram_rel
+                        .take()
+                        .or_else(|| attr_prefixed(&element, "dm"))
+                        .or_else(|| attr(&element, "dm"));
                     skip_element(reader, &element)?;
                 }
                 _ => skip_element(reader, &element)?,
             },
             Event::Empty(element) => match element.local_name().as_ref() {
                 "chart" => chart_rel = chart_reference(&element),
-                "diagram" | "relIds" => ctx.skipped_frames += 1,
+                "relIds" => {
+                    diagram_rel = diagram_rel
+                        .take()
+                        .or_else(|| attr_prefixed(&element, "dm"))
+                        .or_else(|| attr(&element, "dm"));
+                }
                 _ => {}
             },
             Event::End(_) => {
@@ -143,6 +153,42 @@ pub(crate) fn read_frame_scaled(
             );
         }
         return Ok(None);
+    }
+    if let Some(data_rel_id) = diagram_rel {
+        let frame = xfrm.unwrap_or_default();
+        return match resolve(crate::slide::PartRequest::DiagramDrawing {
+            data_rel_id: &data_rel_id,
+        }) {
+            Ok(crate::slide::Part::DiagramDrawing(xml)) => {
+                let children = crate::slide::read_diagram_drawing(&xml, ctx, resolve)?;
+                if children.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some((
+                        ComposedItem::Group(ComposedGroup {
+                            transform: frame.matrix(),
+                            clip: None,
+                            opacity: 1.0,
+                            children,
+                        }),
+                        false,
+                    )))
+                }
+            }
+            Ok(_) => {
+                ctx.warn(
+                    DiagnosticCode::Approximation,
+                    "a diagram's relationship names another part; the diagram was skipped",
+                );
+                ctx.skipped_frames += 1;
+                Ok(None)
+            }
+            Err(message) => {
+                ctx.warn(DiagnosticCode::Approximation, message);
+                ctx.skipped_frames += 1;
+                Ok(None)
+            }
+        };
     }
     let Some(rel_id) = chart_rel else {
         return Ok(None);
@@ -199,6 +245,14 @@ pub(crate) fn read_frame_scaled(
             ctx.warn(
                 DiagnosticCode::Image,
                 "a chart's relationship names a picture; the chart was skipped",
+            );
+            ctx.skipped_frames += 1;
+            Ok(None)
+        }
+        Ok(crate::slide::Part::DiagramDrawing(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a chart's relationship names a diagram; the chart was skipped",
             );
             ctx.skipped_frames += 1;
             Ok(None)
