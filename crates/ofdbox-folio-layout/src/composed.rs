@@ -20,7 +20,6 @@
 //! Recorded as diagnostics in the output report, never silently:
 //!
 //! - vertical writing modes are laid out horizontally;
-//! - `wrap = NoWrap` still breaks at the box width;
 //! - `autofit = Grow` does not resize a shape, only the box used for anchoring;
 //! - a table is typeset as one flow block in a box the size of its grid, so a
 //!   table taller than its declared rows reports an overflow.
@@ -37,7 +36,7 @@ use ofdbox_folio_ir::{
     Twips, VerticalAlign, WritingMode,
 };
 
-use crate::{LayoutError, LayoutOptions, layout_with};
+use crate::{LayoutError, LayoutOptions};
 
 /// Typeset a composed document into a fixed document.
 ///
@@ -361,12 +360,6 @@ impl Builder<'_, '_> {
                 "vertical text in a flow box is laid out horizontally",
             );
         }
-        if flow.wrap == BoxWrap::NoWrap {
-            self.warn(
-                DiagnosticCode::Approximation,
-                "a flow box with wrap = none still breaks at the box width",
-            );
-        }
         let box_transform = flow.transform.then(parent);
         let box_rect = Rect::new(0.0, 0.0, flow.extent.width, flow.extent.height);
         if flow.blocks.is_empty() {
@@ -481,7 +474,12 @@ impl Builder<'_, '_> {
             };
             section.blocks = blocks.to_vec();
         }
-        layout_with(&document, &mut *self.fonts, self.options.clone())
+        crate::engine::layout_with_wrap(
+            &document,
+            &mut *self.fonts,
+            self.options.clone(),
+            flow.wrap == BoxWrap::NoWrap,
+        )
     }
 
     fn push_link(&mut self, rect: Rect, target: &LinkTarget) {

@@ -117,6 +117,7 @@ pub(crate) fn read(
     theme: Option<Arc<crate::theme::Theme>>,
     color_map: crate::theme::ColorMap,
     template: Option<&SlideTemplate>,
+    default_text_style: Option<&crate::text::TemplateText>,
     page_size: Size,
 ) -> Result<SlideContent, PptxError> {
     let mut reader = XmlReader::from_str(text);
@@ -125,6 +126,7 @@ pub(crate) fn read(
     let mut ctx = ParseCtx {
         theme,
         color_map,
+        default_text_style: default_text_style.cloned(),
         ..ParseCtx::default()
     };
     loop {
@@ -252,20 +254,27 @@ fn parse_shape(
                     let role = matched
                         .map(|placeholder| placeholder.role)
                         .or_else(|| reference.as_ref().map(|(kind, _)| role_of(kind)));
-                    let role_template = match (template, role) {
-                        (Some(template), Some(role)) => Some(template.text_for(role)),
-                        // A shape without a placeholder role still takes the
-                        // master's `otherStyle` for its default text.
-                        (Some(template), None) => {
-                            Some(template.text_for(crate::template::Role::Other))
-                        }
-                        _ => None,
-                    };
+                    let role_template: Option<crate::text::TemplateText> =
+                        match (template, role) {
+                            (Some(template), Some(role)) => Some(template.text_for(role).clone()),
+                            // A shape without a placeholder role takes the
+                            // master's `otherStyle`, refined by the
+                            // presentation's `defaultTextStyle`.
+                            (Some(template), None) => {
+                                let other = template.text_for(crate::template::Role::Other);
+                                Some(match &ctx.default_text_style {
+                                    Some(default) => other.merged_with(default),
+                                    None => other.clone(),
+                                })
+                            }
+                            (None, Some(_)) => None,
+                            (None, None) => ctx.default_text_style.clone(),
+                        };
                     // The layout or master placeholder's `a:lstStyle` refines the
                     // role's text styles; the shape's own `a:lstStyle` refines
                     // those again inside the text body parser.
                     let merged = match (
-                        role_template,
+                        role_template.as_ref(),
                         matched.and_then(|placeholder| placeholder.list_style.as_ref()),
                     ) {
                         (Some(role), Some(list)) => Some(role.merged_with(list)),
@@ -727,7 +736,15 @@ fn parse_template_shape(
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "nvSpPr" => reference = parse_placeholder_reference(reader)?,
                 "spPr" => properties = parse_sp_pr(reader, ctx)?,
-                "txBody" => body = Some(crate::text::parse_tx_body(reader, ctx, None, None)?),
+                "txBody" => {
+                    let default = ctx.default_text_style.clone();
+                    body = Some(crate::text::parse_tx_body(
+                        reader,
+                        ctx,
+                        None,
+                        default.as_ref(),
+                    )?);
+                }
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(_) => {}

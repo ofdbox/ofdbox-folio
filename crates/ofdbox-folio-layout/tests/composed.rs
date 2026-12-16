@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Align, Autofit, Block, Cell, Column, ColumnWidth, ComposedDocument, ComposedGroup,
+    Align, Autofit, Block, BoxWrap, Cell, Column, ColumnWidth, ComposedDocument, ComposedGroup,
     ComposedImage, ComposedItem, ComposedPage, ComposedShape, ComposedTable, DiagnosticCode,
     Element, FlowBox, FontError, FontProvider, FontRequest, Geometry, ImageAsset, ImageFormat,
     Inline, Insets, Matrix, Metadata, Paint, ParaStyle, Paragraph, Rect, Rgba, Rotation, Row, Size,
@@ -133,6 +133,46 @@ fn flow_box_typesets_text_and_fills_the_text_layer() {
         (item.bbox.y - 10.0).abs() < 2.0,
         "text should sit at the box top, got {}",
         item.bbox.y
+    );
+}
+
+#[test]
+fn a_no_wrap_flow_box_keeps_its_paragraph_on_one_line() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let build = |wrap: BoxWrap| {
+        let mut page = slide(Size::new(100.0, 60.0));
+        let mut flow = FlowBox::new(
+            Size::new(20.0, 20.0),
+            vec![Block::Paragraph(paragraph("Hello composed world"))],
+        );
+        flow.wrap = wrap;
+        flow.transform = Matrix::translate(10.0, 10.0);
+        page.items.push(ComposedItem::Flow(flow));
+        page
+    };
+    let wrapped = layout_composed(&deck(build(BoxWrap::Wrap)), &mut fonts).expect("layout");
+    assert!(
+        wrapped.pages[0].text.lines.len() > 1,
+        "the 20 mm box should wrap the sentence: {}",
+        wrapped.pages[0].text.plain_text()
+    );
+    let unwrapped = layout_composed(&deck(build(BoxWrap::NoWrap)), &mut fonts).expect("layout");
+    assert_eq!(
+        unwrapped.pages[0].text.plain_text(),
+        "Hello composed world",
+        "{:?}",
+        unwrapped.pages[0].text.lines
+    );
+    // The line starts at the box's left edge and overflows its 20 mm width
+    // rather than shifting.
+    let item = &unwrapped.pages[0].text.items[0];
+    assert!((item.bbox.x - 10.0).abs() < 0.5, "x = {}", item.bbox.x);
+    assert!(
+        item.bbox.right() > 30.5,
+        "the line should overflow the box: {}",
+        item.bbox.right()
     );
 }
 
