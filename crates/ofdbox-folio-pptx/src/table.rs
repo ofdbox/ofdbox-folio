@@ -100,6 +100,18 @@ pub(crate) fn read_frame(
         return Ok(None);
     };
     let frame = xfrm.unwrap_or_default();
+    // A chart frame inside a scaled group counts in the group's child units, so
+    // it can measure well under a millimetre while showing large on the page.
+    // The chart layout works in frame millimetres, so skip it rather than draw
+    // it at the wrong scale.
+    if frame.extent.width < 1.0 || frame.extent.height < 1.0 {
+        ctx.warn(
+            DiagnosticCode::Approximation,
+            "a chart inside a scaled group is not drawn yet",
+        );
+        ctx.skipped_frames += 1;
+        return Ok(None);
+    }
     match resolve(crate::slide::PartRequest::Chart { rel_id: &rel_id }) {
         Ok(crate::slide::Part::Chart(xml)) => match crate::chart::read(&xml, frame.extent, ctx)? {
             Some(items) if !items.is_empty() => Ok(Some(ComposedItem::Group(ComposedGroup {
