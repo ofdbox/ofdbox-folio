@@ -294,6 +294,17 @@ impl ComposedTable {
 
 /// A region whose text still flows.
 ///
+/// How a WordArt shape fits and warps its text inside its box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordArt {
+    /// The text is stretched to fill the box without distortion (`textPlain`).
+    Plain,
+    /// The text fills the box and slants upward to the right (`textSlantUp`).
+    SlantUp,
+    /// The text fills the box height and leans right (`textFadeUp`).
+    FadeUp,
+}
+
 /// This is the unit a slide is made of: a fixed box (`extent`, placed by
 /// `transform`) whose content is ordinary Flow IR blocks. The box never
 /// paginates; when the content does not fit, [`Autofit`] decides whether the box
@@ -320,6 +331,8 @@ pub struct FlowBox {
     pub blocks: Vec<Block>,
     /// Hyperlink covering the box.
     pub link: Option<LinkTarget>,
+    /// WordArt fitting and warp; `None` for an ordinary text box.
+    pub wordart: Option<WordArt>,
 }
 
 impl FlowBox {
@@ -336,6 +349,7 @@ impl FlowBox {
             columns: 1,
             blocks,
             link: None,
+            wordart: None,
         }
     }
 

@@ -1629,7 +1629,7 @@ pub(crate) fn preset_color(name: &str) -> Option<Rgba> {
     })
 }
 
-fn parse_line(
+pub(crate) fn parse_line(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     element: &quick_xml::events::BytesStart<'_>,

@@ -10,7 +10,7 @@ use ofdbox_folio_ir::{
     ComposedImage, ComposedItem, ComposedPage, ComposedShape, ComposedTable, DiagnosticCode,
     Element, FlowBox, FontError, FontProvider, FontRequest, Geometry, ImageAsset, ImageFormat,
     Inline, Insets, Matrix, Metadata, Paint, ParaStyle, Paragraph, Rect, Rgba, Rotation, Row, Size,
-    Table, TextRun, TextStyle, Twips, VerticalAlign,
+    Table, TextRun, TextStyle, Twips, VerticalAlign, WordArt,
 };
 use ofdbox_folio_layout::{LayoutError, layout_composed};
 
@@ -173,6 +173,42 @@ fn a_no_wrap_flow_box_keeps_its_paragraph_on_one_line() {
         item.bbox.right() > 30.5,
         "the line should overflow the box: {}",
         item.bbox.right()
+    );
+}
+
+#[test]
+fn wordart_stretches_its_text_to_the_box() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let flow = |wordart: Option<WordArt>| {
+        let mut flow = FlowBox::new(
+            Size::new(120.0, 30.0),
+            vec![Block::Paragraph(paragraph("Practice Test"))],
+        );
+        flow.wrap = BoxWrap::NoWrap;
+        flow.wordart = wordart;
+        flow
+    };
+    let mut normal = slide(Size::new(140.0, 60.0));
+    normal.items.push(ComposedItem::Flow(flow(None)));
+    let normal = layout_composed(&deck(normal), &mut fonts).expect("layout");
+    let mut wordart_page = slide(Size::new(140.0, 60.0));
+    wordart_page.items.push(ComposedItem::Flow(flow(Some(WordArt::Plain))));
+    let wordart = layout_composed(&deck(wordart_page), &mut fonts).expect("layout");
+    let normal_box = normal.pages[0].text.items[0].bbox;
+    let wordart_box = wordart.pages[0].text.items[0].bbox;
+    assert!(
+        normal_box.width < 60.0,
+        "natural text should be narrower than the box: {normal_box:?}"
+    );
+    assert!(
+        wordart_box.width > 110.0 && wordart_box.width < 140.0,
+        "WordArt text should fill the box width: {wordart_box:?}"
+    );
+    assert!(
+        wordart_box.y < 2.0 && wordart_box.bottom() > 28.0,
+        "WordArt text should fill the box height: {wordart_box:?}"
     );
 }
 

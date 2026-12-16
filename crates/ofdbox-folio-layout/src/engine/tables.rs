@@ -1985,17 +1985,30 @@ impl<'a> Engine<'a> {
         if style.italic && !font_is_italic(&font) {
             transform = Matrix::new(1.0, 0.0, -0.21, 1.0, 0.0, 0.0).then(transform);
         }
-        // Likewise synthesize bold with a thin stroke when the resolved font is
-        // not actually a bold face.
-        let stroke = (style.bold && !font_is_bold(&font)).then(|| StrokePaint {
-            paint: Paint::Color(style.color),
-            style: StrokeStyle {
-                width: (size * 0.03).max(0.01),
-                cap: LineCap::Round,
-                join: LineJoin::Round,
-                ..StrokeStyle::default()
-            },
-        });
+        // A run outline strokes the glyphs in the outline colour. Without one,
+        // a bold run of a family without a bold face is thickened by stroking
+        // the glyphs in the text colour.
+        let stroke = if let Some(outline) = style.outline {
+            Some(StrokePaint {
+                paint: Paint::Color(outline.color),
+                style: StrokeStyle {
+                    width: outline.width.max(0.01),
+                    cap: LineCap::Round,
+                    join: LineJoin::Round,
+                    ..StrokeStyle::default()
+                },
+            })
+        } else {
+            (style.bold && !font_is_bold(&font)).then(|| StrokePaint {
+                paint: Paint::Color(style.color),
+                style: StrokeStyle {
+                    width: (size * 0.03).max(0.01),
+                    cap: LineCap::Round,
+                    join: LineJoin::Round,
+                    ..StrokeStyle::default()
+                },
+            })
+        };
         let element = TextElement {
             font: Arc::clone(&font),
             font_size: size,

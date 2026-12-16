@@ -29,7 +29,7 @@ pub use asset::{
 };
 pub use composed::{
     Autofit, BoxWrap, ComposedDocument, ComposedError, ComposedGroup, ComposedImage, ComposedItem,
-    ComposedPage, ComposedShape, ComposedTable, FlowBox, Geometry, Insets, WritingMode,
+    ComposedPage, ComposedShape, ComposedTable, FlowBox, Geometry, Insets, WordArt, WritingMode,
 };
 pub use fixed::{
     Clip, Destination, Element, EngineInfo, FixedDocument, FontFingerprint, Group, ImageElement,
@@ -41,7 +41,8 @@ pub use flow::{
     FieldKind, FloatingObject, FlowDocument, FontFamily, HeaderFooter, HeaderFooterSet, ImageBlock,
     Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, NamedStyle, Note, NoteKind,
     NoteRef, PageSetup, ParaStyle, Paragraph, PositionFrom, Row, RowHeightRule, Section,
-    StyleSheet, TabAlign, TabLeader, TabStop, Table, TableBorders, TableWidth, TextRun, TextStyle,
+    StyleSheet, TabAlign, TabLeader, TabStop, Table, TableBorders, TableWidth, TextOutline,
+    TextRun, TextStyle,
     TocBlock, TocStyle, VMerge, VerticalAlign, WrapMode,
 };
 pub use font::{FontError, FontProvider, FontRequest, extract_truetype_face, subset_truetype};

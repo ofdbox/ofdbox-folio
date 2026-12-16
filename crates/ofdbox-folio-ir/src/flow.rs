@@ -462,6 +462,15 @@ impl TextRun {
     }
 }
 
+/// An outline drawn around text glyphs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextOutline {
+    /// Line width, millimetres.
+    pub width: f64,
+    /// Line colour.
+    pub color: Rgba,
+}
+
 /// Text style.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
@@ -486,6 +495,8 @@ pub struct TextStyle {
     /// Extra advance added after every character, in twips; negative values
     /// condense the text.
     pub letter_spacing: Twips,
+    /// Outline drawn around the glyphs; `None` when the text has none.
+    pub outline: Option<TextOutline>,
 }
 
 impl Default for TextStyle {
@@ -501,6 +512,7 @@ impl Default for TextStyle {
             superscript: false,
             subscript: false,
             letter_spacing: Twips::ZERO,
+            outline: None,
         }
     }
 }

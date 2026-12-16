@@ -33,7 +33,7 @@ use ofdbox_folio_ir::{
     ImageElement, Inline, Insets, LineSpacing, LinkArea, LinkTarget, Margins, Matrix, Page,
     PageInfo, PageSetup, ParaStyle, Paragraph, PathElement, Point, Rect, Report, ResourceStore,
     Rotation, Scene, Shadow, Size, StyleSheet, Table, TextItem, TextLayer, TextLine, TextStyle,
-    Twips, VerticalAlign, WritingMode,
+    Twips, VerticalAlign, WordArt, WritingMode,
 };
 
 use crate::{LayoutError, LayoutOptions};
@@ -337,6 +337,7 @@ impl Builder<'_, '_> {
             columns: 1,
             blocks: vec![Block::Table(table.table.clone())],
             link: None,
+            wordart: None,
         };
         let (boxed, _scale) = self.typeset_box(&flow)?;
         let FixedDocument { pages, report, .. } = boxed;
@@ -383,15 +384,21 @@ impl Builder<'_, '_> {
         };
 
         // The engine places the text at the top inset, so the free space left for
-        // anchoring is measured from the laid-out content.
+        // anchoring is measured from the laid-out content. WordArt instead
+        // stretches its ink to fill the shape box.
         let content = group_bounds(&page.content.root.children);
-        let bottom_limit = flow.extent.height - flow.insets.bottom;
-        let dy = match (flow.anchor, content) {
-            (VerticalAlign::Center, Some(bounds)) => (bottom_limit - bounds.bottom()) * 0.5,
-            (VerticalAlign::Bottom, Some(bounds)) => bottom_limit - bounds.bottom(),
-            _ => 0.0,
+        let transform = match wordart_fit(flow, &page.content.root.children, content) {
+            Some(fit) => fit.then(box_transform),
+            None => {
+                let bottom_limit = flow.extent.height - flow.insets.bottom;
+                let dy = match (flow.anchor, content) {
+                    (VerticalAlign::Center, Some(bounds)) => (bottom_limit - bounds.bottom()) * 0.5,
+                    (VerticalAlign::Bottom, Some(bounds)) => bottom_limit - bounds.bottom(),
+                    _ => 0.0,
+                };
+                Matrix::translate(0.0, dy).then(box_transform)
+            }
         };
-        let transform = Matrix::translate(0.0, dy).then(box_transform);
 
         for element in &mut page.content.root.children {
             rehome_element(self.resources, element);
@@ -630,6 +637,89 @@ fn rehome_image(store: &mut ResourceStore, image: &Arc<ImageAsset>) -> Arc<Image
     }
     let id = store.add_image(asset);
     store.image(id).map_or_else(|| Arc::clone(image), Arc::clone)
+}
+
+/// The transform that fits a laid-out WordArt page into its box: the ink of the
+/// text (glyph outlines) is stretched to fill the box, with a shear
+/// approximating the slanted warps. Returns `None` for an ordinary text box or
+/// when there is nothing to measure.
+fn wordart_fit(flow: &FlowBox, children: &[Element], fallback: Option<Rect>) -> Option<Matrix> {
+    let wordart = flow.wordart?;
+    let bounds = ink_bounds(children).or(fallback)?;
+    if !(bounds.width > 1e-6 && bounds.height > 1e-6) {
+        return None;
+    }
+    // The slanted warps are approximated by a shear: the baseline rises to the
+    // right (`b` below zero) and the glyph stems lean right (`c` below zero).
+    let warp = match wordart {
+        WordArt::Plain => Matrix::IDENTITY,
+        WordArt::SlantUp => Matrix::new(1.0, -0.10, -0.18, 1.0, 0.0, 0.0),
+        WordArt::FadeUp => Matrix::new(1.0, -0.07, -0.22, 1.0, 0.0, 0.0),
+    };
+    let warped = warp.transform_rect(bounds);
+    if !(warped.width > 1e-6 && warped.height > 1e-6) {
+        return None;
+    }
+    // `textFadeUp` leaves small side margins in the reference; the plain and
+    // slant-up warps fill the whole width.
+    let (fit_width, offset_x) = match wordart {
+        WordArt::FadeUp => (flow.extent.width * 0.87, flow.extent.width * 0.065),
+        _ => (flow.extent.width, 0.0),
+    };
+    Some(
+        warp.then(Matrix::translate(-warped.x, -warped.y))
+            .then(Matrix::scale(
+                fit_width / warped.width,
+                flow.extent.height / warped.height,
+            ))
+            .then(Matrix::translate(offset_x, 0.0)),
+    )
+}
+
+/// The ink bounds of laid-out elements: glyph outlines for text, geometry for
+/// paths and pictures, combined through group transforms.
+fn ink_bounds(children: &[Element]) -> Option<Rect> {
+    children.iter().filter_map(ink_element_bounds).reduce(union_rect)
+}
+
+fn ink_element_bounds(element: &Element) -> Option<Rect> {
+    match element {
+        Element::Text(text) => {
+            let face = ttf_parser::Face::parse(&text.font.data, text.font.face_index).ok()?;
+            let units = f64::from(face.units_per_em());
+            if units <= 0.0 {
+                return None;
+            }
+            let scale = text.font_size / units;
+            let mut ink: Option<Rect> = None;
+            for glyph in &text.run.glyphs {
+                let Some(id) = u16::try_from(glyph.id).ok() else {
+                    continue;
+                };
+                let Some(bbox) = face.glyph_bounding_box(ttf_parser::GlyphId(id)) else {
+                    continue;
+                };
+                let left = glyph.x + f64::from(bbox.x_min) * scale;
+                let right = glyph.x + f64::from(bbox.x_max) * scale;
+                let top = glyph.y - f64::from(bbox.y_max) * scale;
+                let bottom = glyph.y - f64::from(bbox.y_min) * scale;
+                let rect = Rect::new(
+                    left.min(right),
+                    top.min(bottom),
+                    (right - left).abs(),
+                    (bottom - top).abs(),
+                );
+                ink = Some(match ink {
+                    Some(current) => union_rect(current, rect),
+                    None => rect,
+                });
+            }
+            Some(text.transform.transform_rect(ink?))
+        }
+        Element::Group(group) => ink_bounds(&group.children)
+            .map(|bounds| group.transform.transform_rect(bounds)),
+        _ => element_bounds(element),
+    }
 }
 
 fn group_bounds(children: &[Element]) -> Option<Rect> {
