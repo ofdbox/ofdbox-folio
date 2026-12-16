@@ -24,6 +24,23 @@ pub struct ResolvedFont {
     pub path: PathBuf,
 }
 
+/// A face of a font found while indexing the font directories.
+#[derive(Clone, Debug)]
+struct FaceEntry {
+    /// Font file holding the face.
+    path: PathBuf,
+    /// Face reports a bold style.
+    bold: bool,
+    /// Face reports an italic or oblique style.
+    italic: bool,
+}
+
+/// Lower-cased family names of the faces that can be loaded.
+///
+/// Only face 0 of a collection is recorded, because the font provider returns
+/// file bytes without a face index.
+type FontIndex = HashMap<String, Vec<FaceEntry>>;
+
 /// A [`FontProvider`] that picks fonts by family name from the local font directories.
 #[derive(Debug, Default)]
 pub struct SystemFonts {
@@ -35,6 +52,8 @@ pub struct SystemFonts {
     bytes: Mutex<HashMap<PathBuf, Option<Arc<[u8]>>>>,
     /// Family name → actual file, for reporting.
     used: Mutex<HashMap<String, PathBuf>>,
+    /// Family names read from the font files, built on first indexed lookup.
+    index: Mutex<Option<FontIndex>>,
 }
 
 impl SystemFonts {
@@ -45,6 +64,7 @@ impl SystemFonts {
             resolved: Mutex::new(HashMap::new()),
             bytes: Mutex::new(HashMap::new()),
             used: Mutex::new(HashMap::new()),
+            index: Mutex::new(None),
         }
     }
 
@@ -72,7 +92,7 @@ impl SystemFonts {
 
     /// Resolves a family name to a font file; returns `None` when nothing is found.
     pub fn resolve(&self, family: &str) -> Option<PathBuf> {
-        resolve_in(&self.dirs, family, false, false, &self.resolved)
+        resolve_in(&self.dirs, family, false, false, &self.resolved, &self.index)
     }
 
     fn load_bytes(&self, path: &Path) -> Option<Arc<[u8]>> {
@@ -99,6 +119,7 @@ impl FontProvider for SystemFonts {
             request.bold,
             request.italic,
             &self.resolved,
+            &self.index,
         ) else {
             return Ok(None);
         };
@@ -326,17 +347,155 @@ fn resolve_in(
     bold: bool,
     italic: bool,
     cache: &Mutex<HashMap<String, Option<PathBuf>>>,
+    index: &Mutex<Option<FontIndex>>,
 ) -> Option<PathBuf> {
     let key = format!("{family}|{bold}|{italic}");
     if let Some(cached) = cache.lock().expect("font resolution cache").get(&key) {
         return cached.clone();
     }
-    let found = find_font(dirs, &font_candidates(family, bold, italic));
+    // Families the candidate table knows keep their exact table files. Other
+    // names are looked up in the font files' own name tables so installed
+    // faces such as Impact, Comic Sans MS or Bodoni MT are not replaced by a
+    // generic fallback.
+    let found = if specific_family(family) {
+        find_font(dirs, &font_candidates(family, bold, italic))
+    } else {
+        indexed_family(dirs, index, family, bold, italic)
+            .or_else(|| find_font(dirs, &font_candidates(family, bold, italic)))
+    };
     cache
         .lock()
         .expect("font resolution cache")
         .insert(key, found.clone());
     found
+}
+
+/// Whether [`font_candidates`] has an explicit mapping for this family.
+fn specific_family(family: &str) -> bool {
+    let name = family.to_ascii_lowercase();
+    name.contains("sun")
+        || name.contains("song")
+        || name.contains("ming")
+        || name.contains("宋")
+        || name.contains("明")
+        || name.contains("serif")
+        || name.contains("kai")
+        || name.contains("楷")
+        || name.contains("hei")
+        || name.contains("黑")
+        || name.contains("yahei")
+        || name.contains("雅黑")
+        || name.contains("courier")
+        || name.contains("mono")
+        || office_faces(&name).is_some()
+}
+
+/// Normalises a family name for the font index: case-folded and with runs of
+/// whitespace collapsed to one space.
+fn normalize_family(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Builds the family-name index from the font directories when first needed.
+fn indexed_family(
+    dirs: &[PathBuf],
+    index: &Mutex<Option<FontIndex>>,
+    family: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<PathBuf> {
+    let key = normalize_family(family);
+    if key.is_empty() {
+        return None;
+    }
+    let mut guard = index.lock().expect("font index");
+    if guard.is_none() {
+        *guard = Some(build_font_index(dirs));
+    }
+    let faces = guard.as_ref()?.get(&key)?;
+    // Prefer an exact style match; a family with a single face still resolves
+    // when the run asks for another style.
+    faces
+        .iter()
+        .min_by_key(|face| {
+            u8::from(face.bold != bold) * 2 + u8::from(face.italic != italic)
+        })
+        .map(|face| face.path.clone())
+}
+
+/// Reads the family names of the font files in `dirs`.
+fn build_font_index(dirs: &[PathBuf]) -> FontIndex {
+    let mut index: FontIndex = HashMap::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_font_file(path))
+            .collect();
+        files.sort();
+        for path in files {
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            let count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+            if count == 0 {
+                continue;
+            }
+            // Only face 0 is reachable: the provider hands back bytes without
+            // a face index, and the engine uses face 0 of a collection.
+            let Ok(face) = ttf_parser::Face::parse(&data, 0) else {
+                continue;
+            };
+            let bold = face.is_bold();
+            let italic = face.is_italic() || face.is_oblique();
+            let mut names: Vec<String> = Vec::new();
+            for name in face.names() {
+                if name.name_id != ttf_parser::name_id::FAMILY
+                    && name.name_id != ttf_parser::name_id::TYPOGRAPHIC_FAMILY
+                {
+                    continue;
+                }
+                let Some(text) = name.to_string() else {
+                    continue;
+                };
+                let key = normalize_family(&text);
+                if !key.is_empty() && !names.contains(&key) {
+                    names.push(key);
+                }
+            }
+            let entry = FaceEntry {
+                path,
+                bold,
+                italic,
+            };
+            for key in names {
+                let faces = index.entry(key).or_default();
+                // One directory earlier in `dirs` wins for the same family.
+                if faces.last().is_none_or(|face| face.path != entry.path) {
+                    faces.push(entry.clone());
+                }
+            }
+        }
+    }
+    index
+}
+
+/// Whether `path` has a font file extension.
+fn is_font_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("ttf")
+                || extension.eq_ignore_ascii_case("ttc")
+                || extension.eq_ignore_ascii_case("otf")
+                || extension.eq_ignore_ascii_case("otc")
+        })
 }
 
 /// Looks up by candidate file name, finally degrading to "the first font in the directory
@@ -413,6 +572,53 @@ mod tests {
         // Unknown Latin family names also rank after the CJK fallback.
         let candidates = font_candidates("SomeUnknownFace", false, false);
         assert_eq!(candidates[0], "simsun.ttc");
+    }
+
+    #[test]
+    fn installed_families_resolve_from_their_name_tables() {
+        let source = PathBuf::from("C:/Windows/Fonts");
+        let Some(impact) = ["impact.ttf"]
+            .into_iter()
+            .map(|name| source.join(name))
+            .find(|path| path.is_file())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ofdbox-fonts-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create directory");
+        std::fs::copy(&impact, dir.join("impact.ttf")).expect("copy impact");
+        let mut copied_comic = false;
+        for name in ["comic.ttf", "comicbd.ttf", "comici.ttf", "comicz.ttf"] {
+            let path = source.join(name);
+            if path.is_file() && std::fs::copy(&path, dir.join(name)).is_ok() {
+                copied_comic = true;
+            }
+        }
+        // A family the candidate table does not know resolves to its own
+        // installed file through the name table.
+        let fonts = SystemFonts::with_dirs(vec![dir.clone()]);
+        assert_eq!(fonts.resolve("Impact"), Some(dir.join("impact.ttf")));
+        if copied_comic {
+            let fonts = SystemFonts::with_dirs(vec![dir.clone()]);
+            // The regular face of Comic Sans MS.
+            assert_eq!(
+                fonts.resolve("Comic Sans MS"),
+                Some(dir.join("comic.ttf"))
+            );
+            let mut fonts = SystemFonts::with_dirs(vec![dir.clone()]);
+            let loaded = fonts
+                .load(&FontRequest {
+                    family_name: Some("Comic Sans MS"),
+                    bold: true,
+                    italic: true,
+                    ..FontRequest::default()
+                })
+                .expect("load");
+            assert!(loaded.is_some());
+            assert_eq!(fonts.used_fonts()[0].path, dir.join("comicz.ttf"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
