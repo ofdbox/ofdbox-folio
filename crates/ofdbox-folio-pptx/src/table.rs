@@ -1,32 +1,54 @@
-﻿//! `p:graphicFrame` tables.
+//! `p:graphicFrame` tables and charts.
 //!
 //! A table is a frame (`p:xfrm` places it) around `a:tbl`: a grid of column
 //! widths, rows with a declared height, and cells that carry their own text,
 //! fill, borders and merges. The cell text is ordinary PresentationML text, so it
 //! goes through the same reader as a shape's body and becomes Flow IR blocks;
 //! the composed table then rides on the Flow IR table so the page engine can
-//! typeset it.
+//! typeset it. The built-in `Medium Style 2 - Accent 1` table style (the one
+//! PowerPoint gives new tables) is applied from the row and column flags; other
+//! styles fall back to a plain grey grid.
+//!
+//! A chart frame (`a:graphicData` with the chart URI) hands its relationship id
+//! to the resolver and turns the chart part into composed items.
 
 use ofdbox_folio_ir::flow::{
     Border, BorderStyle, Cell, Column, ColumnWidth, Margins, Row, RowHeightRule,
     Table, TableBorders, TableWidth, VMerge, VerticalAlign,
 };
-use ofdbox_folio_ir::{ComposedItem, ComposedTable, Matrix, Rgba, Twips};
+use ofdbox_folio_ir::{
+    Block, ComposedGroup, ComposedItem, ComposedTable, DiagnosticCode, Inline, Matrix, Rgba, Twips,
+};
 use quick_xml::events::Event;
 
 use crate::presentation::emu_to_mm;
 use crate::shape::ParseCtx;
-use crate::xml::{attr, attr_u64, read_text, skip_element, xml_error, XmlReader};
+use crate::theme::apply_color_transform;
+use crate::xml::{attr, attr_prefixed, attr_u64, read_text, skip_element, xml_error, XmlReader};
 use crate::PptxError;
 
-/// Read a graphic frame; a table becomes a composed table and any other frame
-/// (a chart, a diagram) is counted and skipped.
+/// The built-in table style PowerPoint gives a new table: Medium Style 2,
+/// Accent 1.
+const MEDIUM_STYLE_2_ACCENT_1: &str = "{5c22544a-7ee6-4342-b048-85bdc9fd1c3a}";
+
+/// The flags `a:tblPr` carries: which bands the style paints.
+#[derive(Clone, Copy, Default)]
+struct TableFlags {
+    first_row: bool,
+    band_row: bool,
+}
+
+/// Read a graphic frame; a table becomes a composed table, a chart becomes a
+/// group of composed items laid out in the frame, and any other frame (a
+/// diagram) is counted and skipped.
 pub(crate) fn read_frame(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
+    resolve: crate::slide::ImageResolver<'_>,
 ) -> Result<Option<ComposedItem>, PptxError> {
-    let mut offset = None;
+    let mut xfrm: Option<crate::shape::Xfrm> = None;
     let mut table = None;
+    let mut chart_rel: Option<String> = None;
     // `a:graphic` and `a:graphicData` are the only children this descends into,
     // so a depth counter is enough to know which end tag closes the frame.
     let mut depth = 0_usize;
@@ -35,18 +57,22 @@ pub(crate) fn read_frame(
             Event::Start(element) => match element.local_name().as_ref() {
                 "graphic" | "graphicData" => depth += 1,
                 "xfrm" => {
-                    let xfrm = crate::shape::parse_xfrm(reader, &element, true)?;
-                    offset = Some(xfrm.offset);
+                    xfrm = Some(crate::shape::parse_xfrm(reader, &element, true)?);
                 }
                 "tbl" => table = Some(parse_table(reader, ctx)?),
-                "chart" | "diagram" | "relIds" => {
+                "chart" => {
+                    chart_rel = chart_reference(&element);
+                    skip_element(reader, &element)?;
+                }
+                "diagram" | "relIds" => {
                     ctx.skipped_frames += 1;
                     skip_element(reader, &element)?;
                 }
                 _ => skip_element(reader, &element)?,
             },
             Event::Empty(element) => match element.local_name().as_ref() {
-                "chart" | "diagram" | "relIds" => ctx.skipped_frames += 1,
+                "chart" => chart_rel = chart_reference(&element),
+                "diagram" | "relIds" => ctx.skipped_frames += 1,
                 _ => {}
             },
             Event::End(_) => {
@@ -63,14 +89,49 @@ pub(crate) fn read_frame(
             _ => {}
         }
     }
-    let Some(table) = table else {
+    if let Some(table) = table {
+        let mut composed = ComposedTable::new(table);
+        if let Some(offset) = xfrm.map(|xfrm| xfrm.offset) {
+            composed.transform = Matrix::translate(offset.x, offset.y);
+        }
+        return Ok(Some(ComposedItem::Table(composed)));
+    }
+    let Some(rel_id) = chart_rel else {
         return Ok(None);
     };
-    let mut composed = ComposedTable::new(table);
-    if let Some(offset) = offset {
-        composed.transform = Matrix::translate(offset.x, offset.y);
+    let frame = xfrm.unwrap_or_default();
+    match resolve(crate::slide::PartRequest::Chart { rel_id: &rel_id }) {
+        Ok(crate::slide::Part::Chart(xml)) => match crate::chart::read(&xml, frame.extent, ctx)? {
+            Some(items) if !items.is_empty() => Ok(Some(ComposedItem::Group(ComposedGroup {
+                transform: frame.matrix(),
+                clip: None,
+                opacity: 1.0,
+                children: items,
+            }))),
+            _ => {
+                ctx.skipped_frames += 1;
+                Ok(None)
+            }
+        },
+        Ok(crate::slide::Part::Image(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a chart's relationship names a picture; the chart was skipped",
+            );
+            ctx.skipped_frames += 1;
+            Ok(None)
+        }
+        Err(message) => {
+            ctx.warn(DiagnosticCode::Image, message);
+            ctx.skipped_frames += 1;
+            Ok(None)
+        }
     }
-    Ok(Some(ComposedItem::Table(composed)))
+}
+
+/// The relationship id of a `c:chart` element.
+fn chart_reference(element: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    attr_prefixed(element, "id").or_else(|| attr(element, "id"))
 }
 
 fn parse_table(reader: &mut XmlReader<'_>, ctx: &mut ParseCtx) -> Result<Table, PptxError> {
@@ -78,14 +139,17 @@ fn parse_table(reader: &mut XmlReader<'_>, ctx: &mut ParseCtx) -> Result<Table, 
     let mut rows: Vec<Row> = Vec::new();
     let mut header_rows = 0_u32;
     let mut style_id = None;
+    let mut flags = TableFlags::default();
     loop {
         match reader.read_event().map_err(xml_error)? {
             Event::Start(element) => match element.local_name().as_ref() {
                 "tblPr" => {
-                    if on(attr(&element, "firstRow").as_deref().unwrap_or_default()) {
+                    let (id, parsed) = parse_table_properties(reader, &element)?;
+                    if parsed.first_row {
                         header_rows = 1;
                     }
-                    style_id = parse_table_properties(reader)?;
+                    style_id = id;
+                    flags = parsed;
                 }
                 "tblGrid" => parse_grid(reader, &mut columns)?,
                 "tr" => rows.push(parse_row(reader, ctx, &element)?),
@@ -111,27 +175,11 @@ fn parse_table(reader: &mut XmlReader<'_>, ctx: &mut ParseCtx) -> Result<Table, 
             _ => Twips::ZERO,
         })
         .fold(Twips::ZERO, |sum, width| sum + width);
-    let mut borders = TableBorders::default();
-    if style_id.is_some() {
-        // The table style sheet is not applied yet. Draw a plain grid so the
-        // table stays readable, and say so.
-        let line = Border {
-            width: Twips::from_pt(0.5),
-            color: Rgba::new(0xA6, 0xA6, 0xA6, 255),
-            style: BorderStyle::Solid,
-        };
-        borders = TableBorders {
-            outer: Some(line),
-            horizontal: Some(line),
-            vertical: Some(line),
-        };
-        ctx.table_styles_ignored += 1;
-    }
-    Ok(Table {
+    let mut table = Table {
         columns,
         rows,
         header_rows,
-        borders,
+        borders: TableBorders::default(),
         cell_padding: Margins {
             top: cell_padding_y(),
             right: cell_padding_x(),
@@ -142,7 +190,96 @@ fn parse_table(reader: &mut XmlReader<'_>, ctx: &mut ParseCtx) -> Result<Table, 
         indent: Twips::ZERO,
         width: TableWidth::Twips(width),
         autofit: false,
-    })
+    };
+    if let Some(id) = style_id.as_deref() {
+        let known = id.trim().trim_matches(|c: char| c == '{' || c == '}').to_ascii_lowercase();
+        if known == MEDIUM_STYLE_2_ACCENT_1.trim_matches(|c: char| c == '{' || c == '}') {
+            match crate::shape::scheme_color(ctx, "accent1") {
+                Some(accent) => apply_medium_style_2(&mut table, accent, flags),
+                None => {
+                    apply_plain_grid(&mut table);
+                    ctx.table_styles_ignored += 1;
+                }
+            }
+        } else {
+            // A table style this reader does not know: draw a plain grid so the
+            // table stays readable, and say so.
+            apply_plain_grid(&mut table);
+            ctx.table_styles_ignored += 1;
+        }
+    }
+    Ok(table)
+}
+
+/// Draw a plain grey grid over the cells, for tables whose style is unknown.
+fn apply_plain_grid(table: &mut Table) {
+    let line = Border {
+        width: Twips::from_pt(0.5),
+        color: Rgba::new(0xA6, 0xA6, 0xA6, 255),
+        style: BorderStyle::Solid,
+    };
+    table.borders = TableBorders {
+        outer: Some(line),
+        horizontal: Some(line),
+        vertical: Some(line),
+    };
+}
+
+/// Apply PowerPoint's built-in `Medium Style 2 - Accent 1` table style: an
+/// accent-filled header row with white bold text, banded rows tinted 40 % and
+/// 20 % of the accent colour, and thin white rules between the cells.
+fn apply_medium_style_2(table: &mut Table, accent: Rgba, flags: TableFlags) {
+    let white = Rgba::new(255, 255, 255, 255);
+    let rule = Border {
+        width: Twips::from_pt(1.0),
+        color: white,
+        style: BorderStyle::Solid,
+    };
+    table.borders = TableBorders {
+        outer: Some(rule),
+        horizontal: Some(rule),
+        vertical: Some(rule),
+    };
+    // The band fills are tints of the accent colour in linear light.
+    let band_one = apply_color_transform(accent, "tint", 40_000);
+    let band_two = apply_color_transform(accent, "tint", 20_000);
+    let header_rows = usize::try_from(table.header_rows).unwrap_or(0);
+    for (row_index, row) in table.rows.iter_mut().enumerate() {
+        let header = row_index < header_rows;
+        let band = if flags.band_row && !header {
+            let position = row_index - header_rows;
+            Some(if position % 2 == 0 { band_one } else { band_two })
+        } else {
+            None
+        };
+        for cell in row.cells.iter_mut() {
+            if header {
+                if cell.shading.is_none() {
+                    cell.shading = Some(accent);
+                }
+                for block in &mut cell.blocks {
+                    if let Block::Paragraph(paragraph) = block {
+                        for run in &mut paragraph.runs {
+                            if let Inline::Text(run) = run {
+                                run.style.color = white;
+                                run.style.bold = true;
+                            }
+                        }
+                    }
+                }
+                // The header row is separated from the body by a thicker rule.
+                cell.borders.bottom = Some(Border {
+                    width: Twips::from_pt(2.25),
+                    color: white,
+                    style: BorderStyle::Solid,
+                });
+            } else if let Some(band) = band
+                && cell.shading.is_none()
+            {
+                cell.shading = Some(band);
+            }
+        }
+    }
 }
 
 /// PowerPoint's default cell padding: 0.1 in sideways, 0.05 in vertically.
@@ -154,8 +291,17 @@ fn cell_padding_y() -> Twips {
     Twips::from_mm(1.27)
 }
 
-/// Read `a:tblPr`, returning the table style id when it names one.
-fn parse_table_properties(reader: &mut XmlReader<'_>) -> Result<Option<String>, PptxError> {
+/// Read `a:tblPr`, returning the table style id when it names one and the
+/// banding flags that style applies.
+fn parse_table_properties(
+    reader: &mut XmlReader<'_>,
+    element: &quick_xml::events::BytesStart<'_>,
+) -> Result<(Option<String>, TableFlags), PptxError> {
+    let flag = |name: &str| on(attr(element, name).as_deref().unwrap_or_default());
+    let flags = TableFlags {
+        first_row: flag("firstRow"),
+        band_row: flag("bandRow"),
+    };
     let mut style_id = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
@@ -169,6 +315,7 @@ fn parse_table_properties(reader: &mut XmlReader<'_>) -> Result<Option<String>, 
                 }
                 _ => skip_element(reader, &element)?,
             },
+            Event::Empty(_) => {}
             Event::End(_) => break,
             Event::Eof => {
                 return Err(PptxError::Structure("a:tblPr has no end tag".to_owned()));
@@ -176,7 +323,7 @@ fn parse_table_properties(reader: &mut XmlReader<'_>) -> Result<Option<String>, 
             _ => {}
         }
     }
-    Ok(style_id)
+    Ok((style_id, flags))
 }
 
 fn parse_grid(reader: &mut XmlReader<'_>, columns: &mut Vec<Column>) -> Result<(), PptxError> {
@@ -455,7 +602,8 @@ mod tests {
         let mut reader = XmlReader::from_str(xml);
         reader.read_event().expect("start");
         let mut ctx = ParseCtx::default();
-        let item = read_frame(&mut reader, &mut ctx).expect("read");
+        let mut resolve = |_: crate::slide::PartRequest<'_>| Err("unused".to_owned());
+        let item = read_frame(&mut reader, &mut ctx, &mut resolve).expect("read");
         (item, ctx)
     }
 

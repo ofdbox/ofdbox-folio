@@ -69,6 +69,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
     let mut document = ComposedDocument::new(Metadata::default());
     let mut media_cache: HashMap<String, AssetId> = HashMap::new();
     let mut metafile_cache: HashMap<String, Arc<crate::slide::MetafilePicture>> = HashMap::new();
+    let mut chart_cache: HashMap<String, Arc<str>> = HashMap::new();
     let templates = load_layouts(
         &mut package,
         &relations,
@@ -78,6 +79,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
         &mut document.resources,
         &mut media_cache,
         &mut metafile_cache,
+        &mut chart_cache,
         &mut diagnostics,
     )?;
     for (index, slide) in parts.slides.iter().enumerate() {
@@ -99,15 +101,22 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                             })
                             .and_then(|layout| templates.get(&layout.target).cloned());
                         let slide_map = crate::theme::scan_color_map(&text).unwrap_or(color_map);
-                        let mut resolve = |rel_id: &str, effects: &[ofdbox_folio_ir::ImageEffect]| {
-                            resolve_image(
-                                &mut package,
-                                slide_relations.get(rel_id),
-                                &mut media_cache,
-                                &mut metafile_cache,
-                                &mut document.resources,
-                                effects,
-                            )
+                        let mut resolve = |request: crate::slide::PartRequest<'_>| match request {
+                            crate::slide::PartRequest::Image { rel_id, effects } => {
+                                resolve_image(
+                                    &mut package,
+                                    slide_relations.get(rel_id),
+                                    &mut media_cache,
+                                    &mut metafile_cache,
+                                    &mut document.resources,
+                                    effects,
+                                )
+                                .map(crate::slide::Part::Image)
+                            }
+                            crate::slide::PartRequest::Chart { rel_id } => {
+                                resolve_chart(&mut package, slide_relations.get(rel_id), &mut chart_cache)
+                                    .map(crate::slide::Part::Chart)
+                            }
                         };
                         match crate::slide::read(
                             &text,
@@ -231,6 +240,7 @@ fn load_layouts(
     resources: &mut ResourceStore,
     media_cache: &mut HashMap<String, AssetId>,
     metafile_cache: &mut HashMap<String, Arc<crate::slide::MetafilePicture>>,
+    chart_cache: &mut HashMap<String, Arc<str>>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<HashMap<String, Arc<SlideTemplate>>, PptxError> {
     let mut templates = HashMap::new();
@@ -260,8 +270,8 @@ fn load_layouts(
             ..crate::shape::ParseCtx::default()
         };
         let master = {
-            let mut resolve = |rel_id: &str, effects: &[ofdbox_folio_ir::ImageEffect]| {
-                resolve_image(
+            let mut resolve = |request: crate::slide::PartRequest<'_>| match request {
+                crate::slide::PartRequest::Image { rel_id, effects } => resolve_image(
                     package,
                     master_relations.get(rel_id),
                     media_cache,
@@ -269,6 +279,11 @@ fn load_layouts(
                     resources,
                     effects,
                 )
+                .map(crate::slide::Part::Image),
+                crate::slide::PartRequest::Chart { rel_id } => {
+                    resolve_chart(package, master_relations.get(rel_id), chart_cache)
+                        .map(crate::slide::Part::Chart)
+                }
             };
             match crate::template::read_part(&master_text, &mut ctx, &mut resolve, parts.size) {
                 Ok(part) => part,
@@ -297,8 +312,8 @@ fn load_layouts(
                 ..crate::shape::ParseCtx::default()
             };
             let layout = {
-                let mut resolve = |rel_id: &str, effects: &[ofdbox_folio_ir::ImageEffect]| {
-                    resolve_image(
+                let mut resolve = |request: crate::slide::PartRequest<'_>| match request {
+                    crate::slide::PartRequest::Image { rel_id, effects } => resolve_image(
                         package,
                         layout_relations.get(rel_id),
                         media_cache,
@@ -306,6 +321,11 @@ fn load_layouts(
                         resources,
                         effects,
                     )
+                    .map(crate::slide::Part::Image),
+                    crate::slide::PartRequest::Chart { rel_id } => {
+                        resolve_chart(package, layout_relations.get(rel_id), chart_cache)
+                            .map(crate::slide::Part::Chart)
+                    }
                 };
                 match crate::template::read_part(&layout_text, &mut ctx, &mut resolve, parts.size) {
                     Ok(part) => part,
@@ -354,6 +374,32 @@ fn layout_parts(
         .filter(|relation| !relation.external)
         .map(|relation| relation.target.clone())
         .collect()
+}
+
+/// Resolve a chart's relationship into the chart part's XML, cached by part
+/// name since one chart may be placed more than once.
+fn resolve_chart(
+    package: &mut Package<'_>,
+    relation: Option<&Relation>,
+    cache: &mut HashMap<String, Arc<str>>,
+) -> Result<Arc<str>, String> {
+    let relation = relation.ok_or_else(|| "a chart points at an unknown relationship".to_owned())?;
+    if relation.external {
+        return Err(format!(
+            "the linked chart {} is not in the package; it was skipped",
+            relation.target
+        ));
+    }
+    if let Some(xml) = cache.get(&relation.target) {
+        return Ok(Arc::clone(xml));
+    }
+    let text = package
+        .read_text(&relation.target)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("the chart part {} is missing", relation.target))?;
+    let xml: Arc<str> = Arc::from(text);
+    cache.insert(relation.target.clone(), Arc::clone(&xml));
+    Ok(xml)
 }
 
 /// Resolve a picture's relationship into an image: a raster asset read from the

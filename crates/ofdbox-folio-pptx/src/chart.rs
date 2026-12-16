@@ -1,0 +1,3160 @@
+//! `c:chart` parts as composed shapes.
+//!
+//! A chart is laid out in its frame's own millimetres. The plot rectangle is
+//! derived from the equivalent of PowerPoint's automatic layout — a fixed gap
+//! around the frame, bands for the title, the axis labels, the axis titles and
+//! the legend — and the parts become ordinary paths (bars, plot frames, grid
+//! lines, axis lines, pie slices) and flow boxes (labels, legend entries,
+//! titles, data labels).
+//!
+//! Approximations, recorded through [`ParseCtx`]:
+//!
+//! - 3-D variants (`bar3DChart`, `line3DChart`, `pie3DChart`) are drawn flat;
+//! - a doughnut chart is drawn as a pie;
+//! - line-chart markers are not drawn, and a manual layout
+//!   (`c:layout/c:manualLayout`) is ignored in favour of the automatic one;
+//! - scatter, bubble, radar, area, stock, surface and pie-of-pie charts are
+//!   counted and skipped.
+
+use std::sync::Arc;
+
+use ofdbox_folio_ir::{
+    Align, Autofit, Block, BoxWrap, ComposedItem, ComposedShape, FillRule, FlowBox, FontFamily,
+    Geometry, Inline, Insets, LineCap, LineJoin, Matrix, Paint, ParaStyle, Paragraph, Path,
+    PathBuilder, Point, Rect, Rgba, Size, StrokePaint, StrokeStyle, TextRun, TextStyle, Twips,
+    VerticalAlign, WritingMode,
+};
+use quick_xml::events::Event;
+
+use crate::PptxError;
+use crate::shape::ParseCtx;
+use crate::theme::apply_color_transform;
+use crate::xml::{XmlReader, xml_error};
+
+/// The control point distance that makes four cubic Béziers approximate a
+/// circle.
+const KAPPA: f64 = 0.552_284_749_830_793_4;
+
+/// The Office default accent colours, used when the theme lacks one.
+const DEFAULT_ACCENTS: [Rgba; 6] = [
+    Rgba::new(0x4F, 0x81, 0xBD, 255),
+    Rgba::new(0xC0, 0x50, 0x4D, 255),
+    Rgba::new(0x9B, 0xBB, 0x59, 255),
+    Rgba::new(0x80, 0x64, 0xA2, 255),
+    Rgba::new(0x4B, 0xAC, 0xC6, 255),
+    Rgba::new(0xF7, 0x96, 0x46, 255),
+];
+
+/// Read a chart part's XML and lay it out in a frame of `extent` millimetres.
+///
+/// Returns `None` when the part holds no plot this reader can draw; the caller
+/// counts the frame as skipped. Unsupported plot kinds and approximated
+/// features are recorded on `ctx`.
+pub(crate) fn read(
+    xml: &str,
+    extent: Size,
+    ctx: &mut ParseCtx,
+) -> Result<Option<Vec<ComposedItem>>, PptxError> {
+    let root = parse_tree(xml)?;
+    let Some(chart) = extract_chart(&root, ctx) else {
+        return Ok(None);
+    };
+    Ok(Some(render(&chart, extent, ctx)))
+}
+
+// --------------------------------------------------------------------------
+// The element tree
+// --------------------------------------------------------------------------
+
+/// A parsed chart element: structure enough to read the model without a second
+/// streaming state machine over the hierarchy.
+struct Element {
+    name: String,
+    attrs: Vec<(String, String)>,
+    children: Vec<Element>,
+    text: String,
+}
+
+impl Element {
+    fn new(start: &quick_xml::events::BytesStart<'_>) -> Self {
+        let name = start.local_name().as_ref().to_owned();
+        let mut attrs = Vec::new();
+        for attribute in start.attributes().flatten() {
+            let key = attribute.key.local_name().as_ref().to_owned();
+            if let Ok(value) = attribute.normalized_value(quick_xml::XmlVersion::Explicit1_0) {
+                attrs.push((key, value.into_owned()));
+            }
+        }
+        Self {
+            name,
+            attrs,
+            children: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The `val` attribute, which most chart leaves use for their value.
+    fn val(&self) -> Option<&str> {
+        self.attr("val")
+    }
+
+    /// Whether `val` is `1` or `true`.
+    fn flag(&self) -> bool {
+        matches!(self.val().map(str::trim), Some("1" | "true"))
+    }
+
+    fn number(&self) -> Option<f64> {
+        self.val()?.trim().parse().ok()
+    }
+
+    fn child(&self, name: &str) -> Option<&Self> {
+        self.children.iter().find(|child| child.name == name)
+    }
+
+    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Self> + 'a {
+        self.children.iter().filter(move |child| child.name == name)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.child(name).is_some()
+    }
+}
+
+/// Parse the chart XML into an element tree.
+fn parse_tree(xml: &str) -> Result<Element, PptxError> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut stack: Vec<Element> = Vec::new();
+    let mut root: Option<Element> = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) => stack.push(Element::new(&start)),
+            Event::Empty(start) => {
+                let node = Element::new(&start);
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(node),
+                    None => root = Some(node),
+                }
+            }
+            Event::End(_) => {
+                if let Some(node) = stack.pop() {
+                    match stack.last_mut() {
+                        Some(parent) => parent.children.push(node),
+                        None => root = Some(node),
+                    }
+                }
+            }
+            Event::Text(text) => {
+                if let Some(node) = stack.last_mut() {
+                    node.text.push_str(&text);
+                }
+            }
+            Event::CData(data) => {
+                if let Some(node) = stack.last_mut() {
+                    node.text.push_str(data.as_ref());
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(node) = stack.last_mut()
+                    && let Some(character) = crate::xml::resolve_reference(&reference)
+                {
+                    node.text.push(character);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    root.ok_or_else(|| PptxError::Structure("the chart part has no root element".to_owned()))
+}
+
+// --------------------------------------------------------------------------
+// Colours, text properties and numbers
+// --------------------------------------------------------------------------
+
+fn hex_colour(value: &str) -> Option<Rgba> {
+    let value = value.trim();
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    if digits.len() != 6 {
+        return None;
+    }
+    let channel = |range: std::ops::Range<usize>| u8::from_str_radix(digits.get(range)?, 16).ok();
+    Some(Rgba::new(
+        channel(0..2)?,
+        channel(2..4)?,
+        channel(4..6)?,
+        255,
+    ))
+}
+
+/// Resolve a DrawingML colour element (a node named `srgbClr`, `schemeClr`, …)
+/// with its transform children.
+fn colour_node(node: &Element, ctx: &ParseCtx) -> Option<Rgba> {
+    let mut colour = match node.name.as_str() {
+        "srgbClr" => hex_colour(node.attr("val")?)?,
+        "sysClr" => hex_colour(node.attr("lastClr")?)?,
+        "schemeClr" => {
+            let name = node.attr("val")?;
+            if name == "phClr" {
+                ctx.placeholder_colour?
+            } else {
+                crate::shape::scheme_color(ctx, name)?
+            }
+        }
+        _ => return None,
+    };
+    for child in &node.children {
+        let Some(value) = child
+            .val()
+            .and_then(|value| value.trim().parse::<i64>().ok())
+        else {
+            continue;
+        };
+        colour = apply_color_transform(colour, &child.name, value);
+    }
+    Some(colour)
+}
+
+/// The solid fill inside a `spPr`-like element.
+fn fill_from(container: &Element, ctx: &ParseCtx) -> Option<Rgba> {
+    let fill = container.child("solidFill")?;
+    fill.children
+        .iter()
+        .find_map(|child| colour_node(child, ctx))
+}
+
+/// The outline inside a `spPr`-like element: `Some(None)` when the element
+/// explicitly draws no line, `Some(Some(..))` for a drawn line and `None` when
+/// the element says nothing about its outline.
+fn line_from(container: &Element, ctx: &ParseCtx) -> Option<Option<(Rgba, f64)>> {
+    let line = container.child("ln")?;
+    if line.has("noFill") {
+        return Some(None);
+    }
+    let colour = fill_from(line, ctx).unwrap_or(Rgba::BLACK);
+    let width = line
+        .attr("w")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .map(|emu| emu / 36_000.0)
+        .unwrap_or_else(|| points_to_mm(0.75));
+    Some(Some((colour, width)))
+}
+
+fn points_to_mm(points: f64) -> f64 {
+    points * 25.4 / 72.0
+}
+
+/// Text properties a run or a default run names.
+#[derive(Clone, Default)]
+struct TextProperties {
+    size: Option<f64>,
+    colour: Option<Rgba>,
+    bold: bool,
+    italic: bool,
+    family: Option<String>,
+}
+
+impl TextProperties {
+    /// Fields `other` sets replace this one's.
+    fn merge(&mut self, other: &Self) {
+        if other.size.is_some() {
+            self.size = other.size;
+        }
+        if other.colour.is_some() {
+            self.colour = other.colour;
+        }
+        if other.bold {
+            self.bold = true;
+        }
+        if other.italic {
+            self.italic = true;
+        }
+        if other.family.is_some() {
+            self.family = other.family.clone();
+        }
+    }
+}
+
+/// Read an `a:rPr` or `a:defRPr` element.
+fn run_properties(node: &Element, ctx: &ParseCtx) -> TextProperties {
+    TextProperties {
+        size: node
+            .attr("sz")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .map(|value| value / 100.0),
+        colour: fill_from(node, ctx),
+        bold: matches!(node.attr("b"), Some("1" | "true")),
+        italic: matches!(node.attr("i"), Some("1" | "true")),
+        family: node
+            .child("latin")
+            .and_then(|latin| latin.attr("typeface"))
+            .map(str::to_owned),
+    }
+}
+
+/// Read the default run properties a `c:txPr` carries.
+fn tx_properties(node: &Element, ctx: &ParseCtx) -> TextProperties {
+    if let Some(paragraph) = node.child("p") {
+        if let Some(default) = paragraph
+            .child("pPr")
+            .and_then(|properties| properties.child("defRPr"))
+        {
+            return run_properties(default, ctx);
+        }
+        if let Some(end) = paragraph.child("endParaRPr") {
+            return run_properties(end, ctx);
+        }
+    }
+    TextProperties::default()
+}
+
+/// A paragraph of chart text: its runs and the paragraph's default run
+/// properties.
+#[derive(Clone, Default)]
+struct TextRuns {
+    /// `(text, properties that run declares)`; missing fields fall back to the
+    /// paragraph default and then to the chart's text.
+    runs: Vec<(String, TextProperties)>,
+    default: TextProperties,
+}
+
+impl TextRuns {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            runs: vec![(text.into(), TextProperties::default())],
+            default: TextProperties::default(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.runs.iter().all(|(text, _)| text.trim().is_empty())
+    }
+
+    /// The runs with the paragraph default merged into each.
+    fn resolved(&self, base: &TextBase) -> Vec<(String, RunStyle)> {
+        self.runs
+            .iter()
+            .map(|(text, props)| {
+                let mut merged = self.default.clone();
+                merged.merge(props);
+                (text.clone(), base.style(&merged))
+            })
+            .collect()
+    }
+}
+
+/// Read a `c:title` element's text: rich runs, or the cached string of a
+/// `c:strRef`.
+fn title_text(title: &Element, ctx: &ParseCtx) -> Option<TextRuns> {
+    let tx = title.child("tx")?;
+    if let Some(rich) = tx.child("rich") {
+        let mut runs = Vec::new();
+        let mut default = TextProperties::default();
+        if let Some(paragraph) = rich.child("p")
+            && let Some(def) = paragraph
+                .child("pPr")
+                .and_then(|properties| properties.child("defRPr"))
+        {
+            default = run_properties(def, ctx);
+        }
+        for paragraph in rich.all("p") {
+            let paragraph_default = paragraph
+                .child("pPr")
+                .and_then(|properties| properties.child("defRPr"))
+                .map(|def| run_properties(def, ctx))
+                .unwrap_or_default();
+            for run in paragraph.all("r") {
+                let Some(text) = run.child("t").map(|node| node.text.clone()) else {
+                    continue;
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                let mut properties = paragraph_default.clone();
+                if let Some(properties_node) = run.child("rPr") {
+                    properties.merge(&run_properties(properties_node, ctx));
+                }
+                runs.push((text, properties));
+            }
+        }
+        if runs.is_empty() {
+            return None;
+        }
+        Some(TextRuns { runs, default })
+    } else if let Some(reference) = tx.child("strRef") {
+        let text = reference
+            .child("strCache")
+            .and_then(|cache| cache.all("pt").next())
+            .and_then(|point| point.child("v"))
+            .map(|value| value.text.trim().to_owned())?;
+        if text.is_empty() {
+            None
+        } else {
+            Some(TextRuns::plain(text))
+        }
+    } else {
+        None
+    }
+}
+
+/// The points of a `c:strCache`, `c:strLit`, `c:numCache` or `c:numLit`,
+/// indexed by each point's `idx`.
+fn cached_points(node: &Element) -> Vec<Option<String>> {
+    let mut points: Vec<Option<String>> = Vec::new();
+    for point in node.all("pt") {
+        let index: usize = point
+            .attr("idx")
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(points.len());
+        if points.len() <= index {
+            points.resize(index + 1, None);
+        }
+        points[index] = point.child("v").map(|value| value.text.trim().to_owned());
+    }
+    points
+}
+
+/// A data source's values.
+enum Source {
+    Text(Vec<Option<String>>),
+    Numbers(Vec<Option<f64>>, Option<String>),
+}
+
+/// Read a `c:cat`, `c:val` or `c:yVal` element.
+fn data_source(node: &Element) -> Option<Source> {
+    if let Some(reference) = node
+        .children
+        .iter()
+        .find(|child| matches!(child.name.as_str(), "strRef" | "strLit"))
+    {
+        let cache = reference
+            .children
+            .iter()
+            .find(|child| child.name.ends_with("Cache") || child.name.ends_with("Lit"))?;
+        return Some(Source::Text(cached_points(cache)));
+    }
+    if let Some(reference) = node
+        .children
+        .iter()
+        .find(|child| matches!(child.name.as_str(), "numRef" | "numLit"))
+    {
+        let cache = reference
+            .children
+            .iter()
+            .find(|child| child.name.ends_with("Cache") || child.name.ends_with("Lit"))?;
+        let format = cache
+            .child("formatCode")
+            .map(|code| code.text.trim().to_owned());
+        let values = cached_points(cache)
+            .into_iter()
+            .map(|point| point.and_then(|value| value.parse::<f64>().ok()))
+            .collect();
+        return Some(Source::Numbers(values, format));
+    }
+    if let Some(reference) = node.child("multiLvlStrRef") {
+        let cache = reference.child("multiLvlStrCache")?;
+        // The first level holds the labels closest to the axis.
+        let level = cache.all("lvl").next()?;
+        let mut points = cached_points(level);
+        for point in &mut points {
+            if point.is_none() {
+                *point = Some(String::new());
+            }
+        }
+        return Some(Source::Text(points));
+    }
+    None
+}
+
+/// Format a number the way a chart's number format code asks.
+fn format_number(value: f64, code: Option<&str>) -> String {
+    let cleaned = clean_format(code.unwrap_or(""));
+    let code = cleaned.trim();
+    let percent = code.contains('%');
+    let value = if percent { value * 100.0 } else { value };
+    if code.is_empty() || code.eq_ignore_ascii_case("General") {
+        let mut text = if (value - value.round()).abs() < 1e-9 {
+            format!("{}", value.round() as i64)
+        } else {
+            format!("{value:.10}")
+        };
+        if text.contains('.') {
+            while text.ends_with('0') {
+                text.pop();
+            }
+            if text.ends_with('.') {
+                text.pop();
+            }
+        }
+        return if percent { format!("{text}%") } else { text };
+    }
+    let digits = code
+        .split('.')
+        .nth(1)
+        .map(|tail| {
+            tail.chars()
+                .take_while(|character| matches!(character, '0' | '#' | ' '))
+                .count()
+        })
+        .unwrap_or(0);
+    let body = if code.contains(',') {
+        format_grouped(value, digits)
+    } else {
+        format!("{value:.digits$}")
+    };
+    if percent { format!("{body}%") } else { body }
+}
+
+fn format_grouped(value: f64, digits: usize) -> String {
+    let text = format!("{value:.digits$}");
+    let (sign, rest) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text.as_str()),
+    };
+    let (whole, fraction) = match rest.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (rest, None),
+    };
+    let mut grouped = String::new();
+    for (index, character) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(character);
+    }
+    match fraction {
+        Some(fraction) => format!("{sign}{grouped}.{fraction}"),
+        None => format!("{sign}{grouped}"),
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Convert a date serial (1900 system) to `(year, month, day)`.
+fn serial_to_date(serial: f64) -> (i32, u32, u32) {
+    const EPOCH_OFFSET: i64 = 25_569;
+    let days = serial.floor() as i64;
+    // Serials below 60 skip the non-existent 29 February 1900.
+    let mut z = days - EPOCH_OFFSET;
+    if days < 60 {
+        z += 1;
+    }
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year as i32, month as u32, day as u32)
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let year = i64::from(year) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month = i64::from(month);
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The date serial (1900 system) of a civil date after 1900-03-01.
+fn serial_from_ymd(year: i32, month: u32, day: u32) -> f64 {
+    (days_from_civil(year, month, day) + 25_569) as f64
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+    }
+}
+
+/// Advance a date serial by whole months, keeping the day of the month when
+/// possible.
+fn add_months(serial: f64, months: i64) -> f64 {
+    let (year, month, day) = serial_to_date(serial);
+    let index = i64::from(year) * 12 + i64::from(month) - 1 + months;
+    let next_year = index.div_euclid(12) as i32;
+    let next_month = index.rem_euclid(12) as u32 + 1;
+    let next_day = day.min(days_in_month(next_year, next_month));
+    serial_from_ymd(next_year, next_month, next_day)
+}
+
+/// Format a date serial with a date format code such as `m/d/yyyy` or
+/// `mmm-yy`; codes with time parts fall back to the raw serial.
+fn format_date(value: f64, code: &str) -> String {
+    let cleaned = clean_format(code);
+    let code = cleaned.trim();
+    if code.is_empty() {
+        return format_number(value, Some("General"));
+    }
+    if code
+        .chars()
+        .any(|character| matches!(character, 'h' | 'H' | 's' | 'S' | 'A' | 'P'))
+    {
+        return format_number(value, Some("General"));
+    }
+    let (year, month, day) = serial_to_date(value);
+    let mut out = String::new();
+    let characters: Vec<char> = code.chars().collect();
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        let lower = character.to_ascii_lowercase();
+        if matches!(lower, 'y' | 'm' | 'd' | 'q') {
+            let mut length = 0;
+            while index + length < characters.len()
+                && characters[index + length].to_ascii_lowercase() == lower
+            {
+                length += 1;
+            }
+            let month_index = (month as usize).saturating_sub(1).min(11);
+            match lower {
+                'y' => {
+                    if length >= 4 {
+                        out.push_str(&format!("{year:04}"));
+                    } else if length == 2 {
+                        out.push_str(&format!("{:02}", year % 100));
+                    } else {
+                        out.push_str(&format!("{year}"));
+                    }
+                }
+                'm' => match length {
+                    1 => out.push_str(&format!("{month}")),
+                    2 => out.push_str(&format!("{month:02}")),
+                    3 => out.push_str(MONTHS[month_index]),
+                    _ => out.push_str(MONTH_NAMES[month_index]),
+                },
+                'd' => {
+                    if length >= 2 {
+                        out.push_str(&format!("{day:02}"));
+                    } else {
+                        out.push_str(&format!("{day}"));
+                    }
+                }
+                _ => out.push_str(&format!("Q{}", (month - 1) / 3 + 1)),
+            }
+            index += length;
+        } else {
+            out.push(character);
+            index += 1;
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------------------
+// The chart model
+// --------------------------------------------------------------------------
+
+/// How a series is arranged: side by side, stacked, or stacked to 100 %.
+/// A line chart calls the side-by-side case "standard".
+#[derive(Clone, Copy, PartialEq)]
+enum Grouping {
+    Standard,
+    Stacked,
+    PercentStacked,
+}
+
+#[derive(Clone, PartialEq)]
+enum PlotKind {
+    Bar {
+        horizontal: bool,
+        grouping: Grouping,
+    },
+    Line {
+        grouping: Grouping,
+    },
+    Pie,
+}
+
+impl PlotKind {
+    fn grouping(&self) -> Option<Grouping> {
+        match self {
+            Self::Bar { grouping, .. } | Self::Line { grouping } => Some(*grouping),
+            Self::Pie => None,
+        }
+    }
+
+    fn is_pie(&self) -> bool {
+        matches!(self, Self::Pie)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LegendPosition {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+#[derive(Clone)]
+struct LegendSpec {
+    position: LegendPosition,
+    props: TextProperties,
+}
+
+/// What a data label shows.
+#[derive(Clone, Default)]
+struct LabelSpec {
+    value: bool,
+    percent: bool,
+    category: bool,
+    series: bool,
+    format: Option<String>,
+    props: TextProperties,
+    hidden: bool,
+}
+
+impl LabelSpec {
+    fn shown(&self) -> bool {
+        !self.hidden && (self.value || self.percent || self.category || self.series)
+    }
+}
+
+#[derive(Clone, Default)]
+struct AxisSpec {
+    visible: bool,
+    gridlines: bool,
+    grid_colour: Option<Rgba>,
+    min: Option<f64>,
+    max: Option<f64>,
+    unit: Option<f64>,
+    format: Option<String>,
+    title: Option<TextRuns>,
+    props: TextProperties,
+    /// Outline of the axis line; `None` when the axis element carries none and
+    /// is hidden.
+    line: Option<Option<(Rgba, f64)>>,
+    reversed: bool,
+    date: bool,
+    /// The axis title's manual layout: `(x, y)` fractions of the chart area.
+    title_layout: Option<(f64, f64)>,
+    /// The unit of `majorUnit` on a date axis (`days`, `months` or `years`).
+    major_time_unit: Option<String>,
+    /// Tick label rotation in degrees, from the axis `txPr`'s `bodyPr@rot`.
+    label_rotation: f64,
+    /// Whether the axis is a value axis rather than a category axis.
+    value: bool,
+}
+
+impl AxisSpec {
+    /// The outline to draw: hidden axes and `a:noFill` outlines draw nothing,
+    /// and an axis element without an outline gets a black hairline.
+    fn outline(&self) -> Option<(Rgba, f64)> {
+        if !self.visible {
+            return None;
+        }
+        match &self.line {
+            Some(line) => *line,
+            None => Some((Rgba::BLACK, points_to_mm(0.75))),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SeriesSpec {
+    name: String,
+    values: Vec<Option<f64>>,
+    fill: Option<Rgba>,
+    line: Option<(Rgba, f64)>,
+    point_fills: Vec<Option<Rgba>>,
+    labels: Option<LabelSpec>,
+}
+
+struct PlotSpec {
+    kind: PlotKind,
+    series: Vec<SeriesSpec>,
+    categories: Vec<String>,
+    /// The numeric value behind each category on a date axis (date serials).
+    category_dates: Vec<f64>,
+    category_axis: AxisSpec,
+    value_axis: AxisSpec,
+    vary_colours: bool,
+    gap_width: f64,
+    labels: Option<LabelSpec>,
+    plot_fill: Option<Rgba>,
+    plot_line: Option<(Rgba, f64)>,
+}
+
+struct Chart {
+    text: TextProperties,
+    title: Option<TextRuns>,
+    /// The title's manual layout: `(x, y)` as fractions of the chart area.
+    title_layout: Option<(f64, f64)>,
+    legend: Option<LegendSpec>,
+    /// The legend's manual layout: `(x, y, w, h)` fractions of the chart area.
+    legend_layout: Option<(f64, f64, f64, f64)>,
+    plot: PlotSpec,
+    /// The plot area's manual layout: `(x, y, w, h)` fractions of the chart
+    /// area.
+    plot_layout: Option<(f64, f64, f64, f64)>,
+    area_fill: Option<Rgba>,
+    area_line: Option<(Rgba, f64)>,
+}
+
+/// Read the chart model, recording unsupported or approximated features.
+fn extract_chart(root: &Element, ctx: &mut ParseCtx) -> Option<Chart> {
+    // The chart space's text properties are the chart-wide default.
+    let mut text = root
+        .child("txPr")
+        .map(|tx| tx_properties(tx, ctx))
+        .unwrap_or_default();
+    let area_fill = root.child("spPr").and_then(|sp| fill_from(sp, ctx));
+    let area_line = root
+        .child("spPr")
+        .and_then(|sp| line_from(sp, ctx))
+        .flatten();
+    let chart = root.child("chart")?;
+    if let Some(tx) = chart.child("txPr") {
+        text.merge(&tx_properties(tx, ctx));
+    }
+    let deleted = chart
+        .child("autoTitleDeleted")
+        .map(|node| node.flag())
+        .unwrap_or(false);
+    let title = if deleted {
+        None
+    } else {
+        chart
+            .child("title")
+            .and_then(|title| title_text(title, ctx))
+            .filter(|text| !text.is_empty())
+    };
+    let legend_layout = manual_layout(chart.child("legend"));
+    let legend = chart.child("legend").map(|legend| LegendSpec {
+        position: match legend
+            .child("legendPos")
+            .and_then(|position| position.val())
+            .unwrap_or("r")
+        {
+            "t" => LegendPosition::Top,
+            "l" => LegendPosition::Left,
+            "r" | "tr" => LegendPosition::Right,
+            _ => LegendPosition::Bottom,
+        },
+        props: legend
+            .child("txPr")
+            .map(|tx| tx_properties(tx, ctx))
+            .unwrap_or_default(),
+    });
+    let title_node = chart.child("title");
+    let title_layout = manual_position(title_node);
+    let plot_area = chart.child("plotArea")?;
+    let plot_layout = manual_layout(Some(plot_area));
+    let plot = extract_plot(plot_area, ctx)?;
+    Some(Chart {
+        text,
+        title,
+        title_layout,
+        legend,
+        legend_layout,
+        plot,
+        plot_layout,
+        area_fill,
+        area_line,
+    })
+}
+
+/// Read an element's manual layout position: `(x, y)` fractions of the chart
+/// area.
+fn manual_position(node: Option<&Element>) -> Option<(f64, f64)> {
+    let layout = node?.child("layout")?.child("manualLayout")?;
+    Some((layout.child("x")?.number()?, layout.child("y")?.number()?))
+}
+
+/// Read an element's `c:layout/c:manualLayout` rectangle as `(x, y, w, h)`
+/// fractions of the chart area. Every part must be present.
+fn manual_layout(node: Option<&Element>) -> Option<(f64, f64, f64, f64)> {
+    let layout = node?.child("layout")?.child("manualLayout")?;
+    let number = |name: &str| layout.child(name).and_then(|value| value.number());
+    Some((
+        number("x")?,
+        number("y")?,
+        number("w").filter(|width| *width > 0.0)?,
+        number("h").filter(|height| *height > 0.0)?,
+    ))
+}
+
+/// The plot kind an element name names, or the name when it is not drawn yet.
+fn plot_kind(name: &str) -> Result<Option<PlotKind>, &'static str> {
+    match name {
+        "barChart" | "bar3DChart" => Ok(Some(PlotKind::Bar {
+            horizontal: false,
+            grouping: Grouping::Standard,
+        })),
+        "lineChart" | "line3DChart" => Ok(Some(PlotKind::Line {
+            grouping: Grouping::Standard,
+        })),
+        "pieChart" | "pie3DChart" | "doughnutChart" => Ok(Some(PlotKind::Pie)),
+        "scatterChart" => Err("scatter"),
+        "bubbleChart" => Err("bubble"),
+        "radarChart" => Err("radar"),
+        "areaChart" | "area3DChart" => Err("area"),
+        "stockChart" => Err("stock"),
+        "surfaceChart" | "surface3DChart" => Err("surface"),
+        "ofPieChart" => Err("pie of pie"),
+        _ => Ok(None),
+    }
+}
+
+fn grouping(node: &Element, default: Grouping) -> Grouping {
+    match node
+        .child("grouping")
+        .and_then(|grouping| grouping.val())
+        .unwrap_or("")
+    {
+        "clustered" | "standard" => Grouping::Standard,
+        "stacked" => Grouping::Stacked,
+        "percentStacked" => Grouping::PercentStacked,
+        _ => default,
+    }
+}
+
+/// Read a `c:dLbls` element.
+fn parse_labels(node: &Element, ctx: &ParseCtx) -> LabelSpec {
+    LabelSpec {
+        value: node
+            .child("showVal")
+            .map(|node| node.flag())
+            .unwrap_or(false),
+        percent: node
+            .child("showPercent")
+            .map(|node| node.flag())
+            .unwrap_or(false),
+        category: node
+            .child("showCatName")
+            .map(|node| node.flag())
+            .unwrap_or(false),
+        series: node
+            .child("showSerName")
+            .map(|node| node.flag())
+            .unwrap_or(false),
+        format: node
+            .child("numFmt")
+            .and_then(|format| format.attr("formatCode"))
+            .map(str::to_owned),
+        props: node
+            .child("txPr")
+            .map(|tx| tx_properties(tx, ctx))
+            .unwrap_or_default(),
+        hidden: node
+            .child("delete")
+            .map(|node| node.flag())
+            .unwrap_or(false),
+    }
+}
+
+/// Read a `c:ser` element.
+fn parse_series(node: &Element, ctx: &ParseCtx) -> SeriesSpec {
+    let name = node
+        .child("tx")
+        .and_then(|tx| {
+            if let Some(reference) = tx.child("strRef") {
+                reference
+                    .child("strCache")
+                    .and_then(|cache| cache.all("pt").next())
+                    .and_then(|point| point.child("v"))
+                    .map(|value| value.text.trim().to_owned())
+            } else {
+                tx.child("v").map(|value| value.text.trim().to_owned())
+            }
+        })
+        .unwrap_or_default();
+    let values = node
+        .child("val")
+        .and_then(data_source)
+        .map(|source| match source {
+            Source::Numbers(values, _) => values,
+            Source::Text(_) => Vec::new(),
+        })
+        .unwrap_or_default();
+    let (fill, line) = match node.child("spPr") {
+        Some(sp) => (fill_from(sp, ctx), line_from(sp, ctx).flatten()),
+        None => (None, None),
+    };
+    let mut point_fills = Vec::new();
+    for point in node.all("dPt") {
+        let index: usize = point
+            .child("idx")
+            .and_then(|idx| idx.number())
+            .map(|value| value.max(0.0) as usize)
+            .unwrap_or(point_fills.len());
+        if point_fills.len() <= index {
+            point_fills.resize(index + 1, None);
+        }
+        point_fills[index] = point.child("spPr").and_then(|sp| fill_from(sp, ctx));
+    }
+    SeriesSpec {
+        name,
+        values,
+        fill,
+        line,
+        point_fills,
+        labels: node.child("dLbls").map(|labels| parse_labels(labels, ctx)),
+    }
+}
+
+/// Read an axis element into its id and model.
+fn parse_axis(node: &Element, ctx: &ParseCtx) -> (String, AxisSpec) {
+    let id = node
+        .child("axId")
+        .and_then(|id| id.val())
+        .unwrap_or("")
+        .to_owned();
+    let scaling = node.child("scaling");
+    let number = |name: &str| {
+        scaling
+            .and_then(|scaling| scaling.child(name))
+            .and_then(|node| node.number())
+    };
+    let gridlines = node.child("majorGridlines");
+    let mut axis = AxisSpec {
+        visible: !node
+            .child("delete")
+            .map(|node| node.flag())
+            .unwrap_or(false),
+        gridlines: gridlines.is_some(),
+        grid_colour: gridlines
+            .and_then(|gridlines| gridlines.child("spPr"))
+            .and_then(|sp| line_from(sp, ctx))
+            .flatten()
+            .map(|(colour, _)| colour),
+        min: number("min"),
+        max: number("max"),
+        unit: node.child("majorUnit").and_then(|unit| unit.number()),
+        format: node
+            .child("numFmt")
+            .and_then(|format| format.attr("formatCode"))
+            .map(str::to_owned),
+        title: node
+            .child("title")
+            .and_then(|title| title_text(title, ctx))
+            .filter(|text| !text.is_empty()),
+        props: node
+            .child("txPr")
+            .map(|tx| tx_properties(tx, ctx))
+            .unwrap_or_default(),
+        line: node.child("spPr").and_then(|sp| line_from(sp, ctx)),
+        reversed: scaling
+            .and_then(|scaling| scaling.child("orientation"))
+            .and_then(|orientation| orientation.val())
+            == Some("maxMin"),
+        date: node.name == "dateAx",
+        title_layout: node
+            .child("title")
+            .and_then(|title| manual_position(Some(title))),
+        major_time_unit: node
+            .child("majorTimeUnit")
+            .and_then(|unit| unit.val())
+            .map(str::to_owned),
+        label_rotation: node
+            .child("txPr")
+            .and_then(|tx| tx.child("bodyPr"))
+            .and_then(|body| body.attr("rot"))
+            .and_then(|rot| rot.trim().parse::<f64>().ok())
+            .map(|rot| rot / 60_000.0)
+            .unwrap_or(0.0),
+        value: node.name == "valAx",
+    };
+    if !axis.visible {
+        axis.gridlines = false;
+    }
+    (id, axis)
+}
+
+/// Read the plot area: the first supported plot, its series and the axes.
+fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
+    let mut plot_node = None;
+    for child in &plot_area.children {
+        if !child.name.ends_with("Chart") && child.name != "ofPieChart" {
+            continue;
+        }
+        match plot_kind(&child.name) {
+            Ok(Some(_)) => {
+                if plot_node.is_some() {
+                    ctx.approximated_charts
+                        .insert("a multi-plot chart (combo) draws only its first plot".to_owned());
+                } else {
+                    plot_node = Some(child);
+                }
+            }
+            Ok(None) => {}
+            Err(kind) => {
+                ctx.unsupported_charts.insert(kind.to_owned());
+            }
+        }
+    }
+    let plot_node = plot_node?;
+    let base_kind = plot_kind(&plot_node.name).ok().flatten()?;
+    let name = plot_node.name.as_str();
+    let kind = match base_kind {
+        PlotKind::Bar { .. } => {
+            if name == "bar3DChart" {
+                ctx.approximated_charts
+                    .insert("a 3-D bar chart is drawn flat".to_owned());
+            }
+            let horizontal = plot_node
+                .child("barDir")
+                .and_then(|direction| direction.val())
+                .map(|value| value == "bar")
+                .unwrap_or(false);
+            PlotKind::Bar {
+                horizontal,
+                grouping: grouping(plot_node, Grouping::Standard),
+            }
+        }
+        PlotKind::Line { .. } => {
+            if name == "line3DChart" {
+                ctx.approximated_charts
+                    .insert("a 3-D line chart is drawn flat".to_owned());
+            }
+            PlotKind::Line {
+                grouping: grouping(plot_node, Grouping::Standard),
+            }
+        }
+        PlotKind::Pie => {
+            if name == "pie3DChart" {
+                ctx.approximated_charts
+                    .insert("a 3-D pie chart is drawn flat".to_owned());
+            }
+            if name == "doughnutChart" {
+                ctx.approximated_charts
+                    .insert("a doughnut chart is drawn as a pie".to_owned());
+            }
+            PlotKind::Pie
+        }
+    };
+
+    let series: Vec<SeriesSpec> = plot_node
+        .all("ser")
+        .map(|ser| parse_series(ser, ctx))
+        .collect();
+    if series.is_empty() {
+        return None;
+    }
+    if matches!(kind, PlotKind::Line { .. }) && plot_node.all("ser").any(|ser| ser.has("marker")) {
+        ctx.approximated_charts
+            .insert("line chart markers are not drawn".to_owned());
+    }
+
+    // Axes: match the plot's axId references to the axis elements.
+    let mut axes: Vec<(String, AxisSpec)> = Vec::new();
+    for axis in &plot_area.children {
+        if matches!(axis.name.as_str(), "catAx" | "dateAx" | "serAx" | "valAx") {
+            axes.push(parse_axis(axis, ctx));
+        }
+    }
+    let referenced: Vec<String> = plot_node
+        .all("axId")
+        .filter_map(|id| id.val().map(str::to_owned))
+        .collect();
+    let find_axis = |want_value: bool| -> Option<AxisSpec> {
+        axes.iter()
+            .find(|(id, axis)| referenced.contains(id) && axis.value == want_value)
+            .or_else(|| axes.iter().find(|(_, axis)| axis.value == want_value))
+            .map(|(_, axis)| axis.clone())
+    };
+    let category_axis = find_axis(false).unwrap_or_default();
+    let value_axis = find_axis(true).unwrap_or_default();
+    let mut category_axis = category_axis;
+    if matches!(kind, PlotKind::Pie) {
+        category_axis.visible = false;
+        category_axis.gridlines = false;
+        category_axis.title = None;
+    }
+
+    // Categories, formatted per the category axis (dates on a date axis), and
+    // the numeric dates behind them when the categories are numeric.
+    let mut categories: Vec<String> = Vec::new();
+    let mut category_dates: Vec<f64> = Vec::new();
+    if let Some(cat) = plot_node.child("ser").and_then(|ser| ser.child("cat"))
+        && let Some(source) = data_source(cat)
+    {
+        match source {
+            Source::Text(labels) => {
+                categories = labels
+                    .into_iter()
+                    .map(|label| label.unwrap_or_default())
+                    .collect();
+            }
+            Source::Numbers(values, format) => {
+                let code = category_axis
+                    .format
+                    .as_deref()
+                    .or(format.as_deref())
+                    .unwrap_or("");
+                let date = category_axis.date || looks_like_date_format(code);
+                let code = clean_format(code);
+                category_dates = values
+                    .iter()
+                    .map(|value| value.unwrap_or(f64::NAN))
+                    .collect();
+                categories = values
+                    .into_iter()
+                    .map(|value| {
+                        let value = value.unwrap_or_default();
+                        if date {
+                            format_date(value, &code)
+                        } else {
+                            format_number(value, Some(&code))
+                        }
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    let gap_width = plot_node
+        .child("gapWidth")
+        .and_then(|gap| gap.number())
+        .unwrap_or(150.301176470588);
+    let vary_colours = plot_node
+        .child("varyColors")
+        .map(|vary| vary.flag())
+        .unwrap_or(matches!(kind, PlotKind::Pie));
+    let (plot_fill, plot_line) = match plot_area.child("spPr") {
+        Some(sp) => (fill_from(sp, ctx), line_from(sp, ctx).flatten()),
+        None => (None, None),
+    };
+    Some(PlotSpec {
+        kind,
+        series,
+        categories,
+        category_dates,
+        category_axis,
+        value_axis,
+        vary_colours,
+        gap_width,
+        labels: plot_node
+            .child("dLbls")
+            .map(|labels| parse_labels(labels, ctx)),
+        plot_fill,
+        plot_line,
+    })
+}
+
+/// Strip the spreadsheet style parts from a number format code: locale and
+/// colour brackets, backslash escapes, quoted literals and the sections after
+/// the positive-number one.
+fn clean_format(code: &str) -> String {
+    let mut out = String::new();
+    let mut characters = code.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '[' => {
+                for inner in characters.by_ref() {
+                    if inner == ']' {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(escaped) = characters.next() {
+                    out.push(escaped);
+                }
+            }
+            '"' => {
+                for inner in characters.by_ref() {
+                    if inner == '"' {
+                        break;
+                    }
+                    out.push(inner);
+                }
+            }
+            '_' | '*' => {
+                // Fill characters take no room in the format.
+                characters.next();
+            }
+            ';' => break,
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
+fn looks_like_date_format(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    (lower.contains('y') || lower.contains('d')) && !lower.contains("0.")
+}
+
+// --------------------------------------------------------------------------
+// Text
+// --------------------------------------------------------------------------
+
+/// The resolved style of one run of chart text.
+#[derive(Clone)]
+struct RunStyle {
+    size: f64,
+    colour: Rgba,
+    bold: bool,
+    italic: bool,
+    family: String,
+}
+
+/// Title runs with the title's manual layout position.
+type ResolvedTitle = (Vec<(String, RunStyle)>, Option<(f64, f64)>);
+
+/// The chart's base text settings.
+struct TextBase {
+    size: f64,
+    colour: Rgba,
+    family: String,
+}
+
+impl TextBase {
+    fn style(&self, props: &TextProperties) -> RunStyle {
+        RunStyle {
+            size: props.size.map(points_to_mm).unwrap_or(self.size),
+            colour: props.colour.unwrap_or(self.colour),
+            bold: props.bold,
+            italic: props.italic,
+            family: props.family.clone().unwrap_or_else(|| self.family.clone()),
+        }
+    }
+}
+
+/// Advance width of a character in ems, close to Calibri's proportions; only
+/// used to place text blocks — the layout engine measures real glyphs.
+fn advance(character: char) -> f64 {
+    match character {
+        ' ' => 0.226,
+        '0'..='9' => 0.507,
+        '.' | ',' | ':' | ';' | '\'' | '|' => 0.252,
+        '-' => 0.306,
+        '%' => 0.68,
+        '/' => 0.36,
+        '(' | ')' | '[' | ']' => 0.32,
+        'i' | 'l' | 'j' | 'I' | '!' => 0.26,
+        't' | 'f' | 'r' => 0.34,
+        'm' => 0.86,
+        'w' => 0.72,
+        'M' | 'W' => 0.88,
+        'A'..='Z' => 0.6,
+        'a'..='z' => 0.5,
+        _ => 0.55,
+    }
+}
+
+/// The width of a single-line string at an em size, in millimetres.
+fn text_width(text: &str, em: f64) -> f64 {
+    text.chars().map(advance).sum::<f64>() * em
+}
+
+/// The height of a line box at an em size.
+fn line_height(size: f64) -> f64 {
+    size * 1.22
+}
+
+fn text_style(style: &RunStyle) -> TextStyle {
+    TextStyle {
+        family: FontFamily::new(style.family.clone()),
+        size: Twips::from_mm(style.size),
+        bold: style.bold,
+        italic: style.italic,
+        color: style.colour,
+        ..TextStyle::default()
+    }
+}
+
+fn paragraph_of(runs: &[(String, RunStyle)], align: Align) -> Paragraph {
+    Paragraph {
+        style: ParaStyle {
+            align,
+            ..ParaStyle::default()
+        },
+        runs: runs
+            .iter()
+            .map(|(text, style)| Inline::Text(TextRun::new(text.clone(), text_style(style))))
+            .collect(),
+        heading_level: None,
+        anchor: None,
+        mark: None,
+    }
+}
+
+/// A one-line text block of `runs` in `rect`.
+fn runs_block(
+    runs: &[(String, RunStyle)],
+    align: Align,
+    anchor: VerticalAlign,
+    rect: Rect,
+) -> ComposedItem {
+    block_of(vec![paragraph_of(runs, align)], anchor, rect)
+}
+
+/// A text block of several paragraphs in `rect`.
+fn block_of(paragraphs: Vec<Paragraph>, anchor: VerticalAlign, rect: Rect) -> ComposedItem {
+    let width = rect.width.max(0.1);
+    let height = rect.height.max(0.1);
+    let mut flow = FlowBox::new(
+        Size::new(width, height),
+        paragraphs
+            .into_iter()
+            .map(Block::Paragraph)
+            .collect::<Vec<_>>(),
+    );
+    flow.insets = Insets {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+    flow.wrap = BoxWrap::NoWrap;
+    flow.autofit = Autofit::None;
+    flow.writing_mode = WritingMode::Horizontal;
+    flow.columns = 1;
+    flow.anchor = anchor;
+    ComposedItem::Shape(Box::new(ComposedShape {
+        geometry: Geometry::Rect(Rect::new(0.0, 0.0, width, height)),
+        transform: Matrix::translate(rect.x, rect.y),
+        fill: None,
+        stroke: None,
+        rule: FillRule::NonZero,
+        text: Some(flow),
+        link: None,
+        shadow: None,
+        text_shadow: None,
+    }))
+}
+
+// --------------------------------------------------------------------------
+// Shapes
+// --------------------------------------------------------------------------
+
+fn stroke_paint((colour, width): (Rgba, f64)) -> StrokePaint {
+    StrokePaint {
+        paint: Paint::Color(colour),
+        style: StrokeStyle {
+            width,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+            miter_limit: 4.0,
+        },
+    }
+}
+
+/// A filled and/or stroked rectangle in the frame's own coordinates.
+fn rectangle(rect: Rect, fill: Option<Rgba>, stroke: Option<(Rgba, f64)>) -> ComposedItem {
+    ComposedItem::Shape(Box::new(ComposedShape {
+        geometry: Geometry::Rect(rect),
+        transform: Matrix::IDENTITY,
+        fill: fill.map(Paint::Color),
+        stroke: stroke.map(stroke_paint),
+        rule: FillRule::NonZero,
+        text: None,
+        link: None,
+        shadow: None,
+        text_shadow: None,
+    }))
+}
+
+/// A stroked path item in the frame's own coordinates.
+fn stroked_path(path: Path, stroke: (Rgba, f64)) -> ComposedItem {
+    ComposedItem::Shape(Box::new(ComposedShape {
+        geometry: Geometry::Path(Arc::new(path)),
+        transform: Matrix::IDENTITY,
+        fill: None,
+        stroke: Some(stroke_paint(stroke)),
+        rule: FillRule::NonZero,
+        text: None,
+        link: None,
+        shadow: None,
+        text_shadow: None,
+    }))
+}
+
+/// A filled path item in the frame's own coordinates.
+fn filled_path(path: Path, fill: Rgba) -> ComposedItem {
+    ComposedItem::Shape(Box::new(ComposedShape {
+        geometry: Geometry::Path(Arc::new(path)),
+        transform: Matrix::IDENTITY,
+        fill: Some(Paint::Color(fill)),
+        stroke: None,
+        rule: FillRule::NonZero,
+        text: None,
+        link: None,
+        shadow: None,
+        text_shadow: None,
+    }))
+}
+
+fn line_path(from: Point, to: Point) -> Path {
+    let mut builder = PathBuilder::new();
+    builder.move_to(from);
+    builder.line_to(to);
+    builder.into_path()
+}
+
+/// A pie slice from `start` to `end` degrees (0 at three o'clock, clockwise in
+/// this y-down space).
+fn slice_path(centre: Point, radius: f64, start: f64, end: f64) -> Path {
+    let point = |degrees: f64| {
+        let radians = degrees.to_radians();
+        Point::new(
+            centre.x + radius * radians.cos(),
+            centre.y + radius * radians.sin(),
+        )
+    };
+    let mut builder = PathBuilder::new();
+    builder.move_to(centre);
+    builder.line_to(point(start));
+    let sweep = end - start;
+    let segments = ((sweep.abs() / 90.0).ceil() as usize).clamp(1, 8);
+    let step = sweep / segments as f64;
+    let mut angle = start;
+    for _ in 0..segments {
+        let next = angle + step;
+        let control = (step.abs().to_radians()) * KAPPA;
+        let (sin_a, cos_a) = angle.to_radians().sin_cos();
+        let (sin_b, cos_b) = next.to_radians().sin_cos();
+        // Control points a third of the way along the arc's tangent.
+        let c1 = Point::new(
+            centre.x + radius * (cos_a - control * sin_a),
+            centre.y + radius * (sin_a + control * cos_a),
+        );
+        let c2 = Point::new(
+            centre.x + radius * (cos_b + control * sin_b),
+            centre.y + radius * (sin_b - control * cos_b),
+        );
+        builder.cubic_to(c1, c2, point(next));
+        angle = next;
+    }
+    builder.close();
+    builder.into_path()
+}
+
+// --------------------------------------------------------------------------
+// The value scale
+// --------------------------------------------------------------------------
+
+/// The value axis after automatic scaling.
+struct Scale {
+    min: f64,
+    max: f64,
+    ticks: Vec<f64>,
+    percent: bool,
+    /// Draw the values from the top down (the axis declares `maxMin`).
+    reversed: bool,
+}
+
+/// A "nice" axis step: one of 1, 2, 2.5 or 5 times a power of ten, choosing
+/// the one whose tick count over `range` is closest to five.
+fn nice_step(range: f64) -> f64 {
+    if !(range.is_finite() && range > 0.0) {
+        return 1.0;
+    }
+    let magnitude = 10_f64.powf((range / 5.0).log10().floor());
+    let mut best = magnitude;
+    let mut best_error = f64::INFINITY;
+    for factor in [1.0, 2.0, 2.5, 5.0, 10.0] {
+        let step = factor * magnitude;
+        let ticks = range / step;
+        let error = (ticks - 5.0).abs();
+        if error < best_error - 1e-9 {
+            best_error = error;
+            best = step;
+        }
+    }
+    best
+}
+
+/// Scale the value axis to the data, honouring explicit limits and units.
+fn scale_of(plot: &PlotSpec) -> Scale {
+    let grouping = plot.kind.grouping();
+    if matches!(grouping, Some(Grouping::PercentStacked)) {
+        return Scale {
+            min: 0.0,
+            max: 100.0,
+            ticks: (0..=5).map(|index| f64::from(index) * 20.0).collect(),
+            percent: true,
+            reversed: plot.value_axis.reversed,
+        };
+    }
+    let stacked = matches!(grouping, Some(Grouping::Stacked | Grouping::PercentStacked));
+    let categories = plot.categories.len().max(
+        plot.series
+            .iter()
+            .map(|s| s.values.len())
+            .max()
+            .unwrap_or(0),
+    );
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut consider = |value: f64| {
+        if value.is_finite() {
+            low = low.min(value);
+            high = high.max(value);
+        }
+    };
+    if stacked {
+        for category in 0..categories {
+            let mut positive = 0.0;
+            let mut negative = 0.0;
+            for series in &plot.series {
+                if let Some(Some(value)) = series.values.get(category) {
+                    if *value >= 0.0 {
+                        positive += value;
+                    } else {
+                        negative += value;
+                    }
+                }
+            }
+            consider(positive);
+            consider(negative);
+        }
+    } else {
+        for series in &plot.series {
+            for value in series.values.iter().flatten() {
+                consider(*value);
+            }
+        }
+    }
+    if !low.is_finite() {
+        low = 0.0;
+    }
+    if !high.is_finite() {
+        high = 0.0;
+    }
+    // Bar and line charts include zero unless the data lies entirely on one
+    // side of it; PowerPoint's auto scaling does the same.
+    let data_low = low.min(0.0);
+    let data_high = high.max(0.0);
+    let axis = &plot.value_axis;
+    let explicit_unit = axis.unit.filter(|unit| unit.is_finite() && *unit > 0.0);
+    let step = explicit_unit.unwrap_or_else(|| nice_step((data_high - data_low).max(0.0)));
+    let step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        1.0
+    };
+    let min = axis.min.unwrap_or_else(|| (data_low / step).floor() * step);
+    let max = axis.max.unwrap_or_else(|| (data_high / step).ceil() * step);
+    let max = if max > min + step * 1e-9 {
+        max
+    } else {
+        min + step
+    };
+    let unit = explicit_unit.unwrap_or(step);
+    let unit = if unit.is_finite() && unit > 0.0 {
+        unit
+    } else {
+        1.0
+    };
+    let count = (((max - min) / unit).round() as i64).clamp(1, 64);
+    let ticks = (0..=count).map(|index| max - index as f64 * unit).collect();
+    Scale {
+        min,
+        max,
+        ticks,
+        percent: false,
+        reversed: plot.value_axis.reversed,
+    }
+}
+
+/// Look up an accent colour: the colour map's slot first, then the default.
+fn accent(ctx: &ParseCtx, index: usize) -> Rgba {
+    crate::shape::scheme_color(ctx, &format!("accent{}", index % 6 + 1))
+        .unwrap_or(DEFAULT_ACCENTS[index % 6])
+}
+// --------------------------------------------------------------------------
+// Layout and drawing
+// --------------------------------------------------------------------------
+
+/// Where a category sits along its category axis.
+enum CategoryAxis {
+    /// Equal slots, one per category, centred in the plot.
+    Slots {
+        /// Number of categories.
+        count: usize,
+    },
+    /// Dates along a date axis, positioned by value and clipped to the axis
+    /// limits.
+    Dates {
+        /// The date serial of each category.
+        dates: Vec<f64>,
+        /// The axis minimum.
+        min: f64,
+        /// The axis maximum.
+        max: f64,
+        /// The width of one category in serial days.
+        unit: f64,
+    },
+}
+
+impl CategoryAxis {
+    fn count(&self) -> usize {
+        match self {
+            Self::Slots { count } => *count,
+            Self::Dates { dates, .. } => dates.len(),
+        }
+    }
+
+    /// The centre of category `index` as a fraction of the plot extent; `None`
+    /// when the category lies outside a date axis's limits or carries no date.
+    fn position(&self, index: usize) -> Option<f64> {
+        match self {
+            Self::Slots { count } => {
+                if *count == 0 || index >= *count {
+                    None
+                } else {
+                    Some((index as f64 + 0.5) / *count as f64)
+                }
+            }
+            Self::Dates {
+                dates, min, max, ..
+            } => {
+                let date = *dates.get(index)?;
+                if !date.is_finite() {
+                    return None;
+                }
+                let span = (*max - *min).max(f64::MIN_POSITIVE);
+                let fraction = (date - *min) / span;
+                if (-1e-6..=1.0 + 1e-6).contains(&fraction) {
+                    Some(fraction)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// The width of one category as a fraction of the plot extent.
+    fn unit(&self) -> f64 {
+        match self {
+            Self::Slots { count } => {
+                if *count == 0 {
+                    0.0
+                } else {
+                    1.0 / *count as f64
+                }
+            }
+            Self::Dates { min, max, unit, .. } => unit / (*max - *min).max(f64::MIN_POSITIVE),
+        }
+    }
+}
+
+/// The category axis a plot is drawn against.
+fn category_axis_of(plot: &PlotSpec) -> CategoryAxis {
+    let count = plot.categories.len().max(
+        plot.series
+            .iter()
+            .map(|series| series.values.len())
+            .max()
+            .unwrap_or(0),
+    );
+    let spec = &plot.category_axis;
+    if spec.date && !plot.category_dates.is_empty() {
+        let finite: Vec<f64> = plot
+            .category_dates
+            .iter()
+            .copied()
+            .filter(|date| date.is_finite())
+            .collect();
+        if finite.len() >= 2 {
+            let min = spec.min.unwrap_or(finite[0]);
+            let max = spec.max.unwrap_or(*finite.last().unwrap_or(&finite[0]));
+            if max > min {
+                let first = finite[0];
+                let last = *finite.last().unwrap_or(&first);
+                let unit = ((last - first) / (finite.len() - 1) as f64).max(1e-6);
+                return CategoryAxis::Dates {
+                    dates: plot.category_dates.clone(),
+                    min,
+                    max,
+                    unit,
+                };
+            }
+        }
+    }
+    CategoryAxis::Slots { count }
+}
+
+/// The step between date axis ticks.
+enum DateStep {
+    Days(f64),
+    Months(i64),
+}
+
+/// The category-axis tick labels: where they sit along the axis and how they
+/// are rotated.
+#[derive(Default)]
+struct CategoryTicks {
+    /// Positions as fractions of the plot extent.
+    positions: Vec<f64>,
+    labels: Vec<String>,
+    /// Rotation in degrees, from the axis `txPr`.
+    rotation: f64,
+}
+
+/// Lay out the category-axis tick labels: dates on a date axis with a major
+/// unit, otherwise the category labels themselves, thinned to fit `available`
+/// millimetres.
+fn category_ticks(
+    plot: &PlotSpec,
+    axis: &CategoryAxis,
+    base: &TextBase,
+    available: f64,
+) -> CategoryTicks {
+    let spec = &plot.category_axis;
+    if !spec.visible {
+        return CategoryTicks::default();
+    }
+    let size = base.style(&spec.props).size;
+    if let CategoryAxis::Dates { min, max, .. } = axis
+        && let Some(unit) = spec.unit.filter(|unit| unit.is_finite() && *unit > 0.0)
+    {
+        let step = match spec.major_time_unit.as_deref() {
+            Some("years") => DateStep::Months((unit * 12.0).round().max(1.0) as i64),
+            Some("months") => DateStep::Months(unit.round().max(1.0) as i64),
+            _ => DateStep::Days(unit),
+        };
+        let format = spec.format.as_deref().unwrap_or("");
+        let span = (*max - *min).max(f64::MIN_POSITIVE);
+        let mut positions = Vec::new();
+        let mut labels = Vec::new();
+        let mut serial = *min;
+        let mut guard = 0;
+        while serial <= *max + 1e-6 && guard < 512 {
+            guard += 1;
+            positions.push(((serial - *min) / span).clamp(0.0, 1.0));
+            labels.push(format_date(serial, format));
+            serial = match step {
+                DateStep::Months(months) => add_months(serial, months),
+                DateStep::Days(days) => serial + days,
+            };
+        }
+        if !positions.is_empty() {
+            return CategoryTicks {
+                positions,
+                labels,
+                rotation: spec.label_rotation,
+            };
+        }
+    }
+    let count = axis.count();
+    let mut entries: Vec<(f64, String)> = Vec::new();
+    for index in 0..count {
+        if let Some(fraction) = axis.position(index) {
+            let label = plot.categories.get(index).cloned().unwrap_or_default();
+            entries.push((fraction, label));
+        }
+    }
+    let total: f64 = entries
+        .iter()
+        .map(|(_, label)| text_width(label, size) + 0.6 * base.size)
+        .sum();
+    let stride = if total > available && available > 0.0 {
+        ((total / available).ceil() as usize).max(1)
+    } else {
+        1
+    };
+    CategoryTicks {
+        positions: entries.iter().step_by(stride).map(|(f, _)| *f).collect(),
+        labels: entries
+            .iter()
+            .step_by(stride)
+            .map(|(_, l)| l.clone())
+            .collect(),
+        rotation: spec.label_rotation,
+    }
+}
+
+/// Where the legend sits and how it is arranged.
+enum LegendSpot {
+    /// A row centred on a point.
+    Row {
+        /// The centre of the row.
+        centre: Point,
+    },
+    /// A column with its left edge at `x`, starting at `top`.
+    Column {
+        /// The left edge.
+        x: f64,
+        /// The top edge.
+        top: f64,
+    },
+}
+
+/// The bands of the frame around the plot.
+struct Layout {
+    plot: Rect,
+    title: Option<Rect>,
+    left_title: Option<Rect>,
+    bottom_title: Option<Rect>,
+    legend: Option<LegendSpot>,
+}
+
+/// Lay the chart out in a frame of `extent` millimetres.
+fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
+    let plot = &chart.plot;
+    let width = extent.width.max(1.0);
+    let height = extent.height.max(1.0);
+    let base = TextBase {
+        size: points_to_mm(chart.text.size.unwrap_or(10.0)),
+        colour: chart.text.colour.unwrap_or(Rgba::BLACK),
+        family: chart
+            .text
+            .family
+            .clone()
+            .or_else(|| ctx.theme.as_ref().and_then(|theme| theme.font("+mn-lt")))
+            .unwrap_or_else(|| "Calibri".to_owned()),
+    };
+    let em = base.size;
+    let horizontal = matches!(
+        plot.kind,
+        PlotKind::Bar {
+            horizontal: true,
+            ..
+        }
+    );
+    let scale = scale_of(plot);
+    let value_style = base.style(&plot.value_axis.props);
+    let category_style = base.style(&plot.category_axis.props);
+    let legend_style = chart
+        .legend
+        .as_ref()
+        .map(|legend| base.style(&legend.props));
+    let title_runs: Vec<(String, RunStyle)> = chart
+        .title
+        .as_ref()
+        .map(|title| title.resolved(&base))
+        .unwrap_or_default();
+    let title_size = title_runs
+        .iter()
+        .map(|(_, style)| style.size)
+        .fold(0.0, f64::max);
+    let title_align = if chart.title_layout.is_some() {
+        Align::Left
+    } else {
+        Align::Center
+    };
+
+    // Tick labels and the category axis.
+    let has_value_axis = !plot.kind.is_pie();
+    let tick_labels: Vec<String> = if has_value_axis {
+        scale
+            .ticks
+            .iter()
+            .map(|tick| {
+                let text = format_number(*tick, plot.value_axis.format.as_deref());
+                if scale.percent {
+                    format!("{text}%")
+                } else {
+                    text
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let category_axis = category_axis_of(plot);
+    let show_value_labels = has_value_axis && !tick_labels.is_empty() && plot.value_axis.visible;
+    let show_category_labels =
+        has_value_axis && plot.category_axis.visible && category_axis.count() > 0;
+    let rotated_labels = (plot.category_axis.label_rotation.abs() - 90.0).abs() < 1.0;
+
+    // Axis titles.
+    let left_title_runs = if horizontal {
+        plot.category_axis
+            .title
+            .as_ref()
+            .map(|title| (title.resolved(&base), plot.category_axis.title_layout))
+    } else {
+        plot.value_axis
+            .title
+            .as_ref()
+            .map(|title| (title.resolved(&base), plot.value_axis.title_layout))
+    };
+    let bottom_title_runs = if horizontal {
+        plot.value_axis
+            .title
+            .as_ref()
+            .map(|title| (title.resolved(&base), plot.value_axis.title_layout))
+    } else {
+        plot.category_axis
+            .title
+            .as_ref()
+            .map(|title| (title.resolved(&base), plot.category_axis.title_layout))
+    };
+    let extent_of = |runs: &Option<ResolvedTitle>| -> f64 {
+        runs.as_ref()
+            .map(|(runs, _)| {
+                line_height(runs.iter().map(|(_, style)| style.size).fold(0.0, f64::max))
+            })
+            .unwrap_or(0.0)
+    };
+    let left_title_height = extent_of(&left_title_runs);
+    let bottom_title_height = extent_of(&bottom_title_runs);
+    // Label extents.
+    let left_labels_width = if horizontal {
+        if show_category_labels {
+            plot.categories
+                .iter()
+                .map(|label| text_width(label, category_style.size))
+                .fold(0.0, f64::max)
+        } else {
+            0.0
+        }
+    } else if show_value_labels {
+        tick_labels
+            .iter()
+            .map(|label| text_width(label, value_style.size))
+            .fold(0.0, f64::max)
+    } else {
+        0.0
+    };
+    let bottom_label_height = if horizontal {
+        if show_value_labels {
+            line_height(value_style.size)
+        } else {
+            0.0
+        }
+    } else if show_category_labels {
+        if rotated_labels {
+            plot.categories
+                .iter()
+                .map(|label| text_width(label, category_style.size))
+                .fold(0.0, f64::max)
+        } else {
+            line_height(category_style.size)
+        }
+    } else {
+        0.0
+    };
+
+    // Legend geometry.
+    let legend_entries = legend_entries(chart, ctx);
+    let legend_size = legend_style.as_ref().map(|style| style.size).unwrap_or(em);
+    let legend_line = line_height(legend_size);
+    let legend_row_width = legend_entries
+        .iter()
+        .map(|(name, _)| 0.54 * legend_size + 0.37 * legend_size + text_width(name, legend_size))
+        .sum::<f64>()
+        + 0.97 * legend_size * legend_entries.len().saturating_sub(1) as f64;
+    let legend_column_width = legend_entries
+        .iter()
+        .map(|(name, _)| 0.54 * legend_size + 0.37 * legend_size + text_width(name, legend_size))
+        .fold(0.0, f64::max);
+    let legend_position = chart.legend.as_ref().map(|legend| legend.position);
+    let legend_manual = chart.legend_layout.is_some();
+    let legend_vertical = !legend_manual
+        && matches!(
+            legend_position,
+            Some(LegendPosition::Left | LegendPosition::Right)
+        );
+
+    // Top band: gap, optional title, optional top legend.
+    let mut top = 0.87 * em;
+    let title_band = chart.title.as_ref().map(|_| {
+        let title_height = line_height(title_size);
+        let rect = Rect::new(0.0, top, width, title_height);
+        top += title_height + 0.5 * em;
+        rect
+    });
+    let mut legend_spot = None;
+    if !legend_manual && legend_position == Some(LegendPosition::Top) {
+        legend_spot = Some(LegendSpot::Row {
+            centre: Point::new(width / 2.0, top + legend_line / 2.0),
+        });
+        top += legend_line + 0.45 * em;
+    }
+    let plot_top = top;
+
+    // Bottom band, stacked from the frame bottom upwards.
+    let mut bottom = height - 0.5 * em;
+    if !legend_manual && legend_position == Some(LegendPosition::Bottom) {
+        bottom -= legend_line;
+        legend_spot = Some(LegendSpot::Row {
+            centre: Point::new(width / 2.0, bottom + legend_line / 2.0),
+        });
+        bottom -= 0.45 * em;
+    }
+    if bottom_title_height > 0.0 {
+        bottom -= bottom_title_height + 0.3 * em;
+    }
+    if show_category_labels || show_value_labels {
+        bottom -= if rotated_labels {
+            0.5 * em + bottom_label_height
+        } else {
+            0.7 * em + bottom_label_height
+        };
+    }
+    let plot_bottom = bottom;
+
+    // Left and right bands.
+    let mut left = 0.4 * em;
+    if left_title_height > 0.0 {
+        left += left_title_height + 0.3 * em;
+    }
+    if left_labels_width > 0.0 {
+        left += left_labels_width + 0.9 * em;
+    }
+    let mut right = width - 0.63 * em;
+    if legend_vertical {
+        match legend_position {
+            Some(LegendPosition::Left) => {
+                legend_spot = Some(LegendSpot::Column {
+                    x: 0.4 * em,
+                    top: plot_top,
+                });
+                left += legend_column_width + 0.45 * em;
+            }
+            _ => {
+                legend_spot = Some(LegendSpot::Column {
+                    x: right - legend_column_width,
+                    top: plot_top,
+                });
+                right -= legend_column_width + 0.45 * em;
+            }
+        }
+    }
+
+    // The plot rectangle: the chart's manual layout, or the auto layout.
+    let plot_rect = match chart.plot_layout {
+        Some((x, y, w, h)) => Rect::new(
+            x * width,
+            y * height,
+            (w * width).max(0.5),
+            (h * height).max(0.5),
+        ),
+        None => Rect::new(
+            left,
+            plot_top,
+            (right - left).max(1.0),
+            (plot_bottom - plot_top).max(1.0),
+        ),
+    };
+
+    // Axis title rectangles: placed relative to the plot and the labels, or
+    // where the axis title's manual layout puts them.
+    let left_title_rect = left_title_runs.as_ref().map(|(_, title)| {
+        let title_height = left_title_height;
+        if let Some((x, _)) = *title {
+            Rect::new(x * width, plot_rect.y, title_height, plot_rect.height)
+        } else {
+            let label_gap = if left_labels_width > 0.0 {
+                left_labels_width + 0.9 * em
+            } else {
+                0.0
+            };
+            Rect::new(
+                plot_rect.x - label_gap - 0.3 * em - title_height,
+                plot_rect.y,
+                title_height,
+                plot_rect.height,
+            )
+        }
+    });
+    let bottom_title_rect = bottom_title_runs.as_ref().map(|(runs, title)| {
+        let title_height = bottom_title_height;
+        if let Some((x, y)) = *title {
+            let text: String = runs.iter().map(|(text, _)| text.as_str()).collect();
+            let size = runs.iter().map(|(_, style)| style.size).fold(0.0, f64::max);
+            let box_width = (text_width(text.trim(), size) + 0.6 * em).max(1.0);
+            Rect::new(
+                x * width - box_width / 2.0,
+                y * height,
+                box_width,
+                title_height,
+            )
+        } else {
+            let label_gap = if bottom_label_height > 0.0 {
+                bottom_label_height + if rotated_labels { 0.5 * em } else { 0.7 * em }
+            } else {
+                0.0
+            };
+            Rect::new(
+                plot_rect.x,
+                plot_rect.bottom() + label_gap + 0.3 * em,
+                plot_rect.width,
+                title_height,
+            )
+        }
+    });
+
+    let layout = Layout {
+        plot: plot_rect,
+        title: if chart.title_layout.is_some() {
+            None
+        } else {
+            title_band
+        },
+        left_title: left_title_rect,
+        bottom_title: bottom_title_rect,
+        legend: legend_spot,
+    };
+
+    let ticks = if has_value_axis {
+        category_ticks(
+            plot,
+            &category_axis,
+            &base,
+            if horizontal {
+                plot_rect.height
+            } else {
+                plot_rect.width
+            },
+        )
+    } else {
+        CategoryTicks::default()
+    };
+
+    let mut items: Vec<ComposedItem> = Vec::new();
+
+    // Chart area and plot area backgrounds.
+    if let Some(fill) = chart.area_fill {
+        items.push(rectangle(
+            Rect::new(0.0, 0.0, width, height),
+            Some(fill),
+            chart.area_line,
+        ));
+    }
+    if let Some(fill) = plot.plot_fill {
+        items.push(rectangle(plot_rect, Some(fill), plot.plot_line));
+    } else if let Some(stroke) = plot.plot_line {
+        items.push(stroked_rect_outline(plot_rect, stroke));
+    }
+
+    // Title.
+    if let Some((x, y)) = chart.title_layout {
+        if !title_runs.is_empty() {
+            let rect = Rect::new(
+                x * width,
+                y * height,
+                (width - x * width).max(1.0),
+                line_height(title_size),
+            );
+            items.push(runs_block(
+                &title_runs,
+                title_align,
+                VerticalAlign::Top,
+                rect,
+            ));
+        }
+    } else if let (Some(band), false) = (layout.title, title_runs.is_empty()) {
+        items.push(runs_block(
+            &title_runs,
+            title_align,
+            VerticalAlign::Center,
+            band,
+        ));
+    }
+
+    // Axis titles. The left one is rotated a quarter turn (reading upwards).
+    if let (Some(band), Some((runs, _))) = (layout.left_title, &left_title_runs) {
+        let mut list = runs.clone();
+        if list.is_empty() {
+            list.push((String::new(), value_style.clone()));
+        }
+        let box_width = band.height;
+        let box_height = band.width;
+        let centre = band.center();
+        let item = runs_block(
+            &list,
+            Align::Center,
+            VerticalAlign::Center,
+            Rect::new(0.0, 0.0, box_width, box_height),
+        );
+        if let ComposedItem::Shape(mut shape) = item {
+            shape.transform = Matrix::translate(-box_width / 2.0, -box_height / 2.0)
+                .then(Matrix::rotate(-std::f64::consts::FRAC_PI_2))
+                .then(Matrix::translate(centre.x, centre.y));
+            items.push(ComposedItem::Shape(shape));
+        }
+    }
+    if let (Some(band), Some((runs, _))) = (layout.bottom_title, &bottom_title_runs) {
+        let mut list = runs.clone();
+        if list.is_empty() {
+            list.push((String::new(), value_style.clone()));
+        }
+        items.push(runs_block(
+            &list,
+            Align::Center,
+            VerticalAlign::Center,
+            band,
+        ));
+    }
+
+    // Legend.
+    if let Some(style) = legend_style.as_ref()
+        && !legend_entries.is_empty()
+    {
+        let swatch = 0.54 * legend_size;
+        if let Some((x, y, w, h)) = chart.legend_layout {
+            let box_rect = Rect::new(
+                x * width,
+                y * height,
+                (w * width).max(1.0),
+                (h * height).max(1.0),
+            );
+            let pitch = legend_line + 0.585 * legend_size;
+            let rows = ((box_rect.height / pitch).floor() as usize).clamp(1, legend_entries.len());
+            let columns = legend_entries.len().div_ceil(rows);
+            let column_width = box_rect.width / columns as f64;
+            for (index, (name, colour)) in legend_entries.iter().enumerate() {
+                let row = index / columns;
+                let column = index % columns;
+                let entry_x = box_rect.x + column as f64 * column_width;
+                let top = box_rect.y + row as f64 * pitch;
+                legend_entry(
+                    &mut items,
+                    name,
+                    *colour,
+                    entry_x,
+                    top,
+                    style,
+                    swatch,
+                    (column_width - swatch - 0.37 * legend_size).max(1.0),
+                );
+            }
+        } else if let Some(spot) = layout.legend.as_ref() {
+            match spot {
+                LegendSpot::Row { centre } => {
+                    let mut cursor = Point::new(
+                        centre.x - legend_row_width / 2.0,
+                        centre.y - legend_line / 2.0,
+                    );
+                    for (name, colour) in &legend_entries {
+                        legend_entry(
+                            &mut items,
+                            name,
+                            *colour,
+                            cursor.x,
+                            cursor.y,
+                            style,
+                            swatch,
+                            text_width(name, legend_size) + 0.5 * em,
+                        );
+                        cursor.x = cursor.x
+                            + swatch
+                            + 0.37 * legend_size
+                            + text_width(name, legend_size)
+                            + 0.97 * legend_size;
+                    }
+                }
+                LegendSpot::Column { x, top } => {
+                    let mut cursor = Point::new(*x, *top);
+                    for (name, colour) in &legend_entries {
+                        legend_entry(
+                            &mut items,
+                            name,
+                            *colour,
+                            cursor.x,
+                            cursor.y,
+                            style,
+                            swatch,
+                            text_width(name, legend_size) + 0.5 * em,
+                        );
+                        cursor.y += legend_line + 0.3 * em;
+                    }
+                }
+            }
+        }
+    }
+
+    // The plot itself.
+    match &plot.kind {
+        PlotKind::Bar {
+            horizontal: true,
+            grouping,
+        } => draw_bars(
+            &mut items,
+            plot,
+            &layout,
+            &scale,
+            true,
+            *grouping,
+            &category_axis,
+            &base,
+            ctx,
+        ),
+        PlotKind::Bar {
+            horizontal: false,
+            grouping,
+        } => draw_bars(
+            &mut items,
+            plot,
+            &layout,
+            &scale,
+            false,
+            *grouping,
+            &category_axis,
+            &base,
+            ctx,
+        ),
+        PlotKind::Line { grouping } => {
+            draw_lines(
+                &mut items,
+                plot,
+                &layout,
+                &scale,
+                *grouping,
+                &category_axis,
+                &base,
+                ctx,
+            );
+        }
+        PlotKind::Pie => draw_pie(&mut items, plot, &layout, &base, ctx),
+    }
+
+    // Grid lines, axis lines and labels.
+    if has_value_axis {
+        draw_axes(
+            &mut items,
+            plot,
+            &layout,
+            &scale,
+            &ticks,
+            &tick_labels,
+            &value_style,
+            &category_style,
+            &base,
+            horizontal,
+        );
+    }
+    items
+}
+
+/// One legend entry: its colour swatch and its label.
+#[allow(clippy::too_many_arguments)]
+fn legend_entry(
+    items: &mut Vec<ComposedItem>,
+    name: &str,
+    colour: Rgba,
+    x: f64,
+    top: f64,
+    style: &RunStyle,
+    swatch: f64,
+    label_width: f64,
+) {
+    let line = line_height(style.size);
+    let swatch_rect = Rect::new(x, top + (line - swatch) / 2.0, swatch, swatch);
+    items.push(rectangle(swatch_rect, Some(colour), None));
+    let label_x = swatch_rect.right() + 0.37 * style.size;
+    items.push(runs_block(
+        &[(name.to_owned(), style.clone())],
+        Align::Left,
+        VerticalAlign::Center,
+        Rect::new(label_x, top, label_width, line),
+    ));
+}
+
+fn stroked_rect_outline(rect: Rect, stroke: (Rgba, f64)) -> ComposedItem {
+    let mut builder = PathBuilder::new();
+    builder.move_to(Point::new(rect.x, rect.y));
+    builder.line_to(Point::new(rect.right(), rect.y));
+    builder.line_to(Point::new(rect.right(), rect.bottom()));
+    builder.line_to(Point::new(rect.x, rect.bottom()));
+    builder.close();
+    let path = builder.into_path();
+    stroked_path(path, stroke)
+}
+
+/// The legend's entries: series names for bars and lines, categories for pies.
+fn legend_entries(chart: &Chart, ctx: &ParseCtx) -> Vec<(String, Rgba)> {
+    match &chart.plot.kind {
+        PlotKind::Pie => {
+            let first = &chart.plot.series[0];
+            chart
+                .plot
+                .categories
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    let colour = first
+                        .point_fills
+                        .get(index)
+                        .and_then(|colour| *colour)
+                        .or(first.fill)
+                        .unwrap_or_else(|| accent(ctx, index));
+                    (name.clone(), colour)
+                })
+                .collect()
+        }
+        _ => chart
+            .plot
+            .series
+            .iter()
+            .enumerate()
+            .map(|(index, series)| {
+                let colour = series.fill.unwrap_or_else(|| accent(ctx, index));
+                (series.name.clone(), colour)
+            })
+            .collect(),
+    }
+}
+
+// --------------------------------------------------------------------------
+// Drawing the plots
+// --------------------------------------------------------------------------
+
+/// The position of a value along the plot's value axis.
+fn value_position(scale: &Scale, plot: &Rect, horizontal: bool, value: f64) -> f64 {
+    let span = (scale.max - scale.min).max(f64::MIN_POSITIVE);
+    let fraction = (value - scale.min) / span;
+    let fraction = if scale.reversed {
+        1.0 - fraction
+    } else {
+        fraction
+    };
+    if horizontal {
+        plot.x + fraction * plot.width
+    } else {
+        plot.bottom() - fraction * plot.height
+    }
+}
+
+/// Clamp a value to the value axis's limits, for drawing a bar or line point
+/// inside the plot.
+fn clamped(scale: &Scale, value: f64) -> f64 {
+    value.clamp(scale.min, scale.max)
+}
+
+/// The text of a data label, one string per line.
+fn label_text(
+    labels: &LabelSpec,
+    series_name: &str,
+    category: usize,
+    categories: &[String],
+    value: f64,
+    percent_value: f64,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    if labels.series && !series_name.is_empty() {
+        parts.push(series_name.to_owned());
+    }
+    if labels.category {
+        parts.push(categories.get(category).cloned().unwrap_or_default());
+    }
+    if labels.value {
+        parts.push(format_number(value, labels.format.as_deref()));
+    }
+    if labels.percent {
+        parts.push(format!("{}%", format_number(percent_value, Some("0"))));
+    }
+    parts
+}
+
+/// A data label centred on a point.
+fn label_items(parts: &[String], style: &RunStyle, centre: Point) -> Vec<ComposedItem> {
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let paragraphs: Vec<Paragraph> = parts
+        .iter()
+        .map(|part| paragraph_of(&[(part.clone(), style.clone())], Align::Center))
+        .collect();
+    let width = parts
+        .iter()
+        .map(|part| text_width(part, style.size))
+        .fold(0.0, f64::max)
+        + 0.6 * style.size;
+    let height = line_height(style.size) * parts.len() as f64;
+    vec![block_of(
+        paragraphs,
+        VerticalAlign::Center,
+        Rect::new(
+            centre.x - width / 2.0,
+            centre.y - height / 2.0,
+            width,
+            height,
+        ),
+    )]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bars(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    scale: &Scale,
+    horizontal: bool,
+    grouping: Grouping,
+    categories: &CategoryAxis,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let series_count = plot.series.len();
+    let count = categories.count();
+    if series_count == 0 || count == 0 {
+        return;
+    }
+    let unit = categories.unit();
+    if unit.is_nan() || unit <= 0.0 {
+        return;
+    }
+    let stacked = !matches!(grouping, Grouping::Standard);
+    let gap = plot.gap_width.max(0.0) / 100.0;
+    // Bar width and cluster offset as fractions of the plot extent.
+    let (bar_unit, offset) = if stacked {
+        (unit / (1.0 + gap), 0.0)
+    } else {
+        let width = unit / (series_count as f64 + gap);
+        (width, gap * width / 2.0)
+    };
+
+    // Totals for percent-stacked bars.
+    let mut positive_totals = vec![0.0_f64; count];
+    let mut negative_totals = vec![0.0_f64; count];
+    if matches!(grouping, Grouping::PercentStacked) {
+        for series in &plot.series {
+            for (category, value) in series.values.iter().enumerate() {
+                if let Some(value) = value
+                    && category < count
+                {
+                    if *value >= 0.0 {
+                        positive_totals[category] += value;
+                    } else {
+                        negative_totals[category] += value;
+                    }
+                }
+            }
+        }
+    }
+
+    // The running stack total of each category, across the series.
+    let mut positive_cursors = vec![0.0_f64; count];
+    let mut negative_cursors = vec![0.0_f64; count];
+    for (series_index, series) in plot.series.iter().enumerate() {
+        let colour = series.fill.unwrap_or_else(|| accent(ctx, series_index));
+        let labels = series.labels.clone().or_else(|| plot.labels.clone());
+        for category in 0..count {
+            let Some(fraction) = categories.position(category) else {
+                continue;
+            };
+            let Some(Some(value)) = series.values.get(category).copied() else {
+                continue;
+            };
+            let colour = series
+                .point_fills
+                .get(category)
+                .and_then(|colour| *colour)
+                .unwrap_or_else(|| {
+                    if plot.vary_colours {
+                        accent(ctx, category)
+                    } else {
+                        colour
+                    }
+                });
+            let percent_value = if matches!(grouping, Grouping::PercentStacked) {
+                let total = if value >= 0.0 {
+                    positive_totals[category]
+                } else {
+                    negative_totals[category]
+                };
+                if total.abs() < f64::MIN_POSITIVE {
+                    0.0
+                } else {
+                    value / total * 100.0
+                }
+            } else {
+                value
+            };
+            let previous = if value >= 0.0 {
+                positive_cursors[category]
+            } else {
+                negative_cursors[category]
+            };
+            let next = if stacked {
+                previous + percent_value
+            } else {
+                percent_value
+            };
+            if stacked {
+                if value >= 0.0 {
+                    positive_cursors[category] = next;
+                } else {
+                    negative_cursors[category] = next;
+                }
+            }
+            let (from, to) = if stacked {
+                (previous, next)
+            } else {
+                (0.0, percent_value)
+            };
+            let along_from = value_position(scale, &rect, horizontal, clamped(scale, from));
+            let along_to = value_position(scale, &rect, horizontal, clamped(scale, to));
+            let across_from = if stacked {
+                fraction - bar_unit / 2.0
+            } else {
+                fraction - unit / 2.0 + offset + series_index as f64 * bar_unit
+            };
+            let across_width = bar_unit;
+            let bar = if horizontal {
+                // Categories run bottom-up; the series of a cluster run
+                // top-down within their slot.
+                let top = rect.bottom() - (across_from + across_width) * rect.height;
+                Rect::new(
+                    along_from.min(along_to),
+                    top,
+                    (along_to - along_from).abs(),
+                    across_width * rect.height,
+                )
+            } else {
+                Rect::new(
+                    rect.x + across_from * rect.width,
+                    along_from.min(along_to),
+                    across_width * rect.width,
+                    (along_to - along_from).abs(),
+                )
+            };
+            if bar.width > 0.0 && bar.height > 0.0 {
+                items.push(rectangle(bar, Some(colour), None));
+            }
+            if let Some(labels) = &labels
+                && labels.shown()
+            {
+                let style = base.style(&labels.props);
+                let parts = label_text(
+                    labels,
+                    &series.name,
+                    category,
+                    &plot.categories,
+                    value,
+                    percent_value,
+                );
+                let height = line_height(style.size) * parts.len() as f64;
+                let centre = if stacked {
+                    bar.center()
+                } else if horizontal {
+                    let width = text_width(&parts.join(" "), style.size);
+                    Point::new(
+                        if value >= 0.0 {
+                            bar.right() + 0.4 * style.size + width / 2.0
+                        } else {
+                            bar.x - 0.4 * style.size - width / 2.0
+                        },
+                        bar.y + bar.height / 2.0,
+                    )
+                } else {
+                    Point::new(
+                        bar.x + bar.width / 2.0,
+                        if value >= 0.0 {
+                            bar.y - 0.2 * style.size - height / 2.0
+                        } else {
+                            bar.bottom() + 0.2 * style.size + height / 2.0
+                        },
+                    )
+                };
+                items.extend(label_items(&parts, &style, centre));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_lines(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    scale: &Scale,
+    grouping: Grouping,
+    categories: &CategoryAxis,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let count = categories.count();
+    if count == 0 {
+        return;
+    }
+    let stacked = !matches!(grouping, Grouping::Standard);
+    let mut positive_cursors = vec![0.0_f64; count];
+    let mut negative_cursors = vec![0.0_f64; count];
+    let mut positive_totals = vec![0.0_f64; count];
+    let mut negative_totals = vec![0.0_f64; count];
+    if matches!(grouping, Grouping::PercentStacked) {
+        for series in &plot.series {
+            for (category, value) in series.values.iter().enumerate() {
+                if let Some(value) = value
+                    && category < count
+                {
+                    if *value >= 0.0 {
+                        positive_totals[category] += value;
+                    } else {
+                        negative_totals[category] += value;
+                    }
+                }
+            }
+        }
+    }
+    for (series_index, series) in plot.series.iter().enumerate() {
+        let colour = series
+            .line
+            .map(|(colour, _)| colour)
+            .unwrap_or_else(|| series.fill.unwrap_or_else(|| accent(ctx, series_index)));
+        let width = series
+            .line
+            .map(|(_, width)| width)
+            .unwrap_or_else(|| points_to_mm(2.25));
+        let labels = series.labels.clone().or_else(|| plot.labels.clone());
+        let mut builder = PathBuilder::new();
+        let mut started = false;
+        for category in 0..count {
+            let Some(fraction) = categories.position(category) else {
+                started = false;
+                continue;
+            };
+            let Some(Some(value)) = series.values.get(category).copied() else {
+                started = false;
+                continue;
+            };
+            let percent_value = if matches!(grouping, Grouping::PercentStacked) {
+                let total = if value >= 0.0 {
+                    positive_totals[category]
+                } else {
+                    negative_totals[category]
+                };
+                if total.abs() < f64::MIN_POSITIVE {
+                    0.0
+                } else {
+                    value / total * 100.0
+                }
+            } else {
+                value
+            };
+            let display = if stacked {
+                let previous = if value >= 0.0 {
+                    positive_cursors[category]
+                } else {
+                    negative_cursors[category]
+                };
+                let next = previous + percent_value;
+                if value >= 0.0 {
+                    positive_cursors[category] = next;
+                } else {
+                    negative_cursors[category] = next;
+                }
+                next
+            } else {
+                value
+            };
+            let x = rect.x + fraction * rect.width;
+            let y = value_position(scale, &rect, false, clamped(scale, display));
+            if started {
+                builder.line_to(Point::new(x, y));
+            } else {
+                builder.move_to(Point::new(x, y));
+                started = true;
+            }
+            if let Some(labels) = &labels
+                && labels.shown()
+            {
+                let style = base.style(&labels.props);
+                let parts = label_text(
+                    labels,
+                    &series.name,
+                    category,
+                    &plot.categories,
+                    value,
+                    percent_value,
+                );
+                let height = line_height(style.size) * parts.len() as f64;
+                let centre = Point::new(x, y - 0.2 * style.size - height / 2.0);
+                items.extend(label_items(&parts, &style, centre));
+            }
+        }
+        let path = builder.into_path();
+        if !path.is_empty() {
+            items.push(stroked_path(path, (colour, width)));
+        }
+    }
+}
+
+fn draw_pie(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let centre = rect.center();
+    let radius = rect.width.min(rect.height) / 2.0;
+    if radius <= 0.0 {
+        return;
+    }
+    let first = &plot.series[0];
+    let categories = &plot.categories;
+    let count = categories.len().max(first.values.len());
+    let total: f64 = first
+        .values
+        .iter()
+        .flatten()
+        .filter(|value| **value > 0.0)
+        .sum();
+    if count == 0 || total <= 0.0 {
+        return;
+    }
+    let labels = first.labels.clone().or_else(|| plot.labels.clone());
+    let mut start = -90.0_f64;
+    for index in 0..count {
+        let value = first.values.get(index).copied().flatten().unwrap_or(0.0);
+        let sweep = if value > 0.0 {
+            value / total * 360.0
+        } else {
+            0.0
+        };
+        let end = start + sweep;
+        if sweep > 0.0 {
+            let colour = first
+                .point_fills
+                .get(index)
+                .and_then(|colour| *colour)
+                .or(first.fill)
+                .unwrap_or_else(|| accent(ctx, index));
+            items.push(filled_path(slice_path(centre, radius, start, end), colour));
+            if let Some(labels) = &labels
+                && labels.shown()
+            {
+                let style = base.style(&labels.props);
+                let parts = label_text(
+                    labels,
+                    &first.name,
+                    index,
+                    categories,
+                    value,
+                    value / total * 100.0,
+                );
+                if !parts.is_empty() {
+                    let middle = ((start + end) / 2.0).to_radians();
+                    let point = Point::new(
+                        centre.x + radius * 0.7 * middle.cos(),
+                        centre.y + radius * 0.7 * middle.sin(),
+                    );
+                    items.extend(label_items(&parts, &style, point));
+                }
+            }
+        }
+        start = end;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_axes(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    scale: &Scale,
+    ticks: &CategoryTicks,
+    tick_labels: &[String],
+    value_style: &RunStyle,
+    category_style: &RunStyle,
+    base: &TextBase,
+    horizontal: bool,
+) {
+    let rect = layout.plot;
+    let grid_colour = plot.value_axis.grid_colour.unwrap_or(Rgba::BLACK);
+    let grid_stroke = (grid_colour, points_to_mm(0.75));
+    if plot.value_axis.gridlines {
+        for tick in &scale.ticks {
+            // The tick on the axis line is drawn by the axis itself.
+            if (*tick - scale.min).abs() < 1e-9 && plot.value_axis.visible {
+                continue;
+            }
+            let position = value_position(scale, &rect, horizontal, *tick);
+            let item = if horizontal {
+                stroked_path(
+                    line_path(
+                        Point::new(position, rect.y),
+                        Point::new(position, rect.bottom()),
+                    ),
+                    grid_stroke,
+                )
+            } else {
+                stroked_path(
+                    line_path(
+                        Point::new(rect.x, position),
+                        Point::new(rect.right(), position),
+                    ),
+                    grid_stroke,
+                )
+            };
+            items.push(item);
+        }
+    }
+    if let Some((colour, width)) = plot.value_axis.outline() {
+        let item = if horizontal {
+            stroked_path(
+                line_path(
+                    Point::new(rect.x, rect.bottom()),
+                    Point::new(rect.right(), rect.bottom()),
+                ),
+                (colour, width),
+            )
+        } else {
+            stroked_path(
+                line_path(
+                    Point::new(rect.x, rect.y),
+                    Point::new(rect.x, rect.bottom()),
+                ),
+                (colour, width),
+            )
+        };
+        items.push(item);
+    }
+    if let Some((colour, width)) = plot.category_axis.outline() {
+        let item = if horizontal {
+            stroked_path(
+                line_path(
+                    Point::new(rect.x, rect.y),
+                    Point::new(rect.x, rect.bottom()),
+                ),
+                (colour, width),
+            )
+        } else {
+            stroked_path(
+                line_path(
+                    Point::new(rect.x, rect.bottom()),
+                    Point::new(rect.right(), rect.bottom()),
+                ),
+                (colour, width),
+            )
+        };
+        items.push(item);
+    }
+
+    // Value tick labels.
+    if plot.value_axis.visible {
+        let size = value_style.size;
+        for (index, tick) in scale.ticks.iter().enumerate() {
+            let Some(label) = tick_labels.get(index) else {
+                continue;
+            };
+            if label.is_empty() {
+                continue;
+            }
+            let position = value_position(scale, &rect, horizontal, *tick);
+            let width = text_width(label, size) + 0.6 * base.size;
+            if horizontal {
+                let centre = Point::new(
+                    position,
+                    rect.bottom() + 0.7 * base.size + line_height(size) / 2.0,
+                );
+                items.push(runs_block(
+                    &[(label.clone(), value_style.clone())],
+                    Align::Center,
+                    VerticalAlign::Center,
+                    Rect::new(
+                        centre.x - width / 2.0,
+                        centre.y - line_height(size) / 2.0,
+                        width,
+                        line_height(size),
+                    ),
+                ));
+            } else {
+                let right = rect.x - 0.9 * base.size;
+                items.push(runs_block(
+                    &[(label.clone(), value_style.clone())],
+                    Align::Right,
+                    VerticalAlign::Center,
+                    Rect::new(
+                        right - width,
+                        position - line_height(size) / 2.0,
+                        width,
+                        line_height(size),
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Category tick labels.
+    if plot.category_axis.visible && !ticks.labels.is_empty() {
+        let size = category_style.size;
+        let row = line_height(size);
+        let rotated = (ticks.rotation.abs() - 90.0).abs() < 1.0;
+        for (fraction, label) in ticks.positions.iter().zip(ticks.labels.iter()) {
+            if label.is_empty() {
+                continue;
+            }
+            let width = text_width(label, size) + 0.6 * base.size;
+            if horizontal {
+                let centre = Point::new(
+                    rect.x - 0.9 * base.size - width / 2.0,
+                    rect.bottom() - fraction * rect.height,
+                );
+                items.push(runs_block(
+                    &[(label.clone(), category_style.clone())],
+                    Align::Right,
+                    VerticalAlign::Center,
+                    Rect::new(centre.x - width / 2.0, centre.y - row / 2.0, width, row),
+                ));
+            } else if rotated {
+                // Vertical labels read bottom-to-top, with their end next to
+                // the axis.
+                let centre_x = rect.x + fraction * rect.width;
+                let centre_y = rect.bottom() + 0.45 * base.size + width / 2.0;
+                let item = runs_block(
+                    &[(label.clone(), category_style.clone())],
+                    Align::Center,
+                    VerticalAlign::Center,
+                    Rect::new(0.0, 0.0, width, row),
+                );
+                if let ComposedItem::Shape(mut shape) = item {
+                    shape.transform = Matrix::translate(-width / 2.0, -row / 2.0)
+                        .then(Matrix::rotate(-std::f64::consts::FRAC_PI_2))
+                        .then(Matrix::translate(centre_x, centre_y));
+                    items.push(ComposedItem::Shape(shape));
+                }
+            } else {
+                let centre = Point::new(
+                    rect.x + fraction * rect.width,
+                    rect.bottom() + 0.7 * base.size + row / 2.0,
+                );
+                items.push(runs_block(
+                    &[(label.clone(), category_style.clone())],
+                    Align::Center,
+                    VerticalAlign::Center,
+                    Rect::new(centre.x - width / 2.0, centre.y - row / 2.0, width, row),
+                ));
+            }
+        }
+    }
+}

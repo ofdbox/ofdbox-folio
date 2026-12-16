@@ -28,11 +28,31 @@ use crate::xml::{XmlReader, attr, attr_f64, attr_prefixed, attr_u64, skip_elemen
 /// Maximum nesting depth of `p:grpSp`.
 const MAX_GROUP_DEPTH: u32 = 64;
 
-/// Resolves a picture's relationship id into an image asset.
-///
-/// The resolver lives in [`crate::presentation`], which owns the package; the
-/// error string is user-facing and ends up in a diagnostic. `effects` are the
-/// `a:blip` colour effects (`a:duotone`, `a:lum`, ...) to bake into the asset.
+/// What a slide part asks for besides its own XML.
+pub(crate) enum PartRequest<'a> {
+    /// A picture relationship; `effects` are the `a:blip` colour effects
+    /// (`a:duotone`, `a:lum`, ...) to bake into a raster image.
+    Image {
+        /// The relationship id.
+        rel_id: &'a str,
+        /// The colour effects listed on the blip.
+        effects: &'a [ofdbox_folio_ir::ImageEffect],
+    },
+    /// A chart relationship; the chart part's XML is the answer.
+    Chart {
+        /// The relationship id.
+        rel_id: &'a str,
+    },
+}
+
+/// What a part a slide points at turned out to be.
+pub(crate) enum Part {
+    /// A picture: a raster asset, or items read from a metafile.
+    Image(ImageSource),
+    /// A chart part's XML.
+    Chart(Arc<str>),
+}
+
 /// What a picture's relationship resolves to.
 pub(crate) enum ImageSource {
     /// A raster image asset, with any `a:blip` colour effects already baked in.
@@ -53,8 +73,13 @@ pub(crate) struct MetafilePicture {
     pub skipped: usize,
 }
 
+/// Resolves the relationship ids a slide part points at — pictures, metafiles
+/// and charts.
+///
+/// The resolver lives in [`crate::presentation`], which owns the package; the
+/// error string is user-facing and ends up in a diagnostic.
 pub(crate) type ImageResolver<'a> =
-    &'a mut dyn FnMut(&str, &[ofdbox_folio_ir::ImageEffect]) -> Result<ImageSource, String>;
+    &'a mut dyn FnMut(PartRequest<'_>) -> Result<Part, String>;
 
 /// What one slide part contributes to its composed page.
 pub(crate) struct SlideContent {
@@ -187,7 +212,7 @@ fn parse_tree_child(
             }
         }
         "graphicFrame" => {
-            if let Some(item) = crate::table::read_frame(reader, ctx)? {
+            if let Some(item) = crate::table::read_frame(reader, ctx, resolve_image)? {
                 items.push(item);
             }
         }
@@ -374,7 +399,7 @@ fn parse_group(
                     }
                 }
                 "graphicFrame" => {
-                    if let Some(item) = crate::table::read_frame(reader, ctx)? {
+                    if let Some(item) = crate::table::read_frame(reader, ctx, resolve_image)? {
                         children.push(item);
                     }
                 }
@@ -465,7 +490,7 @@ pub(crate) fn read_template_tree(
                     }
                 }
                 "graphicFrame" => {
-                    if let Some(item) = crate::table::read_frame(reader, ctx)? {
+                    if let Some(item) = crate::table::read_frame(reader, ctx, resolve_image)? {
                         tree.items.push(item);
                     }
                 }
@@ -608,8 +633,18 @@ fn parse_picture(
         );
         return Ok(None);
     };
-    let source = match resolve_image(&embed, &effects) {
-        Ok(source) => source,
+    let source = match resolve_image(PartRequest::Image {
+        rel_id: &embed,
+        effects: &effects,
+    }) {
+        Ok(Part::Image(source)) => source,
+        Ok(Part::Chart(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a picture's relationship names a chart; the picture was skipped",
+            );
+            return Ok(None);
+        }
         Err(message) => {
             ctx.warn(DiagnosticCode::Image, message);
             return Ok(None);
