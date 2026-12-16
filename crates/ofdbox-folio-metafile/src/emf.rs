@@ -810,7 +810,11 @@ impl Emf<'_> {
         let left = f64::from(i32_at(record, 24));
         let top = f64::from(i32_at(record, 28));
         let width = f64::from(i32_at(record, 72));
-        let height = f64::from(i32_at(record, 76));
+        let raw_height = i32_at(record, 76);
+        // A negative destination height spans upward from the destination
+        // origin in logical space; the bitmap rectangle then flips along the
+        // logical y axis before the DC mapping applies.
+        let height = f64::from(raw_height.unsigned_abs());
         if width <= 0.0 || height <= 0.0 || info == 0 || info + info_size > record.len() {
             self.canvas.skip();
             return;
@@ -831,7 +835,14 @@ impl Emf<'_> {
         let asset = ImageAsset::new(ImageFormat::Bmp, Arc::from(file), pixel_width, pixel_height);
         // The destination offset belongs to the transform: a bitmap is drawn
         // from the origin of its own rectangle.
-        let transform = Matrix::translate(left, top).then(self.transform());
+        let flip = if raw_height < 0 {
+            Matrix::scale(1.0, -1.0)
+        } else {
+            Matrix::IDENTITY
+        };
+        let transform = Matrix::translate(left, top)
+            .then(flip)
+            .then(self.transform());
         self.canvas
             .image(asset, Rect::new(0.0, 0.0, width, height), transform);
     }
