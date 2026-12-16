@@ -886,8 +886,21 @@ fn parse_paragraph(
                     skip_element(reader, &element)?;
                 }
                 "fld" => {
-                    ctx.skipped_fields += 1;
-                    skip_element(reader, &element)?;
+                    // A field (such as the slide number) stores the text
+                    // PowerPoint last showed in its `a:t`; draw that cached
+                    // value as a plain run instead of re-evaluating the field.
+                    let mut run_shadow = None;
+                    if let Some(inline) = parse_run(
+                        reader,
+                        ctx,
+                        draft.default_run.as_ref(),
+                        draft.size_declared,
+                        &mut run_shadow,
+                    )? {
+                        runs.push(inline);
+                    }
+                    record_text_shadow(ctx, run_shadow.or(draft.shadow));
+                    ctx.cached_fields += 1;
                 }
                 _ => skip_element(reader, &element)?,
             },
@@ -1958,6 +1971,18 @@ mod tests {
                  </p:txBody>"#,
         );
         assert_eq!(paragraph_text(&body, 0), "first\nsecond");
+    }
+
+    #[test]
+    fn a_field_is_drawn_from_its_cached_text() {
+        let (body, ctx) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:fld id="{41E31339-41C5-49AA-89A7-C60FA99BE754}" type="slidenum">
+                   <a:rPr lang="en-US" sz="1200"/><a:t>12</a:t></a:fld></a:p>
+                 </p:txBody>"#,
+        );
+        assert_eq!(paragraph_text(&body, 0), "12");
+        assert_eq!(ctx.cached_fields, 1);
     }
 
     #[test]
