@@ -102,6 +102,9 @@ pub(crate) struct ParseCtx {
     pub conflicting_text_shadows: usize,
     /// Number of shape effects that are not drawn yet.
     pub unsupported_effects: usize,
+    /// The presentation's own default text style (`p:defaultTextStyle`), laid
+    /// over the master's `otherStyle` for shapes that are not placeholders.
+    pub default_text_style: Option<crate::text::TemplateText>,
 }
 
 impl ParseCtx {

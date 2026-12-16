@@ -395,6 +395,27 @@ fn parse_level_styles(
     }
 }
 
+/// Read the presentation part's `p:defaultTextStyle`.
+///
+/// The presentation root is descended; its other children are skipped. Returns
+/// `None` when the part declares no default text style or it cannot be parsed.
+pub(crate) fn parse_default_text_style(text: &str, ctx: &mut ParseCtx) -> Option<TemplateText> {
+    let mut reader = XmlReader::from_str(text);
+    loop {
+        match reader.read_event().ok()? {
+            quick_xml::events::Event::Start(element) => {
+                match element.local_name().as_ref() {
+                    "defaultTextStyle" => return parse_level_styles(&mut reader, ctx).ok(),
+                    "presentation" => {}
+                    _ => skip_element(&mut reader, &element).ok()?,
+                }
+            }
+            quick_xml::events::Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
 /// Index of `lvl1pPr` … `lvl9pPr`, zero-based.
 fn level_index(name: &str) -> Option<usize> {
     let digits = name.strip_prefix("lvl")?.strip_suffix("pPr")?;

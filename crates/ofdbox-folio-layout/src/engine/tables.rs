@@ -1038,7 +1038,8 @@ impl<'a> Engine<'a> {
                 0.0
             };
             let first_width = (width - first_indent).max(1.0);
-            let lines = linebreak::break_lines(&pieces[from..], first_width, width);
+            let (break_first, break_width) = self.break_widths(first_width, width);
+            let lines = linebreak::break_lines(&pieces[from..], break_first, break_width);
             let Some(relative) = lines.first() else {
                 break;
             };
@@ -1115,7 +1116,8 @@ impl<'a> Engine<'a> {
         let indent_right = style.right_indent.to_mm().max(0.0);
         let width = (content - indent_left - indent_right).max(1.0);
         let first_width = (width - style.first_line_indent.to_mm()).max(1.0);
-        let lines = linebreak::break_lines(&pieces, first_width, width);
+        let (break_first, break_width) = self.break_widths(first_width, width);
+        let lines = linebreak::break_lines(&pieces, break_first, break_width);
         // `w:beforeLines` / `w:afterLines` count lines of the paragraph's own font. One line is
         // its single line height: size times the font's line height, without the paragraph's
         // line spacing multiple (Word reports 12 pt for 11 pt SimSun where the multiple is 1.15).
@@ -1239,7 +1241,8 @@ impl<'a> Engine<'a> {
                 0.0
             };
             let first_width = (width - first_indent).max(1.0);
-            let lines = linebreak::break_lines(&pieces[from..], first_width, width);
+            let (break_first, break_width) = self.break_widths(first_width, width);
+            let lines = linebreak::break_lines(&pieces[from..], break_first, break_width);
             let Some(relative) = lines.first() else {
                 break;
             };
@@ -1621,9 +1624,13 @@ impl<'a> Engine<'a> {
                 }
             }
         } else {
+            let slack = width - natural;
+            // A non-wrapping line may be wider than the box; centre or right
+            // align it against the box anyway, letting it overflow both sides.
+            let slack = if self.no_wrap { slack } else { slack.max(0.0) };
             match style.align {
-                Align::Center => x += (width - natural).max(0.0) / 2.0,
-                Align::Right => x += (width - natural).max(0.0),
+                Align::Center => x += slack / 2.0,
+                Align::Right => x += slack,
                 _ => {}
             }
         }

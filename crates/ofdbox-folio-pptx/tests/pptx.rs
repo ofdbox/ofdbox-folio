@@ -966,6 +966,57 @@ fn a_slide_title_takes_its_run_size_from_the_master_styles() {
 }
 
 #[test]
+fn a_shape_inherits_the_presentation_default_text_style() {
+    let body = shape_slide(
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="TextBox 1"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+             <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="457200"/></a:xfrm><a:prstGeom prst="rect"/></p:spPr>
+             <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Plain</a:t></a:r></a:p></p:txBody>
+           </p:sp>"#,
+    );
+    let pairs = [("rId2", "slides/slide1.xml")];
+    let pres = presentation(&pairs, r#"<p:sldSz cx="12192000" cy="6858000"/>"#).replace(
+        "</p:presentation>",
+        r#"<p:defaultTextStyle><a:lvl1pPr algn="l"><a:defRPr sz="2000"><a:solidFill><a:srgbClr val="990033"/></a:solidFill></a:defRPr></a:lvl1pPr></p:defaultTextStyle></p:presentation>"#,
+    );
+    let parts: Vec<(String, Vec<u8>)> = vec![
+        ("_rels/.rels".to_owned(), root_rels().into_bytes()),
+        ("ppt/presentation.xml".to_owned(), pres.into_bytes()),
+        (
+            "ppt/_rels/presentation.xml.rels".to_owned(),
+            presentation_rels(&pairs).into_bytes(),
+        ),
+        ("ppt/slides/slide1.xml".to_owned(), body.into_bytes()),
+        (
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+                .to_owned()
+                .into_bytes(),
+        ),
+    ];
+    let owned: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_slice()))
+        .collect();
+    let bytes = package_parts(&owned);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    let ofdbox_folio_ir::ComposedItem::Shape(shape) = &document.pages[0].items[0] else {
+        panic!("expected a shape, got {:?}", document.pages[0].items);
+    };
+    let text = shape.text.as_ref().expect("text");
+    let ofdbox_folio_ir::Block::Paragraph(paragraph) = &text.blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    let ofdbox_folio_ir::Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a run");
+    };
+    assert_eq!(run.style.size, ofdbox_folio_ir::Twips::from_pt(20.0));
+    assert_eq!(
+        run.style.color,
+        ofdbox_folio_ir::Rgba::from_rgb(0x99, 0x00, 0x33)
+    );
+}
+
+#[test]
 fn master_and_layout_prompt_text_is_never_drawn() {
     let Some(mut fonts) = fonts() else {
         return;

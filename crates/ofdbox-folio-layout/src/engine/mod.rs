@@ -215,6 +215,27 @@ pub fn layout_with(
     fonts: &mut dyn FontProvider,
     options: LayoutOptions,
 ) -> Result<FixedDocument, LayoutError> {
+    layout_with_inner(document, fonts, options, false)
+}
+
+/// Typeset a flow document whose paragraphs never break lines at the column
+/// width: text runs past the right edge instead. Used for flow boxes declared
+/// with `wrap = none`.
+pub(crate) fn layout_with_wrap(
+    document: &FlowDocument,
+    fonts: &mut dyn FontProvider,
+    options: LayoutOptions,
+    no_wrap: bool,
+) -> Result<FixedDocument, LayoutError> {
+    layout_with_inner(document, fonts, options, no_wrap)
+}
+
+fn layout_with_inner(
+    document: &FlowDocument,
+    fonts: &mut dyn FontProvider,
+    options: LayoutOptions,
+    no_wrap: bool,
+) -> Result<FixedDocument, LayoutError> {
     if document.sections.is_empty() {
         return Err(LayoutError::NoSection);
     }
@@ -222,7 +243,8 @@ pub fn layout_with(
     let needs_total = uses_total_pages(document);
     let needs_floats = uses_floating(document);
     if !needs_toc && !needs_total && !needs_floats {
-        let (fixed, _, _) = Engine::new(document, options).run(fonts, None, None, None);
+        let (fixed, _, _) =
+            Engine::new_with_wrap(document, options, no_wrap).run(fonts, None, None, None);
         return Ok(fixed);
     }
 
@@ -234,12 +256,13 @@ pub fn layout_with(
     let mut last = None;
     let mut stable = false;
     for _ in 0..4 {
-        let (fixed, headings, result) = Engine::new(document, options.clone()).run(
-            fonts,
-            total_pages,
-            toc_entries.clone(),
-            float_plan.clone(),
-        );
+        let (fixed, headings, result) =
+            Engine::new_with_wrap(document, options.clone(), no_wrap).run(
+                fonts,
+                total_pages,
+                toc_entries.clone(),
+                float_plan.clone(),
+            );
         let next_plan = result.plan;
         let next_entries: Option<Vec<TocEntry>> = needs_toc.then(|| {
             headings
@@ -463,6 +486,9 @@ impl StyleKey {
 struct Engine<'a> {
     document: &'a FlowDocument,
     options: LayoutOptions,
+    /// Paragraphs never break lines at the column width; text overflows to the
+    /// right instead (`wrap = none`).
+    no_wrap: bool,
     fonts: FontStore,
     font_assets: HashMap<FontKey, Arc<FontAsset>>,
     styles: Vec<TextStyle>,
@@ -563,10 +589,27 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
+    fn new_with_wrap(document: &'a FlowDocument, options: LayoutOptions, no_wrap: bool) -> Self {
+        let mut engine = Self::new(document, options);
+        engine.no_wrap = no_wrap;
+        engine
+    }
+
+    /// Break widths for a paragraph: an unbounded line when the flow box does
+    /// not wrap, the column width otherwise.
+    fn break_widths(&self, first_width: f64, width: f64) -> (f64, f64) {
+        if self.no_wrap {
+            (f64::MAX, f64::MAX)
+        } else {
+            (first_width, width)
+        }
+    }
+
     fn new(document: &'a FlowDocument, options: LayoutOptions) -> Self {
         Self {
             document,
             options,
+            no_wrap: false,
             fonts: FontStore::default(),
             font_assets: HashMap::new(),
             styles: Vec::new(),

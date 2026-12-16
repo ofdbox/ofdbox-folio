@@ -67,6 +67,19 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
         &mut diagnostics,
     )?;
     let mut document = ComposedDocument::new(Metadata::default());
+    // `p:defaultTextStyle` is written against the presentation's theme and
+    // colour map; parse it now that both are known.
+    let default_text_style = {
+        let mut ctx = crate::shape::ParseCtx {
+            theme: theme.clone(),
+            color_map,
+            ..crate::shape::ParseCtx::default()
+        };
+        let style = crate::text::parse_default_text_style(&text, &mut ctx);
+        diagnostics.extend(std::mem::take(&mut ctx.diagnostics));
+        style
+    };
+    let default_text_style = default_text_style.as_ref();
     let mut media_cache: HashMap<String, AssetId> = HashMap::new();
     let mut metafile_cache: HashMap<String, Arc<crate::slide::MetafilePicture>> = HashMap::new();
     let mut chart_cache: HashMap<String, Arc<str>> = HashMap::new();
@@ -76,6 +89,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
         &parts,
         theme.clone(),
         color_map,
+        default_text_style,
         &mut document.resources,
         &mut media_cache,
         &mut metafile_cache,
@@ -124,6 +138,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                             theme.clone(),
                             slide_map,
                             template.as_deref(),
+                            default_text_style,
                             parts.size,
                         ) {
                             Ok(content) => {
@@ -237,6 +252,7 @@ fn load_layouts(
     parts: &PresentationParts,
     theme: Option<Arc<Theme>>,
     color_map: ColorMap,
+    default_text_style: Option<&crate::text::TemplateText>,
     resources: &mut ResourceStore,
     media_cache: &mut HashMap<String, AssetId>,
     metafile_cache: &mut HashMap<String, Arc<crate::slide::MetafilePicture>>,
@@ -267,6 +283,7 @@ fn load_layouts(
         let mut ctx = crate::shape::ParseCtx {
             theme: theme.clone(),
             color_map: master_map,
+            default_text_style: default_text_style.cloned(),
             ..crate::shape::ParseCtx::default()
         };
         let master = {
@@ -309,6 +326,7 @@ fn load_layouts(
             let mut ctx = crate::shape::ParseCtx {
                 theme: theme.clone(),
                 color_map: layout_map,
+                default_text_style: default_text_style.cloned(),
                 ..crate::shape::ParseCtx::default()
             };
             let layout = {
