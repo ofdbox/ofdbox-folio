@@ -9,6 +9,8 @@
 //!
 //! Currently covers paths, text, images, basic resources and gradients; group clipping and opacity
 //! are written out approximated in page coordinates, consistent with the old implementation.
+//! Group shadows are baked as a hard-edged silhouette of the group's contents shifted by the
+//! shadow offset, since OFD has no blur; the silhouette keeps the group's clip and opacity.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -100,6 +102,8 @@ pub fn write_fixed(
             page_height: size.height,
             clips: Vec::new(),
             opacity: 1.0,
+            silhouette: None,
+            shadow_shift: (0.0, 0.0),
         };
         writer.group(&page.content.root, Matrix::IDENTITY);
         let model = OfdPage {
@@ -316,6 +320,11 @@ struct PageWriter<'a> {
     page_height: f64,
     clips: Vec<ClipSpec>,
     opacity: f32,
+    /// Shadow silhouette colour while a group shadow is being written,
+    /// multiplied by the current opacity; `None` outside a shadow.
+    silhouette: Option<Rgba>,
+    /// Page-space offset of the shadow silhouette being written.
+    shadow_shift: (f64, f64),
 }
 
 impl PageWriter<'_> {
@@ -330,6 +339,32 @@ impl PageWriter<'_> {
         }
         let previous_opacity = self.opacity;
         self.opacity *= group.opacity.clamp(0.0, 1.0);
+        // A group's shadow is the silhouette of everything below it, shifted
+        // by the shadow offset and painted beneath the content. OFD has no
+        // blur, so the silhouette is written with a hard edge. `Shadow.offset`
+        // is in the group's local space; the accumulated transform puts it in
+        // page space.
+        if self.silhouette.is_none()
+            && let Some(shadow) = &group.shadow
+        {
+            let previous_shift = self.shadow_shift;
+            self.shadow_shift = (
+                transform.a * shadow.offset.0 + transform.c * shadow.offset.1,
+                transform.b * shadow.offset.0 + transform.d * shadow.offset.1,
+            );
+            self.silhouette = Some(shadow.color);
+            self.children(group, transform);
+            self.silhouette = None;
+            self.shadow_shift = previous_shift;
+        }
+        self.children(group, transform);
+        self.opacity = previous_opacity;
+        if clipped {
+            self.clips.pop();
+        }
+    }
+
+    fn children(&mut self, group: &Group, transform: Matrix) {
         for element in &group.children {
             match element {
                 Element::Group(child) => self.group(child, transform),
@@ -339,9 +374,15 @@ impl PageWriter<'_> {
                 _ => {}
             }
         }
-        self.opacity = previous_opacity;
-        if clipped {
-            self.clips.pop();
+    }
+
+    /// The page transform of a leaf; during a shadow pass the leaf is shifted
+    /// by the shadow offset.
+    fn leaf_transform(&self, transform: Matrix) -> Matrix {
+        if self.silhouette.is_some() {
+            transform.then(Matrix::translate(self.shadow_shift.0, self.shadow_shift.1))
+        } else {
+            transform
         }
     }
 
@@ -397,17 +438,28 @@ impl PageWriter<'_> {
         if element.path.is_empty() {
             return;
         }
-        let transform = element.transform.then(parent);
+        let transform = self.leaf_transform(element.transform.then(parent));
         let id = self.state.alloc();
         let mut common = self.common(transform);
         let mut stroke_color = None;
         let mut fill_color = None;
-        if let Some(fill) = &element.fill {
-            fill_color = Some(color_value(fill, self.opacity));
-        }
-        if let Some(stroke) = &element.stroke {
-            stroke_color = Some(color_value(&stroke.paint, self.opacity));
-            apply_stroke(&mut common, &stroke.style);
+        if let Some(shadow) = self.silhouette {
+            let paint = Paint::Color(shadow);
+            if element.fill.is_some() {
+                fill_color = Some(color_value(&paint, self.opacity));
+            }
+            if let Some(stroke) = &element.stroke {
+                stroke_color = Some(color_value(&paint, self.opacity));
+                apply_stroke(&mut common, &stroke.style);
+            }
+        } else {
+            if let Some(fill) = &element.fill {
+                fill_color = Some(color_value(fill, self.opacity));
+            }
+            if let Some(stroke) = &element.stroke {
+                stroke_color = Some(color_value(&stroke.paint, self.opacity));
+                apply_stroke(&mut common, &stroke.style);
+            }
         }
         self.objects.push(GraphicObject::Path(PathObject {
             id: StId::new(id),
@@ -447,17 +499,31 @@ impl PageWriter<'_> {
                     .filter_map(|glyph| u16::try_from(glyph.id).ok()),
             );
         }
-        let transform = element.transform.then(parent);
+        let transform = self.leaf_transform(element.transform.then(parent));
         let id = self.state.alloc();
         let mut common = self.common(transform);
         let mut stroke_color = None;
         let mut fill_color = None;
-        if let Some(fill) = &element.fill {
-            fill_color = Some(color_value(fill, self.opacity));
-        }
-        if let Some(stroke) = &element.stroke {
-            stroke_color = Some(color_value(&stroke.paint, self.opacity));
-            apply_stroke(&mut common, &stroke.style);
+        let mut draw_fill = element.fill.is_some();
+        let mut draw_stroke = element.stroke.is_some();
+        if let Some(shadow) = self.silhouette {
+            // A shadow of text fills every glyph with the shadow colour.
+            let paint = Paint::Color(shadow);
+            fill_color = Some(color_value(&paint, self.opacity));
+            draw_fill = true;
+            if let Some(stroke) = &element.stroke {
+                stroke_color = Some(color_value(&paint, self.opacity));
+                apply_stroke(&mut common, &stroke.style);
+                draw_stroke = true;
+            }
+        } else {
+            if let Some(fill) = &element.fill {
+                fill_color = Some(color_value(fill, self.opacity));
+            }
+            if let Some(stroke) = &element.stroke {
+                stroke_color = Some(color_value(&stroke.paint, self.opacity));
+                apply_stroke(&mut common, &stroke.style);
+            }
         }
         let mut cg_transforms = Vec::new();
         if !run.glyphs.is_empty() {
@@ -496,8 +562,8 @@ impl PageWriter<'_> {
                 graphic: common,
                 font: StRefId::new(font_id),
                 size: element.font_size,
-                stroke: element.stroke.is_some(),
-                fill: element.fill.is_some(),
+                stroke: draw_stroke,
+                fill: draw_fill,
                 fill_color,
                 stroke_color,
                 cg_transforms,
@@ -508,8 +574,6 @@ impl PageWriter<'_> {
     }
 
     fn image(&mut self, element: &ImageElement, parent: Matrix) {
-        let id = self.state.alloc();
-        let (resource, mask) = self.image_resource(&element.image);
         let width = if element.rect.width > 0.0 {
             element.rect.width
         } else {
@@ -525,6 +589,35 @@ impl PageWriter<'_> {
             .then(translate)
             .then(element.transform)
             .then(parent);
+        if let Some(shadow) = self.silhouette {
+            // The shadow of a picture is the silhouette of its rectangle.
+            let id = self.state.alloc();
+            let mut path = Path::new();
+            path.move_to(Point::new(0.0, 0.0));
+            path.line_to(Point::new(1.0, 0.0));
+            path.line_to(Point::new(1.0, 1.0));
+            path.line_to(Point::new(0.0, 1.0));
+            path.close();
+            let color = color_value(
+                &Paint::Color(shadow),
+                self.opacity * element.alpha.clamp(0.0, 1.0),
+            );
+            self.objects.push(GraphicObject::Path(PathObject {
+                id: StId::new(id),
+                content: PathContent {
+                    graphic: self.common(self.leaf_transform(ctm)),
+                    stroke_color: None,
+                    fill_color: Some(color),
+                    abbreviated_data: path_data(&path),
+                    stroke: false,
+                    fill: true,
+                    rule: PathRule::NonZero,
+                },
+            }));
+            return;
+        }
+        let id = self.state.alloc();
+        let (resource, mask) = self.image_resource(&element.image);
         let alpha = (element.alpha.clamp(0.0, 1.0) * self.opacity).clamp(0.0, 1.0);
         let mut common = self.common(ctm);
         common.alpha = (alpha * 255.0).round().clamp(0.0, 255.0) as i32;
@@ -1012,7 +1105,7 @@ mod tests {
         Cluster, Destination, DocumentSource, Element, FillRule, FixedDocument, FontAsset, Glyph,
         GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
         LinearGradient, Matrix, OutlineItem, Page, PageInfo, Paint, Path, PathElement, Point, Rect,
-        Rgba, Rotation, Scene, Size, TextElement,
+        Rgba, Rotation, Scene, Shadow, Size, TextElement,
     };
     use std::io::{Cursor, Read};
     use std::sync::Arc;
@@ -1338,6 +1431,55 @@ mod tests {
                 .any(|name| name.starts_with("Doc_0/Res/Image_")),
             "missing image entry"
         );
+    }
+
+    #[test]
+    fn a_group_shadow_is_baked_as_a_shifted_silhouette() {
+        let mut shape = Path::new();
+        shape.move_to(Point::new(10.0, 10.0));
+        shape.line_to(Point::new(90.0, 10.0));
+        shape.line_to(Point::new(90.0, 90.0));
+        shape.line_to(Point::new(10.0, 90.0));
+        shape.close();
+        let mut page = sample_page();
+        page.content.root = Group {
+            shadow: Some(Shadow {
+                color: Rgba::new(0, 0, 0, 128),
+                offset: (2.0, 3.0),
+                blur: 1.0,
+            }),
+            children: vec![Element::Path(PathElement {
+                path: Arc::new(shape),
+                transform: Matrix::IDENTITY,
+                fill: Some(Paint::Color(Rgba::from_rgb(255, 0, 0))),
+                stroke: None,
+                rule: FillRule::NonZero,
+            })],
+            ..Group::default()
+        };
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+        let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
+        let parsed: OfdPage = model_xml::from_str(&content).expect("parse page");
+        let objects = &parsed.content.as_ref().expect("content").layers[0].objects;
+        assert_eq!(objects.len(), 2, "{content}");
+        let GraphicObject::Path(shadow) = &objects[0] else {
+            panic!("the shadow should be a path");
+        };
+        let GraphicObject::Path(normal) = &objects[1] else {
+            panic!("the content should follow its shadow");
+        };
+        let shadow_ctm = &shadow.content.graphic.ctm.as_ref().expect("ctm").0;
+        assert_eq!(shadow_ctm, &vec![1.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        let normal_ctm = &normal.content.graphic.ctm.as_ref().expect("ctm").0;
+        assert_eq!(normal_ctm, &vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let shadow_fill = shadow.content.fill_color.as_ref().expect("shadow fill");
+        assert_eq!(shadow_fill.alpha, 128);
+        assert_eq!(shadow_fill.value.as_ref().expect("rgb").0, vec![0, 0, 0]);
+        let normal_fill = normal.content.fill_color.as_ref().expect("fill");
+        assert_eq!(normal_fill.alpha, 255);
+        assert_eq!(normal_fill.value.as_ref().expect("rgb").0, vec![255, 0, 0]);
     }
 
     #[test]
