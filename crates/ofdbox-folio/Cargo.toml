@@ -53,6 +53,10 @@ name = "pptx_demo"
 required-features = ["pptx", "cpu"]
 
 [[example]]
+name = "pptx_to_ofd"
+required-features = ["pptx", "cpu"]
+
+[[example]]
 name = "render_bench"
 required-features = ["tiny-skia"]
 
