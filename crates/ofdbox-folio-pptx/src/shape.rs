@@ -72,14 +72,12 @@ pub(crate) struct ParseCtx {
     pub small_caps_runs: usize,
     /// Number of runs with a highlight.
     pub highlighted_runs: usize,
-    /// Number of runs with a text outline.
+    /// Number of runs whose outline is not a solid colour.
     pub text_outline_runs: usize,
     /// Number of runs with a text effect list.
     pub text_effect_runs: usize,
     /// Number of run-level hyperlinks that were skipped.
     pub skipped_run_links: usize,
-    /// Number of paragraphs whose spacing was given as a percentage.
-    pub percent_paragraph_spacing: usize,
     /// Number of paragraphs with a distributed alignment.
     pub distributed_paragraphs: usize,
     /// Number of text bodies with a warp.
@@ -305,15 +303,6 @@ impl ParseCtx {
             self.warn(
                 DiagnosticCode::Unsupported,
                 format!("{} bullet picture(s) were ignored", self.bullet_pictures),
-            );
-        }
-        if self.percent_paragraph_spacing > 0 {
-            self.warn(
-                DiagnosticCode::Approximation,
-                format!(
-                    "{} paragraph spacing(s) given as a percentage of the line height were dropped",
-                    self.percent_paragraph_spacing
-                ),
             );
         }
         if self.cached_fields > 0 {

@@ -1107,7 +1107,7 @@ impl<'a> Engine<'a> {
     ) -> LaidParagraph {
         let style = self.resolve_paragraph_style(&paragraph.style);
         let page_number = self.page_number();
-        let (pieces, links, images) = self.measure_paragraph(paragraph, page_number, total_pages);
+        let (mut pieces, links, images) = self.measure_paragraph(paragraph, page_number, total_pages);
         let content = self.content_width();
         // Break lines against the full width here; paragraphs that overlap a
         // floating object are re-laid out line by line by
@@ -1116,6 +1116,7 @@ impl<'a> Engine<'a> {
         let indent_right = style.right_indent.to_mm().max(0.0);
         let width = (content - indent_left - indent_right).max(1.0);
         let first_width = (width - style.first_line_indent.to_mm()).max(1.0);
+        Self::apply_tab_widths(&mut pieces, &style, indent_left);
         let (break_first, break_width) = self.break_widths(first_width, width);
         let lines = linebreak::break_lines(&pieces, break_first, break_width);
         // `w:beforeLines` / `w:afterLines` count lines of the paragraph's own font. One line is
@@ -1309,21 +1310,42 @@ impl<'a> Engine<'a> {
         } else {
             pieces
         };
-        let mut best: Option<(f64, (f64, f64))> = None;
+        let mut best: Option<(usize, (f64, f64))> = None;
+        // The primary face is the one that sets most of the largest pieces on
+        // the line: a bullet marker's own font must not change the line height
+        // or the baseline of the text beside it.
+        let Some(max_size) = range
+            .iter()
+            .filter_map(|piece| self.styles.get(piece.style))
+            .map(|style| style.size)
+            .max()
+        else {
+            return (0.8, 1.2);
+        };
+        let mut counted: Vec<(FontKey, usize)> = Vec::new();
         for piece in range {
             let Some(style) = self.styles.get(piece.style) else {
                 continue;
             };
-            let size = style.size.to_mm();
+            if style.size != max_size {
+                continue;
+            }
             let key = FontKey::new(&style.family.name, style.bold, style.italic);
+            if let Some(entry) = counted.iter_mut().find(|(seen, _)| *seen == key) {
+                entry.1 += 1;
+            } else {
+                counted.push((key, 1));
+            }
+        }
+        for (key, count) in counted {
             let metrics = match self.fonts.get(&key) {
                 Some(font) => (font.ascender.max(0.1), font.line_height()),
                 // Fall back to empirical values when the font could not be
                 // resolved, matching the old behavior.
                 None => (0.8, 1.2),
             };
-            if best.is_none_or(|(best_size, _)| size > best_size) {
-                best = Some((size, metrics));
+            if best.is_none_or(|(best_count, _)| count > best_count) {
+                best = Some((count, metrics));
             }
         }
         best.map(|(_, metrics)| metrics).unwrap_or((0.8, 1.2))
@@ -1853,7 +1875,41 @@ impl<'a> Engine<'a> {
         start
     }
 
-    /// Draw the tab leader.
+    /// Give tab pieces the width they advance on the first line, so line breaking
+/// and justification see the same left tab stops the emission uses. Tabs
+/// aligned right, centre or on a decimal keep zero width: their content is
+/// placed against the stop rather than after it.
+fn apply_tab_widths(pieces: &mut [Piece], style: &ParaStyle, indent_left: f64) {
+    let mut x = indent_left + style.first_line_indent.to_mm();
+    for piece in pieces {
+        if piece.ch == '\n' {
+            x = indent_left;
+            continue;
+        }
+        if !piece.is_tab() {
+            x += piece.width;
+            continue;
+        }
+        let stop = style
+            .tabs
+            .iter()
+            .filter(|stop| stop.position.to_mm() > x + 0.01)
+            .min_by(|a, b| a.position.cmp(&b.position));
+        let (target, align) = match stop {
+            Some(stop) => (stop.position.to_mm(), stop.align),
+            None => {
+                let next = ((x / DEFAULT_TAB_STEP).floor() + 1.0) * DEFAULT_TAB_STEP;
+                (next, TabAlign::Left)
+            }
+        };
+        if align == TabAlign::Left && target > x {
+            piece.width = target - x;
+            x = target;
+        }
+    }
+}
+
+/// Draw the tab leader.
     pub(crate) fn draw_leader(
         &mut self,
         leader: TabLeader,

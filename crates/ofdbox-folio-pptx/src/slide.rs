@@ -831,6 +831,8 @@ fn parse_template_shape(
 ) -> Result<Option<TemplateShape>, PptxError> {
     let mut properties = ShapeProperties::default();
     let mut body: Option<TextBody> = None;
+    let mut body_overlay: Option<crate::text::BodyOverlay> = None;
+    let mut body_list_style: Option<crate::text::TemplateText> = None;
     let mut reference: Option<(String, Option<String>)> = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
@@ -838,13 +840,22 @@ fn parse_template_shape(
                 "nvSpPr" => reference = parse_placeholder_reference(reader)?,
                 "spPr" => properties = parse_sp_pr(reader, ctx)?,
                 "txBody" => {
-                    let default = ctx.default_text_style.clone();
-                    body = Some(crate::text::parse_tx_body(
-                        reader,
-                        ctx,
-                        None,
-                        default.as_ref(),
-                    )?);
+                    if reference.is_some() {
+                        // A placeholder only contributes its body declarations
+                        // and list style; its prompt text is never drawn.
+                        let (overlay, list_style) =
+                            crate::text::parse_placeholder_body(reader, ctx)?;
+                        body_overlay = Some(overlay);
+                        body_list_style = list_style;
+                    } else {
+                        let default = ctx.default_text_style.clone();
+                        body = Some(crate::text::parse_tx_body(
+                            reader,
+                            ctx,
+                            None,
+                            default.as_ref(),
+                        )?);
+                    }
                 }
                 _ => skip_element(reader, &element)?,
             },
@@ -857,22 +868,13 @@ fn parse_template_shape(
         }
     }
     if let Some((kind, idx)) = reference {
-        let mut list_style = None;
-        let body = body.map(|mut body| {
-            let levels = std::mem::take(&mut body.list_style);
-            list_style = (!levels.is_empty()).then_some(levels);
-            TextBody {
-                blocks: Vec::new(),
-                ..body
-            }
-        });
         return Ok(Some(TemplateShape::Placeholder(PlaceholderTemplate {
             role: role_of(&kind),
             kind,
             idx,
             xfrm: properties.xfrm.is_placed().then_some(properties.xfrm),
-            body,
-            list_style,
+            body: body_overlay,
+            list_style: body_list_style,
         })));
     }
     if !properties.xfrm.is_placed() {

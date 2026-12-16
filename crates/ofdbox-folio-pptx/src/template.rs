@@ -25,7 +25,7 @@ use ofdbox_folio_ir::{ComposedItem, Size};
 use crate::PptxError;
 use crate::shape::{ParseCtx, Xfrm, parse_background};
 use crate::slide::PageBackground;
-use crate::text::{TemplateText, TextBody, TxTemplates};
+use crate::text::{BodyOverlay, TemplateText, TxTemplates};
 use crate::xml::{XmlReader, xml_error};
 
 /// How a placeholder maps onto the master's text-style roles.
@@ -60,6 +60,16 @@ fn compatible(inherited: &str, wanted: &str) -> bool {
     role_of(inherited) == Role::Body && role_of(wanted) == Role::Body
 }
 
+/// Overlay the layout placeholder's `a:bodyPr` declarations over the master's.
+fn merge_bodies(base: Option<&BodyOverlay>, top: Option<&BodyOverlay>) -> Option<BodyOverlay> {
+    match (base, top) {
+        (Some(base), Some(top)) => Some(base.merged_with(top)),
+        (Some(base), None) => Some(base.clone()),
+        (None, Some(top)) => Some(top.clone()),
+        (None, None) => None,
+    }
+}
+
 /// Put the layout placeholder's list style over the master placeholder's.
 fn merge_list_styles(
     top: Option<&TemplateText>,
@@ -84,8 +94,9 @@ pub(crate) struct PlaceholderTemplate {
     pub role: Role,
     /// Placement, when the placeholder declares one.
     pub xfrm: Option<Xfrm>,
-    /// Body properties from `a:bodyPr`; prompt text is dropped.
-    pub body: Option<TextBody>,
+    /// Body properties declared by the placeholder's `a:bodyPr`; prompt text
+    /// is dropped.
+    pub body: Option<BodyOverlay>,
     /// The placeholder's own `a:lstStyle` levels, which refine the role's text
     /// styles for the slides that use it.
     pub list_style: Option<TemplateText>,
@@ -143,10 +154,10 @@ impl SlideTemplate {
                 xfrm: layout_placeholder
                     .xfrm
                     .or_else(|| inherited.and_then(|placeholder| placeholder.xfrm)),
-                body: layout_placeholder
-                    .body
-                    .clone()
-                    .or_else(|| inherited.and_then(|placeholder| placeholder.body.clone())),
+                body: merge_bodies(
+                    inherited.and_then(|placeholder| placeholder.body.as_ref()),
+                    layout_placeholder.body.as_ref(),
+                ),
                 list_style: merge_list_styles(
                     layout_placeholder.list_style.as_ref(),
                     inherited.and_then(|placeholder| placeholder.list_style.as_ref()),
@@ -245,8 +256,8 @@ pub(crate) fn read_part(
 #[cfg(test)]
 mod tests {
     use super::{PlaceholderTemplate, Role, SlideTemplate, TemplatePart};
-    use crate::text::{LevelStyle, ParaOverlay, RunOverlay, TemplateText};
-    use ofdbox_folio_ir::{Align, Twips};
+    use crate::text::{BodyOverlay, LevelStyle, ParaOverlay, RunOverlay, TemplateText};
+    use ofdbox_folio_ir::{Align, Twips, VerticalAlign};
 
     fn level(align: Align, size: Option<f64>) -> TemplateText {
         let mut style = LevelStyle {
@@ -294,5 +305,38 @@ mod tests {
         let merged = style.level(0).expect("level");
         assert_eq!(merged.paragraph.align, Some(Align::Center));
         assert_eq!(merged.run.size, Some(Twips::from_pt(20.0)));
+    }
+
+    #[test]
+    fn a_layout_body_overlays_only_what_it_declares() {
+        let master = TemplatePart {
+            placeholders: vec![PlaceholderTemplate {
+                body: Some(BodyOverlay {
+                    anchor: Some(VerticalAlign::Center),
+                    top: Some(4.5),
+                    ..BodyOverlay::default()
+                }),
+                ..placeholder(None)
+            }],
+            ..TemplatePart::default()
+        };
+        let layout = TemplatePart {
+            placeholders: vec![PlaceholderTemplate {
+                body: Some(BodyOverlay {
+                    left: Some(7.0),
+                    ..BodyOverlay::default()
+                }),
+                ..placeholder(None)
+            }],
+            ..TemplatePart::default()
+        };
+        let template = SlideTemplate::build(&master, &layout);
+        let body = template.placeholders[0]
+            .body
+            .as_ref()
+            .expect("inherited body");
+        assert_eq!(body.anchor, Some(VerticalAlign::Center));
+        assert_eq!(body.top, Some(4.5));
+        assert_eq!(body.left, Some(7.0));
     }
 }
