@@ -530,6 +530,40 @@ fn a_cropped_picture_is_clipped_to_its_box() {
 }
 
 #[test]
+fn an_embedded_object_draws_its_preview_picture() {
+    let picture = picture_body(
+        r#"<a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/>"#,
+        r#"<a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch>"#,
+    );
+    let body = format!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="7" name="Object 7"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+             <p:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></p:xfrm>
+             <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/ole">
+               <mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+                 <mc:Choice xmlns:v="urn:schemas-microsoft-com:vml" Requires="v"><p:oleObj spid="_x0000_s1" name="Document" r:id="rId2" imgW="100" imgH="100" progId="Word.Document.8"><p:embed/></p:oleObj></mc:Choice>
+                 <mc:Fallback><p:oleObj name="Document" r:id="rId2" imgW="100" imgH="100" progId="Word.Document.8"><p:embed/>{picture}</p:oleObj></mc:Fallback>
+               </mc:AlternateContent>
+             </a:graphicData></a:graphic></p:graphicFrame>"#
+    );
+    let bytes = picture_deck(&body, true);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    assert_eq!(
+        document.pages[0].items.len(),
+        1,
+        "{:?}",
+        document.pages[0].items
+    );
+    assert!(
+        matches!(
+            document.pages[0].items[0],
+            ofdbox_folio_ir::ComposedItem::Image(_)
+        ),
+        "{:?}",
+        document.pages[0].items
+    );
+}
+
+#[test]
 fn a_missing_image_part_keeps_the_slide_and_reports_it() {
     let body = picture_body(
         r#"<a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/>"#,

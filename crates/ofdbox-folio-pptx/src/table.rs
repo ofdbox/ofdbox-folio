@@ -63,13 +63,33 @@ pub(crate) fn read_frame_scaled(
     let mut xfrm: Option<crate::shape::Xfrm> = None;
     let mut table = None;
     let mut chart_rel: Option<String> = None;
+    // An embedded OLE object (`p:oleObj`) has no drawing of its own here; the
+    // `<mc:Fallback>` branch carries a preview `p:pic` for viewers that cannot
+    // activate the object. Draw that picture when there is one.
+    let mut preview: Option<ComposedItem> = None;
+    let mut saw_preview = false;
+    let mut embedded_object = false;
     // `a:graphic` and `a:graphicData` are the only children this descends into,
     // so a depth counter is enough to know which end tag closes the frame.
     let mut depth = 0_usize;
     loop {
         match reader.read_event().map_err(xml_error)? {
             Event::Start(element) => match element.local_name().as_ref() {
-                "graphic" | "graphicData" => depth += 1,
+                "graphic" | "graphicData" | "AlternateContent" | "Choice" | "Fallback" => {
+                    depth += 1;
+                }
+                "oleObj" => {
+                    embedded_object = true;
+                    depth += 1;
+                }
+                "pic" => {
+                    saw_preview = true;
+                    if preview.is_none() {
+                        preview = crate::slide::parse_picture(reader, ctx, resolve)?;
+                    } else {
+                        skip_element(reader, &element)?;
+                    }
+                }
                 "xfrm" => {
                     xfrm = Some(crate::shape::parse_xfrm(reader, &element, true)?);
                 }
@@ -109,6 +129,20 @@ pub(crate) fn read_frame_scaled(
             composed.transform = Matrix::translate(offset.x, offset.y);
         }
         return Ok(Some((ComposedItem::Table(composed), false)));
+    }
+    if let Some(picture) = preview {
+        return Ok(Some((picture, false)));
+    }
+    if embedded_object {
+        // Only an object without a preview picture reaches this point: one
+        // whose preview failed to parse has already been reported.
+        if !saw_preview {
+            ctx.warn(
+                DiagnosticCode::Approximation,
+                "an embedded object has no preview picture; it was not drawn",
+            );
+        }
+        return Ok(None);
     }
     let Some(rel_id) = chart_rel else {
         return Ok(None);
