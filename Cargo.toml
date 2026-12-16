@@ -1,4 +1,4 @@
-[workspace]
+﻿[workspace]
 resolver = "3"
 members = [
     "crates/ofdbox-folio",
@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.92"
 authors = ["OFDBox contributors"]
@@ -52,11 +52,11 @@ wgpu = "30"
 wgpu27 = { package = "wgpu", version = "27" }
 pollster = "1"
 
-ofdbox-folio-ir = { path = "crates/ofdbox-folio-ir", version = "0.1.0" }
-ofdbox-folio-layout = { path = "crates/ofdbox-folio-layout", version = "0.1.0" }
-ofdbox-folio-render = { path = "crates/ofdbox-folio-render", version = "0.1.0" }
-ofdbox-folio-ofd = { path = "crates/ofdbox-folio-ofd", version = "0.1.0" }
-ofdbox-folio-pdf = { path = "crates/ofdbox-folio-pdf", version = "0.1.0", default-features = false }
-ofdbox-folio-docx = { path = "crates/ofdbox-folio-docx", version = "0.1.0" }
-ofdbox-folio-markdown = { path = "crates/ofdbox-folio-markdown", version = "0.1.0" }
+ofdbox-folio-ir = { path = "crates/ofdbox-folio-ir", version = "0.1.1" }
+ofdbox-folio-layout = { path = "crates/ofdbox-folio-layout", version = "0.1.1" }
+ofdbox-folio-render = { path = "crates/ofdbox-folio-render", version = "0.1.1" }
+ofdbox-folio-ofd = { path = "crates/ofdbox-folio-ofd", version = "0.1.1" }
+ofdbox-folio-pdf = { path = "crates/ofdbox-folio-pdf", version = "0.1.1", default-features = false }
+ofdbox-folio-docx = { path = "crates/ofdbox-folio-docx", version = "0.1.1" }
+ofdbox-folio-markdown = { path = "crates/ofdbox-folio-markdown", version = "0.1.1" }
 

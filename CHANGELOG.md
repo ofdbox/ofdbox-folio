@@ -4,7 +4,7 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-17
 
 ### Changed
 
@@ -126,6 +126,7 @@ first where a password-protected document opens in both.
 Initial publish of the workspace: IR, layout, render, OFD/PDF adapters and the `ofdbox-folio`
 facade.
 
+[0.1.1]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.1.0
 [0.0.2]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.0.2
 [0.0.1]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.0.1
