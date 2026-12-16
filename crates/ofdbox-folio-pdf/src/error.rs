@@ -32,6 +32,7 @@ pub enum PdfError {
     Io(#[from] std::io::Error),
 }
 
+#[cfg(feature = "lopdf-pdf")]
 pub(crate) fn parse_error(error: impl std::fmt::Display) -> PdfError {
     PdfError::Parse(error.to_string())
 }

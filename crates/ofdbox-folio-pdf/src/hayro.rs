@@ -12,10 +12,11 @@ use std::sync::Arc;
 use hayro_syntax::Filter;
 use hayro_syntax::Pdf;
 use hayro_syntax::content::UntypedIter;
-use hayro_syntax::object::{Array, Dict, Name, Object, Stream};
+use hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::Page;
 use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
+use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
     AssetId, AttachmentId, Clip, Cluster, Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource,
     Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend,
@@ -51,10 +52,13 @@ fn rotation_of(rotation: HayroRotation) -> Rotation {
 pub struct HayroPdfDocument {
     pdf: Pdf,
     info: DocumentInfo,
+    attachment_streams: Vec<(AttachmentId, ObjectIdentifier)>,
     next_asset_id: Cell<u64>,
-    font_cache: RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>,
+    font_cache: FontCache,
     font_provider: Option<Box<dyn FontProvider>>,
 }
+
+type FontCache = RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>;
 
 impl HayroPdfDocument {
     /// Opens a PDF from in-memory bytes.
@@ -134,18 +138,36 @@ impl HayroPdfDocument {
     ) -> Result<Self, PdfError> {
         // hayro can decrypt; the empty password it uses by default only opens documents that
         // have no user password at all.
-        let pdf = Pdf::new_with_password(data, password.unwrap_or_default())
-            .map_err(|error| PdfError::Parse(format!("hayro-syntax: {error:?}")))?;
+        let pdf =
+            Pdf::new_with_password(data, password.unwrap_or_default()).map_err(
+                |error| match error {
+                    LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
+                        if password.is_some() {
+                            PdfError::PasswordIncorrect
+                        } else {
+                            PdfError::PasswordRequired
+                        }
+                    }
+                    LoadPdfError::Decryption(other) => {
+                        PdfError::Parse(format!("hayro-syntax: decryption failed: {other:?}"))
+                    }
+                    LoadPdfError::Invalid => {
+                        PdfError::Parse("hayro-syntax: invalid PDF".to_owned())
+                    }
+                },
+            )?;
+        let catalog = crate::hayro_catalog::read(&pdf);
         let info = DocumentInfo {
             format: SourceFormat::Pdf,
             metadata: Metadata::default(),
             page_count: pdf.pages().len(),
-            outline: Vec::new(),
-            attachments: Vec::new(),
+            outline: catalog.outline,
+            attachments: catalog.attachments,
         };
         Ok(Self {
             pdf,
             info,
+            attachment_streams: catalog.attachment_streams,
             next_asset_id: Cell::new(0),
             font_cache: RefCell::new(HashMap::new()),
             font_provider: None,
@@ -252,10 +274,23 @@ impl DocumentSource for HayroPdfDocument {
         Ok(page)
     }
 
-    fn load_attachment(&mut self, _id: AttachmentId) -> Result<Arc<[u8]>, PageError> {
-        Err(PageError::Unsupported(
-            "hayro-syntax backend has no attachments yet".to_owned(),
-        ))
+    fn load_attachment(&mut self, id: AttachmentId) -> Result<Arc<[u8]>, PageError> {
+        let stream_id = self
+            .attachment_streams
+            .iter()
+            .find_map(|(attachment, stream)| (*attachment == id).then_some(*stream))
+            .ok_or_else(|| PageError::Decode(format!("attachment not found: {}", id.get())))?;
+        let stream = self
+            .pdf
+            .xref()
+            .get::<Stream<'_>>(stream_id)
+            .ok_or_else(|| {
+                PageError::Decode(format!("attachment stream not found: {}", id.get()))
+            })?;
+        let bytes = stream
+            .decoded()
+            .map_or_else(|_| stream.raw_data().into_owned(), |data| data.into_owned());
+        Ok(Arc::from(bytes))
     }
 }
 
@@ -840,7 +875,7 @@ fn tiling_pattern(
     size: Size,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
     next_asset_id: &Cell<u64>,
-    font_cache: &RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>,
+    font_cache: &FontCache,
     font_provider: &mut Option<Box<dyn FontProvider>>,
     depth: usize,
 ) -> Option<Group> {
@@ -1006,7 +1041,7 @@ fn encoding_differences(font: &Dict<'_>) -> Vec<(u8, String)> {
     let mut code = 0_u16;
     for object in array.iter::<Object<'_>>() {
         if let Some(number) = number_of(&object) {
-            if number >= 0.0 && number <= 255.0 {
+            if (0.0..=255.0).contains(&number) {
                 code = number as u16;
             }
         } else if let Object::Name(name) = object {
@@ -1091,7 +1126,7 @@ fn load_font(
     fonts: &Dict<'_>,
     name: &Name<'_>,
     next_asset_id: &Cell<u64>,
-    cache: &RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>,
+    cache: &FontCache,
     provider: &mut Option<Box<dyn FontProvider>>,
 ) -> Option<Arc<LoadedFont>> {
     let font = fonts.get::<Dict<'_>>(name.as_ref())?;
@@ -1560,7 +1595,7 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         // up, and the encoding already names its glyph, so the raw mapping is the right one.
         let mut glyph_id = font.glyph_id(code);
         let cmap_glyph = single
-            .and_then(|character| crate::glyph_lookup(&face, character))
+            .and_then(|character| crate::glyph_lookup(face, character))
             .map(|mapped| u32::from(mapped.0));
         if let Some(character) = single
             && let Some(mapped) = font.unicode_to_gid.get(&(character as u32))
@@ -1579,10 +1614,10 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         // subset program without a `cmap` leaves both the character lookup and the code lookup
         // empty. The glyph names in `/Encoding` still identify the glyph, and they survive a
         // switch to a substitute face, so that is the last mapping to try.
-        if glyph_id == 0 || glyph_id >= u32::from(face.number_of_glyphs()) {
-            if let Some(mapped) = font.name_to_gid.get(&code) {
-                glyph_id = u32::from(*mapped);
-            }
+        if (glyph_id == 0 || glyph_id >= u32::from(face.number_of_glyphs()))
+            && let Some(mapped) = font.name_to_gid.get(&code)
+        {
+            glyph_id = u32::from(*mapped);
         }
         // Nothing can be drawn for a code the face does not have: the outline reader panics on
         // such an index, which takes the whole reader down. Fall back to .notdef.
@@ -2711,7 +2746,7 @@ fn execute(
     scene: &mut Scene,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
     next_asset_id: &Cell<u64>,
-    font_cache: &RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>,
+    font_cache: &FontCache,
     font_provider: &mut Option<Box<dyn FontProvider>>,
     depth: usize,
 ) {

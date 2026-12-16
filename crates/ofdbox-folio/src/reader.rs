@@ -39,7 +39,7 @@ pub enum PdfBackend {
 /// Overrides the PDF backend for this process.
 ///
 /// Passing `None` restores the default: the `OFDBOX_PDF_BACKEND` environment variable,
-/// or `lopdf` when it is unset. Browser builds have no environment, so they call this
+/// or `hayro` when it is unset. Browser builds have no environment, so they call this
 /// with an explicit value instead.
 pub fn set_pdf_backend(backend: Option<PdfBackend>) {
     PDF_BACKEND.store(
@@ -58,12 +58,15 @@ static PDF_BACKEND: AtomicU8 = AtomicU8::new(0);
 /// Whether the hayro reader should be used, if it is compiled in at all.
 ///
 /// Only the feature-gated branches of the open paths call it.
-#[cfg_attr(not(feature = "hayro-syntax"), allow(dead_code))]
+#[cfg_attr(
+    any(not(feature = "hayro-syntax"), target_arch = "wasm32"),
+    allow(dead_code)
+)]
 fn use_hayro() -> bool {
     #[cfg(not(feature = "lopdf-pdf"))]
     {
         // hayro is the only PDF reader in this build.
-        return true;
+        true
     }
     #[cfg(feature = "lopdf-pdf")]
     {
@@ -76,7 +79,7 @@ fn use_hayro() -> bool {
                 _ => {}
             }
             std::env::var("OFDBOX_PDF_BACKEND")
-                .is_ok_and(|value| value.eq_ignore_ascii_case("hayro"))
+                .map_or(true, |value| !value.eq_ignore_ascii_case("lopdf"))
         }
         #[cfg(not(feature = "hayro-syntax"))]
         {

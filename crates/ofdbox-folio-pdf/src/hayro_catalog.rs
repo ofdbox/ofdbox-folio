@@ -1,0 +1,453 @@
+//! PDF catalog entries parsed through hayro-syntax.
+//!
+//! The outline tree follows ISO 32000-2, 12.3.3 (document outline) and 12.3.2
+//! (destinations); embedded files follow ISO 32000-2, 7.7.4 (name trees) and
+//! 7.11.4 (file specifications).
+
+use std::collections::{HashMap, HashSet};
+
+use hayro_syntax::Pdf;
+use hayro_syntax::object::{
+    Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
+};
+use ofdbox_folio_ir::{AttachmentId, AttachmentInfo, Destination, OutlineItem, Point};
+
+use crate::decode_pdf_string;
+
+/// Maximum number of levels walked in an outline, page or name tree.
+const MAX_DEPTH: usize = 64;
+/// Maximum number of outline entries or name tree entries read.
+const MAX_ENTRIES: usize = 10_000;
+const PT_TO_MM: f64 = 25.4 / 72.0;
+
+/// Catalog-level data attached to a hayro document source.
+pub(crate) struct CatalogData {
+    pub(crate) outline: Vec<OutlineItem>,
+    pub(crate) attachments: Vec<AttachmentInfo>,
+    pub(crate) attachment_streams: Vec<(AttachmentId, ObjectIdentifier)>,
+}
+
+impl CatalogData {
+    fn empty() -> Self {
+        Self {
+            outline: Vec::new(),
+            attachments: Vec::new(),
+            attachment_streams: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn read(pdf: &Pdf) -> CatalogData {
+    let Some(catalog) = root_catalog(pdf) else {
+        return CatalogData::empty();
+    };
+    let mut data = CatalogData::empty();
+    if let Some(outlines) = catalog.get::<Dict>(b"Outlines")
+        && let Some(first) = outlines.get::<Dict>(b"First")
+    {
+        let destinations = named_destinations(&catalog);
+        let page_indices = page_indices(pdf);
+        let mut walker = OutlineWalker {
+            pdf,
+            page_indices,
+            destinations,
+            seen: HashSet::new(),
+            count: 0,
+        };
+        data.outline = walker.siblings(&first, 0);
+    }
+    if let Some(embedded_files) = catalog
+        .get::<Dict>(b"Names")
+        .and_then(|names| names.get::<Dict>(b"EmbeddedFiles"))
+    {
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        let mut count = 0;
+        walk_name_tree(
+            &embedded_files,
+            0,
+            &mut seen,
+            &mut count,
+            &mut |key, value| {
+                if let Some(file) = embedded_file(pdf, key, value) {
+                    files.push(file);
+                }
+            },
+        );
+        data.attachments.reserve(files.len());
+        data.attachment_streams.reserve(files.len());
+        for (index, file) in files.into_iter().enumerate() {
+            let id = AttachmentId::new(index as u64 + 1);
+            data.attachments.push(AttachmentInfo {
+                id,
+                name: file.name,
+                format: file.format,
+                size: file.size,
+                created: None,
+            });
+            data.attachment_streams.push((id, file.stream));
+        }
+    }
+    data
+}
+
+fn root_catalog<'a>(pdf: &'a Pdf) -> Option<Dict<'a>> {
+    let xref = pdf.xref();
+    xref.get::<Dict<'a>>(xref.root_id())
+}
+
+// ---------------------------------------------------------------------------
+// Outline
+// ---------------------------------------------------------------------------
+
+struct OutlineWalker<'a> {
+    pdf: &'a Pdf,
+    page_indices: HashMap<ObjectIdentifier, usize>,
+    destinations: HashMap<Vec<u8>, Object<'a>>,
+    seen: HashSet<ObjectIdentifier>,
+    count: usize,
+}
+
+impl<'a> OutlineWalker<'a> {
+    fn siblings(&mut self, first: &Dict<'a>, depth: usize) -> Vec<OutlineItem> {
+        let mut items = Vec::new();
+        if depth > MAX_DEPTH {
+            return items;
+        }
+        let mut current = Some(first.clone());
+        while let Some(item) = current {
+            if self.count >= MAX_ENTRIES {
+                break;
+            }
+            if let Some(id) = item.obj_id()
+                && !self.seen.insert(id)
+            {
+                break;
+            }
+            self.count += 1;
+            current = item.get::<Dict<'a>>(b"Next");
+            if let Some(entry) = self.item(&item, depth) {
+                items.push(entry);
+            }
+        }
+        items
+    }
+
+    fn item(&mut self, item: &Dict<'a>, depth: usize) -> Option<OutlineItem> {
+        let title = item
+            .get::<PdfString<'a>>(b"Title")
+            .map(|title| decode_pdf_string(title.as_bytes()))?;
+        let destination = self.destination_of(item)?;
+        let children = if depth < MAX_DEPTH {
+            item.get::<Dict<'a>>(b"First")
+                .map(|first| self.siblings(&first, depth + 1))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Some(OutlineItem {
+            title,
+            destination,
+            children,
+        })
+    }
+
+    fn destination_of(&self, item: &Dict<'a>) -> Option<Destination> {
+        let destination = item.get::<Object<'a>>(b"Dest").or_else(|| {
+            let action = item.get::<Dict<'a>>(b"A")?;
+            let kind = action.get::<Name<'a>>(b"S")?;
+            let kind: &[u8] = &kind;
+            if kind != b"GoTo" {
+                return None;
+            }
+            action.get::<Object<'a>>(b"D")
+        })?;
+        self.resolve_destination(destination)
+    }
+
+    fn resolve_destination(&self, destination: Object<'a>) -> Option<Destination> {
+        match destination {
+            Object::Array(array) => self.explicit_destination(&array),
+            Object::String(key) => self.named_destination(key.as_bytes()),
+            Object::Name(key) => {
+                let key: &[u8] = &key;
+                self.named_destination(key)
+            }
+            Object::Dict(dict) => {
+                let inner = dict.get::<Object<'a>>(b"D")?;
+                match inner {
+                    Object::Array(array) => self.explicit_destination(&array),
+                    Object::String(key) => self.named_destination(key.as_bytes()),
+                    Object::Name(key) => {
+                        let key: &[u8] = &key;
+                        self.named_destination(key)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn named_destination(&self, key: &[u8]) -> Option<Destination> {
+        let value = self.destinations.get(key).cloned().or_else(|| {
+            let decoded = decode_pdf_string(key);
+            self.destinations.get(decoded.as_bytes()).cloned()
+        })?;
+        match value {
+            Object::Array(array) => self.explicit_destination(&array),
+            Object::Dict(dict) => {
+                let inner = dict.get::<Object<'a>>(b"D")?;
+                if let Object::Array(array) = inner {
+                    self.explicit_destination(&array)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn explicit_destination(&self, array: &Array<'a>) -> Option<Destination> {
+        let first = array.raw_iter().next()?;
+        let page = match first {
+            MaybeRef::Ref(reference) => *self.page_indices.get(&reference.into())?,
+            // A few producers write a zero-based page number instead of a reference.
+            MaybeRef::NotRef(Object::Number(number)) => {
+                let index = number.as_i64();
+                if index < 0 {
+                    return None;
+                }
+                let index = usize::try_from(index).ok()?;
+                if index >= self.pdf.pages().len() {
+                    return None;
+                }
+                index
+            }
+            _ => return None,
+        };
+        let crop = self.pdf.pages().get(page)?.intersected_crop_box();
+        let mut arguments = array.iter::<Object<'a>>();
+        arguments.next()?;
+        let kind = match arguments.next()? {
+            Object::Name(name) => name,
+            _ => return None,
+        };
+        let kind: &[u8] = &kind;
+        let point = match kind {
+            b"XYZ" => {
+                let left = next_coordinate(&mut arguments, crop.x0);
+                let top = next_coordinate(&mut arguments, crop.y1);
+                ((left - crop.x0) * PT_TO_MM, (crop.y1 - top) * PT_TO_MM)
+            }
+            b"Fit" | b"FitB" => (0.0, 0.0),
+            b"FitH" | b"FitBH" => {
+                let top = next_coordinate(&mut arguments, crop.y1);
+                (0.0, (crop.y1 - top) * PT_TO_MM)
+            }
+            b"FitV" | b"FitBV" => {
+                let left = next_coordinate(&mut arguments, crop.x0);
+                ((left - crop.x0) * PT_TO_MM, 0.0)
+            }
+            b"FitR" => {
+                let left = next_coordinate(&mut arguments, crop.x0);
+                let _bottom = next_coordinate(&mut arguments, crop.y0);
+                let _right = next_coordinate(&mut arguments, crop.x1);
+                let top = next_coordinate(&mut arguments, crop.y1);
+                ((left - crop.x0) * PT_TO_MM, (crop.y1 - top) * PT_TO_MM)
+            }
+            _ => return None,
+        };
+        Some(Destination {
+            page,
+            point: Point::new(point.0, point.1),
+        })
+    }
+}
+
+fn next_coordinate<'a>(arguments: &mut impl Iterator<Item = Object<'a>>, fallback: f64) -> f64 {
+    match arguments.next() {
+        Some(Object::Number(number)) => number.as_f64(),
+        _ => fallback,
+    }
+}
+
+fn named_destinations<'a>(catalog: &Dict<'a>) -> HashMap<Vec<u8>, Object<'a>> {
+    let mut destinations = HashMap::new();
+    // PDF 1.1 stored named destinations directly in the catalog's /Dests dictionary.
+    if let Some(legacy) = catalog.get::<Dict<'a>>(b"Dests") {
+        for name in legacy.keys() {
+            let key: &[u8] = &name;
+            if let Some(value) = legacy.get::<Object<'a>>(key) {
+                destinations.insert(key.to_vec(), value);
+            }
+        }
+    }
+    // PDF 1.2 moved them into the /Names dictionary's /Dests name tree.
+    if let Some(tree) = catalog
+        .get::<Dict<'a>>(b"Names")
+        .and_then(|names| names.get::<Dict<'a>>(b"Dests"))
+    {
+        let mut seen = HashSet::new();
+        let mut count = 0;
+        walk_name_tree(&tree, 0, &mut seen, &mut count, &mut |key, value| {
+            let raw = key.to_vec();
+            let decoded = decode_pdf_string(&raw).into_bytes();
+            destinations.insert(raw.clone(), value.clone());
+            if decoded != raw {
+                destinations.insert(decoded, value);
+            }
+        });
+    }
+    destinations
+}
+
+fn page_indices(pdf: &Pdf) -> HashMap<ObjectIdentifier, usize> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(catalog) = root_catalog(pdf)
+        && let Some(pages) = catalog.get::<Dict>(b"Pages")
+    {
+        collect_page_ids(&pages, 0, &mut seen, &mut ids);
+    }
+    ids.into_iter()
+        .enumerate()
+        .map(|(index, id)| (id, index))
+        .collect()
+}
+
+fn collect_page_ids(
+    node: &Dict,
+    depth: usize,
+    seen: &mut HashSet<ObjectIdentifier>,
+    pages: &mut Vec<ObjectIdentifier>,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if let Some(id) = node.obj_id()
+        && !seen.insert(id)
+    {
+        return;
+    }
+    if let Some(kids) = node.get::<Array>(b"Kids") {
+        for kid in kids.iter::<Dict>() {
+            collect_page_ids(&kid, depth + 1, seen, pages);
+        }
+    } else if let Some(id) = node.obj_id() {
+        pages.push(id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Name trees and embedded files
+// ---------------------------------------------------------------------------
+
+fn walk_name_tree<'a>(
+    node: &Dict<'a>,
+    depth: usize,
+    seen: &mut HashSet<ObjectIdentifier>,
+    count: &mut usize,
+    visit: &mut impl FnMut(&[u8], Object<'a>),
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if let Some(id) = node.obj_id()
+        && !seen.insert(id)
+    {
+        return;
+    }
+    if let Some(names) = node.get::<Array<'a>>(b"Names") {
+        let mut entries = names.iter::<Object<'a>>();
+        while let Some(key) = entries.next() {
+            let Some(value) = entries.next() else {
+                break;
+            };
+            if *count >= MAX_ENTRIES {
+                return;
+            }
+            *count += 1;
+            match key {
+                Object::String(key) => visit(key.as_bytes(), value),
+                Object::Name(key) => {
+                    let key: &[u8] = &key;
+                    visit(key, value);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(kids) = node.get::<Array<'a>>(b"Kids") {
+        for kid in kids.iter::<Dict<'a>>() {
+            walk_name_tree(&kid, depth + 1, seen, count, visit);
+        }
+    }
+}
+
+struct EmbeddedFile {
+    name: String,
+    format: Option<String>,
+    stream: ObjectIdentifier,
+    size: u64,
+}
+
+fn embedded_file<'a>(pdf: &'a Pdf, tree_key: &[u8], value: Object<'a>) -> Option<EmbeddedFile> {
+    let specification = match value {
+        Object::Dict(dict) => dict,
+        _ => return None,
+    };
+    let name = text_string(&specification, b"UF")
+        .or_else(|| text_string(&specification, b"F"))
+        .or_else(|| {
+            let key = decode_pdf_string(tree_key);
+            (!key.is_empty()).then_some(key)
+        })?;
+    let embedded = specification.get::<Dict<'a>>(b"EF")?;
+    let (stream_id, stream) = embedded_stream(pdf, &embedded)?;
+    let format = stream
+        .dict()
+        .get::<Name<'a>>(b"Subtype")
+        .map(|subtype| {
+            let subtype: &[u8] = &subtype;
+            String::from_utf8_lossy(subtype).trim().to_owned()
+        })
+        .filter(|format| !format.is_empty())
+        .or_else(|| {
+            name.rsplit_once('.')
+                .map(|(_, extension)| extension.to_ascii_lowercase())
+                .filter(|extension| !extension.is_empty())
+        });
+    let size = stream
+        .decoded()
+        .map_or_else(|_| stream.raw_data().len() as u64, |data| data.len() as u64);
+    Some(EmbeddedFile {
+        name,
+        format,
+        stream: stream_id,
+        size,
+    })
+}
+
+fn text_string<'a>(dict: &Dict<'a>, key: &[u8]) -> Option<String> {
+    let text = dict.get::<PdfString<'a>>(key)?;
+    let text = decode_pdf_string(text.as_bytes());
+    (!text.is_empty()).then_some(text)
+}
+
+fn embedded_stream<'a>(
+    pdf: &'a Pdf,
+    embedded: &Dict<'a>,
+) -> Option<(ObjectIdentifier, Stream<'a>)> {
+    // /UF is the Unicode file specification and takes precedence over /F.
+    for key in [b"UF".as_slice(), b"F".as_slice()] {
+        let Some(reference) = embedded.get_ref(key) else {
+            continue;
+        };
+        let id: ObjectIdentifier = reference.into();
+        if let Some(stream) = pdf.xref().get::<Stream<'a>>(id) {
+            return Some((id, stream));
+        }
+    }
+    None
+}

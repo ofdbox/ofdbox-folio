@@ -4,6 +4,7 @@
 //! the character code is mapped to a glyph name by the PDF `/Encoding` (or a base encoding),
 //! and the glyph name follows the Adobe naming conventions. This module resolves that chain.
 
+#[cfg(feature = "lopdf-pdf")]
 use std::collections::HashMap;
 
 #[cfg(feature = "lopdf-pdf")]
@@ -91,6 +92,7 @@ fn raw_name_to_unicode(name: &str) -> Option<char> {
 }
 
 /// Resolves a simple-font character code to Unicode through `/Encoding` and glyph names.
+#[cfg(feature = "lopdf-pdf")]
 pub(crate) fn code_to_unicode(
     code: u8,
     base: Option<BaseEncoding>,
@@ -173,6 +175,7 @@ pub(crate) fn code_unicode_map(
 }
 
 /// Picks the default base encoding for a simple font subtype.
+#[cfg(feature = "lopdf-pdf")]
 pub(crate) fn default_base_for(subtype: &[u8]) -> BaseEncoding {
     match subtype {
         b"TrueType" => BaseEncoding::WinAnsi,
@@ -180,7 +183,7 @@ pub(crate) fn default_base_for(subtype: &[u8]) -> BaseEncoding {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lopdf-pdf"))]
 mod tests {
     use super::{BaseEncoding, code_unicode_map, name_to_unicode, parse_encoding};
     use lopdf::{Dictionary, Object};

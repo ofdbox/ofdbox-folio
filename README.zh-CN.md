@@ -37,7 +37,7 @@ Flow IR 是语义化、可编辑的流式模型（twip，无绝对坐标）；Fi
 ```text
 ofdbox-folio                门面：格式探测、Reader、创建 API、便捷转换
 ├─ ofdbox-folio-ofd        OFD 读写              → ofdbox-core
-├─ ofdbox-folio-pdf        PDF 读写              → lopdf
+├─ ofdbox-folio-pdf        PDF 读写              → hayro-syntax（lopdf 可选）
 ├─ ofdbox-folio-docx       DOCX 读写             → zip + quick-xml
 ├─ ofdbox-folio-markdown   Markdown → Flow IR
 ├─ ofdbox-folio-layout     Flow → Fixed，单向排版

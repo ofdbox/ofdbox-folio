@@ -23,11 +23,11 @@ thiserror.workspace = true
 zip.workspace = true
 
 [features]
-default = ["ofd", "pdf", "docx", "markdown", "layout", "cpu", "lopdf-pdf"]
+default = ["ofd", "pdf", "docx", "markdown", "layout", "cpu", "hayro-syntax"]
 ofd = ["dep:ofdbox-folio-ofd"]
 pdf = ["dep:ofdbox-folio-pdf"]
 hayro-syntax = ["pdf", "ofdbox-folio-pdf/hayro-syntax"]
-# The lopdf reader; turn default features off to build a hayro-only reader.
+# The lopdf reader; opt in when the hayro-syntax default is not wanted.
 lopdf-pdf = ["pdf", "ofdbox-folio-pdf/lopdf-pdf"]
 docx = ["dep:ofdbox-folio-docx"]
 markdown = ["dep:ofdbox-folio-markdown"]

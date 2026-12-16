@@ -124,32 +124,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p ofdbox-folio --target wasm32-unknown-unknown --locked
 
-  # Covers the default feature set only: the optional `hayro-syntax` PDF backend
-  # pulls a dependency that needs a newer compiler, which the `hayro` job checks.
+  # Covers the default feature set: the default PDF backend (`hayro-syntax`)
+  # requires Rust 1.92.
   msrv:
-    name: msrv (1.89)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --locked
-
-  # The optional PDF backend needs Rust 1.92 (hayro-syntax), above the workspace
-  # MSRV. It stays opt-in so the default build keeps the lower floor; this job
-  # makes sure enabling it still compiles.
-  hayro:
-    name: hayro backend
+    name: msrv (1.92)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p ofdbox-folio-pdf --features hayro-syntax --locked
-      - run: cargo check -p ofdbox-folio --features hayro-syntax --locked
-      - run: cargo test -p ofdbox-folio-pdf --features hayro-syntax --locked
+      - run: cargo check --workspace --locked
+
+  # The opt-in lopdf PDF backend sits next to the hayro default and must keep
+  # compiling both on its own and together with the hayro reader.
+  lopdf:
+    name: lopdf backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p ofdbox-folio-pdf --no-default-features --features lopdf-pdf --locked
+      - run: cargo check -p ofdbox-folio --no-default-features --features ofd,pdf,docx,markdown,layout,cpu,lopdf-pdf --locked
+      - run: cargo check -p ofdbox-folio --features lopdf-pdf --locked
+      - run: cargo test -p ofdbox-folio-pdf --no-default-features --features lopdf-pdf --locked
 
   package:
     name: package

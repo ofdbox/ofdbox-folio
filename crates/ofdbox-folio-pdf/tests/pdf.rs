@@ -10,7 +10,35 @@ use ofdbox_folio_ir::{
     ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, Metadata, Page, PageInfo, Paint,
     Path, PathElement, Point, Rect, ResourceStore, Rgba, Rotation, Scene, Size,
 };
-use ofdbox_folio_pdf::{PdfBackend, PdfDocument, PdfOptions, PdfReadOptions, probe, write_fixed};
+use ofdbox_folio_pdf::{PdfBackend, PdfOptions, probe, write_fixed};
+
+#[cfg(feature = "lopdf-pdf")]
+type TestReader = ofdbox_folio_pdf::PdfDocument;
+#[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+type TestReader = ofdbox_folio_pdf::hayro::HayroPdfDocument;
+
+/// Opens a PDF with whichever reader is the default for this test build.
+fn open_reader(
+    bytes: Vec<u8>,
+    password: Option<&str>,
+) -> Result<TestReader, ofdbox_folio_pdf::PdfError> {
+    #[cfg(feature = "lopdf-pdf")]
+    {
+        ofdbox_folio_pdf::PdfDocument::open_bytes(
+            bytes,
+            ofdbox_folio_pdf::PdfReadOptions {
+                password: password.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+    }
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts_and_password(
+            bytes, None, password,
+        )
+    }
+}
 
 fn scene() -> Scene {
     Scene {
@@ -82,6 +110,7 @@ fn writes_empty_page() {
     assert!(pdf.ends_with(b"%%EOF\n"));
 }
 
+#[cfg(feature = "lopdf-pdf")]
 #[test]
 fn writes_mask_as_soft_mask() {
     // A 2×2 image with a 4×4 fully black mask: even with mismatched sizes it must be resampled and written as an SMask.
@@ -108,7 +137,7 @@ fn writes_mask_as_soft_mask() {
     let text = pdf_text(&pdf);
     assert!(text.contains("/SMask"), "missing SMask");
     assert!(text.contains("/DeviceGray"));
-    let mut document = PdfDocument::open_bytes(pdf, PdfReadOptions::default()).expect("open");
+    let mut document = open_reader(pdf, None).expect("open");
     let page = document.load_page(0).expect("page");
     let image = first_image(&page).expect("image");
     // The mask is fully black, so every alpha reads back as 0.
@@ -195,6 +224,7 @@ fn image_element(image: Arc<ImageAsset>) -> ImageElement {
     }
 }
 
+#[cfg(feature = "lopdf-pdf")]
 fn first_image(page: &Page) -> Option<Arc<ImageAsset>> {
     fn walk(elements: &[Element]) -> Option<Arc<ImageAsset>> {
         for element in elements {
@@ -213,6 +243,7 @@ fn first_image(page: &Page) -> Option<Arc<ImageAsset>> {
     walk(&page.content.root.children)
 }
 
+#[cfg(feature = "lopdf-pdf")]
 fn png_alphas(bytes: &[u8]) -> Vec<u8> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -370,7 +401,7 @@ fn writes_metadata_and_outlines() {
     assert!(text.contains("/Title (First)"));
     assert_eq!(text.matches("/Dest [").count(), 2);
 
-    let reader = PdfDocument::open_bytes(pdf, PdfReadOptions::default()).expect("read");
+    let reader = open_reader(pdf, None).expect("read");
     let outline = &reader.info().outline;
     assert_eq!(outline.len(), 2);
     assert_eq!(outline[0].title, "First");
@@ -400,7 +431,7 @@ fn keeps_nested_outline_with_coordinates() {
         }],
     });
     let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
-    let reader = PdfDocument::open_bytes(pdf, PdfReadOptions::default()).expect("read");
+    let reader = open_reader(pdf, None).expect("read");
     let outline = &reader.info().outline;
     assert_eq!(outline.len(), 1, "outline: {outline:?}");
     assert_eq!(outline[0].title, "第一章");
@@ -433,7 +464,7 @@ fn generated_page_reads_back() {
     rect_path(&mut scene);
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
     assert!(probe(&pdf));
-    let mut document = PdfDocument::open_bytes(pdf, PdfReadOptions::default()).expect("open");
+    let mut document = open_reader(pdf, None).expect("open");
     assert_eq!(document.info().page_count, 1);
     let info = document.page_info(0).expect("info");
     assert!((info.crop_box.width - 100.0).abs() < 0.01);
@@ -490,7 +521,7 @@ fn embeds_and_reads_text() {
     assert!(text.contains(" Tj\n"));
     assert!(text.contains("/ToUnicode"));
 
-    let mut reader = PdfDocument::open_bytes(pdf, PdfReadOptions::default()).expect("read");
+    let mut reader = open_reader(pdf, None).expect("read");
     let page = reader.load_page(0).expect("page");
     assert!(page.text.plain_text().contains('A'));
 }
@@ -525,7 +556,7 @@ fn reads_gradient_shading() {
         rule: FillRule::NonZero,
     }));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
-    let mut document = PdfDocument::open_bytes(pdf, PdfReadOptions::default()).expect("open");
+    let mut document = open_reader(pdf, None).expect("open");
     let page = document.load_page(0).expect("page");
 
     fn find_gradient(group: &Group) -> Option<Paint> {
@@ -560,6 +591,7 @@ fn reads_gradient_shading() {
     assert!(last.color.r < 20);
 }
 
+#[cfg(feature = "lopdf-pdf")]
 #[test]
 fn reads_shading_pattern_fill() {
     use lopdf::{Document as SourceDocument, Object, Stream, dictionary};
@@ -626,7 +658,7 @@ fn reads_shading_pattern_fill() {
     let mut bytes = Vec::new();
     source.save_to(&mut bytes).expect("save");
 
-    let mut document = PdfDocument::open_bytes(bytes, PdfReadOptions::default()).expect("open");
+    let mut document = open_reader(bytes, None).expect("open");
     let page = document.load_page(0).expect("page");
 
     fn find_gradient(group: &Group) -> Option<Paint> {
@@ -657,6 +689,7 @@ fn reads_shading_pattern_fill() {
     assert!(gradient.stops.last().expect("last").color.b > 240);
 }
 
+#[cfg(feature = "lopdf-pdf")]
 #[test]
 fn reads_inline_image() {
     use lopdf::{Document as SourceDocument, Object, Stream, dictionary};
@@ -696,7 +729,7 @@ fn reads_inline_image() {
     let mut bytes = Vec::new();
     source.save_to(&mut bytes).expect("save");
 
-    let mut document = PdfDocument::open_bytes(bytes, PdfReadOptions::default()).expect("open");
+    let mut document = open_reader(bytes, None).expect("open");
     let page = document.load_page(0).expect("page");
 
     fn find_image(group: &Group) -> Option<&ImageElement> {
@@ -737,7 +770,7 @@ fn reads_attachments() {
     let stream_id = source.add_object(Stream::new(
         dictionary! {
             "Type" => "EmbeddedFile",
-            "Subtype" => Object::Name(b"text#2Fplain".to_vec()),
+            "Subtype" => Object::Name(b"text/plain".to_vec()),
         },
         b"hello".to_vec(),
     ));
@@ -784,7 +817,7 @@ fn reads_attachments() {
     let mut bytes = Vec::new();
     source.save_to(&mut bytes).expect("save");
 
-    let mut reader = PdfDocument::open_bytes(bytes, PdfReadOptions::default()).expect("open");
+    let mut reader = open_reader(bytes, None).expect("open");
     let attachments = reader.info().attachments.clone();
     assert_eq!(attachments.len(), 1);
     assert_eq!(attachments[0].name, "readme.txt");
@@ -801,25 +834,17 @@ fn opens_encrypted_pdf_with_password() {
     use ofdbox_folio_pdf::PdfError;
 
     let bytes = include_bytes!("fixtures/encrypted_user.pdf").to_vec();
-    let error = PdfDocument::open_bytes(bytes.clone(), PdfReadOptions::default())
+    let error = open_reader(bytes.clone(), None)
         .err()
         .expect("password should be required");
     assert!(matches!(error, PdfError::PasswordRequired));
 
-    let options = PdfReadOptions {
-        password: Some("wrong".to_owned()),
-        ..PdfReadOptions::default()
-    };
-    let error = PdfDocument::open_bytes(bytes.clone(), options)
+    let error = open_reader(bytes.clone(), Some("wrong"))
         .err()
         .expect("wrong password should fail");
     assert!(matches!(error, PdfError::PasswordIncorrect));
 
-    let options = PdfReadOptions {
-        password: Some("user".to_owned()),
-        ..PdfReadOptions::default()
-    };
-    let mut document = PdfDocument::open_bytes(bytes, options).expect("open");
+    let mut document = open_reader(bytes, Some("user")).expect("open");
     assert_eq!(document.info().page_count, 1);
     let page = document.load_page(0).expect("page");
     assert!(!page.content.root.children.is_empty());
@@ -828,6 +853,6 @@ fn opens_encrypted_pdf_with_password() {
 #[test]
 fn opens_permission_only_encrypted_pdf() {
     let bytes = include_bytes!("fixtures/encrypted_owner.pdf").to_vec();
-    let document = PdfDocument::open_bytes(bytes, PdfReadOptions::default()).expect("open");
+    let document = open_reader(bytes, None).expect("open");
     assert_eq!(document.info().page_count, 1);
 }

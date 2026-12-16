@@ -1,8 +1,7 @@
 //! Opening a password-protected PDF.
 //!
-//! The hayro reader has no decryption support, so a document that carries an `/Encrypt`
-//! dictionary must be handed to the lopdf reader, which can use the password. This test
-//! encrypts a small document with lopdf and opens it back through the public reader API.
+//! This test encrypts a small document with lopdf and opens it back through the
+//! public reader API. Both PDF readers decrypt; the default build uses hayro.
 
 #![cfg(all(feature = "pdf", feature = "hayro-syntax"))]
 

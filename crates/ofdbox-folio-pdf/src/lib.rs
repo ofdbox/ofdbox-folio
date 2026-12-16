@@ -7,10 +7,9 @@
 //!
 //! # Features
 //!
-//! The optional `hayro-syntax` feature adds a second reading backend built on
-//! `hayro-syntax`. It requires Rust 1.92, above the workspace MSRV of 1.89,
-//! because of that dependency; the default `lopdf` backend keeps the lower
-//! floor.
+//! The default reader is built on `hayro-syntax` and requires Rust 1.92. The
+//! optional `lopdf-pdf` feature adds (or, with default features disabled,
+//! selects) the second reading backend built on `lopdf`.
 
 #![allow(clippy::too_many_lines)]
 
@@ -25,14 +24,19 @@ mod glyph_names;
 mod glyph_names_data;
 #[cfg(feature = "hayro-syntax")]
 pub mod hayro;
+#[cfg(feature = "hayro-syntax")]
+mod hayro_catalog;
 mod text_layer;
 
+#[cfg(feature = "lopdf-pdf")]
 use std::collections::HashMap;
+#[cfg(feature = "lopdf-pdf")]
 use std::sync::Arc;
 
 #[cfg(feature = "lopdf-pdf")]
 use lopdf::{Document, Object, ObjectId};
 
+#[cfg(feature = "lopdf-pdf")]
 use ofdbox_folio_ir::{
     AttachmentId, DocumentInfo, DocumentSource, FontProvider, Metadata, Page, PageError, PageInfo,
     SourceFormat,
@@ -241,7 +245,7 @@ impl DocumentSource for PdfDocument {
 /// Both PDF frontends resolve characters through the face's cmap; a face that maps a mark
 /// under a neighbouring code point (see ofdbox_folio_ir::equivalent_codepoints) would
 /// otherwise draw .notdef.
-#[cfg(feature = "lopdf-pdf")]
+#[cfg(any(feature = "hayro-syntax", feature = "lopdf-pdf"))]
 pub(crate) fn glyph_lookup(
     face: &ttf_parser::Face<'_>,
     character: char,
@@ -447,7 +451,9 @@ fn metadata(document: &Document) -> Metadata {
     }
 }
 
-/// Decodes a PDF text string: UTF-16BE (with BOM) or PDFDocEncoding/latin-1.
+/// Decodes a PDF text string (ISO 32000-2, 7.9.2.2): UTF-16BE with a byte
+/// order mark, UTF-8 with a byte order mark (PDF 2.0), or PDFDocEncoding
+/// (Annex D.3). Undefined PDFDocEncoding bytes become U+FFFD.
 pub(crate) fn decode_pdf_string(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let units = rest
@@ -455,12 +461,60 @@ pub(crate) fn decode_pdf_string(bytes: &[u8]) -> String {
             .0
             .iter()
             .map(|pair| u16::from_be_bytes(*pair));
-        char::decode_utf16(units)
+        return char::decode_utf16(units)
             .map(|value| value.unwrap_or('\u{FFFD}'))
-            .collect()
-    } else {
-        bytes.iter().map(|byte| char::from(*byte)).collect()
+            .collect();
     }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0x18 => '\u{02D8}',
+            0x19 => '\u{02C7}',
+            0x1A => '\u{02C6}',
+            0x1B => '\u{02D9}',
+            0x1C => '\u{02DD}',
+            0x1D => '\u{02DB}',
+            0x1E => '\u{02DA}',
+            0x1F => '\u{02DC}',
+            0x7F | 0x9F | 0xAD => '\u{FFFD}',
+            0x80 => '\u{2022}',
+            0x81 => '\u{2020}',
+            0x82 => '\u{2021}',
+            0x83 => '\u{2026}',
+            0x84 => '\u{2014}',
+            0x85 => '\u{2013}',
+            0x86 => '\u{0192}',
+            0x87 => '\u{2044}',
+            0x88 => '\u{2039}',
+            0x89 => '\u{203A}',
+            0x8A => '\u{2212}',
+            0x8B => '\u{2030}',
+            0x8C => '\u{201E}',
+            0x8D => '\u{201C}',
+            0x8E => '\u{201D}',
+            0x8F => '\u{2018}',
+            0x90 => '\u{2019}',
+            0x91 => '\u{201A}',
+            0x92 => '\u{2122}',
+            0x93 => '\u{FB01}',
+            0x94 => '\u{FB02}',
+            0x95 => '\u{0141}',
+            0x96 => '\u{0152}',
+            0x97 => '\u{0160}',
+            0x98 => '\u{0178}',
+            0x99 => '\u{017D}',
+            0x9A => '\u{0131}',
+            0x9B => '\u{0142}',
+            0x9C => '\u{0153}',
+            0x9D => '\u{0161}',
+            0x9E => '\u{017E}',
+            0xA0 => '\u{20AC}',
+            _ => char::from(byte),
+        })
+        .collect()
 }
 
 /// Strips the PDF subset prefix, e.g. `ABCDEF+SimSun` → `SimSun`.
@@ -500,5 +554,38 @@ mod tests {
             .err()
             .expect("invalid pdf should fail");
         assert!(matches!(error, super::PdfError::Parse(_)));
+    }
+}
+
+#[cfg(test)]
+mod text_string_tests {
+    use super::decode_pdf_string;
+
+    #[test]
+    fn decodes_utf16be_with_bom() {
+        let bytes = [0xFE, 0xFF, 0x4E, 0x2D, 0x65, 0x87];
+        assert_eq!(decode_pdf_string(&bytes), "中文");
+    }
+
+    #[test]
+    fn decodes_utf8_with_bom() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("café".as_bytes());
+        assert_eq!(decode_pdf_string(&bytes), "café");
+    }
+
+    #[test]
+    fn decodes_pdfdocencoding() {
+        assert_eq!(decode_pdf_string(b"plain ASCII"), "plain ASCII");
+        assert_eq!(decode_pdf_string(&[0x18, 0x1F]), "\u{02D8}\u{02DC}");
+        assert_eq!(
+            decode_pdf_string(&[0x80, 0x9E, 0xA0]),
+            "\u{2022}\u{017E}\u{20AC}"
+        );
+        assert_eq!(
+            decode_pdf_string(&[0x7F, 0x9F, 0xAD]),
+            "\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(decode_pdf_string(&[0xE9]), "é");
     }
 }

@@ -9,7 +9,7 @@ This document describes how OFDBox Folio is put together; for goals, current sta
 ```text
 ofdbox-folio                façade: format probing, Reader, creation API, convenience conversion
 ├─ ofdbox-folio-ofd        OFD read/write        → ofdbox-core
-├─ ofdbox-folio-pdf        PDF read/write        → lopdf
+├─ ofdbox-folio-pdf        PDF read/write        → hayro-syntax (lopdf opt-in)
 ├─ ofdbox-folio-docx       DOCX read/write       → zip + quick-xml
 ├─ ofdbox-folio-layout     Flow → Fixed, one-way layout
 ├─ ofdbox-folio-render     Fixed → bitmap, CPU/GPU rendering and caching
@@ -24,7 +24,7 @@ The dependency direction is fixed: the format adapters, layout and rendering all
 | `ofdbox-folio-layout` | `layout()`, `LayoutSession`, `FontProvider`, layout options and errors | Only Flow → Fixed; reads no clock/random numbers/system fonts |
 | `ofdbox-folio-render` | `CpuRenderer`, render targets, tiles, glyph and image caches | Consumes Fixed IR only, unaware of the source format |
 | `ofdbox-folio-ofd` | `OfdDocument` (`DocumentSource`), `write_fixed()` | Does not expose `ofdbox_core` types publicly |
-| `ofdbox-folio-pdf` | `PdfDocument` (`DocumentSource`), `write_fixed()` | Does not expose `lopdf` types publicly |
+| `ofdbox-folio-pdf` | `HayroPdfDocument` (`DocumentSource`), `PdfDocument` (`lopdf-pdf`), `write_fixed()` | Does not expose `hayro-syntax` or `lopdf` types publicly |
 | `ofdbox-folio-docx` | `read_flow()`/`read_flow_path()` → Flow, `write_flow()` → DOCX, `probe()` | Does not touch Fixed IR |
 | `ofdbox-folio` | `Document::open_bytes()`/`open_path()`, `from_fixed()`/`from_flow()`, creation API, convenience conversions | Unified errors, caching and format dispatch (DOCX → Flow → layout) |
 

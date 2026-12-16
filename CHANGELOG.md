@@ -4,6 +4,26 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **PDF**: `hayro-syntax` is now the default PDF reader and the workspace MSRV is 1.92; the
+  `lopdf` reader is opt-in through the `lopdf-pdf` feature.
+- **PDF**: text strings decode UTF-16BE, UTF-8 with a byte order mark (PDF 2.0) and PDFDocEncoding
+  per ISO 32000-2; undefined PDFDocEncoding bytes decode to U+FFFD.
+
+### Fixed
+
+- **PDF**: the hayro reader reads the document outline tree, including explicit destinations
+  (`/XYZ`, `/Fit`, `/FitH`, `/FitV`, `/FitR`, `/FitB`, `/FitBH`, `/FitBV`), named destinations
+  from name trees and the legacy `/Dests` dictionary, `/GoTo` actions, and Unicode titles.
+- **PDF**: the hayro reader reads embedded files from the `/EmbeddedFiles` name tree, preferring
+  `/UF` over `/F`, decoding Flate-compressed streams and falling back to the file extension for
+  the attachment format.
+- **PDF**: the hayro reader reports missing and wrong passwords as `PasswordRequired` and
+  `PasswordIncorrect`.
+
 ## [0.1.0] - 2026-12-15
 
 The first release where flow layout and the DOCX reader follow the OOXML rules Word 2021
