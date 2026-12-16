@@ -17,7 +17,8 @@ use ofdbox_folio_ir::flow::{
     Table, TableBorders, TableWidth, VMerge, VerticalAlign,
 };
 use ofdbox_folio_ir::{
-    Block, ComposedGroup, ComposedItem, ComposedTable, DiagnosticCode, Inline, Matrix, Rgba, Twips,
+    Block, ComposedGroup, ComposedItem, ComposedTable, DiagnosticCode, Inline, Matrix, Rgba, Size,
+    Twips,
 };
 use quick_xml::events::Event;
 
@@ -46,6 +47,19 @@ pub(crate) fn read_frame(
     ctx: &mut ParseCtx,
     resolve: crate::slide::ImageResolver<'_>,
 ) -> Result<Option<ComposedItem>, PptxError> {
+    Ok(read_frame_scaled(reader, ctx, resolve, 1.0, 1.0)?.map(|(item, _)| item))
+}
+
+/// Read a `p:graphicFrame` inside a group whose child space is scaled onto its
+/// box. The boolean in the result says the item is a chart already laid out in
+/// display millimetres, which the group's scale compensation must leave alone.
+pub(crate) fn read_frame_scaled(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    resolve: crate::slide::ImageResolver<'_>,
+    scale_x: f64,
+    scale_y: f64,
+) -> Result<Option<(ComposedItem, bool)>, PptxError> {
     let mut xfrm: Option<crate::shape::Xfrm> = None;
     let mut table = None;
     let mut chart_rel: Option<String> = None;
@@ -94,32 +108,54 @@ pub(crate) fn read_frame(
         if let Some(offset) = xfrm.map(|xfrm| xfrm.offset) {
             composed.transform = Matrix::translate(offset.x, offset.y);
         }
-        return Ok(Some(ComposedItem::Table(composed)));
+        return Ok(Some((ComposedItem::Table(composed), false)));
     }
     let Some(rel_id) = chart_rel else {
         return Ok(None);
     };
     let frame = xfrm.unwrap_or_default();
-    // A chart frame inside a scaled group counts in the group's child units, so
-    // it can measure well under a millimetre while showing large on the page.
-    // The chart layout works in frame millimetres, so skip it rather than draw
-    // it at the wrong scale.
-    if frame.extent.width < 1.0 || frame.extent.height < 1.0 {
+    let scaled = (scale_x - 1.0).abs() > 1e-9 || (scale_y - 1.0).abs() > 1e-9;
+    // A frame inside a scaled group counts in the group's child units, so it
+    // can measure well under a millimetre while showing large on the page.
+    // A chart at the page level that small is invisible anyway; inside a
+    // scaled group the scale below turns the frame into display millimetres.
+    if !scaled && (frame.extent.width < 1.0 || frame.extent.height < 1.0) {
         ctx.warn(
             DiagnosticCode::Approximation,
-            "a chart inside a scaled group is not drawn yet",
+            "a chart frame smaller than a millimetre is not drawn",
         );
         ctx.skipped_frames += 1;
         return Ok(None);
     }
+    let extent = if scaled {
+        Size::new(
+            frame.extent.width * scale_x,
+            frame.extent.height * scale_y,
+        )
+    } else {
+        frame.extent
+    };
     match resolve(crate::slide::PartRequest::Chart { rel_id: &rel_id }) {
-        Ok(crate::slide::Part::Chart(xml)) => match crate::chart::read(&xml, frame.extent, ctx)? {
-            Some(items) if !items.is_empty() => Ok(Some(ComposedItem::Group(ComposedGroup {
-                transform: frame.matrix(),
-                clip: None,
-                opacity: 1.0,
-                children: items,
-            }))),
+        Ok(crate::slide::Part::Chart(xml)) => match crate::chart::read(&xml, extent, ctx)? {
+            Some(items) if !items.is_empty() => {
+                // Chart items are laid out in display millimetres, so inside a
+                // scaled group the wrapper maps display back to child units;
+                // the group matrix then scales them up again.
+                let transform = if scaled {
+                    Matrix::scale(1.0 / scale_x, 1.0 / scale_y).then(frame.matrix())
+                } else {
+                    frame.matrix()
+                };
+                Ok(Some((
+                    ComposedItem::Group(ComposedGroup {
+                        transform,
+                        clip: None,
+                        opacity: 1.0,
+                        children: items,
+                    }),
+                    scaled,
+                )))
+            }
             _ => {
                 ctx.skipped_frames += 1;
                 Ok(None)
