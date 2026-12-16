@@ -1131,12 +1131,38 @@ fn parse_paragraph(
                     record_text_shadow(ctx, run_shadow.or(draft.shadow));
                 }
                 "br" => {
-                    let style = draft
+                    // The line break carries its own run properties; without
+                    // them a trailing break would size its empty line like the
+                    // body default instead of the neighbouring text.
+                    let mut overlay = RunOverlay::default();
+                    loop {
+                        match reader.read_event().map_err(xml_error)? {
+                            quick_xml::events::Event::Start(child) => {
+                                if child.local_name().as_ref() == "rPr" {
+                                    parse_run_props(reader, ctx, &child, true, &mut overlay)?;
+                                } else {
+                                    skip_element(reader, &child)?;
+                                }
+                            }
+                            quick_xml::events::Event::Empty(child) => {
+                                if child.local_name().as_ref() == "rPr" {
+                                    parse_run_props(reader, ctx, &child, false, &mut overlay)?;
+                                }
+                            }
+                            quick_xml::events::Event::End(_) => break,
+                            quick_xml::events::Event::Eof => {
+                                return Err(PptxError::Structure("a:br has no end tag".to_owned()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut style = draft
                         .default_run
                         .clone()
                         .unwrap_or_else(|| default_text_style(ctx));
+                    overlay.apply(&mut style);
+                    ctx.text_shadow = None;
                     runs.push(Inline::Text(TextRun::new("\n", style)));
-                    skip_element(reader, &element)?;
                 }
                 "endParaRPr" => {
                     let mut overlay = RunOverlay::default();
@@ -1811,6 +1837,7 @@ fn parse_run_props(
                 }
                 "hlinkClick" => {
                     ctx.skipped_run_links += 1;
+                    apply_hyperlink_style(ctx, run);
                     skip_element(reader, &child)?;
                 }
                 "ln" => {
@@ -1840,7 +1867,10 @@ fn parse_run_props(
                 "ea" => apply_typeface(ctx, run, &child, "ea"),
                 "cs" => apply_typeface(ctx, run, &child, "cs"),
                 "highlight" => ctx.highlighted_runs += 1,
-                "hlinkClick" => ctx.skipped_run_links += 1,
+                "hlinkClick" => {
+                    ctx.skipped_run_links += 1;
+                    apply_hyperlink_style(ctx, run);
+                }
                 "ln" => {
                     if let Some(stroke) = crate::shape::parse_line(reader, ctx, &child, false)?
                         && let ofdbox_folio_ir::Paint::Color(color) = stroke.paint
@@ -1859,6 +1889,17 @@ fn parse_run_props(
             }
             _ => {}
         }
+    }
+}
+
+/// Give a hyperlinked run PowerPoint's default hyperlink look: the theme's
+/// hyperlink colour and an underline, unless the run declares its own.
+fn apply_hyperlink_style(ctx: &ParseCtx, run: &mut RunOverlay) {
+    if run.color.is_none() {
+        run.color = crate::shape::scheme_color(ctx, "hlink");
+    }
+    if run.underline.is_none() {
+        run.underline = Some(true);
     }
 }
 
@@ -2074,6 +2115,29 @@ mod tests {
         );
         assert_eq!(outline.color, Rgba::from_rgb(0, 0, 0));
         assert_eq!(run.style.color, Rgba::from_rgb(255, 102, 0));
+    }
+
+    #[test]
+    fn a_line_break_keeps_its_run_size_and_a_hyperlink_is_underlined() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:rPr sz="1500"/><a:t>a</a:t></a:r>
+                   <a:br><a:rPr sz="2000"/></a:br>
+                   <a:r><a:rPr sz="1500"><a:hlinkClick r:id="rId2"/></a:rPr><a:t>link</a:t></a:r>
+                 </a:p></p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let Inline::Text(line_break) = &paragraph.runs[1] else {
+            panic!("expected the line break run");
+        };
+        assert_eq!(line_break.text, "\n");
+        assert_eq!(line_break.style.size, Twips::from_pt(20.0));
+        let Inline::Text(link) = &paragraph.runs[2] else {
+            panic!("expected the hyperlink run");
+        };
+        assert!(link.style.underline);
     }
 
     #[test]

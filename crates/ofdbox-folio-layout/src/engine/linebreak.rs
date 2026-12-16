@@ -117,6 +117,14 @@ pub(crate) fn break_lines(pieces: &[Piece], first_width: f64, width: f64) -> Vec
                 end: start,
             });
             start += 1;
+            // A break after the last line opens one more empty line: a trailing
+            // manual line break leaves the paragraph mark on its own line.
+            if start >= pieces.len() {
+                lines.push(LineSpan {
+                    start,
+                    end: start,
+                });
+            }
             available = width.max(1.0);
             continue;
         }
@@ -179,6 +187,14 @@ pub(crate) fn break_lines(pieces: &[Piece], first_width: f64, width: f64) -> Vec
         // start of the next line belongs to that line (it makes it empty).
         if end < pieces.len() && pieces[end].is_break() {
             start = end + 1;
+            // A trailing manual line break leaves an empty final line (the
+            // paragraph mark's own line).
+            if start >= pieces.len() {
+                lines.push(LineSpan {
+                    start,
+                    end: start,
+                });
+            }
         } else {
             start = end;
         }
@@ -347,6 +363,22 @@ mod tests {
         // The middle line is empty.
         assert_eq!(lines[1].start, lines[1].end);
         assert_eq!(lines[2].len(), 1);
+    }
+
+    #[test]
+    fn a_trailing_break_leaves_an_empty_final_line() {
+        let pieces = text(&[('a', 1.0), ('\n', 0.0)]);
+        let lines = break_lines(&pieces, 10.0, 10.0);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].is_empty());
+    }
+
+    #[test]
+    fn two_trailing_breaks_leave_two_empty_lines() {
+        let pieces = text(&[('a', 1.0), ('\n', 0.0), ('\n', 0.0)]);
+        let lines = break_lines(&pieces, 10.0, 10.0);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[1].is_empty() && lines[2].is_empty());
     }
 
     #[test]

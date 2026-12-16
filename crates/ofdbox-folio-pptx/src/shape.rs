@@ -76,7 +76,7 @@ pub(crate) struct ParseCtx {
     pub text_outline_runs: usize,
     /// Number of runs with a text effect list.
     pub text_effect_runs: usize,
-    /// Number of run-level hyperlinks that were skipped.
+    /// Number of run-level hyperlinks whose click action was not made.
     pub skipped_run_links: usize,
     /// Number of paragraphs with a distributed alignment.
     pub distributed_paragraphs: usize,
@@ -318,7 +318,7 @@ impl ParseCtx {
             self.warn(
                 DiagnosticCode::Unsupported,
                 format!(
-                    "{} run-level hyperlink(s) were skipped",
+                    "{} run-level hyperlink(s) keep their colour and underline but are not clickable",
                     self.skipped_run_links
                 ),
             );
