@@ -128,11 +128,15 @@ fn decode_bmp(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
         return Some((width, height, rgba));
     }
-    decode_bmp32(bytes)
+    decode_bmp_deep(bytes)
 }
 
-/// Decode an uncompressed 32-bit BMP; the `bmp` crate does not read them.
-fn decode_bmp32(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// Decode uncompressed 16- and 32-bit BMPs; the `bmp` crate reads only 1, 4, 8
+/// and 24 bits per pixel. Both depths are common in metafile DIB records.
+/// Reads the RGBA of one pixel from its encoded bytes.
+type PixelReader = Box<dyn Fn(&[u8]) -> [u8; 4]>;
+
+fn decode_bmp_deep(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() < 54 || &bytes[..2] != b"BM" {
         return None;
     }
@@ -149,25 +153,58 @@ fn decode_bmp32(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let raw_height = i32::from_le_bytes(bytes.get(22..26)?.try_into().ok()?);
     let bpp = u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?);
     let compression = u32_at(30)?;
-    if bpp != 32 || compression != 0 || width <= 0 || raw_height == 0 {
+    if width <= 0 || raw_height == 0 {
         return None;
     }
     let top_down = raw_height < 0;
     let width = width as u32;
     let height = raw_height.unsigned_abs();
-    let row_bytes = usize::try_from(width).ok()?.checked_mul(4)?;
+    let (row_bytes, read_pixel): (usize, PixelReader) = match bpp {
+        32 if compression == 0 => (
+            usize::try_from(width).ok()?.checked_mul(4)?,
+            // BI_RGB leaves the fourth byte unused; the colour channels are
+            // blue, green, red.
+            Box::new(|pixel: &[u8]| [pixel[2], pixel[1], pixel[0], 255]),
+        ),
+        16 if compression == 0 || compression == 3 => {
+            let masks = if compression == 3 {
+                (u32_at(54)?, u32_at(58)?, u32_at(62)?)
+            } else {
+                (0x7C00, 0x03E0, 0x001F)
+            };
+            if masks.0 == 0 || masks.1 == 0 || masks.2 == 0 {
+                return None;
+            }
+            let channel = |value: u32, mask: u32| -> u8 {
+                let shift = mask.trailing_zeros();
+                let max = mask >> shift;
+                let bits = (value & mask) >> shift;
+                ((bits * 255 + max / 2) / max) as u8
+            };
+            let row_bytes = usize::try_from(width).ok()?.checked_mul(2)?.div_ceil(4) * 4;
+            let (r, g, b) = masks;
+            (
+                row_bytes,
+                Box::new(move |pixel: &[u8]| {
+                    let value = u32::from(u16::from_le_bytes([pixel[0], pixel[1]]));
+                    [channel(value, r), channel(value, g), channel(value, b), 255]
+                }),
+            )
+        }
+        _ => return None,
+    };
     let end = pixel_offset.checked_add(row_bytes.checked_mul(height as usize)?)?;
     if end > bytes.len() {
         return None;
     }
-    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for row in 0..height {
         let source_row = if top_down { row } else { height - 1 - row };
         let start = pixel_offset + source_row as usize * row_bytes;
-        for pixel in bytes[start..start + row_bytes].as_chunks::<4>().0 {
-            // BI_RGB leaves the fourth byte unused; the colour channels are
-            // blue, green, red.
-            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        let row_bytes = &bytes[start..start + row_bytes];
+        for index in 0..width as usize {
+            let pixel = &row_bytes[index * (bpp as usize / 8)..(index + 1) * (bpp as usize / 8)];
+            rgba.extend_from_slice(&read_pixel(pixel));
         }
     }
     Some((width, height, rgba))
@@ -248,6 +285,32 @@ mod tests {
         let (width, height, pixels) = decode_png(&bytes).expect("decode");
         assert_eq!((width, height), (2, 2));
         assert_eq!(&pixels[0..4], &[20, 200, 40, 255]);
+    }
+
+    #[test]
+    fn a_16_bit_bmp_is_rewritten_as_png() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"BM");
+        bytes.extend_from_slice(&(54u32 + 4).to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&54u32.to_le_bytes());
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 16]);
+        // Two RGB555 pixels: red 0x7C00, green 0x03E0.
+        bytes.extend_from_slice(&[0x00, 0x7C, 0xE0, 0x03]);
+        let image = ImageAsset::new(ImageFormat::Bmp, Arc::from(bytes.as_slice()), 2, 1);
+        assert!(bmp_needs_rewrite(&bytes));
+        let (format, baked) = bake(&image).expect("baked");
+        assert_eq!(format, ImageFormat::Png);
+        let (width, height, pixels) = decode_png(&baked).expect("decode");
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(&pixels[0..8], &[255, 0, 0, 255, 0, 255, 0, 255]);
     }
 
     #[test]

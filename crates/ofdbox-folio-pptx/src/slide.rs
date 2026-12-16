@@ -793,7 +793,7 @@ impl Crop {
     }
 }
 
-fn parse_picture(
+pub(crate) fn parse_picture(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     resolve_image: ImageResolver<'_>,
