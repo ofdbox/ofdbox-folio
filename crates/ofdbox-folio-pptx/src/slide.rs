@@ -44,6 +44,12 @@ pub(crate) enum PartRequest<'a> {
         /// The relationship id.
         rel_id: &'a str,
     },
+    /// A SmartArt diagram; `data_rel_id` is the `r:dm` relationship of its
+    /// `dgm:relIds`, which identifies the matching stored drawing part.
+    DiagramDrawing {
+        /// The diagram data relationship id.
+        data_rel_id: &'a str,
+    },
 }
 
 /// What a part a slide points at turned out to be.
@@ -52,6 +58,8 @@ pub(crate) enum Part {
     Image(ImageSource),
     /// A chart part's XML.
     Chart(Arc<str>),
+    /// A SmartArt diagram's stored drawing XML.
+    DiagramDrawing(Arc<str>),
 }
 
 /// What a picture's relationship resolves to.
@@ -240,6 +248,7 @@ fn parse_shape(
     let mut text: Option<TextBody> = None;
     let mut reference: Option<(String, Option<String>)> = None;
     let mut matched: Option<&PlaceholderTemplate> = None;
+    let mut style: Option<crate::shape::StyleText> = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
@@ -250,6 +259,7 @@ fn parse_shape(
                     });
                 }
                 "spPr" => properties = parse_sp_pr(reader, ctx)?,
+                "style" => style = Some(crate::shape::parse_style_text(reader, ctx)?),
                 "txBody" => {
                     let role = matched
                         .map(|placeholder| placeholder.role)
@@ -273,7 +283,7 @@ fn parse_shape(
                     // The layout or master placeholder's `a:lstStyle` refines the
                     // role's text styles; the shape's own `a:lstStyle` refines
                     // those again inside the text body parser.
-                    let merged = match (
+                    let mut merged = match (
                         role_template.as_ref(),
                         matched.and_then(|placeholder| placeholder.list_style.as_ref()),
                     ) {
@@ -281,6 +291,19 @@ fn parse_shape(
                         (None, Some(list)) => Some(list.clone()),
                         (role, None) => role.cloned(),
                     };
+                    // A non-placeholder shape's `p:style` font reference gives
+                    // its default face and colour (SmartArt drawings rely on
+                    // it); the shape's own `a:lstStyle` still refines it.
+                    if matched.is_none()
+                        && let Some(style) = &style
+                    {
+                        let overlay =
+                            crate::text::font_reference_style(style.family.clone(), style.color);
+                        merged = Some(match merged {
+                            Some(base) => base.merged_with(&overlay),
+                            None => overlay,
+                        });
+                    }
                     let base = matched.and_then(|placeholder| placeholder.body.as_ref());
                     text = Some(crate::text::parse_tx_body(
                         reader,
@@ -298,6 +321,11 @@ fn parse_shape(
             }
             _ => {}
         }
+    }
+    if let Some(crate::shape::GeometryKind::Unsupported(name)) = &properties.geometry
+        && ctx.skipped_presets.contains(name)
+    {
+        return Ok(None);
     }
     if !properties.xfrm.is_placed()
         && let Some(xfrm) = matched.and_then(|placeholder| placeholder.xfrm)
@@ -366,6 +394,79 @@ fn placeholder_reference(
     let kind = attr(element, "type").unwrap_or_else(|| "obj".to_owned());
     let idx = attr(element, "idx").filter(|value| !value.is_empty() && value != "0");
     (kind, idx)
+}
+
+/// Read the shapes of a SmartArt diagram's stored drawing.
+///
+/// PowerPoint writes the laid-out shapes of a diagram into `drawingN.xml`, next
+/// to the data and layout parts. Each shape carries its own transform, geometry
+/// and text and uses the ordinary DrawingML element names, so the shapes go
+/// through the normal shape reader; their coordinates are relative to the
+/// diagram frame's origin.
+pub(crate) fn read_diagram_drawing(
+    xml: &str,
+    ctx: &mut ParseCtx,
+    resolve_image: ImageResolver<'_>,
+) -> Result<Vec<ComposedItem>, PptxError> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut items = Vec::new();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => {
+                if element.local_name().as_ref() == "spTree" {
+                    read_diagram_tree(&mut reader, ctx, resolve_image, 0, &mut items)?;
+                    break;
+                }
+            }
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => {}
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(items)
+}
+
+/// Read the children of a diagram's `dsp:spTree`.
+fn read_diagram_tree(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    resolve_image: ImageResolver<'_>,
+    depth: u32,
+    items: &mut Vec<ComposedItem>,
+) -> Result<(), PptxError> {
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "sp" | "cxnSp" => {
+                    if let Some(item) = parse_shape(reader, ctx, None)? {
+                        items.push(item);
+                    }
+                }
+                "grpSp" => {
+                    if let Some(item) =
+                        parse_group(reader, ctx, depth + 1, &element, resolve_image, None)?
+                    {
+                        items.push(item);
+                    }
+                }
+                "pic" => {
+                    if let Some(item) = parse_picture(reader, ctx, resolve_image)? {
+                        items.push(item);
+                    }
+                }
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "a diagram drawing has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -863,6 +964,13 @@ pub(crate) fn parse_picture(
             ctx.warn(
                 DiagnosticCode::Image,
                 "a picture's relationship names a chart; the picture was skipped",
+            );
+            return Ok(None);
+        }
+        Ok(Part::DiagramDrawing(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a picture's relationship names a diagram; the picture was skipped",
             );
             return Ok(None);
         }

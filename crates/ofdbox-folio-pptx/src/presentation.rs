@@ -131,6 +131,15 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                                 resolve_chart(&mut package, slide_relations.get(rel_id), &mut chart_cache)
                                     .map(crate::slide::Part::Chart)
                             }
+                            crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
+                                resolve_diagram(
+                                    &mut package,
+                                    &slide_relations,
+                                    data_rel_id,
+                                    &mut chart_cache,
+                                )
+                                .map(crate::slide::Part::DiagramDrawing)
+                            }
                         };
                         match crate::slide::read(
                             &text,
@@ -301,6 +310,10 @@ fn load_layouts(
                     resolve_chart(package, master_relations.get(rel_id), chart_cache)
                         .map(crate::slide::Part::Chart)
                 }
+                crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
+                    resolve_diagram(package, &master_relations, data_rel_id, chart_cache)
+                        .map(crate::slide::Part::DiagramDrawing)
+                }
             };
             match crate::template::read_part(&master_text, &mut ctx, &mut resolve, parts.size) {
                 Ok(part) => part,
@@ -343,6 +356,10 @@ fn load_layouts(
                     crate::slide::PartRequest::Chart { rel_id } => {
                         resolve_chart(package, layout_relations.get(rel_id), chart_cache)
                             .map(crate::slide::Part::Chart)
+                    }
+                    crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
+                        resolve_diagram(package, &layout_relations, data_rel_id, chart_cache)
+                            .map(crate::slide::Part::DiagramDrawing)
                     }
                 };
                 match crate::template::read_part(&layout_text, &mut ctx, &mut resolve, parts.size) {
@@ -392,6 +409,60 @@ fn layout_parts(
         .filter(|relation| !relation.external)
         .map(|relation| relation.target.clone())
         .collect()
+}
+
+/// Resolve the stored drawing of a SmartArt diagram.
+///
+/// `dgm:relIds` names only the data, layout, quick-style and colour parts; the
+/// drawing is related to the slide without being referenced from its XML.
+/// PowerPoint names it after the data part (`dataN.xml` / `drawingN.xml`), so
+/// the drawing with the same trailing number is used.
+fn resolve_diagram(
+    package: &mut Package<'_>,
+    relations: &HashMap<String, Relation>,
+    data_rel_id: &str,
+    cache: &mut HashMap<String, Arc<str>>,
+) -> Result<Arc<str>, String> {
+    let data = relations
+        .get(data_rel_id)
+        .ok_or_else(|| "a diagram points at an unknown relationship".to_owned())?;
+    if data.external {
+        return Err(format!(
+            "the linked diagram data {} is not in the package; it was skipped",
+            data.target
+        ));
+    }
+    let drawings: Vec<&Relation> = relations
+        .values()
+        .filter(|relation| relation.kind.ends_with("/diagramDrawing") && !relation.external)
+        .collect();
+    let number = part_number(&data.target);
+    let drawing = drawings
+        .iter()
+        .copied()
+        .find(|relation| number.is_some() && part_number(&relation.target) == number)
+        .or_else(|| (drawings.len() == 1).then(|| drawings[0]))
+        .ok_or_else(|| "the diagram has no drawing part; it was not drawn".to_owned())?;
+    if let Some(xml) = cache.get(&drawing.target) {
+        return Ok(Arc::clone(xml));
+    }
+    let text = package
+        .read_text(&drawing.target)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("the diagram drawing part {} is missing", drawing.target))?;
+    let xml: Arc<str> = Arc::from(text);
+    cache.insert(drawing.target.clone(), Arc::clone(&xml));
+    Ok(xml)
+}
+
+/// The trailing part number of a package path such as `ppt/diagrams/data2.xml`.
+fn part_number(path: &str) -> Option<&str> {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let start = stem
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |index| index + 1);
+    (start < stem.len()).then(|| &stem[start..])
 }
 
 /// Resolve a chart's relationship into the chart part's XML, cached by part

@@ -323,6 +323,26 @@ impl TemplateText {
     }
 }
 
+/// Text defaults from a shape's `a:fontRef`: the face and colour apply to
+/// every outline level as the base its own `a:lstStyle` refines.
+pub(crate) fn font_reference_style(family: Option<String>, color: Option<Rgba>) -> TemplateText {
+    if family.is_none() && color.is_none() {
+        return TemplateText::default();
+    }
+    let run = RunOverlay {
+        family,
+        color,
+        ..RunOverlay::default()
+    };
+    let level = LevelStyle {
+        run,
+        ..LevelStyle::default()
+    };
+    TemplateText {
+        levels: (0..MAX_LEVEL).map(|_| Some(level.clone())).collect(),
+    }
+}
+
 /// The master's three text-style roles.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TxTemplates {
