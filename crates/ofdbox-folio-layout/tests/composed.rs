@@ -177,6 +177,35 @@ fn a_no_wrap_flow_box_keeps_its_paragraph_on_one_line() {
 }
 
 #[test]
+fn underlined_and_struck_runs_draw_rules() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 60.0));
+    let style = TextStyle {
+        size: Twips::from_pt(11.0),
+        underline: true,
+        strike: true,
+        ..TextStyle::default()
+    };
+    let mut flow = FlowBox::new(
+        Size::new(80.0, 20.0),
+        vec![Block::Paragraph(Paragraph::plain("Rules", style))],
+    );
+    flow.transform = Matrix::translate(10.0, 10.0);
+    page.items.push(ComposedItem::Flow(flow));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let rules = fixed.pages[0]
+        .content
+        .root
+        .children
+        .iter()
+        .filter(|element| matches!(element, Element::Path(path) if path.fill.is_some()))
+        .count();
+    assert_eq!(rules, 2, "{:?}", fixed.pages[0].content.root.children);
+}
+
+#[test]
 fn insets_and_anchor_move_the_text() {
     let Some(mut fonts) = fonts() else {
         return;
