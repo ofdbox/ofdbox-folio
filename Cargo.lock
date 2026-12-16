@@ -1606,6 +1606,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ofdbox-folio-metafile"
+version = "0.1.0"
+dependencies = [
+ "ofdbox-folio-ir",
+]
+
+[[package]]
 name = "ofdbox-folio-ofd"
 version = "0.2.0"
 dependencies = [
@@ -1649,6 +1656,7 @@ version = "0.2.0"
 dependencies = [
  "ofdbox-folio-ir",
  "ofdbox-folio-layout",
+ "ofdbox-folio-metafile",
  "quick-xml",
  "thiserror 2.0.21",
  "zip",

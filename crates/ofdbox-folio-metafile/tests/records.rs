@@ -1,0 +1,409 @@
+//! Hand-written metafile records: each fixture is the smallest file that
+//! exercises one reading rule.
+
+use ofdbox_folio_ir::{
+    Block, ComposedItem, Geometry, Inline, Paint, Paragraph, Path, Point, ResourceStore, Rgba,
+    Twips,
+};
+
+/// A 100 by 100 pixel reference device that measures one millimetre per pixel,
+/// so logical coordinates, millimetres and the 100 mm frame agree.
+fn emf(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut file = vec![0_u8; 88];
+    let mut word =
+        |offset: usize, bytes: &[u8]| file[offset..offset + bytes.len()].copy_from_slice(bytes);
+    word(0, &1_u32.to_le_bytes());
+    word(4, &88_u32.to_le_bytes());
+    word(40, b" EMF");
+    word(44, &0x0001_0000_u32.to_le_bytes());
+    for (offset, value) in [
+        (8, 0_i32),
+        (12, 0),
+        (16, 99),
+        (20, 99),
+        (24, 0),
+        (28, 0),
+        (32, 10_000),
+        (36, 10_000),
+        (72, 100),
+        (76, 100),
+        (80, 100),
+        (84, 100),
+    ] {
+        word(offset, &value.to_le_bytes());
+    }
+    for record in records {
+        file.extend_from_slice(record);
+    }
+    file
+}
+
+fn record(kind: u32, fields: &[i32]) -> Vec<u8> {
+    let size = 8 + fields.len() * 4;
+    let mut bytes = vec![0_u8; size];
+    bytes[0..4].copy_from_slice(&kind.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    for (index, value) in fields.iter().enumerate() {
+        bytes[8 + index * 4..12 + index * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn eof() -> Vec<u8> {
+    record(14, &[0, 0, 0])
+}
+
+/// A `STRETCHDIBITS` record carrying an 8 by 8 one-bit bitmap.
+fn stretch_dibits(x: i32, y: i32) -> Vec<u8> {
+    let mut dib = Vec::new();
+    let mut header = vec![0_u8; 40];
+    header[0..4].copy_from_slice(&40_u32.to_le_bytes());
+    header[4..8].copy_from_slice(&8_i32.to_le_bytes());
+    header[8..12].copy_from_slice(&8_i32.to_le_bytes());
+    header[12..14].copy_from_slice(&1_u16.to_le_bytes());
+    header[14..16].copy_from_slice(&1_u16.to_le_bytes());
+    dib.extend_from_slice(&header);
+    for (red, green, blue) in [(0_u8, 0_u8, 0_u8), (255, 255, 255)] {
+        dib.extend_from_slice(&[blue, green, red, 0]);
+    }
+    dib.extend_from_slice(&[0xAA_u8; 32]);
+    let fixed = 80_usize;
+    let info = 48_usize;
+    let bits = 32_usize;
+    let size = 8 + (fixed - 8) + dib.len();
+    let mut bytes = vec![0_u8; size];
+    bytes[0..4].copy_from_slice(&81_u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    let fields = [
+        0_i32,
+        0,
+        0,
+        0, // Bounds
+        x,
+        y,
+        0,
+        0, // xDest, yDest, xSrc, ySrc
+        8,
+        8, // cxSrc, cySrc
+        fixed as i32,
+        info as i32,
+        (fixed + info) as i32,
+        bits as i32,            // DIB fields
+        0,                      // iUsageSrc
+        0x00CC_0020_u32 as i32, // dwRop
+        8,
+        8, // cxDest, cyDest
+    ];
+    for (index, value) in fields.iter().enumerate() {
+        bytes[8 + index * 4..12 + index * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[fixed..].copy_from_slice(&dib);
+    bytes
+}
+
+fn read(bytes: &[u8]) -> (ofdbox_folio_metafile::Picture, ResourceStore) {
+    let mut store = ResourceStore::default();
+    let picture = ofdbox_folio_metafile::read(bytes, &mut |image| store.add_image(image))
+        .expect("the fixture is a metafile");
+    (picture, store)
+}
+
+fn shape(item: &ComposedItem) -> &ofdbox_folio_ir::ComposedShape {
+    match item {
+        ComposedItem::Shape(shape) => shape,
+        other => panic!("expected a shape, found {other:?}"),
+    }
+}
+
+fn path(shape: &ofdbox_folio_ir::ComposedShape) -> &Path {
+    match &shape.geometry {
+        Geometry::Path(path) => path,
+        other => panic!("expected a path, found {other:?}"),
+    }
+}
+
+fn paragraph(text: &ofdbox_folio_ir::ComposedShape) -> &Paragraph {
+    let flow = text.text.as_ref().expect("the shape carries text");
+    match &flow.blocks[0] {
+        Block::Paragraph(paragraph) => paragraph,
+        other => panic!("expected a paragraph, found {other:?}"),
+    }
+}
+
+#[test]
+fn a_stretched_bitmap_becomes_an_image_at_its_destination() {
+    let (picture, store) = read(&emf(&[stretch_dibits(10, 20), eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let ComposedItem::Image(image) = &picture.items[0] else {
+        panic!("expected an image");
+    };
+    assert_eq!(image.rect.width, 8.0);
+    assert_eq!(image.rect.height, 8.0);
+    assert_eq!((image.transform.e, image.transform.f), (10.0, 20.0));
+    assert_eq!(image.transform.a, 1.0);
+    assert_eq!(picture.width, 100.0);
+    let asset = store.image(image.asset).expect("the bitmap is registered");
+    assert_eq!((asset.pixel_width, asset.pixel_height), (8, 8));
+}
+
+#[test]
+fn a_rectangle_uses_the_selected_brush_and_pen() {
+    let pen = record(38, &[0, 0, 2, 0, 0x0000_00FF]);
+    let brush = record(39, &[1, 0, 0x00FF_0000, 0]);
+    let select_pen = record(37, &[0]);
+    let select_brush = record(37, &[1]);
+    let rectangle = record(43, &[10, 20, 30, 40]);
+    let (picture, _) = read(&emf(&[
+        pen,
+        brush,
+        select_pen,
+        select_brush,
+        rectangle,
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 1);
+    let shape = shape(&picture.items[0]);
+    assert_eq!(shape.fill, Some(Paint::Color(Rgba::new(0, 0, 255, 255))));
+    let stroke = shape.stroke.as_ref().expect("the pen draws");
+    assert_eq!(stroke.style.width, 2.0);
+    assert_eq!(stroke.paint, Paint::Color(Rgba::new(255, 0, 0, 255)));
+    let bounds = path(shape).bounds().expect("a rectangle has bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (10.0, 20.0, 20.0, 20.0)
+    );
+}
+
+#[test]
+fn the_world_transform_scales_and_moves_the_drawing() {
+    // EMR_SETWORLDTRANSFORM: x' = 2x + 5, y' = 2y + 7.
+    let mut transform = vec![0_u8; 32];
+    transform[0..4].copy_from_slice(&35_u32.to_le_bytes());
+    transform[4..8].copy_from_slice(&32_u32.to_le_bytes());
+    for (index, value) in [2.0_f32, 0.0, 0.0, 2.0, 5.0, 7.0].into_iter().enumerate() {
+        transform[8 + index * 4..12 + index * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let rectangle = record(43, &[10, 20, 30, 40]);
+    let (picture, _) = read(&emf(&[transform, rectangle, eof()]));
+    let shape = shape(&picture.items[0]);
+    assert_eq!(shape.transform.a, 2.0);
+    assert_eq!(shape.transform.d, 2.0);
+    assert_eq!((shape.transform.e, shape.transform.f), (5.0, 7.0));
+}
+
+#[test]
+fn the_window_and_viewport_extents_scale_the_drawing() {
+    let map_mode = record(17, &[8]);
+    let window_org = record(10, &[10, 10]);
+    let window_ext = record(9, &[100, 100]);
+    let viewport_ext = record(11, &[200, 100]);
+    let rectangle = record(43, &[10, 20, 30, 40]);
+    let (picture, _) = read(&emf(&[
+        map_mode,
+        window_org,
+        window_ext,
+        viewport_ext,
+        rectangle,
+        eof(),
+    ]));
+    let shape = shape(&picture.items[0]);
+    // device = (logical - (10, 10)) * (2, 1)
+    assert_eq!((shape.transform.a, shape.transform.d), (2.0, 1.0));
+    assert_eq!((shape.transform.e, shape.transform.f), (-20.0, -10.0));
+}
+
+/// `EMR_EXTCREATEFONTINDIRECTW` selecting Calibri at 20 logical units.
+fn font(face: &str) -> Vec<u8> {
+    let mut bytes = vec![0_u8; 368];
+    bytes[0..4].copy_from_slice(&82_u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&368_u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&0_u32.to_le_bytes()); // ihFont
+    bytes[12..16].copy_from_slice(&(-20_i32).to_le_bytes()); // lfHeight
+    bytes[28..32].copy_from_slice(&400_u32.to_le_bytes()); // lfWeight
+    for (index, unit) in face.encode_utf16().enumerate() {
+        bytes[40 + index * 2..42 + index * 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// `EMR_EXTTEXTOUTW` with an `EmrText` header and the UTF-16 string at its end.
+fn text(reference: Point, content: &str) -> Vec<u8> {
+    let units: Vec<u16> = content.encode_utf16().collect();
+    let string_at = 80_usize;
+    let size = string_at + units.len() * 2;
+    let mut bytes = vec![0_u8; size];
+    bytes[0..4].copy_from_slice(&84_u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[24..28].copy_from_slice(&1_u32.to_le_bytes()); // iGraphicsMode
+    bytes[28..32].copy_from_slice(&1.0_f32.to_le_bytes()); // exScale
+    bytes[32..36].copy_from_slice(&1.0_f32.to_le_bytes()); // eyScale
+    bytes[36..40].copy_from_slice(&(reference.x as i32).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(reference.y as i32).to_le_bytes());
+    bytes[44..48].copy_from_slice(&(units.len() as u32).to_le_bytes());
+    bytes[48..52].copy_from_slice(&(string_at as u32).to_le_bytes());
+    for (index, unit) in units.iter().enumerate() {
+        bytes[string_at + index * 2..string_at + 2 + index * 2]
+            .copy_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn a_text_record_keeps_its_face_size_colour_and_anchor() {
+    let select = record(37, &[0]);
+    let colour = record(24, &[0x00FF_0000_u32 as i32]); // blue
+    let (picture, _) = read(&emf(&[
+        font("Calibri"),
+        select,
+        colour,
+        text(Point::new(5.0, 15.0), "Hello"),
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 1);
+    let item = &picture.items[0];
+    // The reference point anchors the line, so the translation carries it.
+    assert_eq!(
+        (item_transform(item).e, item_transform(item).f),
+        (5.0, 15.0)
+    );
+    let paragraph = paragraph(shape(item));
+    let Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a text run");
+    };
+    assert_eq!(run.text, "Hello");
+    assert_eq!(run.style.family.name, "Calibri");
+    assert_eq!(run.style.size, Twips::from_mm(20.0));
+    assert_eq!(run.style.color, Rgba::new(0, 0, 255, 255));
+    assert!(!run.style.bold);
+}
+
+fn item_transform(item: &ComposedItem) -> &ofdbox_folio_ir::Matrix {
+    match item {
+        ComposedItem::Shape(shape) => &shape.transform,
+        other => panic!("expected a shape, found {other:?}"),
+    }
+}
+
+#[test]
+fn bytes_that_are_neither_emf_nor_wmf_are_rejected() {
+    assert!(!ofdbox_folio_metafile::is_metafile(b"not a metafile"));
+    let mut store = ResourceStore::default();
+    let error = ofdbox_folio_metafile::read(b"not a metafile", &mut |image| store.add_image(image))
+        .expect_err("plain text is not a metafile");
+    assert_eq!(error, ofdbox_folio_metafile::Error::Format);
+}
+
+#[test]
+fn a_metafile_with_no_drawing_records_has_no_items() {
+    let (picture, store) = read(&emf(&[record(18, &[2]), eof()]));
+    assert!(picture.items.is_empty());
+    assert_eq!(picture.skipped, 0);
+    assert_eq!(store.images().count(), 0);
+}
+
+#[test]
+fn a_record_for_a_shape_the_reader_does_not_draw_is_counted() {
+    // EMR_PIE (47) is a drawing record this reader does not reproduce yet.
+    let (picture, _) = read(&emf(&[
+        record(47, &[0, 0, 10, 10, 0, 1_589_760, 3_153_000]),
+        eof(),
+    ]));
+    assert!(picture.items.is_empty());
+    assert_eq!(picture.skipped, 1);
+}
+
+/// A placeable Windows Metafile whose frame is 200 by 100 units at 1000 to the
+/// inch, so each unit is 0.0254 millimetres.
+fn wmf(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut file = vec![0_u8; 40];
+    file[0..4].copy_from_slice(&[0xD7, 0xCD, 0xC6, 0x9A]);
+    file[6..8].copy_from_slice(&0_i16.to_le_bytes());
+    file[8..10].copy_from_slice(&0_i16.to_le_bytes());
+    file[10..12].copy_from_slice(&200_i16.to_le_bytes());
+    file[12..14].copy_from_slice(&100_i16.to_le_bytes());
+    file[14..16].copy_from_slice(&1000_u16.to_le_bytes());
+    file[22..24].copy_from_slice(&1_u16.to_le_bytes());
+    file[24..26].copy_from_slice(&9_u16.to_le_bytes());
+    file[26..28].copy_from_slice(&0x0300_u16.to_le_bytes());
+    for record in records {
+        file.extend_from_slice(record);
+    }
+    file
+}
+
+fn wmf_record(function: u16, params: &[u8]) -> Vec<u8> {
+    let words = 3 + params.len().div_ceil(2);
+    let mut bytes = Vec::with_capacity(words * 2);
+    bytes.extend_from_slice(&(words as u32).to_le_bytes());
+    bytes.extend_from_slice(&function.to_le_bytes());
+    bytes.extend_from_slice(params);
+    if params.len() % 2 == 1 {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn wmf_words(function: u16, words: &[i16]) -> Vec<u8> {
+    let mut params = Vec::new();
+    for word in words {
+        params.extend_from_slice(&word.to_le_bytes());
+    }
+    wmf_record(function, &params)
+}
+
+#[test]
+fn a_wmf_polygon_uses_its_brush_and_the_placeable_frame() {
+    let (picture, _) = read(&wmf(&[
+        wmf_words(0x0103, &[8]),                         // SetMapMode(MM_ANISOTROPIC)
+        wmf_words(0x020B, &[0, 0]),                      // SetWindowOrg: Y, X
+        wmf_words(0x020C, &[100, 200]),                  // SetWindowExt: Y, X
+        wmf_words(0x02FC, &[0, 0, 255, 0]),              // CreateBrushIndirect: blue
+        wmf_words(0x012D, &[0]),                         // SelectObject(brush)
+        wmf_words(0x02FA, &[5, 0, 0, 0, 0]),             // CreatePenIndirect: null pen
+        wmf_words(0x012D, &[1]),                         // SelectObject(pen)
+        wmf_words(0x0324, &[3, 0, 0, 200, 0, 100, 100]), // Polygon
+        wmf_words(0x0000, &[]),
+    ]));
+    assert_eq!((picture.width, picture.height), (5.08, 2.54));
+    assert_eq!(picture.items.len(), 1);
+    let shape = shape(&picture.items[0]);
+    assert_eq!(shape.fill, Some(Paint::Color(Rgba::new(0, 0, 255, 255))));
+    assert!(shape.stroke.is_none());
+    assert_eq!((shape.transform.a, shape.transform.d), (0.0254, 0.0254));
+    let bounds = path(shape).bounds().expect("the polygon has bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, 0.0, 200.0, 100.0)
+    );
+}
+
+#[test]
+fn a_wmf_stretched_bitmap_is_drawn_at_its_destination() {
+    // DIB: 8 by 8, 24 bits per pixel, bottom-up rows of 24 bytes.
+    let mut dib = vec![0_u8; 40 + 8 * 24];
+    dib[0..4].copy_from_slice(&40_u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&8_i32.to_le_bytes());
+    dib[8..12].copy_from_slice(&8_i32.to_le_bytes());
+    dib[12..14].copy_from_slice(&1_u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&24_u16.to_le_bytes());
+    let mut params = Vec::new();
+    params.extend_from_slice(&0x00CC_0020_u32.to_le_bytes()); // ROP
+    for value in [0_u16, 8, 8, 0, 0, 8, 8, 0, 0] {
+        // ColorUsage, SrcHeight, SrcWidth, YSrc, XSrc, DestHeight, DestWidth, YDst, XDst
+        params.extend_from_slice(&value.to_le_bytes());
+    }
+    params.extend_from_slice(&dib);
+    let (picture, store) = read(&wmf(&[wmf_record(0x0F43, &params), wmf_words(0x0000, &[])]));
+    assert_eq!(picture.items.len(), 1);
+    let ComposedItem::Image(image) = &picture.items[0] else {
+        panic!("expected an image");
+    };
+    assert_eq!((image.rect.width, image.rect.height), (8.0, 8.0));
+    assert_eq!((image.transform.a, image.transform.d), (0.0254, 0.0254));
+    assert_eq!(
+        store
+            .image(image.asset)
+            .map(|asset| (asset.pixel_width, asset.pixel_height)),
+        Some((8, 8))
+    );
+}

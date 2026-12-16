@@ -1,0 +1,471 @@
+//! Reads EMF and WMF metafiles into composed IR pictures.
+//!
+//! Windows applications embed metafiles (Enhanced Metafiles, `EMF`, and the
+//! older Windows Metafiles, `WMF`) in documents as pictures that stay sharp at
+//! any size. This crate interprets their drawing records and produces the same
+//! composed items a presentation's own shapes become: paths with a fill and an
+//! outline, raster bitmaps taken from the metafile's DIB records, and single
+//! lines of text.
+//!
+//! Everything is expressed in the metafile's own millimetre space with the
+//! origin at the top left of its frame, so a caller places the result like any
+//! other picture:
+//!
+//! ```ignore
+//! let picture = ofdbox_folio_metafile::read(bytes, &mut |image| store.add_image(image))?;
+//! // picture.width by picture.height is the natural size in millimetres.
+//! ```
+//!
+//! Text records become flow boxes carrying the face, size and colour the
+//! metafile selected, because shaping and glyph placement belong to the layout
+//! engine; GDI's exact cell metrics are approximated by the engine's own font
+//! metrics.
+
+mod dib;
+mod emf;
+mod wmf;
+
+use std::fmt;
+use std::sync::Arc;
+
+use ofdbox_folio_ir::{
+    Align, AssetId, Autofit, Block, BoxWrap, ComposedImage, ComposedItem, ComposedShape, FillRule,
+    FlowBox, FontFamily, Geometry, ImageAsset, Inline, Insets, LineCap, LineJoin, Matrix, Paint,
+    ParaStyle, Paragraph, Path, Point, Rect, Rgba, Size, StrokePaint, StrokeStyle, TextRun,
+    TextStyle, Twips, VerticalAlign, WritingMode,
+};
+
+/// A metafile picture: its natural size and its drawing, in paint order.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// Natural width in millimetres (the metafile's frame).
+    pub width: f64,
+    /// Natural height in millimetres.
+    pub height: f64,
+    /// Drawing in millimetres from the frame's top-left corner.
+    pub items: Vec<ComposedItem>,
+    /// Drawing records the reader did not reproduce.
+    pub skipped: usize,
+}
+
+/// Why a metafile could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The bytes are neither an EMF nor a WMF.
+    Format,
+    /// The file is malformed.
+    Structure(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Format => write!(formatter, "not an EMF or WMF metafile"),
+            Self::Structure(message) => write!(formatter, "malformed metafile: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Whether the bytes start like an EMF or a WMF.
+pub fn is_metafile(data: &[u8]) -> bool {
+    emf::looks(data) || wmf::looks(data)
+}
+
+/// Read an EMF or WMF metafile into composed items.
+///
+/// `register` is called for every bitmap embedded in the metafile (its DIB
+/// records) and returns the asset id the produced picture should refer to.
+pub fn read(
+    data: &[u8],
+    register: &mut dyn FnMut(ImageAsset) -> AssetId,
+) -> Result<Picture, Error> {
+    if emf::looks(data) {
+        emf::read(data, register)
+    } else if wmf::looks(data) {
+        wmf::read(data, register)
+    } else {
+        Err(Error::Format)
+    }
+}
+
+/// How a text record's reference point sits horizontally on the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextAlignX {
+    /// The reference point is the start of the line.
+    Left,
+    /// The reference point is the middle of the line.
+    Center,
+    /// The reference point is the end of the line.
+    Right,
+}
+
+/// How a text record's reference point sits vertically on the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextAlignY {
+    /// The reference point is the top of the text cell.
+    Top,
+    /// The reference point is the baseline.
+    Baseline,
+    /// The reference point is the bottom of the text cell.
+    Bottom,
+}
+
+/// One text record's content.
+#[derive(Clone, Debug)]
+pub(crate) struct TextLine {
+    /// The characters to draw.
+    pub text: String,
+    /// Face name from the selected font, empty when it names none.
+    pub face: String,
+    /// Em size in the logical units of the metafile's device context.
+    pub em: f64,
+    /// Text colour.
+    pub color: Rgba,
+    /// Bold weight.
+    pub bold: bool,
+    /// Italic.
+    pub italic: bool,
+    /// Underline.
+    pub underline: bool,
+    /// Strike-through.
+    pub strike: bool,
+    /// Horizontal alignment of the reference point.
+    pub align_x: TextAlignX,
+    /// Vertical alignment of the reference point.
+    pub align_y: TextAlignY,
+    /// Extra rotation from the font's escapement or orientation, in radians.
+    pub rotation: f64,
+    /// The reference point, in logical units.
+    pub reference: Point,
+}
+
+/// A GDI pen as the metafile describes it.
+#[derive(Clone, Debug)]
+pub(crate) struct Pen {
+    /// Line colour.
+    pub color: Rgba,
+    /// Width in logical units.
+    pub width: f64,
+    /// Raw pen style word (`PS_*` flags).
+    pub style: u32,
+    /// Whether the pen draws nothing.
+    pub none: bool,
+}
+
+impl Default for Pen {
+    fn default() -> Self {
+        Self {
+            color: Rgba::BLACK,
+            width: 1.0,
+            style: 0,
+            none: false,
+        }
+    }
+}
+
+/// A GDI brush as the metafile describes it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Brush {
+    /// Fill colour; `None` fills nothing (a hollow brush, or a pattern this
+    /// reader does not paint).
+    pub fill: Option<Rgba>,
+}
+
+/// A GDI font as the metafile describes it.
+#[derive(Clone, Debug)]
+pub(crate) struct Font {
+    /// Face name (for example `Arial`).
+    pub face: String,
+    /// Height in logical units; negative means "character height".
+    pub height: f64,
+    /// Weight (`400` is regular, `700` is bold).
+    pub weight: u32,
+    /// Italic.
+    pub italic: bool,
+    /// Underline.
+    pub underline: bool,
+    /// Strike-through.
+    pub strike: bool,
+    /// Escapement in tenths of a degree.
+    pub escapement: f64,
+}
+
+impl Default for Font {
+    fn default() -> Self {
+        Self {
+            face: String::new(),
+            height: -16.0,
+            weight: 400,
+            italic: false,
+            underline: false,
+            strike: false,
+            escapement: 0.0,
+        }
+    }
+}
+
+/// An object a metafile created and can select again.
+#[derive(Clone, Debug)]
+pub(crate) enum Object {
+    /// A pen.
+    Pen(Pen),
+    /// A brush.
+    Brush(Brush),
+    /// A font.
+    Font(Font),
+}
+
+/// The pen's outline paint, or `None` when the pen draws nothing.
+pub(crate) fn stroke_of(pen: &Pen, scale: f64, miter_limit: f64) -> Option<StrokePaint> {
+    let style = pen.style & 0xF;
+    if pen.none || style == 5 {
+        return None;
+    }
+    let width_logical = if pen.width > 0.0 { pen.width } else { 1.0 };
+    let width = (width_logical * scale).max(0.02);
+    let geometric = pen.style & 0x1_0000 != 0;
+    let cap = if geometric {
+        if pen.style & 0x100 != 0 {
+            LineCap::Square
+        } else if pen.style & 0x200 != 0 {
+            LineCap::Butt
+        } else {
+            LineCap::Round
+        }
+    } else {
+        LineCap::Butt
+    };
+    let join = if geometric {
+        if pen.style & 0x1000 != 0 {
+            LineJoin::Bevel
+        } else if pen.style & 0x2000 != 0 {
+            LineJoin::Miter
+        } else {
+            LineJoin::Round
+        }
+    } else {
+        LineJoin::Miter
+    };
+    // The dash patterns are multiples of the pen width, as Windows defines them.
+    let multipliers: &[f64] = match style {
+        1 => &[4.0, 3.0],
+        2 => &[1.0, 3.0],
+        3 => &[4.0, 3.0, 1.0, 3.0],
+        4 => &[4.0, 3.0, 1.0, 3.0, 1.0, 3.0],
+        _ => &[],
+    };
+    let dash = multipliers.iter().map(|value| value * width).collect();
+    Some(StrokePaint {
+        paint: Paint::Color(pen.color),
+        style: StrokeStyle {
+            width,
+            cap,
+            join,
+            dash,
+            dash_offset: 0.0,
+            miter_limit: miter_limit.max(1.0),
+        },
+    })
+}
+
+/// A colour from a GDI `COLORREF` (`0x00BBGGRR`).
+pub(crate) fn colorref(value: u32) -> Rgba {
+    Rgba::new(
+        (value & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        ((value >> 16) & 0xFF) as u8,
+        255,
+    )
+}
+
+/// Little-endian readers that answer zero for bytes outside the record.
+pub(crate) fn u16_at(data: &[u8], offset: usize) -> u16 {
+    data.get(offset..offset + 2)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u16::from_le_bytes)
+}
+
+/// An `i16` field.
+pub(crate) fn i16_at(data: &[u8], offset: usize) -> i16 {
+    u16_at(data, offset) as i16
+}
+
+/// A `u32` field.
+pub(crate) fn u32_at(data: &[u8], offset: usize) -> u32 {
+    data.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// An `i32` field.
+pub(crate) fn i32_at(data: &[u8], offset: usize) -> i32 {
+    u32_at(data, offset) as i32
+}
+
+/// An `f32` field.
+pub(crate) fn f32_at(data: &[u8], offset: usize) -> f32 {
+    f32::from_bits(u32_at(data, offset))
+}
+
+/// The drawing surface an interpreter fills with items.
+pub(crate) struct Canvas<'a> {
+    /// The items produced so far.
+    pub items: Vec<ComposedItem>,
+    /// Drawing records that were not reproduced.
+    pub skipped: usize,
+    register: &'a mut dyn FnMut(ImageAsset) -> AssetId,
+}
+
+impl<'a> Canvas<'a> {
+    /// Start a picture whose bitmaps are registered through `register`.
+    pub fn new(register: &'a mut dyn FnMut(ImageAsset) -> AssetId) -> Self {
+        Self {
+            items: Vec::new(),
+            skipped: 0,
+            register,
+        }
+    }
+
+    /// Count one drawing record that was not reproduced.
+    pub fn skip(&mut self) {
+        self.skipped += 1;
+    }
+
+    /// A filled and/or stroked path; `transform` maps the path's own space to
+    /// the picture's millimetres.
+    pub fn path(
+        &mut self,
+        path: Path,
+        transform: Matrix,
+        fill: Option<Rgba>,
+        stroke: Option<StrokePaint>,
+        rule: FillRule,
+    ) {
+        if path.is_empty() || (fill.is_none() && stroke.is_none()) {
+            return;
+        }
+        self.items.push(ComposedItem::Shape(Box::new(ComposedShape {
+            geometry: Geometry::Path(Arc::new(path)),
+            transform,
+            fill: fill.map(Paint::Color),
+            stroke,
+            rule,
+            text: None,
+            link: None,
+            shadow: None,
+            text_shadow: None,
+        })));
+    }
+
+    /// A bitmap drawn into `rect` (in the metafile's logical units) under
+    /// `transform`.
+    pub fn image(&mut self, asset: ImageAsset, rect: Rect, transform: Matrix) {
+        let id = (self.register)(asset);
+        self.items.push(ComposedItem::Image(ComposedImage {
+            asset: id,
+            rect,
+            transform,
+            alpha: 1.0,
+            link: None,
+            shadow: None,
+        }));
+    }
+
+    /// A single line of text. `mapping` carries the metafile's logical space to
+    /// millimetres, so the reference point and the rotation come from it.
+    pub fn text(&mut self, line: &TextLine, mapping: Matrix) {
+        let text = line.text.trim_end_matches('\0');
+        if text.is_empty() {
+            return;
+        }
+        let reference = mapping.transform_point(line.reference);
+        let determinant = mapping.a * mapping.d - mapping.b * mapping.c;
+        let scale = determinant.abs().sqrt();
+        if !(scale.is_finite() && scale > 0.0)
+            || !reference.x.is_finite()
+            || !reference.y.is_finite()
+        {
+            return;
+        }
+        let em = if line.em > 0.0 { line.em } else { -line.em };
+        let em_mm = em * scale;
+        if !(em_mm.is_finite() && em_mm > 0.0) {
+            return;
+        }
+        let rotation = if mapping.a == 0.0 && mapping.b == 0.0 {
+            0.0
+        } else {
+            mapping.b.atan2(mapping.a)
+        } + line.rotation;
+        // The box is wide enough for any single line; its placement and the
+        // paragraph's alignment put the reference point where GDI put it.
+        let width = em_mm * (text.chars().count() as f64 * 1.4 + 8.0) + 40.0;
+        let height = em_mm * 1.8;
+        let (left, align) = match line.align_x {
+            TextAlignX::Left => (0.0, Align::Left),
+            TextAlignX::Center => (-width / 2.0, Align::Center),
+            TextAlignX::Right => (-width, Align::Right),
+        };
+        // The layout engine's first baseline sits at about four fifths of the em
+        // size below the top of the line.
+        let top = match line.align_y {
+            TextAlignY::Top => 0.0,
+            TextAlignY::Baseline => -em_mm * 0.8,
+            TextAlignY::Bottom => -em_mm,
+        };
+        let style = TextStyle {
+            family: FontFamily::new(if line.face.is_empty() {
+                "Arial".to_owned()
+            } else {
+                line.face.clone()
+            }),
+            size: Twips::from_mm(em_mm),
+            bold: line.bold,
+            italic: line.italic,
+            underline: line.underline,
+            strike: line.strike,
+            color: line.color,
+            ..TextStyle::default()
+        };
+        let paragraph = Paragraph {
+            style: ParaStyle {
+                align,
+                ..ParaStyle::default()
+            },
+            runs: vec![Inline::Text(TextRun::new(text, style))],
+            heading_level: None,
+            anchor: None,
+            mark: None,
+        };
+        let mut flow = FlowBox::new(Size::new(width, height), vec![Block::Paragraph(paragraph)]);
+        flow.insets = Insets {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        flow.wrap = BoxWrap::NoWrap;
+        flow.autofit = Autofit::None;
+        flow.writing_mode = WritingMode::Horizontal;
+        flow.columns = 1;
+        flow.anchor = VerticalAlign::Top;
+        // The reference point anchors the line; the box offset is applied in the
+        // line's own (rotated) frame, then the whole line is placed.
+        let transform = Matrix::translate(left, top)
+            .then(Matrix::rotate(rotation))
+            .then(Matrix::translate(reference.x, reference.y));
+        self.items.push(ComposedItem::Shape(Box::new(ComposedShape {
+            geometry: Geometry::Rect(Rect::new(0.0, 0.0, width, height)),
+            transform,
+            fill: None,
+            stroke: None,
+            rule: FillRule::NonZero,
+            text: Some(flow),
+            link: None,
+            shadow: None,
+            text_shadow: None,
+        })));
+    }
+}

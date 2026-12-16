@@ -68,6 +68,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
     )?;
     let mut document = ComposedDocument::new(Metadata::default());
     let mut media_cache: HashMap<String, AssetId> = HashMap::new();
+    let mut metafile_cache: HashMap<String, Arc<crate::slide::MetafilePicture>> = HashMap::new();
     let templates = load_layouts(
         &mut package,
         &relations,
@@ -76,6 +77,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
         color_map,
         &mut document.resources,
         &mut media_cache,
+        &mut metafile_cache,
         &mut diagnostics,
     )?;
     for (index, slide) in parts.slides.iter().enumerate() {
@@ -102,6 +104,7 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                                 &mut package,
                                 slide_relations.get(rel_id),
                                 &mut media_cache,
+                                &mut metafile_cache,
                                 &mut document.resources,
                                 effects,
                             )
@@ -227,6 +230,7 @@ fn load_layouts(
     color_map: ColorMap,
     resources: &mut ResourceStore,
     media_cache: &mut HashMap<String, AssetId>,
+    metafile_cache: &mut HashMap<String, Arc<crate::slide::MetafilePicture>>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<HashMap<String, Arc<SlideTemplate>>, PptxError> {
     let mut templates = HashMap::new();
@@ -261,6 +265,7 @@ fn load_layouts(
                     package,
                     master_relations.get(rel_id),
                     media_cache,
+                    metafile_cache,
                     resources,
                     effects,
                 )
@@ -297,6 +302,7 @@ fn load_layouts(
                         package,
                         layout_relations.get(rel_id),
                         media_cache,
+                        metafile_cache,
                         resources,
                         effects,
                     )
@@ -350,14 +356,17 @@ fn layout_parts(
         .collect()
 }
 
-/// Resolve a picture's relationship into an image asset, caching by part name.
+/// Resolve a picture's relationship into an image: a raster asset read from the
+/// package, or a vector metafile read into composed items. Raster images are
+/// cached by part name; metafile pictures are cached whole.
 fn resolve_image(
     package: &mut Package<'_>,
     relation: Option<&Relation>,
     cache: &mut HashMap<String, AssetId>,
+    metafiles: &mut HashMap<String, Arc<crate::slide::MetafilePicture>>,
     resources: &mut ResourceStore,
     effects: &[ofdbox_folio_ir::ImageEffect],
-) -> Result<AssetId, String> {
+) -> Result<crate::slide::ImageSource, String> {
     let relation = relation.ok_or_else(|| "a picture points at an unknown relationship".to_owned())?;
     if relation.external {
         return Err(format!(
@@ -370,12 +379,32 @@ fn resolve_image(
     if effects.is_empty()
         && let Some(asset) = cache.get(&relation.target)
     {
-        return Ok(*asset);
+        return Ok(crate::slide::ImageSource::Raster(*asset));
+    }
+    if let Some(picture) = metafiles.get(&relation.target) {
+        return Ok(crate::slide::ImageSource::Metafile(Arc::clone(picture)));
     }
     let bytes = package
         .read(&relation.target)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("the image part {} is missing", relation.target))?;
+    if ofdbox_folio_metafile::is_metafile(&bytes) {
+        let picture = ofdbox_folio_metafile::read(&bytes, &mut |image| resources.add_image(image))
+            .map_err(|error| {
+                format!(
+                    "the metafile {} could not be read ({error}); the picture was skipped",
+                    relation.target
+                )
+            })?;
+        let picture = Arc::new(crate::slide::MetafilePicture {
+            width: picture.width,
+            height: picture.height,
+            items: picture.items,
+            skipped: picture.skipped,
+        });
+        metafiles.insert(relation.target.clone(), Arc::clone(&picture));
+        return Ok(crate::slide::ImageSource::Metafile(picture));
+    }
     let format = detect_image_format(&bytes).ok_or_else(|| {
         format!(
             "the image format of {} is not supported yet; the picture was skipped",
@@ -396,7 +425,7 @@ fn resolve_image(
     if effects.is_empty() {
         cache.insert(relation.target.clone(), asset);
     }
-    Ok(asset)
+    Ok(crate::slide::ImageSource::Raster(asset))
 }
 
 /// Locate the presentation part through the package relationships.

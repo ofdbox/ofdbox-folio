@@ -33,8 +33,28 @@ const MAX_GROUP_DEPTH: u32 = 64;
 /// The resolver lives in [`crate::presentation`], which owns the package; the
 /// error string is user-facing and ends up in a diagnostic. `effects` are the
 /// `a:blip` colour effects (`a:duotone`, `a:lum`, ...) to bake into the asset.
+/// What a picture's relationship resolves to.
+pub(crate) enum ImageSource {
+    /// A raster image asset, with any `a:blip` colour effects already baked in.
+    Raster(AssetId),
+    /// A vector metafile read into composed items in its own millimetre space.
+    Metafile(Arc<MetafilePicture>),
+}
+
+/// A metafile picture: its natural size and its drawing.
+pub(crate) struct MetafilePicture {
+    /// Natural width in millimetres.
+    pub width: f64,
+    /// Natural height in millimetres.
+    pub height: f64,
+    /// Drawing in paint order, in millimetres from the frame's top-left corner.
+    pub items: Vec<ComposedItem>,
+    /// Drawing records that were not reproduced.
+    pub skipped: usize,
+}
+
 pub(crate) type ImageResolver<'a> =
-    &'a mut dyn FnMut(&str, &[ofdbox_folio_ir::ImageEffect]) -> Result<AssetId, String>;
+    &'a mut dyn FnMut(&str, &[ofdbox_folio_ir::ImageEffect]) -> Result<ImageSource, String>;
 
 /// What one slide part contributes to its composed page.
 pub(crate) struct SlideContent {
@@ -588,8 +608,8 @@ fn parse_picture(
         );
         return Ok(None);
     };
-    let asset = match resolve_image(&embed, &effects) {
-        Ok(asset) => asset,
+    let source = match resolve_image(&embed, &effects) {
+        Ok(source) => source,
         Err(message) => {
             ctx.warn(DiagnosticCode::Image, message);
             return Ok(None);
@@ -599,13 +619,89 @@ fn parse_picture(
         ctx.unplaced_shapes += 1;
         return Ok(None);
     }
-    Ok(Some(composed_picture(
-        asset,
-        crop.clamped(),
-        alpha,
-        xfrm,
-        shadow,
-    )))
+    Ok(Some(match source {
+        ImageSource::Raster(asset) => {
+            composed_picture(asset, crop.clamped(), alpha, xfrm, shadow)
+        }
+        ImageSource::Metafile(picture) => {
+            metafile_picture(&picture, crop.clamped(), alpha, xfrm, shadow, ctx)
+        }
+    }))
+}
+
+/// Place a vector metafile picture in its box: the metafile's own millimetres
+/// are scaled into the picture's extent and the box's transform puts it on the
+/// page, with the same crop arithmetic a raster picture gets.
+fn metafile_picture(
+    picture: &MetafilePicture,
+    crop: Crop,
+    alpha: f32,
+    xfrm: Xfrm,
+    shadow: Option<ofdbox_folio_ir::Shadow>,
+    ctx: &mut ParseCtx,
+) -> ComposedItem {
+    let width = xfrm.extent.width.max(0.0);
+    let height = xfrm.extent.height.max(0.0);
+    if shadow.is_some() {
+        ctx.warn(
+            DiagnosticCode::Approximation,
+            "a vector metafile picture's shadow is not drawn",
+        );
+    }
+    if picture.skipped > 0 {
+        ctx.warn(
+            DiagnosticCode::Image,
+            format!(
+                "{} drawing record(s) of a metafile picture were not reproduced",
+                picture.skipped
+            ),
+        );
+    }
+    let scaled = |box_width: f64, box_height: f64| {
+        Matrix::scale(
+            if picture.width > 0.0 {
+                box_width / picture.width
+            } else {
+                1.0
+            },
+            if picture.height > 0.0 {
+                box_height / picture.height
+            } else {
+                1.0
+            },
+        )
+    };
+    let items = picture.items.clone();
+    if crop.is_empty() {
+        return ComposedItem::Group(ComposedGroup {
+            // The items are in the metafile's own millimetres; the group scales
+            // them into the picture box and the box's transform places it.
+            transform: scaled(width, height).then(xfrm.matrix()),
+            clip: None,
+            opacity: alpha,
+            children: items,
+        });
+    }
+    let full_width = width / (1.0 - crop.left - crop.right).max(0.01);
+    let full_height = height / (1.0 - crop.top - crop.bottom).max(0.01);
+    let clip = Rect::new(0.0, 0.0, width, height).to_path();
+    ComposedItem::Group(ComposedGroup {
+        transform: xfrm.matrix(),
+        clip: Some(Arc::new(Clip {
+            path: Arc::new(clip),
+            rule: FillRule::NonZero,
+        })),
+        opacity: 1.0,
+        children: vec![ComposedItem::Group(ComposedGroup {
+            // Draw the uncropped picture at the size it would need and shift it
+            // by the crop, inside the clip.
+            transform: scaled(full_width, full_height)
+                .then(Matrix::translate(-crop.left * full_width, -crop.top * full_height)),
+            clip: None,
+            opacity: alpha,
+            children: items,
+        })],
+    })
 }
 
 pub(crate) fn parse_blip_fill(
