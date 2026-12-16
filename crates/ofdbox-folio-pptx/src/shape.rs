@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AssetId, Diagnostic, DiagnosticCode, GradientStop, LinearGradient, Matrix, Paint, Path, Point,
+    Diagnostic, DiagnosticCode, GradientStop, LinearGradient, Matrix, Paint, Path, Point,
     RadialGradient, Rgba, Shadow, Size, StrokePaint, StrokeStyle,
 };
 
@@ -27,10 +27,13 @@ use crate::slide::PageBackground;
 use crate::theme::{ColorMap, Theme, apply_color_transform};
 use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
 
-/// Resolves a picture's relationship id into an image asset, baking the given
-/// `a:blip` colour effects into it (see [`crate::slide::ImageResolver`]).
-pub(crate) type ImageLookup<'a> =
-    &'a mut dyn FnMut(&str, &[ofdbox_folio_ir::ImageEffect]) -> Result<AssetId, String>;
+/// Resolves a picture's relationship id into an image, baking the given
+/// `a:blip` colour effects into a raster image (see
+/// [`crate::slide::ImageResolver`]).
+pub(crate) type ImageLookup<'a> = &'a mut dyn FnMut(
+    &str,
+    &[ofdbox_folio_ir::ImageEffect],
+) -> Result<crate::slide::ImageSource, String>;
 
 /// Accumulated state for one part being parsed.
 #[derive(Default)]
@@ -883,7 +886,14 @@ fn parse_background_picture(
         return Ok(None);
     };
     let asset = match resolve_image(&embed, &effects) {
-        Ok(asset) => asset,
+        Ok(crate::slide::ImageSource::Raster(asset)) => asset,
+        Ok(crate::slide::ImageSource::Metafile(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a vector metafile background picture is not drawn yet",
+            );
+            return Ok(None);
+        }
         Err(message) => {
             ctx.warn(DiagnosticCode::Image, message);
             return Ok(None);

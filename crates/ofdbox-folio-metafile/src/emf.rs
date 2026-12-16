@@ -1,0 +1,948 @@
+//! The EMF (Enhanced Metafile) record interpreter.
+//!
+//! The records are read in order while a device context is kept: pens, brushes
+//! and fonts in an object table, the world transform, the window and viewport
+//! mapping, the text settings and (inside `BeginPath`/`EndPath`) the path being
+//! built. Every point is mapped from the record's logical coordinates to the
+//! picture's millimetres through that context.
+
+use std::sync::Arc;
+
+use ofdbox_folio_ir::{FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, Point, Rect};
+
+use crate::dib;
+use crate::{
+    Brush, Canvas, Error, Font, Object, Pen, Picture, TextAlignX, TextAlignY, TextLine, colorref,
+    f32_at, i16_at, i32_at, stroke_of, u16_at, u32_at,
+};
+
+/// The signature EMFs carry at offset 40.
+pub(crate) fn looks(data: &[u8]) -> bool {
+    data.len() >= 88 && data[0..4] == [1, 0, 0, 0] && &data[40..44] == b" EMF"
+}
+
+/// The device context a record draws with.
+#[derive(Clone)]
+struct Dc {
+    world: Matrix,
+    win_org: (f64, f64),
+    win_ext: (f64, f64),
+    vp_org: (f64, f64),
+    vp_ext: (f64, f64),
+    map_mode: u32,
+    pen: Pen,
+    brush: Brush,
+    font: Font,
+    text_color: ofdbox_folio_ir::Rgba,
+    text_align: u32,
+    poly_fill: i32,
+    miter_limit: f64,
+}
+
+impl Default for Dc {
+    fn default() -> Self {
+        Self {
+            world: Matrix::IDENTITY,
+            win_org: (0.0, 0.0),
+            win_ext: (1.0, 1.0),
+            vp_org: (0.0, 0.0),
+            vp_ext: (1.0, 1.0),
+            map_mode: 1,
+            pen: Pen::default(),
+            brush: Brush::default(),
+            font: Font::default(),
+            text_color: ofdbox_folio_ir::Rgba::BLACK,
+            text_align: 0,
+            poly_fill: 1,
+            miter_limit: 10.0,
+        }
+    }
+}
+
+/// How a record's logical coordinates become the picture's millimetres.
+struct Mapping {
+    mm_per_px: (f64, f64),
+    frame: (f64, f64),
+}
+
+impl Mapping {
+    /// The transform from the DC's logical space to millimetres, including the
+    /// world transform, the window/viewport mapping and the frame offset.
+    fn matrix(&self, dc: &Dc) -> Matrix {
+        let scale = if dc.map_mode == 7 || dc.map_mode == 8 {
+            let sx = if dc.win_ext.0 != 0.0 {
+                dc.vp_ext.0 / dc.win_ext.0
+            } else {
+                1.0
+            };
+            let sy = if dc.win_ext.1 != 0.0 {
+                dc.vp_ext.1 / dc.win_ext.1
+            } else {
+                1.0
+            };
+            Matrix::scale(sx, sy)
+        } else {
+            Matrix::IDENTITY
+        };
+        let viewport = Matrix::translate(-dc.win_org.0, -dc.win_org.1)
+            .then(scale)
+            .then(Matrix::translate(dc.vp_org.0, dc.vp_org.1));
+        dc.world
+            .then(viewport)
+            .then(Matrix::scale(self.mm_per_px.0, self.mm_per_px.1))
+            .then(Matrix::translate(-self.frame.0, -self.frame.1))
+    }
+}
+
+struct Emf<'r> {
+    canvas: Canvas<'r>,
+    mapping: Mapping,
+    dc: Dc,
+    saved: Vec<Dc>,
+    objects: Vec<Option<Object>>,
+    in_path: bool,
+    path: PathBuilder,
+    in_subpath: bool,
+    current: Point,
+}
+
+/// Read an EMF metafile.
+pub(crate) fn read(
+    data: &[u8],
+    register: &mut dyn FnMut(ImageAsset) -> ofdbox_folio_ir::AssetId,
+) -> Result<Picture, Error> {
+    if data.len() < 88 {
+        return Err(Error::Structure("the EMF header is truncated".to_owned()));
+    }
+    let frame = (
+        f64::from(i32_at(data, 24)) * 0.01,
+        f64::from(i32_at(data, 28)) * 0.01,
+        f64::from(i32_at(data, 32)) * 0.01,
+        f64::from(i32_at(data, 36)) * 0.01,
+    );
+    let bounds = (
+        f64::from(i32_at(data, 8)),
+        f64::from(i32_at(data, 12)),
+        f64::from(i32_at(data, 16)),
+        f64::from(i32_at(data, 20)),
+    );
+    let device = (f64::from(i32_at(data, 72)), f64::from(i32_at(data, 76)));
+    let millimetres = (f64::from(i32_at(data, 80)), f64::from(i32_at(data, 84)));
+    let width = (frame.2 - frame.0).max(0.0);
+    let height = (frame.3 - frame.1).max(0.0);
+    // Millimetres per reference-device pixel, from the header's device size;
+    // the bounds and frame stand in when the device is not given.
+    let mm_per_px = (
+        if device.0 > 0.0 && millimetres.0 > 0.0 {
+            millimetres.0 / device.0
+        } else if bounds.2 > bounds.0 {
+            width / (bounds.2 - bounds.0)
+        } else {
+            1.0
+        },
+        if device.1 > 0.0 && millimetres.1 > 0.0 {
+            millimetres.1 / device.1
+        } else if bounds.3 > bounds.1 {
+            height / (bounds.3 - bounds.1)
+        } else {
+            1.0
+        },
+    );
+    let mut emf = Emf {
+        canvas: Canvas::new(register),
+        mapping: Mapping {
+            mm_per_px,
+            frame: (frame.0, frame.1),
+        },
+        dc: Dc::default(),
+        saved: Vec::new(),
+        objects: Vec::new(),
+        in_path: false,
+        path: PathBuilder::new(),
+        in_subpath: false,
+        current: Point::new(0.0, 0.0),
+    };
+    emf.run(data);
+    Ok(Picture {
+        width,
+        height,
+        items: emf.canvas.items,
+        skipped: emf.canvas.skipped,
+    })
+}
+
+impl Emf<'_> {
+    fn run(&mut self, data: &[u8]) {
+        // Records follow the header record, whose own `nSize` says where.
+        let mut position = (u32_at(data, 4) as usize).clamp(88, data.len());
+        while position + 8 <= data.len() {
+            let kind = u32_at(data, position);
+            let size = u32_at(data, position + 4) as usize;
+            if size < 8 || position + size > data.len() {
+                break;
+            }
+            if kind == 14 {
+                break;
+            }
+            self.record(kind, &data[position..position + size]);
+            position += size;
+        }
+    }
+
+    fn transform(&self) -> Matrix {
+        self.mapping.matrix(&self.dc)
+    }
+
+    fn scale(&self) -> f64 {
+        let matrix = self.transform();
+        (matrix.a * matrix.d - matrix.b * matrix.c).abs().sqrt()
+    }
+
+    fn rule(&self) -> FillRule {
+        if self.dc.poly_fill == 1 {
+            FillRule::EvenOdd
+        } else {
+            FillRule::NonZero
+        }
+    }
+
+    /// Draw `path` with the current brush and/or pen.
+    fn emit(&mut self, path: Path, fill: bool, stroke: bool) {
+        if path.is_empty() {
+            return;
+        }
+        let transform = self.transform();
+        let fill_color = if fill { self.dc.brush.fill } else { None };
+        let stroke_paint = if stroke {
+            stroke_of(&self.dc.pen, self.scale(), self.dc.miter_limit)
+        } else {
+            None
+        };
+        let rule = self.rule();
+        self.canvas
+            .path(path, transform, fill_color, stroke_paint, rule);
+    }
+
+    /// Close the current path bracket and fill/stroke what it holds.
+    fn paint_path(&mut self, fill: bool, stroke: bool) {
+        let path = std::mem::replace(&mut self.path, PathBuilder::new()).into_path();
+        self.in_subpath = false;
+        self.emit(path, fill, stroke);
+    }
+
+    /// The points of a `Poly*` record.
+    fn points(record: &[u8], start: usize, count: usize, wide: bool) -> Vec<Point> {
+        let step = if wide { 8 } else { 4 };
+        let count = count.min(record.len().saturating_sub(start) / step);
+        (0..count)
+            .map(|index| {
+                let offset = start + index * step;
+                if wide {
+                    Point::new(
+                        f64::from(i32_at(record, offset)),
+                        f64::from(i32_at(record, offset + 4)),
+                    )
+                } else {
+                    Point::new(
+                        f64::from(i16_at(record, offset)),
+                        f64::from(i16_at(record, offset + 2)),
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// A `Polyline`/`Polygon` record: into the open path, or drawn at once.
+    fn polygon(&mut self, points: &[Point], close: bool) {
+        if points.is_empty() {
+            return;
+        }
+        if self.in_path {
+            self.path.move_to(points[0]);
+            for point in &points[1..] {
+                self.path.line_to(*point);
+            }
+            if close {
+                self.path.close();
+            }
+            self.current = *points.last().unwrap_or(&points[0]);
+            self.in_subpath = !close;
+            return;
+        }
+        let mut path = PathBuilder::new();
+        path.move_to(points[0]);
+        for point in &points[1..] {
+            path.line_to(*point);
+        }
+        if close {
+            path.close();
+        }
+        self.emit(path.into_path(), close, true);
+    }
+
+    fn polyline(&mut self, points: &[Point], continue_current: bool) {
+        if points.is_empty() {
+            return;
+        }
+        if self.in_path {
+            if !continue_current {
+                self.path.move_to(points[0]);
+                self.in_subpath = true;
+                for point in &points[1..] {
+                    self.path.line_to(*point);
+                }
+            } else {
+                for point in points {
+                    self.path.line_to(*point);
+                }
+            }
+            self.current = *points.last().unwrap_or(&points[0]);
+            return;
+        }
+        let mut path = PathBuilder::new();
+        if continue_current {
+            path.move_to(self.current);
+            for point in points {
+                path.line_to(*point);
+            }
+        } else {
+            path.move_to(points[0]);
+            for point in &points[1..] {
+                path.line_to(*point);
+            }
+        }
+        self.emit(path.into_path(), false, true);
+        self.current = *points.last().unwrap_or(&points[0]);
+    }
+
+    fn bezier(&mut self, points: &[Point], continue_current: bool) {
+        if points.is_empty() {
+            return;
+        }
+        let start = if continue_current {
+            Some(self.current)
+        } else {
+            Some(points[0])
+        };
+        let Some(start) = start else { return };
+        if self.in_path {
+            if !continue_current {
+                self.path.move_to(start);
+                self.in_subpath = true;
+            }
+            let mut index = if continue_current { 0 } else { 1 };
+            while index + 2 < points.len() {
+                self.path
+                    .cubic_to(points[index], points[index + 1], points[index + 2]);
+                index += 3;
+            }
+            self.current = *points.last().unwrap_or(&start);
+            return;
+        }
+        let mut path = PathBuilder::new();
+        path.move_to(start);
+        let first = if continue_current { 0 } else { 1 };
+        let mut index = first;
+        while index + 2 < points.len() {
+            path.cubic_to(points[index], points[index + 1], points[index + 2]);
+            index += 3;
+        }
+        self.emit(path.into_path(), false, true);
+        self.current = *points.last().unwrap_or(&start);
+    }
+
+    fn record(&mut self, kind: u32, record: &[u8]) {
+        match kind {
+            9 => {
+                self.dc.win_ext = (f64::from(i32_at(record, 8)), f64::from(i32_at(record, 12)));
+            }
+            10 => {
+                self.dc.win_org = (f64::from(i32_at(record, 8)), f64::from(i32_at(record, 12)));
+            }
+            11 => {
+                self.dc.vp_ext = (f64::from(i32_at(record, 8)), f64::from(i32_at(record, 12)));
+            }
+            12 => {
+                self.dc.vp_org = (f64::from(i32_at(record, 8)), f64::from(i32_at(record, 12)));
+            }
+            17 => {
+                self.dc.map_mode = u32_at(record, 8);
+                self.dc.win_ext = (1.0, 1.0);
+                self.dc.vp_ext = (1.0, 1.0);
+            }
+            19 => self.dc.poly_fill = i32_at(record, 8),
+            22 => self.dc.text_align = u32_at(record, 8),
+            24 => self.dc.text_color = colorref(u32_at(record, 8)),
+            35 => self.dc.world = xform_at(record, 8),
+            36 => {
+                let xform = xform_at(record, 8);
+                self.dc.world = match u32_at(record, 32) {
+                    1 => Matrix::IDENTITY,
+                    2 => xform.then(self.dc.world),
+                    3 => self.dc.world.then(xform),
+                    _ => xform,
+                };
+            }
+            58 => self.dc.miter_limit = f64::from(f32_at(record, 8)),
+            // GDICOMMENT, the clip records, the palette records and the drawing
+            // mode settings carry nothing this reader needs to draw with.
+            13 | 16 | 18 | 20 | 21 | 23 | 25 | 26 | 28 | 29 | 30 | 48 | 49 | 50 | 51 | 52 | 57
+            | 65 | 66 | 67 | 70 | 75 | 98 | 115 => {}
+            68 => {
+                // AbortPath
+                self.in_path = false;
+                self.path = PathBuilder::new();
+                self.in_subpath = false;
+            }
+            27 => {
+                // MoveToEx
+                let point = Point::new(f64::from(i32_at(record, 8)), f64::from(i32_at(record, 12)));
+                self.current = point;
+                if self.in_path {
+                    self.path.move_to(point);
+                    self.in_subpath = true;
+                }
+            }
+            54 => {
+                // LineTo
+                let point = Point::new(f64::from(i32_at(record, 8)), f64::from(i32_at(record, 12)));
+                if self.in_path {
+                    self.path.line_to(point);
+                    self.current = point;
+                } else {
+                    let mut path = PathBuilder::new();
+                    path.move_to(self.current);
+                    path.line_to(point);
+                    let built = path.into_path();
+                    self.emit(built, false, true);
+                    self.current = point;
+                }
+            }
+            33 => self.saved.push(self.dc.clone()),
+            34 => {
+                // RestoreDC: negative counts back from the top, positive is an
+                // absolute index into the saved stack.
+                let level = i32_at(record, 8);
+                let count = if level < 0 {
+                    (-level) as usize
+                } else {
+                    self.saved.len().saturating_sub(level as usize)
+                };
+                for _ in 0..count {
+                    if let Some(dc) = self.saved.pop() {
+                        self.dc = dc;
+                    }
+                }
+            }
+            37 => self.select_object(u32_at(record, 8)),
+            38 => {
+                // CreatePen: ihPen, lopnStyle, lopnWidth (POINTL), lopnColor
+                let handle = u32_at(record, 8);
+                let style = u32_at(record, 12);
+                let width = f64::from(i32_at(record, 16));
+                let color = colorref(u32_at(record, 24));
+                let none = style & 0xF == 5;
+                self.put(
+                    handle,
+                    Object::Pen(Pen {
+                        color,
+                        width,
+                        style,
+                        none,
+                    }),
+                );
+            }
+            39 => {
+                // CreateBrushIndirect
+                let handle = u32_at(record, 8);
+                let style = u32_at(record, 12);
+                let color = colorref(u32_at(record, 16));
+                let brush = match style {
+                    0 => Brush { fill: Some(color) },
+                    1 => Brush { fill: None },
+                    _ => Brush { fill: None },
+                };
+                self.put(handle, Object::Brush(brush));
+            }
+            40 => {
+                // DeleteObject
+                let handle = u32_at(record, 8) as usize;
+                if let Some(slot) = self.objects.get_mut(handle) {
+                    *slot = None;
+                }
+            }
+            42 => {
+                // Ellipse
+                let rect = bounds_of(record);
+                let path = ellipse_path(rect);
+                self.emit(path, true, true);
+            }
+            43 => {
+                // Rectangle
+                let rect = bounds_of(record);
+                let path = rect_path(rect);
+                self.emit(path, true, true);
+            }
+            44 => {
+                // RoundRect
+                let rect = bounds_of(record);
+                let radius = f64::from(i32_at(record, 24)).min(f64::from(i32_at(record, 28)));
+                let path = round_rect_path(rect, radius);
+                self.emit(path, true, true);
+            }
+            59 => {
+                // BeginPath
+                self.in_path = true;
+                self.path = PathBuilder::new();
+                self.in_subpath = false;
+            }
+            60 => self.in_path = false,
+            61 => {
+                if self.in_path {
+                    self.path.close();
+                    self.in_subpath = false;
+                }
+            }
+            62 => self.paint_path(true, false),
+            63 => self.paint_path(true, true),
+            64 => self.paint_path(false, true),
+            82 => self.create_font(record),
+            81 => self.stretch_dibits(record),
+            95 => {
+                // ExtCreatePen
+                let handle = u32_at(record, 8);
+                let style = u32_at(record, 28);
+                let width = f64::from(u32_at(record, 32));
+                let color = colorref(u32_at(record, 40));
+                let none = style & 0xF == 5;
+                self.put(
+                    handle,
+                    Object::Pen(Pen {
+                        color,
+                        width,
+                        style,
+                        none,
+                    }),
+                );
+            }
+            76 | 77 => {
+                // BitBlt / StretchBlt: writers often emit these with no source
+                // bits as markers; with bits they are not read yet.
+                let bits = u32_at(record, 96);
+                if bits != 0 {
+                    self.canvas.skip();
+                }
+            }
+            83 => self.text_record(record, false),
+            84 => self.text_record(record, true),
+            2 => {
+                // PolyBezier (32-bit points)
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, true);
+                self.bezier(&points, false);
+            }
+            3 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, true);
+                self.polygon(&points, true);
+            }
+            4 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, true);
+                self.polyline(&points, false);
+            }
+            5 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, true);
+                self.bezier(&points, true);
+            }
+            6 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, true);
+                self.polyline(&points, true);
+            }
+            7 | 8 => {
+                let wide = kind == 8;
+                let polygons = Self::polygons(record, wide);
+                self.poly_polygons(&polygons, kind == 7);
+            }
+            85 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, false);
+                self.bezier(&points, false);
+            }
+            86 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, false);
+                self.polygon(&points, true);
+            }
+            87 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, false);
+                self.polyline(&points, false);
+            }
+            88 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, false);
+                self.bezier(&points, true);
+            }
+            89 => {
+                let points = Self::points(record, 28, u32_at(record, 24) as usize, false);
+                self.polyline(&points, true);
+            }
+            90 | 91 => {
+                let polygons = Self::polygons(record, false);
+                self.poly_polygons(&polygons, kind == 90);
+            }
+            93 | 94 => {
+                // CreateMonobrush / CreateDibPatternBrush: a pattern fill this
+                // reader does not paint (the brush fills nothing).
+                let handle = u32_at(record, 8);
+                self.put(handle, Object::Brush(Brush { fill: None }));
+            }
+            _ => self.canvas.skip(),
+        }
+    }
+
+    /// The `PolyPolyline`/`PolyPolygon` records' point lists.
+    fn polygons(record: &[u8], wide: bool) -> Vec<Vec<Point>> {
+        let count = u32_at(record, 24) as usize;
+        let total = u32_at(record, 28) as usize;
+        let mut offset = 32 + count * 4;
+        let mut polygons = Vec::with_capacity(count.min(1024));
+        for index in 0..count.min(1024) {
+            offset = offset.min(record.len());
+            let points = Self::points(
+                record,
+                offset,
+                u32_at(record, 32 + index * 4) as usize,
+                wide,
+            );
+            let consumed = points.len() * if wide { 8 } else { 4 };
+            offset += consumed;
+            polygons.push(points);
+            if total == 0 {
+                break;
+            }
+        }
+        polygons
+    }
+
+    fn poly_polygons(&mut self, polygons: &[Vec<Point>], line: bool) {
+        for points in polygons {
+            if line {
+                self.polyline(points, false);
+            } else {
+                self.polygon(points, true);
+            }
+        }
+    }
+
+    fn put(&mut self, handle: u32, object: Object) {
+        let index = handle as usize;
+        if index >= 0x4000 {
+            return;
+        }
+        if self.objects.len() <= index {
+            self.objects.resize(index + 1, None);
+        }
+        self.objects[index] = Some(object);
+    }
+
+    fn select_object(&mut self, handle: u32) {
+        if handle & 0x8000_0000 != 0 {
+            let stock = handle & 0x7FFF_FFFF;
+            let gray = |level: u8| ofdbox_folio_ir::Rgba::new(level, level, level, 255);
+            match stock {
+                0 => {
+                    self.dc.brush = Brush {
+                        fill: Some(gray(255)),
+                    }
+                }
+                1 => {
+                    self.dc.brush = Brush {
+                        fill: Some(gray(192)),
+                    }
+                }
+                2 => {
+                    self.dc.brush = Brush {
+                        fill: Some(gray(128)),
+                    }
+                }
+                3 => {
+                    self.dc.brush = Brush {
+                        fill: Some(gray(64)),
+                    }
+                }
+                4 => {
+                    self.dc.brush = Brush {
+                        fill: Some(gray(0)),
+                    }
+                }
+                5 => self.dc.brush = Brush { fill: None },
+                6 => {
+                    self.dc.pen = Pen {
+                        color: gray(255),
+                        ..Pen::default()
+                    }
+                }
+                7 => self.dc.pen = Pen::default(),
+                8 => {
+                    self.dc.pen = Pen {
+                        none: true,
+                        ..Pen::default()
+                    }
+                }
+                0x0A..=0x10 => self.dc.font = Font::default(),
+                _ => {}
+            }
+            return;
+        }
+        match self
+            .objects
+            .get(handle as usize)
+            .and_then(Option::as_ref)
+            .cloned()
+        {
+            Some(Object::Pen(pen)) => self.dc.pen = pen,
+            Some(Object::Brush(brush)) => self.dc.brush = brush,
+            Some(Object::Font(font)) => self.dc.font = font,
+            None => {}
+        }
+    }
+
+    fn create_font(&mut self, record: &[u8]) {
+        let handle = u32_at(record, 8);
+        let height = f64::from(i32_at(record, 12));
+        let escapement = f64::from(i32_at(record, 20));
+        let weight = u32_at(record, 28);
+        let italic = record.get(32).copied().unwrap_or(0) != 0;
+        let underline = record.get(33).copied().unwrap_or(0) != 0;
+        let strike = record.get(34).copied().unwrap_or(0) != 0;
+        let mut face = String::new();
+        for index in 0..32 {
+            let offset = 40 + index * 2;
+            let unit = u16_at(record, offset);
+            if unit == 0 {
+                break;
+            }
+            face.push(char::from_u32(u32::from(unit)).unwrap_or('?'));
+        }
+        self.put(
+            handle,
+            Object::Font(Font {
+                face: face.trim().to_owned(),
+                height,
+                weight,
+                italic,
+                underline,
+                strike,
+                escapement,
+            }),
+        );
+    }
+
+    fn text_record(&mut self, record: &[u8], wide: bool) {
+        // EmrText: reference point at +36, character count at +44, string at
+        // +48, options at +52, Dx offsets at +72.
+        let count = u32_at(record, 44) as usize;
+        let string_at = u32_at(record, 48) as usize;
+        let options = u32_at(record, 52);
+        // ETO_GLYPH_INDEX: the string holds glyph indices, not characters.
+        if options & 0x10 != 0 || count == 0 || string_at == 0 {
+            self.canvas.skip();
+            return;
+        }
+        let text = if wide {
+            let mut units = Vec::with_capacity(count.min(record.len() / 2));
+            for index in 0..count {
+                let offset = string_at + index * 2;
+                if offset + 2 > record.len() {
+                    break;
+                }
+                units.push(u16_at(record, offset));
+            }
+            String::from_utf16_lossy(&units)
+        } else {
+            let end = (string_at + count).min(record.len());
+            record
+                .get(string_at..end)
+                .map(|bytes| bytes.iter().map(|byte| char::from(*byte)).collect())
+                .unwrap_or_default()
+        };
+        let reference = Point::new(f64::from(i32_at(record, 36)), f64::from(i32_at(record, 40)));
+        let height = self.dc.font.height;
+        let em = if height < 0.0 {
+            -height
+        } else if height > 0.0 {
+            height * 0.75
+        } else {
+            12.0
+        };
+        let align = self.dc.text_align;
+        let align_x = match align & 0x6 {
+            0x2 => TextAlignX::Right,
+            0x6 => TextAlignX::Center,
+            _ => TextAlignX::Left,
+        };
+        let align_y = match align & 0x18 {
+            0x8 => TextAlignY::Bottom,
+            0x18 => TextAlignY::Baseline,
+            _ => TextAlignY::Top,
+        };
+        let line = TextLine {
+            text,
+            face: self.dc.font.face.clone(),
+            em,
+            color: self.dc.text_color,
+            bold: self.dc.font.weight >= 600,
+            italic: self.dc.font.italic,
+            underline: self.dc.font.underline,
+            strike: self.dc.font.strike,
+            align_x,
+            align_y,
+            // GDI's escapement is in tenths of a degree, counterclockwise.
+            rotation: -(self.dc.font.escapement * 0.1).to_radians(),
+            reference,
+        };
+        let mapping = self.transform();
+        self.canvas.text(&line, mapping);
+    }
+
+    fn stretch_dibits(&mut self, record: &[u8]) {
+        // xDest, yDest, xSrc, ySrc, cxSrc, cySrc, offBmiSrc, cbBmiSrc,
+        // offBitsSrc, cbBitsSrc, iUsageSrc, dwRop, cxDest, cyDest.
+        let info = u32_at(record, 48) as usize;
+        let info_size = u32_at(record, 52) as usize;
+        let bits_at = u32_at(record, 56) as usize;
+        let bits_size = u32_at(record, 60) as usize;
+        let left = f64::from(i32_at(record, 24));
+        let top = f64::from(i32_at(record, 28));
+        let width = f64::from(i32_at(record, 72));
+        let height = f64::from(i32_at(record, 76));
+        if width <= 0.0 || height <= 0.0 || info == 0 || info + info_size > record.len() {
+            self.canvas.skip();
+            return;
+        }
+        let header = &record[info..info + info_size];
+        let bits = if bits_at != 0 && bits_size != 0 && bits_at + bits_size <= record.len() {
+            &record[bits_at..bits_at + bits_size]
+        } else if info + info_size <= record.len() {
+            &record[info + info_size..]
+        } else {
+            self.canvas.skip();
+            return;
+        };
+        let Some((file, pixel_width, pixel_height)) = dib::to_bmp(header, bits) else {
+            self.canvas.skip();
+            return;
+        };
+        let asset = ImageAsset::new(ImageFormat::Bmp, Arc::from(file), pixel_width, pixel_height);
+        // The destination offset belongs to the transform: a bitmap is drawn
+        // from the origin of its own rectangle.
+        let transform = Matrix::translate(left, top).then(self.transform());
+        self.canvas
+            .image(asset, Rect::new(0.0, 0.0, width, height), transform);
+    }
+}
+
+/// The world transform a record carries at `offset`: `x' = x*m11 + y*m21 + dx`.
+fn xform_at(record: &[u8], offset: usize) -> Matrix {
+    Matrix::new(
+        f64::from(f32_at(record, offset)),
+        f64::from(f32_at(record, offset + 4)),
+        f64::from(f32_at(record, offset + 8)),
+        f64::from(f32_at(record, offset + 12)),
+        f64::from(f32_at(record, offset + 16)),
+        f64::from(f32_at(record, offset + 20)),
+    )
+}
+
+/// The bounding rectangle a shape record carries at `[8..24)`.
+fn bounds_of(record: &[u8]) -> Rect {
+    let left = f64::from(i32_at(record, 8));
+    let top = f64::from(i32_at(record, 12));
+    let right = f64::from(i32_at(record, 16));
+    let bottom = f64::from(i32_at(record, 20));
+    Rect::new(
+        left.min(right),
+        top.min(bottom),
+        (right - left).abs(),
+        (bottom - top).abs(),
+    )
+}
+
+fn rect_path(rect: Rect) -> Path {
+    let mut path = PathBuilder::new();
+    path.move_to(Point::new(rect.x, rect.y));
+    path.line_to(Point::new(rect.x + rect.width, rect.y));
+    path.line_to(Point::new(rect.x + rect.width, rect.y + rect.height));
+    path.line_to(Point::new(rect.x, rect.y + rect.height));
+    path.close();
+    path.into_path()
+}
+
+/// An ellipse inscribed in `rect`, as four cubic Bézier curves.
+fn ellipse_path(rect: Rect) -> Path {
+    const KAPPA: f64 = 0.552_284_749_830_793_4;
+    let cx = rect.x + rect.width / 2.0;
+    let cy = rect.y + rect.height / 2.0;
+    let rx = rect.width / 2.0;
+    let ry = rect.height / 2.0;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let mut path = PathBuilder::new();
+    path.move_to(Point::new(cx + rx, cy));
+    path.cubic_to(
+        Point::new(cx + rx, cy + ky),
+        Point::new(cx + kx, cy + ry),
+        Point::new(cx, cy + ry),
+    );
+    path.cubic_to(
+        Point::new(cx - kx, cy + ry),
+        Point::new(cx - rx, cy + ky),
+        Point::new(cx - rx, cy),
+    );
+    path.cubic_to(
+        Point::new(cx - rx, cy - ky),
+        Point::new(cx - kx, cy - ry),
+        Point::new(cx, cy - ry),
+    );
+    path.cubic_to(
+        Point::new(cx + kx, cy - ry),
+        Point::new(cx + rx, cy - ky),
+        Point::new(cx + rx, cy),
+    );
+    path.close();
+    path.into_path()
+}
+
+/// A rectangle with rounded corners, as a path of lines and quarter arcs.
+fn round_rect_path(rect: Rect, radius: f64) -> Path {
+    let radius = radius.max(0.0).min(rect.width / 2.0).min(rect.height / 2.0);
+    if radius <= 0.0 {
+        return rect_path(rect);
+    }
+    const KAPPA: f64 = 0.552_284_749_830_793_4;
+    let k = radius * KAPPA;
+    let (left, top, right, bottom) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+    let mut path = PathBuilder::new();
+    path.move_to(Point::new(left + radius, top));
+    path.line_to(Point::new(right - radius, top));
+    path.cubic_to(
+        Point::new(right - radius + k, top),
+        Point::new(right, top + radius - k),
+        Point::new(right, top + radius),
+    );
+    path.line_to(Point::new(right, bottom - radius));
+    path.cubic_to(
+        Point::new(right, bottom - radius + k),
+        Point::new(right - radius + k, bottom),
+        Point::new(right - radius, bottom),
+    );
+    path.line_to(Point::new(left + radius, bottom));
+    path.cubic_to(
+        Point::new(left + radius - k, bottom),
+        Point::new(left, bottom - radius + k),
+        Point::new(left, bottom - radius),
+    );
+    path.line_to(Point::new(left, top + radius));
+    path.cubic_to(
+        Point::new(left, top + radius - k),
+        Point::new(left + radius - k, top),
+        Point::new(left + radius, top),
+    );
+    path.close();
+    path.into_path()
+}

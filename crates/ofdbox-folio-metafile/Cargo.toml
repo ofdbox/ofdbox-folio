@@ -1,0 +1,18 @@
+[package]
+name = "ofdbox-folio-metafile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "EMF and WMF metafile reader producing composed IR pictures for OFDBox Folio."
+keywords = ["emf", "wmf", "metafile", "document", "graphics"]
+categories = ["text-processing", "graphics"]
+
+[dependencies]
+ofdbox-folio-ir.workspace = true
+
+[lints]
+workspace = true
