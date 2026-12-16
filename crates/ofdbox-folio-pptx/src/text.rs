@@ -10,11 +10,11 @@
 //!
 //! - a theme font reference (`+mn-lt`, `+mj-ea`) that the theme cannot resolve
 //!   is counted and the default face is used;
-//! - `just`/`dist` anchoring is drawn as top anchoring, `dist` alignment as
-//!   justified, and paragraph spacing given as a percentage of the line height
-//!   is dropped;
-//! - a baseline shift is reduced to superscript/subscript, and small caps,
-//!   highlight, text outline and text effects are not drawn;
+//! - `just`/`dist` anchoring is drawn as top anchoring and `dist` alignment as
+//!   justified;
+//! - a baseline shift is reduced to superscript/subscript, and small caps and
+//!   highlight are not drawn; a text outline that is not a solid colour and
+//!   text effects are not drawn;
 //! - bullet pictures and fields are skipped.
 
 use ofdbox_folio_ir::{
@@ -70,6 +70,10 @@ pub(crate) struct ParaOverlay {
     pub space_before: Option<Twips>,
     /// Space after the paragraph.
     pub space_after: Option<Twips>,
+    /// Space before in hundredths of a line (`a:spcPct`).
+    pub space_before_lines: Option<f64>,
+    /// Space after in hundredths of a line (`a:spcPct`).
+    pub space_after_lines: Option<f64>,
     /// First-line indent.
     pub first_line_indent: Option<Twips>,
     /// Left indent.
@@ -93,6 +97,12 @@ impl ParaOverlay {
         if let Some(value) = self.space_after {
             style.space_after = value;
         }
+        if let Some(value) = self.space_before_lines {
+            style.space_before_lines = Some(value);
+        }
+        if let Some(value) = self.space_after_lines {
+            style.space_after_lines = Some(value);
+        }
         if let Some(value) = self.first_line_indent {
             style.first_line_indent = value;
         }
@@ -114,9 +124,19 @@ impl ParaOverlay {
         }
         if other.space_before.is_some() {
             self.space_before = other.space_before;
+            self.space_before_lines = None;
         }
         if other.space_after.is_some() {
             self.space_after = other.space_after;
+            self.space_after_lines = None;
+        }
+        if other.space_before_lines.is_some() {
+            self.space_before_lines = other.space_before_lines;
+            self.space_before = None;
+        }
+        if other.space_after_lines.is_some() {
+            self.space_after_lines = other.space_after_lines;
+            self.space_after = None;
         }
         if other.first_line_indent.is_some() {
             self.first_line_indent = other.first_line_indent;
@@ -513,7 +533,6 @@ impl Default for TextBody {
 
 impl TextBody {
     /// Turn the body into a flow box of the shape's extent.
-    ///
     /// The box's local space is the shape's local space, so the box transform
     /// stays the identity and the shape's own transform carries placement and
     /// rotation for both.
@@ -538,6 +557,99 @@ impl TextBody {
         flow.columns = self.columns;
         flow.wordart = self.wordart;
         flow
+    }
+}
+
+/// `a:bodyPr` properties a part declares; `None` fields are not declared here.
+///
+/// A layout placeholder overlays the master placeholder's declarations and a
+/// slide overlays its layout's, so unspecified attributes (anchor, insets,
+/// autofit) keep inheriting.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BodyOverlay {
+    /// Left inset, millimetres.
+    pub left: Option<f64>,
+    /// Top inset, millimetres.
+    pub top: Option<f64>,
+    /// Right inset, millimetres.
+    pub right: Option<f64>,
+    /// Bottom inset, millimetres.
+    pub bottom: Option<f64>,
+    /// Vertical anchor.
+    pub anchor: Option<VerticalAlign>,
+    /// Line wrapping.
+    pub wrap: Option<BoxWrap>,
+    /// Autofit mode.
+    pub autofit: Option<Autofit>,
+    /// Saved font scale of an `a:normAutofit`.
+    pub font_scale: Option<f64>,
+    /// Saved line-spacing reduction of an `a:normAutofit`.
+    pub spacing_reduction: Option<f64>,
+    /// Writing direction.
+    pub writing_mode: Option<WritingMode>,
+    /// Number of text columns.
+    pub columns: Option<u16>,
+    /// WordArt fit/warp.
+    pub wordart: Option<WordArt>,
+}
+
+impl BodyOverlay {
+    /// Lay `over` (a closer part's declarations) over this overlay.
+    pub fn merged_with(&self, over: &BodyOverlay) -> BodyOverlay {
+        BodyOverlay {
+            left: over.left.or(self.left),
+            top: over.top.or(self.top),
+            right: over.right.or(self.right),
+            bottom: over.bottom.or(self.bottom),
+            anchor: over.anchor.or(self.anchor),
+            wrap: over.wrap.or(self.wrap),
+            autofit: over.autofit.or(self.autofit),
+            font_scale: over.font_scale.or(self.font_scale),
+            spacing_reduction: over.spacing_reduction.or(self.spacing_reduction),
+            writing_mode: over.writing_mode.or(self.writing_mode),
+            columns: over.columns.or(self.columns),
+            wordart: over.wordart.or(self.wordart),
+        }
+    }
+
+    /// Apply these declarations onto a body; undeclared fields stay as they are.
+    pub fn apply(&self, body: &mut TextBody) {
+        if let Some(value) = self.left {
+            body.insets.left = value;
+        }
+        if let Some(value) = self.top {
+            body.insets.top = value;
+        }
+        if let Some(value) = self.right {
+            body.insets.right = value;
+        }
+        if let Some(value) = self.bottom {
+            body.insets.bottom = value;
+        }
+        if let Some(value) = self.anchor {
+            body.anchor = value;
+        }
+        if let Some(value) = self.wrap {
+            body.wrap = value;
+        }
+        if let Some(value) = self.autofit {
+            body.autofit = value;
+        }
+        if let Some(value) = self.font_scale {
+            body.font_scale = value;
+        }
+        if let Some(value) = self.spacing_reduction {
+            body.spacing_reduction = value;
+        }
+        if let Some(value) = self.writing_mode {
+            body.writing_mode = value;
+        }
+        if let Some(value) = self.columns {
+            body.columns = value;
+        }
+        if let Some(value) = self.wordart {
+            body.wordart = Some(value);
+        }
     }
 }
 
@@ -644,16 +756,14 @@ struct ParaDraft {
 pub(crate) fn parse_tx_body(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
-    base: Option<&TextBody>,
+    base: Option<&BodyOverlay>,
     template: Option<&TemplateText>,
 ) -> Result<TextBody, PptxError> {
-    let mut body = match base {
-        Some(base) => TextBody {
-            blocks: Vec::new(),
-            ..base.clone()
-        },
-        None => TextBody::default(),
-    };
+    let mut body = TextBody::default();
+    if let Some(base) = base {
+        base.apply(&mut body);
+    }
+    let mut body_overlay = BodyOverlay::default();
     let mut counters = BulletCounters::default();
     ctx.body_text_shadow = None;
     // The shape's own `a:lstStyle` refines the levels it inherits.
@@ -662,7 +772,9 @@ pub(crate) fn parse_tx_body(
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
-                "bodyPr" => parse_body_properties(reader, ctx, &element, true, &mut body)?,
+                "bodyPr" => {
+                    parse_body_properties(reader, ctx, &element, true, &mut body_overlay)?;
+                }
                 "lstStyle" => {
                     let over = parse_level_styles(reader, ctx)?;
                     template = Some(match template {
@@ -679,11 +791,14 @@ pub(crate) fn parse_tx_body(
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(element) => match element.local_name().as_ref() {
-                "bodyPr" => parse_body_properties(reader, ctx, &element, false, &mut body)?,
+                "bodyPr" => {
+                    parse_body_properties(reader, ctx, &element, false, &mut body_overlay)?;
+                }
                 "p" => body.blocks.push(Block::Paragraph(Paragraph::default())),
                 _ => {}
             },
             quick_xml::events::Event::End(_) => {
+                body_overlay.apply(&mut body);
                 apply_autofit_scale(&mut body);
                 body.text_shadow = ctx.body_text_shadow.take();
                 body.list_style = list_style;
@@ -706,16 +821,51 @@ pub(crate) fn parse_tx_body(
     }
 }
 
+/// Read a template placeholder's `p:txBody`: only its `a:bodyPr` declarations
+/// and `a:lstStyle` matter, since prompt text is never drawn.
+pub(crate) fn parse_placeholder_body(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+) -> Result<(BodyOverlay, Option<TemplateText>), PptxError> {
+    let mut overlay = BodyOverlay::default();
+    let mut list_style = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "bodyPr" => {
+                    parse_body_properties(reader, ctx, &element, true, &mut overlay)?;
+                }
+                "lstStyle" => list_style = Some(parse_level_styles(reader, ctx)?),
+                _ => skip_element(reader, &element)?,
+            },
+            quick_xml::events::Event::Empty(element) => match element.local_name().as_ref() {
+                "bodyPr" => {
+                    parse_body_properties(reader, ctx, &element, false, &mut overlay)?;
+                }
+                "lstStyle" => list_style = Some(TemplateText::default()),
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => {
+                return Ok((overlay, list_style.filter(|style| !style.is_empty())));
+            }
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("p:txBody has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A `a:normAutofit` carries the font scale and line-spacing reduction that
 /// PowerPoint settled on and renders as-is, so the body is scaled once here
 /// instead of being shrunk again by the layout.
-fn read_norm_autofit(element: &quick_xml::events::BytesStart<'_>, body: &mut TextBody) {
-    body.autofit = Autofit::None;
+fn read_norm_autofit(element: &quick_xml::events::BytesStart<'_>, overlay: &mut BodyOverlay) {
+    overlay.autofit = Some(Autofit::None);
     if let Some(scale) = attr_f64(element, "fontScale") {
-        body.font_scale = (scale / 100_000.0).clamp(0.05, 1.0);
+        overlay.font_scale = Some((scale / 100_000.0).clamp(0.05, 1.0));
     }
     if let Some(reduction) = attr_f64(element, "lnSpcReduction") {
-        body.spacing_reduction = (reduction / 100_000.0).clamp(0.0, 0.9);
+        overlay.spacing_reduction = Some((reduction / 100_000.0).clamp(0.0, 0.9));
     }
 }
 
@@ -822,26 +972,27 @@ fn reduce_line_spacing(blocks: &mut [Block], reduction: f64) {
     }
 }
 
-fn parse_body_properties(    reader: &mut XmlReader<'_>,
+fn parse_body_properties(
+    reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     element: &quick_xml::events::BytesStart<'_>,
     has_children: bool,
-    body: &mut TextBody,
+    overlay: &mut BodyOverlay,
 ) -> Result<(), PptxError> {
     if let Some(value) = attr_f64(element, "lIns") {
-        body.insets.left = emu_to_mm(value as i64);
+        overlay.left = Some(emu_to_mm(value as i64));
     }
     if let Some(value) = attr_f64(element, "tIns") {
-        body.insets.top = emu_to_mm(value as i64);
+        overlay.top = Some(emu_to_mm(value as i64));
     }
     if let Some(value) = attr_f64(element, "rIns") {
-        body.insets.right = emu_to_mm(value as i64);
+        overlay.right = Some(emu_to_mm(value as i64));
     }
     if let Some(value) = attr_f64(element, "bIns") {
-        body.insets.bottom = emu_to_mm(value as i64);
+        overlay.bottom = Some(emu_to_mm(value as i64));
     }
     if let Some(anchor) = attr(element, "anchor") {
-        body.anchor = match anchor.as_str() {
+        overlay.anchor = Some(match anchor.as_str() {
             "ctr" => VerticalAlign::Center,
             "b" => VerticalAlign::Bottom,
             "just" | "dist" => {
@@ -849,15 +1000,15 @@ fn parse_body_properties(    reader: &mut XmlReader<'_>,
                 VerticalAlign::Top
             }
             _ => VerticalAlign::Top,
-        };
+        });
     }
     if attr(element, "wrap").as_deref() == Some("none") {
-        body.wrap = BoxWrap::NoWrap;
+        overlay.wrap = Some(BoxWrap::NoWrap);
     }
     if let Some(vertical) = attr(element, "vert")
         && vertical != "horz"
     {
-        body.writing_mode = match vertical.as_str() {
+        overlay.writing_mode = Some(match vertical.as_str() {
             "vert" => WritingMode::Vert90,
             "vert270" => WritingMode::Vert270,
             "eaVert" => WritingMode::EastAsianVertical,
@@ -865,17 +1016,17 @@ fn parse_body_properties(    reader: &mut XmlReader<'_>,
                 ctx.approximated_writing_modes += 1;
                 WritingMode::Horizontal
             }
-        };
+        });
     }
     if let Some(columns) = attr_u64(element, "numCol") {
-        body.columns = u16::try_from(columns).unwrap_or(1).clamp(1, 16);
+        overlay.columns = Some(u16::try_from(columns).unwrap_or(1).clamp(1, 16));
     }
     // WordArt text is fitted to its shape box and may be warped by the
     // `a:prstTxWarp` child.
     let from_wordart = attr(element, "fromWordArt")
         .is_some_and(|value| value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true"));
     if from_wordart {
-        body.wordart = Some(WordArt::Plain);
+        overlay.wordart = Some(WordArt::Plain);
     }
     if !has_children {
         return Ok(());
@@ -883,20 +1034,26 @@ fn parse_body_properties(    reader: &mut XmlReader<'_>,
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
-                "noAutofit" => body.autofit = Autofit::None,
-                "normAutofit" => read_norm_autofit(&child, body),
-                "spAutoFit" => body.autofit = Autofit::Grow,
+                "noAutofit" => overlay.autofit = Some(Autofit::None),
+                "normAutofit" => read_norm_autofit(&child, overlay),
+                "spAutoFit" => overlay.autofit = Some(Autofit::Grow),
                 "prstTxWarp" => {
-                    body.wordart = read_tx_warp(&child, ctx, from_wordart);
+                    if let Some(wordart) = read_tx_warp(&child, ctx, from_wordart) {
+                        overlay.wordart = Some(wordart);
+                    }
                     skip_element(reader, &child)?;
                 }
                 _ => skip_element(reader, &child)?,
             },
             quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
-                "noAutofit" => body.autofit = Autofit::None,
-                "normAutofit" => read_norm_autofit(&child, body),
-                "spAutoFit" => body.autofit = Autofit::Grow,
-                "prstTxWarp" => body.wordart = read_tx_warp(&child, ctx, from_wordart),
+                "noAutofit" => overlay.autofit = Some(Autofit::None),
+                "normAutofit" => read_norm_autofit(&child, overlay),
+                "spAutoFit" => overlay.autofit = Some(Autofit::Grow),
+                "prstTxWarp" => {
+                    if let Some(wordart) = read_tx_warp(&child, ctx, from_wordart) {
+                        overlay.wordart = Some(wordart);
+                    }
+                }
                 _ => {}
             },
             quick_xml::events::Event::End(_) => return Ok(()),
@@ -1259,12 +1416,12 @@ fn parse_para_props(
                 }
                 "spcBef" => {
                     if let Some(spacing) = parse_paragraph_space(reader, ctx, &child, true)? {
-                        draft.paragraph.space_before = Some(spacing);
+                        apply_paragraph_space(&mut draft.paragraph, true, spacing);
                     }
                 }
                 "spcAft" => {
                     if let Some(spacing) = parse_paragraph_space(reader, ctx, &child, true)? {
-                        draft.paragraph.space_after = Some(spacing);
+                        apply_paragraph_space(&mut draft.paragraph, false, spacing);
                     }
                 }
                 "buNone" => {
@@ -1429,12 +1586,44 @@ fn parse_line_spacing(
     }
 }
 
+/// Paragraph spacing as written: an absolute size or a share of the line.
+enum ParagraphSpace {
+    /// Points (`a:spcPts`).
+    Points(Twips),
+    /// Hundredths of a line (`a:spcPct`), the unit `space_*_lines` uses.
+    Lines(f64),
+}
+
+/// Write a parsed paragraph spacing into the overlay's before or after slot.
+fn apply_paragraph_space(paragraph: &mut ParaOverlay, before: bool, spacing: ParagraphSpace) {
+    match spacing {
+        ParagraphSpace::Points(points) => {
+            if before {
+                paragraph.space_before = Some(points);
+                paragraph.space_before_lines = None;
+            } else {
+                paragraph.space_after = Some(points);
+                paragraph.space_after_lines = None;
+            }
+        }
+        ParagraphSpace::Lines(lines) => {
+            if before {
+                paragraph.space_before_lines = Some(lines);
+                paragraph.space_before = None;
+            } else {
+                paragraph.space_after_lines = Some(lines);
+                paragraph.space_after = None;
+            }
+        }
+    }
+}
+
 fn parse_paragraph_space(
     reader: &mut XmlReader<'_>,
-    ctx: &mut ParseCtx,
+    _ctx: &mut ParseCtx,
     _element: &quick_xml::events::BytesStart<'_>,
     has_children: bool,
-) -> Result<Option<Twips>, PptxError> {
+) -> Result<Option<ParagraphSpace>, PptxError> {
     if !has_children {
         return Ok(None);
     }
@@ -1445,13 +1634,16 @@ fn parse_paragraph_space(
                 match child.local_name().as_ref() {
                     "spcPts" => {
                         if let Some(value) = attr_f64(&child, "val") {
-                            spacing = Some(Twips::from_pt(value / 100.0));
+                            spacing = Some(ParagraphSpace::Points(Twips::from_pt(value / 100.0)));
                         }
                     }
                     "spcPct" => {
-                        // A percentage of the line height cannot become an
-                        // absolute space before the line height is known.
-                        ctx.percent_paragraph_spacing += 1;
+                        // `spcPct` is in thousandths of a percent; one line is
+                        // a hundred hundredths, so the ratio converts directly
+                        // into the layout's hundredths-of-a-line unit.
+                        if let Some(value) = attr_f64(&child, "val") {
+                            spacing = Some(ParagraphSpace::Lines(value / 1_000.0));
+                        }
                     }
                     _ => {}
                 }
@@ -1847,6 +2039,22 @@ mod tests {
         );
         assert_eq!(outline.color, Rgba::from_rgb(0, 0, 0));
         assert_eq!(run.style.color, Rgba::from_rgb(255, 102, 0));
+    }
+
+    #[test]
+    fn percentage_paragraph_spacing_becomes_a_share_of_the_line() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr><a:spcBef><a:spcPct val="20000"/></a:spcBef><a:spcAft><a:spcPct val="5000"/></a:spcAft></a:pPr><a:r><a:t>x</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(paragraph.style.space_before_lines, Some(20.0));
+        assert_eq!(paragraph.style.space_after_lines, Some(5.0));
+        assert_eq!(paragraph.style.space_before, Twips::ZERO);
+        assert_eq!(paragraph.style.space_after, Twips::ZERO);
     }
 
     #[test]

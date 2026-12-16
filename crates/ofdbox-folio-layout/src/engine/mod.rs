@@ -896,6 +896,12 @@ fn apply_paragraph_direct(base: &mut ParaStyle, over: &ParaStyle) {
     if over.space_after != direct.space_after {
         base.space_after = over.space_after;
     }
+    if over.space_before_lines.is_some() {
+        base.space_before_lines = over.space_before_lines;
+    }
+    if over.space_after_lines.is_some() {
+        base.space_after_lines = over.space_after_lines;
+    }
     if over.first_line_indent != direct.first_line_indent {
         base.first_line_indent = over.first_line_indent;
     }
