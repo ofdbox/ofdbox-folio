@@ -11,10 +11,12 @@
 //!
 //! - 3-D variants (`bar3DChart`, `line3DChart`, `pie3DChart`) are drawn flat;
 //! - a doughnut chart is drawn as a pie;
-//! - line-chart markers are not drawn, and a manual layout
-//!   (`c:layout/c:manualLayout`) is ignored in favour of the automatic one;
-//! - scatter, bubble, radar, area, stock, surface and pie-of-pie charts are
-//!   counted and skipped.
+//! - scatter and line series with markers draw the marker shapes from their
+//!   series properties, but marker fill pictures (`a:blipFill`) fall back to
+//!   the series colour, smooth curves are drawn straight and dashed or dotted
+//!   line patterns are drawn solid;
+//! - bubble, radar, area, stock, surface and pie-of-pie charts are counted
+//!   and skipped.
 
 use std::sync::Arc;
 
@@ -702,6 +704,11 @@ enum PlotKind {
     Line {
         grouping: Grouping,
     },
+    Scatter {
+        /// Whether the series are joined by lines (`c:scatterStyle` names a
+        /// line style beside the markers).
+        lines: bool,
+    },
     Pie,
 }
 
@@ -709,12 +716,73 @@ impl PlotKind {
     fn grouping(&self) -> Option<Grouping> {
         match self {
             Self::Bar { grouping, .. } | Self::Line { grouping } => Some(*grouping),
-            Self::Pie => None,
+            Self::Scatter { .. } | Self::Pie => None,
         }
     }
 
     fn is_pie(&self) -> bool {
         matches!(self, Self::Pie)
+    }
+}
+
+/// A chart marker symbol.
+#[derive(Clone, Copy, PartialEq)]
+enum MarkerSymbol {
+    Square,
+    Diamond,
+    Triangle,
+    Circle,
+    Plus,
+    Star,
+    Cross,
+    Dot,
+    Dash,
+    Auto,
+    None,
+}
+
+/// A series marker: shape, size in millimetres and its fill and outline.
+#[derive(Clone)]
+struct MarkerSpec {
+    symbol: MarkerSymbol,
+    size: f64,
+    fill: Option<Rgba>,
+    line: Option<(Rgba, f64)>,
+}
+
+/// Read a `c:marker` element.
+fn parse_marker(node: &Element, ctx: &ParseCtx) -> MarkerSpec {
+    let symbol = match node
+        .child("symbol")
+        .and_then(|symbol| symbol.val())
+        .unwrap_or("auto")
+    {
+        "square" => MarkerSymbol::Square,
+        "diamond" => MarkerSymbol::Diamond,
+        "triangle" => MarkerSymbol::Triangle,
+        "circle" => MarkerSymbol::Circle,
+        "plus" => MarkerSymbol::Plus,
+        "star" => MarkerSymbol::Star,
+        "x" => MarkerSymbol::Cross,
+        "dot" => MarkerSymbol::Dot,
+        "dash" => MarkerSymbol::Dash,
+        "none" => MarkerSymbol::None,
+        _ => MarkerSymbol::Auto,
+    };
+    let size = node
+        .child("size")
+        .and_then(|size| size.number())
+        .filter(|size| *size > 0.0)
+        .unwrap_or(5.0);
+    let (fill, line) = match node.child("spPr") {
+        Some(sp) => (fill_from(sp, ctx), line_from(sp, ctx).flatten()),
+        None => (None, None),
+    };
+    MarkerSpec {
+        symbol,
+        size: points_to_mm(size),
+        fill,
+        line,
     }
 }
 
@@ -794,8 +862,11 @@ impl AxisSpec {
 struct SeriesSpec {
     name: String,
     values: Vec<Option<f64>>,
+    /// Horizontal values of a scatter series (`c:xVal`).
+    x_values: Vec<Option<f64>>,
     fill: Option<Rgba>,
     line: Option<(Rgba, f64)>,
+    marker: Option<MarkerSpec>,
     point_fills: Vec<Option<Rgba>>,
     labels: Option<LabelSpec>,
 }
@@ -925,7 +996,7 @@ fn plot_kind(name: &str) -> Result<Option<PlotKind>, &'static str> {
             grouping: Grouping::Standard,
         })),
         "pieChart" | "pie3DChart" | "doughnutChart" => Ok(Some(PlotKind::Pie)),
-        "scatterChart" => Err("scatter"),
+        "scatterChart" => Ok(Some(PlotKind::Scatter { lines: true })),
         "bubbleChart" => Err("bubble"),
         "radarChart" => Err("radar"),
         "areaChart" | "area3DChart" => Err("area"),
@@ -1001,6 +1072,15 @@ fn parse_series(node: &Element, ctx: &ParseCtx) -> SeriesSpec {
         .unwrap_or_default();
     let values = node
         .child("val")
+        .or_else(|| node.child("yVal"))
+        .and_then(data_source)
+        .map(|source| match source {
+            Source::Numbers(values, _) => values,
+            Source::Text(_) => Vec::new(),
+        })
+        .unwrap_or_default();
+    let x_values = node
+        .child("xVal")
         .and_then(data_source)
         .map(|source| match source {
             Source::Numbers(values, _) => values,
@@ -1026,8 +1106,10 @@ fn parse_series(node: &Element, ctx: &ParseCtx) -> SeriesSpec {
     SeriesSpec {
         name,
         values,
+        x_values,
         fill,
         line,
+        marker: node.child("marker").map(|marker| parse_marker(marker, ctx)),
         point_fills,
         labels: node.child("dLbls").map(|labels| parse_labels(labels, ctx)),
     }
@@ -1151,6 +1233,33 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
                 grouping: grouping(plot_node, Grouping::Standard),
             }
         }
+        PlotKind::Scatter { .. } => {
+            let style = plot_node
+                .child("scatterStyle")
+                .and_then(|style| style.val())
+                .unwrap_or("lineMarker");
+            if style.starts_with("smooth") {
+                ctx.approximated_charts
+                    .insert("smooth chart lines are drawn straight".to_owned());
+            }
+            if plot_node
+                .all("ser")
+                .any(|ser| ser.child("smooth").map(|s| s.flag()).unwrap_or(false))
+            {
+                ctx.approximated_charts
+                    .insert("smooth chart lines are drawn straight".to_owned());
+            }
+            if plot_node
+                .all("ser")
+                .any(|ser| ser.child("spPr").is_some_and(|sp| sp.has("prstDash")))
+            {
+                ctx.approximated_charts
+                    .insert("dashed and dotted chart lines are drawn solid".to_owned());
+            }
+            PlotKind::Scatter {
+                lines: style.contains("line"),
+            }
+        }
         PlotKind::Pie => {
             if name == "pie3DChart" {
                 ctx.approximated_charts
@@ -1164,23 +1273,52 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
         }
     };
 
-    let series: Vec<SeriesSpec> = plot_node
+    let mut series: Vec<SeriesSpec> = plot_node
         .all("ser")
         .map(|ser| parse_series(ser, ctx))
         .collect();
     if series.is_empty() {
         return None;
     }
-    if matches!(kind, PlotKind::Line { .. }) && plot_node.all("ser").any(|ser| ser.has("marker")) {
-        ctx.approximated_charts
-            .insert("line chart markers are not drawn".to_owned());
+    // A scatter style that names markers draws a marker on every series; a
+    // series without its own marker gets the automatic symbol of its place.
+    if matches!(kind, PlotKind::Scatter { .. })
+        && plot_node
+            .child("scatterStyle")
+            .and_then(|style| style.val())
+            .unwrap_or("lineMarker")
+            .contains("Marker")
+    {
+        for (index, series) in series.iter_mut().enumerate() {
+            if series.marker.is_none() {
+                let symbol = match index % 5 {
+                    0 => MarkerSymbol::Square,
+                    1 => MarkerSymbol::Triangle,
+                    2 => MarkerSymbol::Circle,
+                    3 => MarkerSymbol::Diamond,
+                    _ => MarkerSymbol::Cross,
+                };
+                series.marker = Some(MarkerSpec {
+                    symbol,
+                    size: points_to_mm(5.0),
+                    fill: None,
+                    line: None,
+                });
+            }
+        }
     }
 
     // Axes: match the plot's axId references to the axis elements.
-    let mut axes: Vec<(String, AxisSpec)> = Vec::new();
+    let mut axes: Vec<(String, AxisSpec, String)> = Vec::new();
     for axis in &plot_area.children {
         if matches!(axis.name.as_str(), "catAx" | "dateAx" | "serAx" | "valAx") {
-            axes.push(parse_axis(axis, ctx));
+            let position = axis
+                .child("axPos")
+                .and_then(|position| position.val())
+                .unwrap_or("")
+                .to_owned();
+            let (id, parsed) = parse_axis(axis, ctx);
+            axes.push((id, parsed, position));
         }
     }
     let referenced: Vec<String> = plot_node
@@ -1189,12 +1327,62 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
         .collect();
     let find_axis = |want_value: bool| -> Option<AxisSpec> {
         axes.iter()
-            .find(|(id, axis)| referenced.contains(id) && axis.value == want_value)
-            .or_else(|| axes.iter().find(|(_, axis)| axis.value == want_value))
-            .map(|(_, axis)| axis.clone())
+            .find(|(id, axis, _)| referenced.contains(id) && axis.value == want_value)
+            .or_else(|| axes.iter().find(|(_, axis, _)| axis.value == want_value))
+            .map(|(_, axis, _)| axis.clone())
     };
-    let category_axis = find_axis(false).unwrap_or_default();
-    let value_axis = find_axis(true).unwrap_or_default();
+    let (category_axis, value_axis) = if matches!(kind, PlotKind::Scatter { .. }) {
+        // Both axes of a scatter chart are value axes: the bottom one is x
+        // and the left one is y.
+        let has = |id: &str| referenced.is_empty() || referenced.iter().any(|item| item == id);
+        let mut x: Option<(String, AxisSpec)> = None;
+        for (id, axis, position) in &axes {
+            if axis.value
+                && has(id)
+                && matches!(position.as_str(), "b" | "t")
+                && x.is_none()
+            {
+                x = Some((id.clone(), axis.clone()));
+            }
+        }
+        if x.is_none() {
+            for (id, axis, _) in &axes {
+                if axis.value && has(id) {
+                    x = Some((id.clone(), axis.clone()));
+                    break;
+                }
+            }
+        }
+        let x_id = x.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
+        let mut y: Option<AxisSpec> = None;
+        for (id, axis, position) in &axes {
+            if axis.value
+                && has(id)
+                && *id != x_id
+                && matches!(position.as_str(), "l" | "r")
+                && y.is_none()
+            {
+                y = Some(axis.clone());
+            }
+        }
+        if y.is_none() {
+            for (id, axis, _) in &axes {
+                if axis.value && has(id) && *id != x_id {
+                    y = Some(axis.clone());
+                    break;
+                }
+            }
+        }
+        (
+            x.map(|(_, axis)| axis).unwrap_or_default(),
+            y.unwrap_or_default(),
+        )
+    } else {
+        (
+            find_axis(false).unwrap_or_default(),
+            find_axis(true).unwrap_or_default(),
+        )
+    };
     let mut category_axis = category_axis;
     if matches!(kind, PlotKind::Pie) {
         category_axis.visible = false;
@@ -1657,13 +1845,66 @@ fn scale_of(plot: &PlotSpec) -> Scale {
     if !high.is_finite() {
         high = 0.0;
     }
+    scale_from_bounds(
+        &plot.value_axis,
+        low,
+        high,
+        matches!(grouping, Some(Grouping::PercentStacked)),
+        matches!(plot.kind, PlotKind::Scatter { .. }),
+    )
+}
+
+/// Scale one value axis to data bounds, honouring explicit limits and units.
+fn scale_from_bounds(
+    axis: &AxisSpec,
+    low: f64,
+    high: f64,
+    percent: bool,
+    headroom: bool,
+) -> Scale {
+    if percent {
+        return Scale {
+            min: 0.0,
+            max: 100.0,
+            ticks: (0..=5).map(|index| f64::from(index) * 20.0).collect(),
+            percent: true,
+            reversed: axis.reversed,
+        };
+    }
     // Bar and line charts include zero unless the data lies entirely on one
-    // side of it; PowerPoint's auto scaling does the same.
-    let data_low = low.min(0.0);
-    let data_high = high.max(0.0);
-    let axis = &plot.value_axis;
+    // side of it; PowerPoint's auto scaling does the same. Scatter charts
+    // leave a tenth of the data range as headroom before rounding to ticks.
+    let (data_low, data_high) = if headroom && axis.min.is_none() && axis.max.is_none() {
+        let pad = (high - low).abs() * 0.1;
+        let low = if low.is_finite() { (low - pad).min(0.0) } else { 0.0 };
+        let high = if high.is_finite() { (high + pad).max(0.0) } else { 0.0 };
+        (low, high)
+    } else {
+        (
+            if low.is_finite() { low.min(0.0) } else { 0.0 },
+            if high.is_finite() { high.max(0.0) } else { 0.0 },
+        )
+    };
+    let axis_range = (data_high - data_low).max(0.0);
     let explicit_unit = axis.unit.filter(|unit| unit.is_finite() && *unit > 0.0);
-    let step = explicit_unit.unwrap_or_else(|| nice_step((data_high - data_low).max(0.0)));
+    let step = if let Some(unit) = explicit_unit {
+        unit
+    } else if axis.max.is_some() && axis.min.is_none() {
+        // An explicit upper limit without a major unit: PowerPoint picks the
+        // smallest nice unit that divides the span into at most ten ticks.
+        let magnitude = 10_f64.powf((axis_range / 10.0).max(f64::MIN_POSITIVE).log10().floor());
+        let mut chosen = magnitude * 10.0;
+        for factor in [1.0, 2.0, 2.5, 5.0, 10.0] {
+            let candidate = factor * magnitude;
+            if axis_range / candidate <= 10.0 + 1e-9 {
+                chosen = candidate;
+                break;
+            }
+        }
+        chosen
+    } else {
+        nice_step(axis_range)
+    };
     let step = if step.is_finite() && step > 0.0 {
         step
     } else {
@@ -1689,8 +1930,25 @@ fn scale_of(plot: &PlotSpec) -> Scale {
         max,
         ticks,
         percent: false,
-        reversed: plot.value_axis.reversed,
+        reversed: axis.reversed,
     }
+}
+
+/// Scale the horizontal value axis of a scatter chart to its x data.
+fn scatter_x_scale(plot: &PlotSpec) -> Scale {
+    let low = plot
+        .series
+        .iter()
+        .flat_map(|series| series.x_values.iter().flatten().copied())
+        .filter(|value| value.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    let high = plot
+        .series
+        .iter()
+        .flat_map(|series| series.x_values.iter().flatten().copied())
+        .filter(|value| value.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    scale_from_bounds(&plot.category_axis, low, high, false, true)
 }
 
 /// Look up an accent colour: the colour map's slot first, then the default.
@@ -1950,6 +2208,8 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
         }
     );
     let scale = scale_of(plot);
+    let scatter_x = matches!(plot.kind, PlotKind::Scatter { .. });
+    let x_scale = scatter_x.then(|| scatter_x_scale(plot));
     let value_style = base.style(&plot.value_axis.props);
     let category_style = base.style(&plot.category_axis.props);
     let legend_style = chart
@@ -1990,9 +2250,34 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
         Vec::new()
     };
     let category_axis = category_axis_of(plot);
+    let x_ticks: Option<CategoryTicks> = x_scale.as_ref().map(|scale| {
+        let span = (scale.max - scale.min).max(f64::MIN_POSITIVE);
+        CategoryTicks {
+            positions: scale
+                .ticks
+                .iter()
+                .map(|tick| {
+                    let fraction = ((tick - scale.min) / span).clamp(0.0, 1.0);
+                    if scale.reversed { 1.0 - fraction } else { fraction }
+                })
+                .collect(),
+            labels: scale
+                .ticks
+                .iter()
+                .map(|tick| {
+                    format_number(*tick, plot.category_axis.format.as_deref())
+                })
+                .collect(),
+            rotation: plot.category_axis.label_rotation,
+        }
+    });
     let show_value_labels = has_value_axis && !tick_labels.is_empty() && plot.value_axis.visible;
+    let has_category_positions = match &x_ticks {
+        Some(ticks) => !ticks.labels.is_empty(),
+        None => category_axis.count() > 0,
+    };
     let show_category_labels =
-        has_value_axis && plot.category_axis.visible && category_axis.count() > 0;
+        has_value_axis && plot.category_axis.visible && has_category_positions;
     let rotated_labels = (plot.category_axis.label_rotation.abs() - 90.0).abs() < 1.0;
 
     // Axis titles.
@@ -2052,7 +2337,7 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
             0.0
         }
     } else if show_category_labels {
-        if rotated_labels {
+        if rotated_labels && !scatter_x {
             plot.categories
                 .iter()
                 .map(|label| text_width(label, category_style.size))
@@ -2227,16 +2512,20 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
     };
 
     let ticks = if has_value_axis {
-        category_ticks(
-            plot,
-            &category_axis,
-            &base,
-            if horizontal {
-                plot_rect.height
-            } else {
-                plot_rect.width
-            },
-        )
+        if let Some(ticks) = x_ticks {
+            ticks
+        } else {
+            category_ticks(
+                plot,
+                &category_axis,
+                &base,
+                if horizontal {
+                    plot_rect.height
+                } else {
+                    plot_rect.width
+                },
+            )
+        }
     } else {
         CategoryTicks::default()
     };
@@ -2329,9 +2618,22 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
                 (w * width).max(1.0),
                 (h * height).max(1.0),
             );
-            let pitch = legend_line + 0.585 * legend_size;
-            let rows = ((box_rect.height / pitch).floor() as usize).clamp(1, legend_entries.len());
-            let columns = legend_entries.len().div_ceil(rows);
+            let pitch = legend_line + 0.5 * legend_size;
+            let rows = ((((box_rect.height - legend_line).max(0.0)) / pitch).floor() as usize + 1)
+                .max(1)
+                .min(legend_entries.len());
+            let mut columns = legend_entries.len().div_ceil(rows);
+            // Narrow legend boxes keep a single column of entries.
+            let widest = legend_entries
+                .iter()
+                .map(|(name, _)| {
+                    swatch + 0.37 * legend_size + text_width(name, legend_size)
+                })
+                .fold(0.0, f64::max);
+            if widest > 0.0 {
+                let fitting = ((box_rect.width / widest).floor() as usize).max(1);
+                columns = columns.min(fitting);
+            }
             let column_width = box_rect.width / columns as f64;
             for (index, (name, colour)) in legend_entries.iter().enumerate() {
                 let row = index / columns;
@@ -2436,6 +2738,17 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
                 ctx,
             );
         }
+        PlotKind::Scatter { .. } => {
+            draw_scatter(
+                &mut items,
+                plot,
+                &layout,
+                &scale,
+                x_scale.as_ref().expect("scatter charts have an x scale"),
+                &base,
+                ctx,
+            );
+        }
         PlotKind::Pie => draw_pie(&mut items, plot, &layout, &base, ctx),
     }
 
@@ -2519,7 +2832,14 @@ fn legend_entries(chart: &Chart, ctx: &ParseCtx) -> Vec<(String, Rgba)> {
             .iter()
             .enumerate()
             .map(|(index, series)| {
-                let colour = series.fill.unwrap_or_else(|| accent(ctx, index));
+                let colour = match chart.plot.kind {
+                    PlotKind::Line { .. } | PlotKind::Scatter { .. } => series
+                        .line
+                        .map(|(colour, _)| colour)
+                        .or(series.fill)
+                        .unwrap_or_else(|| accent(ctx, index)),
+                    _ => series.fill.unwrap_or_else(|| accent(ctx, index)),
+                };
                 (series.name.clone(), colour)
             })
             .collect(),
@@ -2833,6 +3153,7 @@ fn draw_lines(
         let labels = series.labels.clone().or_else(|| plot.labels.clone());
         let mut builder = PathBuilder::new();
         let mut started = false;
+        let mut marker_points: Vec<Point> = Vec::new();
         for category in 0..count {
             let Some(fraction) = categories.position(category) else {
                 started = false;
@@ -2874,6 +3195,7 @@ fn draw_lines(
             };
             let x = rect.x + fraction * rect.width;
             let y = value_position(scale, &rect, false, clamped(scale, display));
+            marker_points.push(Point::new(x, y));
             if started {
                 builder.line_to(Point::new(x, y));
             } else {
@@ -2900,6 +3222,221 @@ fn draw_lines(
         let path = builder.into_path();
         if !path.is_empty() {
             items.push(stroked_path(path, (colour, width)));
+        }
+        if let Some(marker) = &series.marker {
+            for point in marker_points {
+                push_marker(items, point, marker, colour);
+            }
+        }
+    }
+}
+
+/// Draw a series marker centred on a data point.
+fn push_marker(
+    items: &mut Vec<ComposedItem>,
+    point: Point,
+    marker: &MarkerSpec,
+    fallback: Rgba,
+) {
+    let Some(path) = marker_path(point, marker.size, marker.symbol) else {
+        return;
+    };
+    items.push(filled_path(path.clone(), marker.fill.unwrap_or(fallback)));
+    if let Some((colour, width)) = marker.line {
+        items.push(stroked_path(path, (colour, width)));
+    }
+}
+
+/// The outline of one marker symbol, centred on `centre`.
+fn marker_path(centre: Point, size: f64, symbol: MarkerSymbol) -> Option<Path> {
+    let half = (size / 2.0).max(0.05);
+    let polygon = |points: &[(f64, f64)]| -> Path {
+        let mut builder = PathBuilder::new();
+        for (index, (x, y)) in points.iter().enumerate() {
+            let point = Point::new(centre.x + x * half, centre.y + y * half);
+            if index == 0 {
+                builder.move_to(point);
+            } else {
+                builder.line_to(point);
+            }
+        }
+        builder.close();
+        builder.into_path()
+    };
+    let path = match symbol {
+        MarkerSymbol::None => return None,
+        MarkerSymbol::Auto | MarkerSymbol::Square => {
+            polygon(&[(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
+        }
+        MarkerSymbol::Diamond => polygon(&[(0.0, -1.15), (1.15, 0.0), (0.0, 1.15), (-1.15, 0.0)]),
+        MarkerSymbol::Triangle => {
+            polygon(&[(0.0, -1.15), (1.0, 0.75), (-1.0, 0.75)])
+        }
+        MarkerSymbol::Circle => circle_path(centre, half),
+        MarkerSymbol::Dot => circle_path(centre, half * 0.55),
+        MarkerSymbol::Dash => polygon(&[(-1.0, -0.35), (1.0, -0.35), (1.0, 0.35), (-1.0, 0.35)]),
+        MarkerSymbol::Plus => polygon(&[
+            (-0.35, -1.0),
+            (0.35, -1.0),
+            (0.35, -0.35),
+            (1.0, -0.35),
+            (1.0, 0.35),
+            (0.35, 0.35),
+            (0.35, 1.0),
+            (-0.35, 1.0),
+            (-0.35, 0.35),
+            (-1.0, 0.35),
+            (-1.0, -0.35),
+            (-0.35, -0.35),
+        ]),
+        MarkerSymbol::Cross => polygon(&[
+            (-0.25, -1.0),
+            (0.25, -1.0),
+            (1.0, -0.25),
+            (1.0, 0.25),
+            (0.25, 1.0),
+            (-0.25, 1.0),
+            (-1.0, 0.25),
+            (-1.0, -0.25),
+        ]),
+        MarkerSymbol::Star => {
+            let mut points = Vec::with_capacity(10);
+            for index in 0..10 {
+                let angle =
+                    -std::f64::consts::FRAC_PI_2 + index as f64 * std::f64::consts::PI / 5.0;
+                let radius = if index % 2 == 0 { 1.15 } else { 0.46 };
+                points.push((radius * angle.cos(), radius * angle.sin()));
+            }
+            polygon(&points)
+        }
+    };
+    Some(path)
+}
+
+/// A circle as four cubic Bézier arcs.
+fn circle_path(centre: Point, radius: f64) -> Path {
+    let k = 0.552_284_749_830_793_4 * radius;
+    let mut builder = PathBuilder::new();
+    builder.move_to(Point::new(centre.x + radius, centre.y));
+    builder.cubic_to(
+        Point::new(centre.x + radius, centre.y + k),
+        Point::new(centre.x + k, centre.y + radius),
+        Point::new(centre.x, centre.y + radius),
+    );
+    builder.cubic_to(
+        Point::new(centre.x - k, centre.y + radius),
+        Point::new(centre.x - radius, centre.y + k),
+        Point::new(centre.x - radius, centre.y),
+    );
+    builder.cubic_to(
+        Point::new(centre.x - radius, centre.y - k),
+        Point::new(centre.x - k, centre.y - radius),
+        Point::new(centre.x, centre.y - radius),
+    );
+    builder.cubic_to(
+        Point::new(centre.x + k, centre.y - radius),
+        Point::new(centre.x + radius, centre.y - k),
+        Point::new(centre.x + radius, centre.y),
+    );
+    builder.close();
+    builder.into_path()
+}
+
+/// Draw a scatter chart: straight series lines through the (x, y) pairs and
+/// the series markers.
+#[allow(clippy::too_many_arguments)]
+fn draw_scatter(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    y_scale: &Scale,
+    x_scale: &Scale,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let x_span = (x_scale.max - x_scale.min).max(f64::MIN_POSITIVE);
+    let y_span = (y_scale.max - y_scale.min).max(f64::MIN_POSITIVE);
+    let point_of = |x: f64, y: f64| -> Option<Point> {
+        let mut x_fraction = (x - x_scale.min) / x_span;
+        let mut y_fraction = (y - y_scale.min) / y_span;
+        if !(0.0..=1.0).contains(&x_fraction) || !(0.0..=1.0).contains(&y_fraction) {
+            return None;
+        }
+        if x_scale.reversed {
+            x_fraction = 1.0 - x_fraction;
+        }
+        if y_scale.reversed {
+            y_fraction = 1.0 - y_fraction;
+        }
+        Some(Point::new(
+            rect.x + x_fraction * rect.width,
+            rect.bottom() - y_fraction * rect.height,
+        ))
+    };
+    let draw_connecting_lines = matches!(plot.kind, PlotKind::Scatter { lines: true });
+    for (series_index, series) in plot.series.iter().enumerate() {
+        let colour = series
+            .line
+            .map(|(colour, _)| colour)
+            .unwrap_or_else(|| series.fill.unwrap_or_else(|| accent(ctx, series_index)));
+        let width = series
+            .line
+            .map(|(_, width)| width)
+            .unwrap_or_else(|| points_to_mm(2.25));
+        let labels = series.labels.clone().or_else(|| plot.labels.clone());
+        let mut builder = PathBuilder::new();
+        let mut started = false;
+        let mut index_points: Vec<(usize, Point)> = Vec::new();
+        for (index, y) in series.values.iter().enumerate() {
+            let (Some(y), Some(Some(x))) = (y, series.x_values.get(index)) else {
+                started = false;
+                continue;
+            };
+            let Some(point) = point_of(*x, *y) else {
+                started = false;
+                continue;
+            };
+            index_points.push((index, point));
+            if draw_connecting_lines {
+                if started {
+                    builder.line_to(point);
+                } else {
+                    builder.move_to(point);
+                    started = true;
+                }
+            }
+        }
+        if draw_connecting_lines {
+            let path = builder.into_path();
+            if !path.is_empty() {
+                items.push(stroked_path(path, (colour, width)));
+            }
+        }
+        if let Some(marker) = &series.marker {
+            for (index, point) in &index_points {
+                push_marker(items, *point, marker, colour);
+                if let Some(labels) = &labels
+                    && labels.shown()
+                    && let Some(Some(value)) = series.values.get(*index)
+                {
+                    let style = base.style(&labels.props);
+                    let parts = label_text(
+                        labels,
+                        &series.name,
+                        *index,
+                        &plot.categories,
+                        *value,
+                        *value,
+                    );
+                    let height = line_height(style.size) * parts.len() as f64;
+                    let centre = Point::new(
+                        point.x,
+                        point.y - 0.2 * style.size - height / 2.0,
+                    );
+                    items.extend(label_items(&parts, &style, centre));
+                }
+            }
         }
     }
 }
@@ -3014,6 +3551,20 @@ fn draw_axes(
                 )
             };
             items.push(item);
+        }
+    }
+    if matches!(plot.kind, PlotKind::Scatter { .. }) && plot.category_axis.gridlines {
+        let colour = plot.category_axis.grid_colour.unwrap_or(Rgba::BLACK);
+        let stroke = (colour, points_to_mm(0.75));
+        for fraction in &ticks.positions {
+            let x = rect.x + fraction * rect.width;
+            items.push(stroked_path(
+                line_path(
+                    Point::new(x, rect.y),
+                    Point::new(x, rect.bottom()),
+                ),
+                stroke,
+            ));
         }
     }
     if let Some((colour, width)) = plot.value_axis.outline() {
@@ -3158,8 +3709,37 @@ fn draw_axes(
 
 #[cfg(test)]
 mod tests {
-    use super::{Point, slice_path};
+    use super::{
+        AxisSpec, MarkerSymbol, Point, marker_path, scale_from_bounds, slice_path,
+    };
     use ofdbox_folio_ir::PathSegment;
+
+    #[test]
+    fn a_scatter_axis_with_an_explicit_max_uses_unit_ticks() {
+        let axis = AxisSpec {
+            max: Some(9.0),
+            ..AxisSpec::default()
+        };
+        let scale = scale_from_bounds(&axis, 0.0, 7.83, false, true);
+        assert_eq!(scale.ticks.len(), 10);
+        assert_eq!(scale.ticks.first(), Some(&9.0));
+        assert_eq!(scale.ticks.last(), Some(&0.0));
+    }
+
+    #[test]
+    fn scatter_data_gets_headroom_before_rounding() {
+        let scale = scale_from_bounds(&AxisSpec::default(), 4.57, 28.58, false, true);
+        assert_eq!(scale.min, 0.0);
+        assert_eq!(scale.max, 35.0);
+    }
+
+    #[test]
+    fn a_circle_marker_is_a_closed_path() {
+        let path = marker_path(Point::new(0.0, 0.0), 2.0, MarkerSymbol::Circle)
+            .expect("the circle symbol has a path");
+        assert!(!path.is_empty());
+    }
+
 
     #[test]
     fn a_quarter_slice_follows_the_circle() {
