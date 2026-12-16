@@ -1941,6 +1941,16 @@ impl<'a> Engine<'a> {
         if pending.is_empty() {
             return;
         }
+        // Decorations span the whole run, so note its bounds before the glyphs
+        // are moved into the run.
+        let run_left = pending
+            .iter()
+            .map(|(_, _, x, _)| *x)
+            .fold(f64::INFINITY, f64::min);
+        let run_right = pending
+            .iter()
+            .map(|(_, _, x, advance)| x + advance)
+            .fold(f64::NEG_INFINITY, f64::max);
         let mut text = String::with_capacity(pending.len());
         let mut glyphs = Vec::with_capacity(pending.len());
         let mut clusters = Vec::with_capacity(pending.len());
@@ -1995,6 +2005,29 @@ impl<'a> Engine<'a> {
             stroke,
         };
         self.page.scene.children.push(Element::Text(element));
+        // Underline and strikethrough are drawn as thin filled rules across
+        // the run, just below the baseline and through the glyph bodies.
+        if style.underline || style.strike {
+            let thickness = (size * 0.06).max(0.05);
+            if style.underline {
+                self.page.scene.children.push(Self::rule_element(
+                    run_left,
+                    run_right,
+                    baseline + size * 0.09,
+                    thickness,
+                    style.color,
+                ));
+            }
+            if style.strike {
+                self.page.scene.children.push(Self::rule_element(
+                    run_left,
+                    run_right,
+                    baseline - size * 0.3,
+                    thickness,
+                    style.color,
+                ));
+            }
+        }
         let bbox = text_bbox(&run, size, transform);
         self.page.items.push(TextItem {
             run,
@@ -2003,6 +2036,24 @@ impl<'a> Engine<'a> {
             font,
             font_size: size,
         });
+    }
+
+    /// A filled horizontal rule from `left` to `right`, spanning
+    /// `thickness` downwards from `top`.
+    fn rule_element(left: f64, right: f64, top: f64, thickness: f64, color: Rgba) -> Element {
+        let mut path = Path::new();
+        path.move_to(Point::new(left, top));
+        path.line_to(Point::new(right, top));
+        path.line_to(Point::new(right, top + thickness));
+        path.line_to(Point::new(left, top + thickness));
+        path.close();
+        Element::Path(PathElement {
+            path: Arc::new(path),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(color)),
+            stroke: None,
+            rule: FillRule::NonZero,
+        })
     }
 
     /// Place an inline image: its bottom edge sits on the baseline.
