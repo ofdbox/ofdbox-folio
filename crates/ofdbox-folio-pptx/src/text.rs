@@ -944,9 +944,12 @@ fn reduce_line_spacing(blocks: &mut [Block], reduction: f64) {
         match block {
             Block::Paragraph(paragraph) => {
                 paragraph.style.line_spacing = match paragraph.style.line_spacing {
-                    LineSpacing::Single => LineSpacing::Multiple(1.0 - reduction),
+                    LineSpacing::Single => LineSpacing::MultipleEm(1.0 - reduction),
                     LineSpacing::Multiple(value) => {
                         LineSpacing::Multiple((value * (1.0 - reduction)).max(0.1))
+                    }
+                    LineSpacing::MultipleEm(value) => {
+                        LineSpacing::MultipleEm((value * (1.0 - reduction)).max(0.1))
                     }
                     LineSpacing::Exact(value) => {
                         LineSpacing::Exact(scale_twips(value, 1.0 - reduction))
@@ -1268,6 +1271,11 @@ fn resolve_paragraph(draft: &mut ParaDraft, ctx: &ParseCtx, template: Option<&Te
     level.run.apply(&mut run);
     draft.paragraph.apply(&mut style);
     draft.run.apply(&mut run);
+    // PowerPoint's single line spacing is the larger of the font's own line
+    // height and 1.2 times the font size.
+    if style.line_spacing == LineSpacing::Single {
+        style.line_spacing = LineSpacing::MultipleEm(1.0);
+    }
     draft.style = style;
     draft.default_run = Some(run);
     draft.size_declared = level.run.size.is_some() || draft.run.size.is_some();
@@ -1566,7 +1574,8 @@ fn parse_line_spacing(
                 match child.local_name().as_ref() {
                     "spcPct" => {
                         if let Some(value) = attr_f64(&child, "val") {
-                            spacing = Some(LineSpacing::Multiple(value / 100_000.0));
+                            // A share of PowerPoint's single line.
+                            spacing = Some(LineSpacing::MultipleEm(value / 100_000.0));
                         }
                     }
                     "spcPts" => {
@@ -2088,7 +2097,12 @@ mod tests {
         };
         // 20 pt at 80 %.
         assert_eq!(run.style.size, Twips::from_pt(16.0));
-        assert_eq!(paragraph.style.line_spacing, LineSpacing::Multiple(0.8));
+        // Default spacing is one single line, reduced by 20 %.
+        assert!(
+            matches!(paragraph.style.line_spacing, LineSpacing::MultipleEm(factor) if (factor - 0.8).abs() < 1e-9),
+            "{:?}",
+            paragraph.style.line_spacing
+        );
     }
 
     #[test]
@@ -2148,7 +2162,12 @@ mod tests {
         // 0.375 in on both, the indent hanging by the same amount.
         assert_eq!(paragraph.style.left_indent, Twips::from_mm(9.525));
         assert_eq!(paragraph.style.first_line_indent, Twips::from_mm(-9.525));
-        assert_eq!(paragraph.style.line_spacing, LineSpacing::Multiple(1.5));
+        // 150 % of a single line.
+        assert!(
+            matches!(paragraph.style.line_spacing, LineSpacing::MultipleEm(factor) if (factor - 1.5).abs() < 1e-9),
+            "{:?}",
+            paragraph.style.line_spacing
+        );
         assert_eq!(paragraph.style.space_before, Twips::from_pt(12.0));
     }
 

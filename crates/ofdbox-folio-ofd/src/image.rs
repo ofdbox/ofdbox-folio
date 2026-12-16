@@ -17,7 +17,10 @@ use ofdbox_folio_ir::{ImageAsset, ImageFormat, apply_image_effects};
 pub(crate) fn bake(image: &ImageAsset) -> Option<(ImageFormat, Arc<[u8]>)> {
     let effects = !image.effects.is_empty();
     let bmp = image.format == ImageFormat::Bmp && bmp_needs_rewrite(&image.encoded);
-    if !effects && !bmp {
+    // A CMYK JPEG cannot be decoded by the OFD renderer's JPEG path, so the
+    // writer bakes it into an RGB PNG like an affected picture.
+    let cmyk = image.format == ImageFormat::Jpeg && jpeg_is_cmyk(&image.encoded);
+    if !effects && !bmp && !cmyk {
         return None;
     }
     let (width, height, mut rgba) = decode_rgba(image)?;
@@ -26,6 +29,45 @@ pub(crate) fn bake(image: &ImageAsset) -> Option<(ImageFormat, Arc<[u8]>)> {
     }
     let bytes = encode_png(width, height, &rgba)?;
     Some((ImageFormat::Png, Arc::from(bytes.into_boxed_slice())))
+}
+
+/// Whether a JPEG carries four colour components (CMYK or YCCK).
+fn jpeg_is_cmyk(data: &[u8]) -> bool {
+    if data.len() < 4 || data[..2] != [0xFF, 0xD8] {
+        return false;
+    }
+    let mut i = 2;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = data[i + 1];
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        if marker == 0xDA {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([data[i + 2], data[i + 3]]));
+        if len < 2 || i + 2 + len > data.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && len >= 8 {
+            return data[i + 9] == 4;
+        }
+        i += 2 + len;
+    }
+    false
 }
 
 /// Whether a BMP has a bit depth the renderer's BMP decoder cannot read.
@@ -285,6 +327,20 @@ mod tests {
         let (width, height, pixels) = decode_png(&bytes).expect("decode");
         assert_eq!((width, height), (2, 2));
         assert_eq!(&pixels[0..4], &[20, 200, 40, 255]);
+    }
+
+    #[test]
+    fn a_cmyk_jpeg_is_detected_from_its_frame_header() {
+        // SOI, APP0, SOF0 with four components, EOI.
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        bytes.extend_from_slice(&[0; 14]);
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x14, 0x08, 0x00, 0x01, 0x00, 0x01, 0x04]);
+        bytes.extend_from_slice(&[0; 10]);
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(jpeg_is_cmyk(&bytes));
+        bytes[29] = 3;
+        assert!(!jpeg_is_cmyk(&bytes));
+        assert!(!jpeg_is_cmyk(b"not a jpeg"));
     }
 
     #[test]
