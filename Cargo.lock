@@ -1616,10 +1616,13 @@ dependencies = [
 name = "ofdbox-folio-ofd"
 version = "0.2.0"
 dependencies = [
+ "bmp",
+ "jpeg-decoder",
  "ofdbox-core",
  "ofdbox-crypto",
  "ofdbox-folio-ir",
  "ofdbox-folio-render",
+ "png 0.18.1",
  "quick-xml",
  "thiserror 2.0.21",
  "ttf-parser",
