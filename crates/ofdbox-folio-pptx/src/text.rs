@@ -948,7 +948,9 @@ fn parse_paragraph(
         }
     }
 
-    if let Some(marker) = bullet_marker(draft.bullet.as_ref(), draft.level, counters, ctx) {
+    if !runs.is_empty()
+        && let Some(marker) = bullet_marker(draft.bullet.as_ref(), draft.level, counters, ctx)
+    {
         // The marker is its own run and takes the paragraph's text formatting as
         // its base, so a `buSzPct` is a share of the text size it sits next to.
         let base = runs
@@ -2004,6 +2006,16 @@ mod tests {
         );
         assert_eq!(paragraph_text(&body, 0), "12");
         assert_eq!(ctx.cached_fields, 1);
+    }
+
+    #[test]
+    fn an_empty_bulleted_paragraph_draws_no_marker() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:pPr><a:buClr><a:srgbClr val="CC0000"/></a:buClr><a:buFont typeface="Wingdings 2"/><a:buChar char="ê"/></a:pPr><a:endParaRPr lang="en-US" sz="1800"/></a:p>
+                 </p:txBody>"#,
+        );
+        assert_eq!(paragraph_text(&body, 0), "");
     }
 
     #[test]
