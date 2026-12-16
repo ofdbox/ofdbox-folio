@@ -1102,12 +1102,14 @@ pub(crate) fn parse_xfrm(
             quick_xml::events::Event::Start(child) | quick_xml::events::Event::Empty(child) => {
                 match child.local_name().as_ref() {
                     "off" => {
+                        // Offsets may be negative (pictures pushed past the
+                        // slide edge, group child origins).
                         xfrm.offset = Point::new(
-                            attr_u64(&child, "x").map_or(0.0, |value| {
-                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            attr_f64(&child, "x").map_or(0.0, |value| {
+                                emu_to_mm(value as i64)
                             }),
-                            attr_u64(&child, "y").map_or(0.0, |value| {
-                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            attr_f64(&child, "y").map_or(0.0, |value| {
+                                emu_to_mm(value as i64)
                             }),
                         );
                     }
@@ -1123,11 +1125,11 @@ pub(crate) fn parse_xfrm(
                     }
                     "chOff" => {
                         xfrm.child_offset = Some(Point::new(
-                            attr_u64(&child, "x").map_or(0.0, |value| {
-                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            attr_f64(&child, "x").map_or(0.0, |value| {
+                                emu_to_mm(value as i64)
                             }),
-                            attr_u64(&child, "y").map_or(0.0, |value| {
-                                emu_to_mm(i64::try_from(value).unwrap_or(0))
+                            attr_f64(&child, "y").map_or(0.0, |value| {
+                                emu_to_mm(value as i64)
                             }),
                         ));
                     }
