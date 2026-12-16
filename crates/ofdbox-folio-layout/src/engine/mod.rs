@@ -464,6 +464,7 @@ struct StyleKey {
     strike: bool,
     superscript: bool,
     subscript: bool,
+    outline: Option<(u64, [u8; 4])>,
 }
 
 impl StyleKey {
@@ -478,6 +479,9 @@ impl StyleKey {
             strike: style.strike,
             superscript: style.superscript,
             subscript: style.subscript,
+            outline: style
+                .outline
+                .map(|outline| (outline.width.to_bits(), outline.color.to_rgba8())),
         }
     }
 }
@@ -945,6 +949,9 @@ fn apply_text_direct(base: &mut TextStyle, over: &TextStyle) {
     }
     if over.letter_spacing != direct.letter_spacing {
         base.letter_spacing = over.letter_spacing;
+    }
+    if over.outline != direct.outline {
+        base.outline = over.outline;
     }
 }
 

@@ -353,41 +353,17 @@ fn resolve_in(
     if let Some(cached) = cache.lock().expect("font resolution cache").get(&key) {
         return cached.clone();
     }
-    // Families the candidate table knows keep their exact table files. Other
-    // names are looked up in the font files' own name tables so installed
-    // faces such as Impact, Comic Sans MS or Bodoni MT are not replaced by a
-    // generic fallback.
-    let found = if specific_family(family) {
-        find_font(dirs, &font_candidates(family, bold, italic))
-    } else {
-        indexed_family(dirs, index, family, bold, italic)
-            .or_else(|| find_font(dirs, &font_candidates(family, bold, italic)))
-    };
+    // Installed files are looked up by their own family names first, so a
+    // family such as "Arial Black" is not shadowed by a broader table key
+    // ("arial"); the candidate table remains the fallback for aliases and
+    // fonts that are not installed.
+    let found = indexed_family(dirs, index, family, bold, italic)
+        .or_else(|| find_font(dirs, &font_candidates(family, bold, italic)));
     cache
         .lock()
         .expect("font resolution cache")
         .insert(key, found.clone());
     found
-}
-
-/// Whether [`font_candidates`] has an explicit mapping for this family.
-fn specific_family(family: &str) -> bool {
-    let name = family.to_ascii_lowercase();
-    name.contains("sun")
-        || name.contains("song")
-        || name.contains("ming")
-        || name.contains("宋")
-        || name.contains("明")
-        || name.contains("serif")
-        || name.contains("kai")
-        || name.contains("楷")
-        || name.contains("hei")
-        || name.contains("黑")
-        || name.contains("yahei")
-        || name.contains("雅黑")
-        || name.contains("courier")
-        || name.contains("mono")
-        || office_faces(&name).is_some()
 }
 
 /// Normalises a family name for the font index: case-folded and with runs of

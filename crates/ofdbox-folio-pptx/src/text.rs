@@ -19,8 +19,8 @@
 
 use ofdbox_folio_ir::{
     Align, Autofit, Block, BoxWrap, DiagnosticCode, FontFamily, Inline, Insets, LineSpacing,
-    Paragraph, ParaStyle, Rgba, Shadow, TabAlign, TabLeader, TabStop, TextRun, TextStyle, Twips,
-    VerticalAlign, WritingMode,
+    Paragraph, ParaStyle, Rgba, Shadow, TabAlign, TabLeader, TabStop, TextOutline, TextRun,
+    TextStyle, Twips, VerticalAlign, WordArt, WritingMode,
 };
 
 use crate::PptxError;
@@ -155,6 +155,8 @@ pub(crate) struct RunOverlay {
     pub subscript: Option<bool>,
     /// Letter spacing added after every character.
     pub letter_spacing: Option<Twips>,
+    /// Outline drawn around the glyphs.
+    pub outline: Option<TextOutline>,
 }
 
 impl RunOverlay {
@@ -201,6 +203,9 @@ impl RunOverlay {
         if let Some(spacing) = self.letter_spacing {
             style.letter_spacing = spacing;
         }
+        if let Some(outline) = self.outline {
+            style.outline = Some(outline);
+        }
     }
 
     /// Take every field `other` declares.
@@ -239,6 +244,9 @@ impl RunOverlay {
         }
         if other.letter_spacing.is_some() {
             self.letter_spacing = other.letter_spacing;
+        }
+        if other.outline.is_some() {
+            self.outline = other.outline;
         }
     }
 }
@@ -462,6 +470,8 @@ pub(crate) struct TextBody {
     pub writing_mode: WritingMode,
     /// Number of text columns.
     pub columns: u16,
+    /// WordArt fitting and warp; `None` for an ordinary text box.
+    pub wordart: Option<WordArt>,
     /// Paragraphs.
     pub blocks: Vec<Block>,
     /// Outer shadow of the body's runs, if any.
@@ -493,6 +503,7 @@ impl Default for TextBody {
             spacing_reduction: 0.0,
             writing_mode: WritingMode::Horizontal,
             columns: 1,
+            wordart: None,
             blocks: Vec::new(),
             text_shadow: None,
             list_style: TemplateText::default(),
@@ -525,6 +536,7 @@ impl TextBody {
         flow.autofit = self.autofit;
         flow.writing_mode = self.writing_mode;
         flow.columns = self.columns;
+        flow.wordart = self.wordart;
         flow
     }
 }
@@ -858,6 +870,13 @@ fn parse_body_properties(    reader: &mut XmlReader<'_>,
     if let Some(columns) = attr_u64(element, "numCol") {
         body.columns = u16::try_from(columns).unwrap_or(1).clamp(1, 16);
     }
+    // WordArt text is fitted to its shape box and may be warped by the
+    // `a:prstTxWarp` child.
+    let from_wordart = attr(element, "fromWordArt")
+        .is_some_and(|value| value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true"));
+    if from_wordart {
+        body.wordart = Some(WordArt::Plain);
+    }
     if !has_children {
         return Ok(());
     }
@@ -868,7 +887,7 @@ fn parse_body_properties(    reader: &mut XmlReader<'_>,
                 "normAutofit" => read_norm_autofit(&child, body),
                 "spAutoFit" => body.autofit = Autofit::Grow,
                 "prstTxWarp" => {
-                    ctx.text_warps += 1;
+                    body.wordart = read_tx_warp(&child, ctx, from_wordart);
                     skip_element(reader, &child)?;
                 }
                 _ => skip_element(reader, &child)?,
@@ -877,7 +896,7 @@ fn parse_body_properties(    reader: &mut XmlReader<'_>,
                 "noAutofit" => body.autofit = Autofit::None,
                 "normAutofit" => read_norm_autofit(&child, body),
                 "spAutoFit" => body.autofit = Autofit::Grow,
-                "prstTxWarp" => ctx.text_warps += 1,
+                "prstTxWarp" => body.wordart = read_tx_warp(&child, ctx, from_wordart),
                 _ => {}
             },
             quick_xml::events::Event::End(_) => return Ok(()),
@@ -885,6 +904,36 @@ fn parse_body_properties(    reader: &mut XmlReader<'_>,
                 return Err(PptxError::Structure("a:bodyPr has no end tag".to_owned()));
             }
             _ => {}
+        }
+    }
+}
+
+/// The WordArt fit/warp a `a:prstTxWarp` declares.
+///
+/// Only shapes marked `fromWordArt` are fitted to their box. `textNoShape`
+/// is an ordinary text box; the three modelled presets fill the box (with an
+/// approximation for the slants), and other presets fall back to a plain fill
+/// and are reported as an unmodelled warp.
+fn read_tx_warp(
+    element: &quick_xml::events::BytesStart<'_>,
+    ctx: &mut ParseCtx,
+    from_wordart: bool,
+) -> Option<WordArt> {
+    let preset = attr(element, "prst").unwrap_or_default();
+    if preset.is_empty() || preset == "textNoShape" {
+        return from_wordart.then_some(WordArt::Plain);
+    }
+    if !from_wordart {
+        ctx.text_warps += 1;
+        return None;
+    }
+    match preset.as_str() {
+        "textPlain" => Some(WordArt::Plain),
+        "textSlantUp" => Some(WordArt::SlantUp),
+        "textFadeUp" => Some(WordArt::FadeUp),
+        _ => {
+            ctx.text_warps += 1;
+            Some(WordArt::Plain)
         }
     }
 }
@@ -1538,8 +1587,19 @@ fn parse_run_props(
                     skip_element(reader, &child)?;
                 }
                 "ln" => {
-                    ctx.text_outline_runs += 1;
-                    skip_element(reader, &child)?;
+                    // A text outline is a line around the glyphs; only a solid
+                    // colour is reproduced, gradients fall back to the fill.
+                    if let Some(stroke) = crate::shape::parse_line(reader, ctx, &child, true)? {
+                        match stroke.paint {
+                            ofdbox_folio_ir::Paint::Color(color) => {
+                                run.outline = Some(TextOutline {
+                                    width: stroke.style.width,
+                                    color,
+                                });
+                            }
+                            _ => ctx.text_outline_runs += 1,
+                        }
+                    }
                 }
                 "effectLst" => {
                     if let Some(shadow) = crate::shape::parse_effect_list(reader, ctx, true)? {
@@ -1554,6 +1614,16 @@ fn parse_run_props(
                 "cs" => apply_typeface(ctx, run, &child, "cs"),
                 "highlight" => ctx.highlighted_runs += 1,
                 "hlinkClick" => ctx.skipped_run_links += 1,
+                "ln" => {
+                    if let Some(stroke) = crate::shape::parse_line(reader, ctx, &child, false)?
+                        && let ofdbox_folio_ir::Paint::Color(color) = stroke.paint
+                    {
+                        run.outline = Some(TextOutline {
+                            width: stroke.style.width,
+                            color,
+                        });
+                    }
+                }
                 _ => {}
             },
             quick_xml::events::Event::End(_) => return Ok(explicit_size),
@@ -1652,7 +1722,9 @@ mod tests {
     use super::{auto_number, parse_tx_body};
     use crate::shape::ParseCtx;
     use crate::xml::XmlReader;
-    use ofdbox_folio_ir::{Align, Autofit, Block, BoxWrap, Inline, LineSpacing, Rgba, Twips, VerticalAlign};
+    use ofdbox_folio_ir::{
+        Align, Autofit, Block, BoxWrap, Inline, LineSpacing, Rgba, Twips, VerticalAlign, WordArt,
+    };
 
     fn parse(fragment: &str) -> (super::TextBody, ParseCtx) {
         let mut reader = XmlReader::from_str(fragment);
@@ -1730,6 +1802,51 @@ mod tests {
             run.style.family.fallback,
             vec!["Microsoft YaHei".to_owned()]
         );
+    }
+
+    #[test]
+    fn wordart_bodies_declare_their_fit_and_warp() {
+        let (slant, _) = parse(
+            r#"<p:txBody><a:bodyPr wrap="none" fromWordArt="1"><a:prstTxWarp prst="textSlantUp"><a:avLst><a:gd name="adj" fmla="val 32056"/></a:avLst></a:prstTxWarp></a:bodyPr><a:lstStyle/>
+                 <a:p><a:r><a:t>Guide</a:t></a:r></a:p></p:txBody>"#,
+        );
+        assert_eq!(slant.wordart, Some(WordArt::SlantUp));
+        let (plain, _) = parse(
+            r#"<p:txBody><a:bodyPr wrap="none" fromWordArt="1"><a:prstTxWarp prst="textPlain"/></a:bodyPr><a:lstStyle/><a:p><a:r><a:t>Plain</a:t></a:r></a:p></p:txBody>"#,
+        );
+        assert_eq!(plain.wordart, Some(WordArt::Plain));
+        let (fade, _) = parse(
+            r#"<p:txBody><a:bodyPr wrap="none" fromWordArt="1"><a:prstTxWarp prst="textFadeUp"/></a:bodyPr><a:lstStyle/><a:p/></p:txBody>"#,
+        );
+        assert_eq!(fade.wordart, Some(WordArt::FadeUp));
+        // `textNoShape` on an ordinary text body is not WordArt.
+        let (normal, _) = parse(
+            r#"<p:txBody><a:bodyPr><a:prstTxWarp prst="textNoShape"/></a:bodyPr><a:lstStyle/><a:p/></p:txBody>"#,
+        );
+        assert_eq!(normal.wordart, None);
+    }
+
+    #[test]
+    fn a_run_outline_is_read_from_its_line_element() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:rPr lang="en-US" sz="3600" b="1"><a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:round/></a:ln><a:solidFill><a:srgbClr val="FF6600"/></a:solidFill></a:rPr><a:t>Outline</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let Inline::Text(run) = &paragraph.runs[0] else {
+            panic!("expected a run");
+        };
+        let outline = run.style.outline.expect("outline");
+        assert!(
+            (outline.width - 0.352_777_8).abs() < 1e-4,
+            "{}",
+            outline.width
+        );
+        assert_eq!(outline.color, Rgba::from_rgb(0, 0, 0));
+        assert_eq!(run.style.color, Rgba::from_rgb(255, 102, 0));
     }
 
     #[test]
