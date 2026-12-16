@@ -1107,6 +1107,9 @@ fn parse_paragraph(
     let mut draft = ParaDraft::default();
     resolve_paragraph(&mut draft, ctx, template);
     let mut runs: Vec<Inline> = Vec::new();
+    // `a:endParaRPr` styles the paragraph mark; an empty paragraph's line is
+    // as tall as that mark rather than the body's default size.
+    let mut end_mark: Option<RunOverlay> = None;
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
@@ -1134,6 +1137,13 @@ fn parse_paragraph(
                         .unwrap_or_else(|| default_text_style(ctx));
                     runs.push(Inline::Text(TextRun::new("\n", style)));
                     skip_element(reader, &element)?;
+                }
+                "endParaRPr" => {
+                    let mut overlay = RunOverlay::default();
+                    parse_run_props(reader, ctx, &element, true, &mut overlay)?;
+                    end_mark = Some(overlay);
+                    // The mark's effect list does not apply to any run.
+                    ctx.text_shadow = None;
                 }
                 "fld" => {
                     // A field (such as the slide number) stores the text
@@ -1167,6 +1177,12 @@ fn parse_paragraph(
                         .clone()
                         .unwrap_or_else(|| default_text_style(ctx));
                     runs.push(Inline::Text(TextRun::new("\n", style)));
+                }
+                if element.local_name().as_ref() == "endParaRPr" {
+                    let mut overlay = RunOverlay::default();
+                    parse_run_props(reader, ctx, &element, false, &mut overlay)?;
+                    end_mark = Some(overlay);
+                    ctx.text_shadow = None;
                 }
             }
             quick_xml::events::Event::End(_) => break,
@@ -1209,6 +1225,16 @@ fn parse_paragraph(
         // A marker must not start left of the box.
         draft.style.first_line_indent = -draft.style.left_indent;
     }
+    let mark = if let Some(overlay) = end_mark {
+        let mut style = draft
+            .default_run
+            .clone()
+            .unwrap_or_else(|| default_text_style(ctx));
+        overlay.apply(&mut style);
+        Some(style)
+    } else {
+        draft.default_run
+    };
     Ok(Paragraph {
         style: draft.style,
         runs,
@@ -1216,7 +1242,7 @@ fn parse_paragraph(
         anchor: None,
         // An empty text paragraph still occupies a line, and its height is the
         // height of the paragraph mark, which takes the paragraph's run defaults.
-        mark: draft.default_run,
+        mark,
     })
 }
 
@@ -2048,6 +2074,18 @@ mod tests {
         );
         assert_eq!(outline.color, Rgba::from_rgb(0, 0, 0));
         assert_eq!(run.style.color, Rgba::from_rgb(255, 102, 0));
+    }
+
+    #[test]
+    fn an_end_paragraph_mark_sets_the_empty_line_size() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr/><a:endParaRPr lang="en-US" sz="2400"/></a:p></p:txBody>"#,
+        );
+        let Block::Paragraph(paragraph) = &body.blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let mark = paragraph.mark.as_ref().expect("mark");
+        assert_eq!(mark.size, Twips::from_pt(24.0));
     }
 
     #[test]

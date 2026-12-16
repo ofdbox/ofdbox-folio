@@ -339,6 +339,31 @@ fn slide_shapes_reach_the_fixed_page() {
 }
 
 #[test]
+fn a_negative_shape_offset_keeps_its_place() {
+    let body = shape_slide(
+        r#"<p:sp><p:spPr>
+             <a:xfrm><a:off x="-914400" y="-457200"/><a:ext cx="1828800" cy="914400"/></a:xfrm>
+             <a:prstGeom prst="rect"/>
+             <a:solidFill><a:srgbClr val="1F4E79"/></a:solidFill>
+           </p:spPr><p:txBody><a:p/></p:txBody></p:sp>"#,
+    );
+    let bytes = deck_with_slides(&[body], r#"<p:sldSz cx="12192000" cy="6858000"/>"#);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut NoFonts).expect("typeset");
+    let elements = &fixed.pages[0].content.root.children;
+    match &elements[0] {
+        ofdbox_folio_ir::Element::Path(path) => {
+            let origin =
+                path.transform
+                    .transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
+            assert!((origin.x + 25.4).abs() < 1e-6, "x = {}", origin.x);
+            assert!((origin.y + 12.7).abs() < 1e-6, "y = {}", origin.y);
+        }
+        other => panic!("expected a path, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_slide_group_scales_its_children() {
     let body = shape_slide(
         r#"<p:grpSp><p:grpSpPr>
@@ -524,6 +549,35 @@ fn a_cropped_picture_is_clipped_to_its_box() {
             assert!(group.clip.is_some(), "the crop needs a clip");
             assert_eq!(group.children.len(), 1);
             assert!(matches!(&group.children[0], ofdbox_folio_ir::Element::Image(_)));
+        }
+        other => panic!("expected a clipped group, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_negative_crop_insets_the_picture_inside_its_box() {
+    let body = picture_body(
+        r#"<a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/>"#,
+        r#"<a:blip r:embed="rId2"/>
+           <a:srcRect l="-25000" r="-25000"/>
+           <a:stretch><a:fillRect/></a:stretch>"#,
+    );
+    let bytes = picture_deck(&body, true);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut NoFonts).expect("typeset");
+    let elements = &fixed.pages[0].content.root.children;
+    assert_eq!(elements.len(), 1);
+    match &elements[0] {
+        ofdbox_folio_ir::Element::Group(group) => {
+            assert!(group.clip.is_some(), "an outset crop needs a clip");
+            match &group.children[0] {
+                ofdbox_folio_ir::Element::Image(image) => {
+                    // 25.4 mm / 1.5: the picture is inset inside its 25.4 mm box.
+                    assert!((image.rect.width - 25.4 / 1.5).abs() < 1e-6, "{:?}", image.rect);
+                    assert!(image.transform.e > 0.0, "x = {}", image.transform.e);
+                }
+                other => panic!("expected an image, got {other:?}"),
+            }
         }
         other => panic!("expected a clipped group, got {other:?}"),
     }

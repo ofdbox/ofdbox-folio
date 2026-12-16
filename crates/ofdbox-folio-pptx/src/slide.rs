@@ -897,13 +897,14 @@ impl Crop {
         self.left == 0.0 && self.top == 0.0 && self.right == 0.0 && self.bottom == 0.0
     }
 
-    /// Clamp into a range that still leaves a picture to show.
+    /// Clamp into a range that still leaves a picture to show. Negative values
+    /// are kept: they inset the picture inside its box (an outset crop).
     pub(crate) fn clamped(self) -> Self {
         let edge = 0.999;
-        let left = self.left.clamp(0.0, edge);
-        let top = self.top.clamp(0.0, edge);
-        let right = self.right.clamp(0.0, edge - left);
-        let bottom = self.bottom.clamp(0.0, edge - top);
+        let left = self.left.clamp(-10.0, edge);
+        let top = self.top.clamp(-10.0, edge);
+        let right = self.right.clamp(-10.0, edge - left);
+        let bottom = self.bottom.clamp(-10.0, edge - top);
         Self {
             left,
             top,
