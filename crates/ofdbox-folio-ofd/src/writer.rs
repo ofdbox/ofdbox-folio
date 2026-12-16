@@ -369,6 +369,9 @@ impl PageWriter<'_> {
                 let boundary = path
                     .bounds()
                     .unwrap_or_else(|| Rect::new(0.0, 0.0, self.page_width, self.page_height));
+                // Clip path data is relative to the clip's own boundary, so shift
+                // the page-space outline by the boundary origin.
+                let relative = transform_path(&path, Matrix::translate(-boundary.x, -boundary.y));
                 Clip {
                     areas: vec![ClipArea {
                         draw_param: None,
@@ -379,7 +382,7 @@ impl PageWriter<'_> {
                                     boundary: st_box(boundary),
                                     ..Default::default()
                                 },
-                                abbreviated_data: path_data(&path),
+                                abbreviated_data: path_data(&relative),
                                 ..Default::default()
                             },
                         }),
@@ -1401,6 +1404,60 @@ mod tests {
         // referencing the original GIDs remains valid.
         let glyphs = u16::from_be_bytes([subset[4], subset[5]]);
         assert!(glyphs > 0);
+    }
+
+    #[test]
+    fn a_clip_path_is_written_relative_to_its_boundary() {
+        let mut clip_path = Path::new();
+        clip_path.move_to(Point::new(10.0, 20.0));
+        clip_path.line_to(Point::new(40.0, 20.0));
+        clip_path.line_to(Point::new(40.0, 60.0));
+        clip_path.line_to(Point::new(10.0, 60.0));
+        clip_path.close();
+        let mut shape = Path::new();
+        shape.move_to(Point::new(0.0, 0.0));
+        shape.line_to(Point::new(50.0, 0.0));
+        shape.line_to(Point::new(50.0, 100.0));
+        shape.close();
+        let mut page = sample_page();
+        page.content.root = Group {
+            clip: Some(Arc::new(ofdbox_folio_ir::Clip {
+                path: Arc::new(clip_path),
+                rule: FillRule::NonZero,
+            })),
+            children: vec![Element::Path(PathElement {
+                path: Arc::new(shape),
+                transform: Matrix::IDENTITY,
+                fill: Some(Paint::Color(Rgba::from_rgb(255, 0, 0))),
+                stroke: None,
+                rule: FillRule::NonZero,
+            })],
+            ..Group::default()
+        };
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+
+        let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
+        let page: OfdPage = model_xml::from_str(&content).expect("parse page");
+        let GraphicObject::Path(path) = &page.content.as_ref().expect("content").layers[0].objects[0]
+        else {
+            panic!("expected a path");
+        };
+        let clips = path
+            .content
+            .graphic
+            .clips
+            .as_ref()
+            .expect("clipping area");
+        let ofdbox_core::model::page::ClipContent::Path(clip) = &clips.clips[0].areas[0].content else {
+            panic!("expected a path clip");
+        };
+        let data = clip.content.abbreviated_data.as_str();
+        assert!(data.starts_with("M 0 0 "), "{data}");
+        let boundary = clip.content.graphic.boundary;
+        assert!((boundary.x - 10.0).abs() < 1e-6, "{boundary:?}");
+        assert!((boundary.y - 20.0).abs() < 1e-6, "{boundary:?}");
     }
 
     fn entry_names(bytes: &[u8]) -> Vec<String> {
