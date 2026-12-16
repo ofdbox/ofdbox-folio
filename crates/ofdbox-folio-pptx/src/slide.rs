@@ -13,8 +13,9 @@
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AssetId, Clip, ComposedGroup, ComposedImage, ComposedItem, ComposedShape, Diagnostic,
-    DiagnosticCode, FillRule, Geometry, Matrix, Paint, Rect, Size,
+    AssetId, Block, Clip, ColumnWidth, ComposedGroup, ComposedImage, ComposedItem, ComposedShape,
+    Diagnostic, DiagnosticCode, FillRule, FlowBox, Geometry, Inline, Insets, Margins, Matrix,
+    Paint, Paragraph, Path, PathBuilder, PathSegment, Point, Rect, Size, Table, TableWidth, Twips,
 };
 
 use crate::PptxError;
@@ -376,11 +377,20 @@ fn parse_group(
         return Ok(None);
     }
     let mut xfrm = None;
+    let mut scale_x = 1.0_f64;
+    let mut scale_y = 1.0_f64;
     let mut children = Vec::new();
+    let mut scaled_charts: Vec<usize> = Vec::new();
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
-                "grpSpPr" => xfrm = Some(parse_group_properties(reader)?),
+                "grpSpPr" => {
+                    let group = parse_group_properties(reader)?;
+                    let matrix = group.group_matrix();
+                    scale_x = matrix.a.hypot(matrix.b);
+                    scale_y = matrix.c.hypot(matrix.d);
+                    xfrm = Some(group);
+                }
                 "sp" | "cxnSp" => {
                     if let Some(item) = parse_shape(reader, ctx, template)? {
                         children.push(item);
@@ -399,7 +409,16 @@ fn parse_group(
                     }
                 }
                 "graphicFrame" => {
-                    if let Some(item) = crate::table::read_frame(reader, ctx, resolve_image)? {
+                    if let Some((item, chart)) = crate::table::read_frame_scaled(
+                        reader,
+                        ctx,
+                        resolve_image,
+                        scale_x,
+                        scale_y,
+                    )? {
+                        if chart {
+                            scaled_charts.push(children.len());
+                        }
                         children.push(item);
                     }
                 }
@@ -418,14 +437,11 @@ fn parse_group(
         return Ok(None);
     }
     let matrix = xfrm.group_matrix();
-    // A group maps its child space onto the slide. PresentationML line widths
-    // are absolute, so a child drawn under a scaled group has to keep its
-    // on-screen width: the transform scales the geometry, not the stroke.
-    let scale = ((matrix.a * matrix.a + matrix.b * matrix.b).sqrt()
-        + (matrix.c * matrix.c + matrix.d * matrix.d).sqrt())
-        / 2.0;
-    if scale > 0.0 && (scale - 1.0).abs() > 1e-9 {
-        compensate_strokes(&mut children, scale);
+    if scale_x > 0.0
+        && scale_y > 0.0
+        && ((scale_x - 1.0).abs() > 1e-9 || (scale_y - 1.0).abs() > 1e-9)
+    {
+        compensate_scale(&mut children, &scaled_charts, scale_x, scale_y);
     }
     Ok(Some(ComposedItem::Group(ComposedGroup {
         transform: matrix,
@@ -435,22 +451,210 @@ fn parse_group(
     })))
 }
 
-/// Divide the stroke widths of a group's descendants by the group's scale, so
-/// the composed transform leaves their drawn width where PresentationML puts it.
-fn compensate_strokes(items: &mut [ComposedItem], scale: f64) {
-    for item in items {
+/// Re-express a scaled group's descendants in display millimetres.
+///
+/// A group maps its child coordinate space onto its box, so its matrix scales
+/// the geometry. PresentationML keeps text sizes, stroke widths and shadows
+/// absolute, though, so a child's own local lengths (its shape, flow box,
+/// table grid and picture rect) are multiplied by the group's per-axis scale
+/// and the linear part of the child's transform is divided by it. Applying
+/// the group matrix then cancels the division again: geometry lands where it
+/// did before while absolute lengths are drawn at their authored size.
+fn compensate_scale(items: &mut [ComposedItem], skip: &[usize], scale_x: f64, scale_y: f64) {
+    for (index, item) in items.iter_mut().enumerate() {
+        if skip.contains(&index) {
+            continue;
+        }
         match item {
+            ComposedItem::Group(group) => compensate_scale(&mut group.children, &[], scale_x, scale_y),
             ComposedItem::Shape(shape) => {
-                if let Some(stroke) = shape.stroke.as_mut() {
-                    stroke.style.width /= scale;
-                    for dash in &mut stroke.style.dash {
-                        *dash /= scale;
-                    }
-                    stroke.style.dash_offset /= scale;
+                scale_geometry(&mut shape.geometry, scale_x, scale_y);
+                if let Some(text) = &mut shape.text {
+                    scale_flow_box(text, scale_x, scale_y);
                 }
+                divide_linear(&mut shape.transform, scale_x, scale_y);
             }
-            ComposedItem::Group(group) => compensate_strokes(&mut group.children, scale),
+            ComposedItem::Flow(flow) => {
+                scale_flow_box(flow, scale_x, scale_y);
+                divide_linear(&mut flow.transform, scale_x, scale_y);
+            }
+            ComposedItem::Image(image) => {
+                image.rect = scale_rect(image.rect, scale_x, scale_y);
+                divide_linear(&mut image.transform, scale_x, scale_y);
+            }
+            ComposedItem::Table(table) => {
+                scale_table(&mut table.table, scale_x, scale_y);
+                divide_linear(&mut table.transform, scale_x, scale_y);
+            }
             _ => {}
+        }
+    }
+}
+
+fn divide_linear(matrix: &mut Matrix, scale_x: f64, scale_y: f64) {
+    matrix.a /= scale_x;
+    matrix.b /= scale_x;
+    matrix.c /= scale_y;
+    matrix.d /= scale_y;
+}
+
+fn scale_point(point: Point, scale_x: f64, scale_y: f64) -> Point {
+    Point::new(point.x * scale_x, point.y * scale_y)
+}
+
+fn scale_rect(rect: Rect, scale_x: f64, scale_y: f64) -> Rect {
+    Rect::new(
+        rect.x * scale_x,
+        rect.y * scale_y,
+        rect.width * scale_x,
+        rect.height * scale_y,
+    )
+}
+
+fn scale_twips(value: Twips, scale: f64) -> Twips {
+    Twips::new((value.0 as f64 * scale).round() as i64)
+}
+
+fn scale_path(path: &Path, scale_x: f64, scale_y: f64) -> Path {
+    let mut output = PathBuilder::new();
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(point) => {
+                output.move_to(scale_point(*point, scale_x, scale_y));
+            }
+            PathSegment::LineTo(point) => {
+                output.line_to(scale_point(*point, scale_x, scale_y));
+            }
+            PathSegment::QuadTo(control, to) => {
+                output.quad_to(
+                    scale_point(*control, scale_x, scale_y),
+                    scale_point(*to, scale_x, scale_y),
+                );
+            }
+            PathSegment::CubicTo(control_a, control_b, to) => {
+                output.cubic_to(
+                    scale_point(*control_a, scale_x, scale_y),
+                    scale_point(*control_b, scale_x, scale_y),
+                    scale_point(*to, scale_x, scale_y),
+                );
+            }
+            PathSegment::ArcTo {
+                rx,
+                ry,
+                rotation,
+                large_arc,
+                sweep,
+                to,
+            } => {
+                output.arc_to(
+                    rx * scale_x,
+                    ry * scale_y,
+                    *rotation,
+                    *large_arc,
+                    *sweep,
+                    scale_point(*to, scale_x, scale_y),
+                );
+            }
+            PathSegment::Close => {
+                output.close();
+            }
+            _ => {}
+        }
+    }
+    output.into_path()
+}
+
+fn scale_geometry(geometry: &mut Geometry, scale_x: f64, scale_y: f64) {
+    match geometry {
+        Geometry::Path(path) => *path = Arc::new(scale_path(path, scale_x, scale_y)),
+        Geometry::Rect(rect) => *rect = scale_rect(*rect, scale_x, scale_y),
+        Geometry::RoundRect { rect, radius } => {
+            *rect = scale_rect(*rect, scale_x, scale_y);
+            *radius *= scale_x.min(scale_y);
+        }
+        Geometry::Ellipse(rect) => *rect = scale_rect(*rect, scale_x, scale_y),
+        _ => {}
+    }
+}
+
+fn scale_flow_box(flow: &mut FlowBox, scale_x: f64, scale_y: f64) {
+    flow.extent = Size::new(flow.extent.width * scale_x, flow.extent.height * scale_y);
+    flow.insets = Insets {
+        left: flow.insets.left * scale_x,
+        top: flow.insets.top * scale_y,
+        right: flow.insets.right * scale_x,
+        bottom: flow.insets.bottom * scale_y,
+    };
+    for block in &mut flow.blocks {
+        scale_block(block, scale_x, scale_y);
+    }
+}
+
+fn scale_block(block: &mut Block, scale_x: f64, scale_y: f64) {
+    match block {
+        Block::Paragraph(paragraph) => scale_paragraph(paragraph, scale_x, scale_y),
+        Block::Table(table) => scale_table(table, scale_x, scale_y),
+        Block::Image(image) => {
+            image.size = image
+                .size
+                .map(|(width, height)| (scale_twips(width, scale_x), scale_twips(height, scale_y)));
+        }
+        Block::Floating(floating) => {
+            floating.position = scale_point(floating.position, scale_x, scale_y);
+            floating.width = floating.width.map(|width| scale_twips(width, scale_x));
+            scale_block(&mut floating.block, scale_x, scale_y);
+        }
+        _ => {}
+    }
+}
+
+fn scale_paragraph(paragraph: &mut Paragraph, scale_x: f64, scale_y: f64) {
+    let style = &mut paragraph.style;
+    style.first_line_indent = scale_twips(style.first_line_indent, scale_x);
+    style.left_indent = scale_twips(style.left_indent, scale_x);
+    style.right_indent = scale_twips(style.right_indent, scale_x);
+    for tab in &mut style.tabs {
+        tab.position = scale_twips(tab.position, scale_x);
+    }
+    let _ = scale_y;
+    for inline in &mut paragraph.runs {
+        if let Inline::Image(image) = inline {
+            image.size = image
+                .size
+                .map(|(width, height)| (scale_twips(width, scale_x), scale_twips(height, scale_y)));
+        }
+    }
+}
+
+fn scale_margins(margins: Margins, scale_x: f64, scale_y: f64) -> Margins {
+    Margins {
+        top: scale_twips(margins.top, scale_y),
+        right: scale_twips(margins.right, scale_x),
+        bottom: scale_twips(margins.bottom, scale_y),
+        left: scale_twips(margins.left, scale_x),
+    }
+}
+
+fn scale_table(table: &mut Table, scale_x: f64, scale_y: f64) {
+    for column in &mut table.columns {
+        if let ColumnWidth::Twips(width) = &mut column.width {
+            *width = scale_twips(*width, scale_x);
+        }
+    }
+    if let TableWidth::Twips(width) = &mut table.width {
+        *width = scale_twips(*width, scale_x);
+    }
+    table.indent = scale_twips(table.indent, scale_x);
+    table.cell_padding = scale_margins(table.cell_padding, scale_x, scale_y);
+    for row in &mut table.rows {
+        row.height = row.height.map(|height| scale_twips(height, scale_y));
+        for cell in &mut row.cells {
+            if let Some(padding) = &mut cell.padding {
+                *padding = scale_margins(*padding, scale_x, scale_y);
+            }
+            for block in &mut cell.blocks {
+                scale_block(block, scale_x, scale_y);
+            }
         }
     }
 }

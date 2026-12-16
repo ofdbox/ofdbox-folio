@@ -31,10 +31,6 @@ use crate::shape::ParseCtx;
 use crate::theme::apply_color_transform;
 use crate::xml::{XmlReader, xml_error};
 
-/// The control point distance that makes four cubic Béziers approximate a
-/// circle.
-const KAPPA: f64 = 0.552_284_749_830_793_4;
-
 /// The Office default accent colours, used when the theme lacks one.
 const DEFAULT_ACCENTS: [Rgba; 6] = [
     Rgba::new(0x4F, 0x81, 0xBD, 255),
@@ -1549,7 +1545,8 @@ fn slice_path(centre: Point, radius: f64, start: f64, end: f64) -> Path {
     let mut angle = start;
     for _ in 0..segments {
         let next = angle + step;
-        let control = (step.abs().to_radians()) * KAPPA;
+        // Handle length of a cubic that approximates `step` degrees of arc.
+        let control = (step.abs().to_radians() / 4.0).tan() * 4.0 / 3.0;
         let (sin_a, cos_a) = angle.to_radians().sin_cos();
         let (sin_b, cos_b) = next.to_radians().sin_cos();
         // Control points a third of the way along the arc's tangent.
@@ -3156,5 +3153,39 @@ fn draw_axes(
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Point, slice_path};
+    use ofdbox_folio_ir::PathSegment;
+
+    #[test]
+    fn a_quarter_slice_follows_the_circle() {
+        let centre = Point::new(0.0, 0.0);
+        let radius = 10.0;
+        let path = slice_path(centre, radius, 0.0, 90.0);
+        let segments = path.segments();
+        let PathSegment::LineTo(start) = &segments[1] else {
+            panic!("expected the radius line, got {segments:?}");
+        };
+        let PathSegment::CubicTo(control_a, control_b, end) = &segments[2] else {
+            panic!("expected the arc cubic, got {segments:?}");
+        };
+        let midpoint = Point::new(
+            (start.x + 3.0 * control_a.x + 3.0 * control_b.x + end.x) / 8.0,
+            (start.y + 3.0 * control_a.y + 3.0 * control_b.y + end.y) / 8.0,
+        );
+        // The midpoint of a quarter circle sits at angle 45 degrees, on the
+        // circle: its x coordinate is radius * cos(45 deg).
+        let expected = radius * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (midpoint.x - expected).abs() < 1e-3 && (midpoint.y - expected).abs() < 1e-3,
+            "midpoint = {:?}, expected {expected}",
+            midpoint
+        );
+        let distance = midpoint.x.hypot(midpoint.y);
+        assert!((distance - radius).abs() < 1e-3, "distance = {distance}");
     }
 }

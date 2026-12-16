@@ -1,4 +1,4 @@
-﻿//! End-to-end tests for the PPTX package and presentation reader.
+//! End-to-end tests for the PPTX package and presentation reader.
 //!
 //! Every fixture is built in memory, so the tests do not depend on a sample deck
 //! being checked in.
@@ -365,6 +365,50 @@ fn a_slide_group_scales_its_children() {
         }
         other => panic!("expected a grouped path, got {other:?}"),
     }
+}
+
+#[test]
+fn a_scaled_group_keeps_text_at_its_authored_size() {
+    let body = shape_slide(
+        r#"<p:grpSp><p:grpSpPr>
+             <a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="914400"/>
+               <a:chOff x="0" y="0"/><a:chExt cx="914400" cy="457200"/></a:xfrm>
+           </p:grpSpPr>
+           <p:sp><p:nvSpPr><p:cNvPr id="2" name="Label"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+             <p:spPr><a:xfrm><a:off x="228600" y="114300"/><a:ext cx="457200" cy="228600"/></a:xfrm>
+               <a:prstGeom prst="rect"/></p:spPr>
+             <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1800"/><a:t>Hi</a:t></a:r></a:p></p:txBody>
+           </p:sp>
+         </p:grpSp>"#,
+    );
+    let bytes = deck_with_slides(&[body], r#"<p:sldSz cx="12192000" cy="6858000"/>"#);
+    let document = read(&bytes, &PptxReadOptions::default()).expect("read");
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let fixed = ofdbox_folio_layout::layout_composed(&document, &mut fonts).expect("typeset");
+    let items = &fixed.pages[0].text.items;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let text = &items[0];
+    // 18 pt stays 18 pt: the group scales the geometry, not the runs, and the
+    // text transform carries no residual scale either.
+    assert!(
+        (text.font_size - 6.35).abs() < 1e-6,
+        "font = {}",
+        text.font_size
+    );
+    assert!(
+        (text.transform.a - 1.0).abs() < 1e-6 && (text.transform.d - 1.0).abs() < 1e-6,
+        "transform = {:?}",
+        text.transform
+    );
+    // The text starts at the scaled box offset (0.25 in * 2) plus the default
+    // left inset (0.1 in * 2), in audience millimetres.
+    assert!(
+        (text.transform.e - 17.78).abs() < 1e-3,
+        "x = {}",
+        text.transform.e
+    );
 }
 
 #[test]
