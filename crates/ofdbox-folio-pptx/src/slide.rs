@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AssetId, Clip, ComposedGroup, ComposedImage, ComposedItem, ComposedShape, Diagnostic,
-    DiagnosticCode, FillRule, Matrix, Paint, Rect, Size,
+    DiagnosticCode, FillRule, Geometry, Matrix, Paint, Rect, Size,
 };
 
 use crate::PptxError;
@@ -933,20 +933,59 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
     // no area at all; the IR rejects a flow box with no room for text, so those
     // bodies are dropped here instead of failing the whole page.
     let text_shadow = text.as_ref().and_then(|body| body.text_shadow);
-    let text = text
+    let flow = text
         .filter(|_| extent.width > 0.0 && extent.height > 0.0)
         .map(|body| body.into_flow_box(extent));
-    ComposedItem::Shape(Box::new(ComposedShape {
-        geometry,
-        transform: properties.xfrm.matrix(),
-        fill,
-        stroke,
-        rule: FillRule::NonZero,
-        text,
-        link: None,
-        shadow: properties.shadow,
-        text_shadow,
-    }))
+    match flow {
+        Some(flow) if properties.xfrm.flip_h || properties.xfrm.flip_v => {
+            // PowerPoint mirrors a flipped shape's outline but keeps its glyphs
+            // upright. Draw the outline with the flipped transform and the text
+            // in an unfilled sibling that keeps only the placement and the
+            // rotation.
+            let outline = ComposedShape {
+                geometry,
+                transform: properties.xfrm.matrix(),
+                fill,
+                stroke,
+                rule: FillRule::NonZero,
+                text: None,
+                link: None,
+                shadow: properties.shadow,
+                text_shadow: None,
+            };
+            let label = ComposedShape {
+                geometry: Geometry::Rect(Rect::new(0.0, 0.0, 0.0, 0.0)),
+                transform: properties.xfrm.text_matrix(),
+                fill: None,
+                stroke: None,
+                rule: FillRule::NonZero,
+                text: Some(flow),
+                link: None,
+                shadow: None,
+                text_shadow,
+            };
+            ComposedItem::Group(ComposedGroup {
+                transform: Matrix::IDENTITY,
+                clip: None,
+                opacity: 1.0,
+                children: vec![
+                    ComposedItem::Shape(Box::new(outline)),
+                    ComposedItem::Shape(Box::new(label)),
+                ],
+            })
+        }
+        flow => ComposedItem::Shape(Box::new(ComposedShape {
+            geometry,
+            transform: properties.xfrm.matrix(),
+            fill,
+            stroke,
+            rule: FillRule::NonZero,
+            text: flow,
+            link: None,
+            shadow: properties.shadow,
+            text_shadow,
+        })),
+    }
 }
 
 #[cfg(test)]

@@ -88,8 +88,8 @@ pub(crate) struct ParseCtx {
     pub approximated_writing_modes: usize,
     /// Number of bullet pictures.
     pub bullet_pictures: usize,
-    /// Number of fields that were skipped.
-    pub skipped_fields: usize,
+    /// Number of fields drawn from their cached text.
+    pub cached_fields: usize,
     /// Bullet numbering schemes that fell back to arabic numbering.
     pub unsupported_bullets: BTreeSet<String>,
     /// Colour bound to `phClr` while a theme fill style is parsed.
@@ -297,12 +297,21 @@ impl ParseCtx {
                 ),
             );
         }
-        if self.skipped_fields > 0 || self.skipped_run_links > 0 {
+        if self.cached_fields > 0 {
+            self.warn(
+                DiagnosticCode::Approximation,
+                format!(
+                    "{} field(s) were drawn from their cached text; field values are not evaluated",
+                    self.cached_fields
+                ),
+            );
+        }
+        if self.skipped_run_links > 0 {
             self.warn(
                 DiagnosticCode::Unsupported,
                 format!(
-                    "{} field(s) and {} run-level hyperlink(s) were skipped",
-                    self.skipped_fields, self.skipped_run_links
+                    "{} run-level hyperlink(s) were skipped",
+                    self.skipped_run_links
                 ),
             );
         }
@@ -363,6 +372,18 @@ impl Xfrm {
             );
             local = local.then(about(centre, flip));
         }
+        if self.rotation != 0.0 {
+            local = local.then(about(centre, Matrix::rotate(self.rotation)));
+        }
+        local.then(Matrix::translate(self.offset.x, self.offset.y))
+    }
+
+    /// The matrix for the shape's text: placement and rotation without the
+    /// flips, because PowerPoint mirrors a flipped shape's outline but keeps
+    /// its glyphs upright.
+    pub fn text_matrix(&self) -> Matrix {
+        let centre = Point::new(self.extent.width / 2.0, self.extent.height / 2.0);
+        let mut local = Matrix::IDENTITY;
         if self.rotation != 0.0 {
             local = local.then(about(centre, Matrix::rotate(self.rotation)));
         }
@@ -1695,6 +1716,22 @@ mod tests {
         let corner = xfrm.matrix().transform_point(Point::new(0.0, 0.0));
         assert!((corner.x - 75.0).abs() < 1e-9, "x = {}", corner.x);
         assert!((corner.y + 25.0).abs() < 1e-9, "y = {}", corner.y);
+    }
+
+    #[test]
+    fn a_flipped_shape_mirrors_its_outline_but_not_its_text() {
+        let xfrm = Xfrm {
+            offset: Point::new(10.0, 20.0),
+            extent: Size::new(100.0, 50.0),
+            flip_h: true,
+            ..Xfrm::default()
+        };
+        let outline = xfrm.matrix().transform_point(Point::new(0.0, 0.0));
+        assert!((outline.x - 110.0).abs() < 1e-9, "x = {}", outline.x);
+        assert!((outline.y - 20.0).abs() < 1e-9, "y = {}", outline.y);
+        let text = xfrm.text_matrix().transform_point(Point::new(0.0, 0.0));
+        assert!((text.x - 10.0).abs() < 1e-9, "x = {}", text.x);
+        assert!((text.y - 20.0).abs() < 1e-9, "y = {}", text.y);
     }
 
     #[test]
