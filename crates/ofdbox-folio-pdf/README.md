@@ -38,7 +38,8 @@ matrices, linear and concentric radial `/Extend` bounds and sampled/stitching fu
 tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, CalGray/CalRGB,
 matrix/TRC and A2B0/A2B1/A2B2 Clut8/Clut16/lutAtoB ICCBased, Indexed, Pattern fill and PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
-clipping paths; basic alpha transparency; page rotation; info-dictionary metadata (title,
+clipping paths; basic alpha transparency; page rotation and `/UserUnit` scaling;
+info-dictionary metadata (title,
 author, subject, keywords, creator, creation/modification dates with UTC offsets and
 catalog language);
 outlines, attachments and page labels; and

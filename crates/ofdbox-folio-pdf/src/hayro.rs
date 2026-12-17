@@ -475,6 +475,14 @@ fn pdf_links(page: &Page<'_>, transform: Matrix, pdf: &Pdf) -> Vec<LinkArea> {
     links
 }
 
+fn page_user_unit(page: &Page<'_>) -> f64 {
+    page.raw()
+        .get::<Object<'_>>(b"UserUnit")
+        .and_then(|object| number_of(&object))
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0)
+}
+
 impl DocumentSource for HayroPdfDocument {
     fn info(&self) -> &DocumentInfo {
         &self.info
@@ -484,18 +492,19 @@ impl DocumentSource for HayroPdfDocument {
         let page = self.page(index)?;
         let crop = page.intersected_crop_box();
         let media = page.media_box();
+        let scale = page_user_unit(page) * PT_TO_MM;
         Ok(PageInfo {
             media_box: Rect::new(
-                media.x0 * PT_TO_MM,
-                media.y0 * PT_TO_MM,
-                (media.x1 - media.x0) * PT_TO_MM,
-                (media.y1 - media.y0) * PT_TO_MM,
+                media.x0 * scale,
+                media.y0 * scale,
+                (media.x1 - media.x0) * scale,
+                (media.y1 - media.y0) * scale,
             ),
             crop_box: Rect::new(
-                crop.x0 * PT_TO_MM,
-                crop.y0 * PT_TO_MM,
-                (crop.x1 - crop.x0) * PT_TO_MM,
-                (crop.y1 - crop.y0) * PT_TO_MM,
+                crop.x0 * scale,
+                crop.y0 * scale,
+                (crop.x1 - crop.x0) * scale,
+                (crop.y1 - crop.y0) * scale,
             ),
             rotation: rotation_of(page.rotation()),
             label: crate::hayro_catalog::page_label(&self.pdf, index),
@@ -515,17 +524,19 @@ impl DocumentSource for HayroPdfDocument {
         let crop = page.intersected_crop_box();
         let (render_width, render_height) = page.render_dimensions();
         let initial = page.initial_transform(true).as_coeffs();
+        let user_unit = page_user_unit(page);
+        let scale = user_unit * PT_TO_MM;
         // `initial_transform` maps PDF points to display points; apply it first,
         // then convert to millimetres. Scaling before the transform would leave
         // the page translation in points (e.g. 3.84mm instead of 1.35mm).
         let root = Matrix::new(
             initial[0], initial[1], initial[2], initial[3], initial[4], initial[5],
         )
-        .then(Matrix::scale(PT_TO_MM, PT_TO_MM));
+        .then(Matrix::scale(scale, scale));
         let mut scene = Scene {
             size: Size::new(
-                f64::from(render_width) * PT_TO_MM,
-                f64::from(render_height) * PT_TO_MM,
+                f64::from(render_width) * scale,
+                f64::from(render_height) * scale,
             ),
             root: Group::new(root),
             diagnostics: Vec::new(),
@@ -560,16 +571,16 @@ impl DocumentSource for HayroPdfDocument {
         let media = page.media_box();
         let info = PageInfo {
             media_box: Rect::new(
-                media.x0 * PT_TO_MM,
-                media.y0 * PT_TO_MM,
-                (media.x1 - media.x0) * PT_TO_MM,
-                (media.y1 - media.y0) * PT_TO_MM,
+                media.x0 * scale,
+                media.y0 * scale,
+                (media.x1 - media.x0) * scale,
+                (media.y1 - media.y0) * scale,
             ),
             crop_box: Rect::new(
-                crop.x0 * PT_TO_MM,
-                crop.y0 * PT_TO_MM,
-                (crop.x1 - crop.x0) * PT_TO_MM,
-                (crop.y1 - crop.y0) * PT_TO_MM,
+                crop.x0 * scale,
+                crop.y0 * scale,
+                (crop.x1 - crop.x0) * scale,
+                (crop.y1 - crop.y0) * scale,
             ),
             rotation: rotation_of(page.rotation()),
             label: crate::hayro_catalog::page_label(pdf, index),

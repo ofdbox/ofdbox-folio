@@ -2853,3 +2853,48 @@ fn evaluates_postscript_conditionals() {
         "{color:?}"
     );
 }
+
+#[test]
+fn applies_page_user_unit() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set("UserUnit", 2);
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let info = reader.page_info(0).expect("page info");
+    let expected_width = 200.0 * 2.0 * PT_TO_MM;
+    assert!(
+        (info.media_box.width - expected_width).abs() < 1e-9,
+        "{:?}",
+        info.media_box
+    );
+    let page = reader.load_page(0).expect("page");
+    assert!(
+        (page.content.size.width - expected_width).abs() < 1e-9,
+        "{:?}",
+        page.content.size
+    );
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let red = target
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 50 && pixel[2] < 50)
+        .count();
+    assert!(red > 400, "scaled fill pixel count: {red}");
+}
