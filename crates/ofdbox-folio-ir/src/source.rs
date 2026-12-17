@@ -224,6 +224,8 @@ pub struct SignatureInfo {
     /// Whether the embedded signer certificate chain verifies to a self-signed root
     /// using RSA PKCS#1 v1.5 signatures.
     pub signer_chain_valid: Option<bool>,
+    /// Common names of the matched embedded certificate chain, signer first.
+    pub signer_chain_subjects: Vec<String>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).

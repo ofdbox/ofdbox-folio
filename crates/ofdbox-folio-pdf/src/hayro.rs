@@ -245,6 +245,7 @@ impl HayroPdfDocument {
             let signing_time = signature.cms_signing_time.or(signature.signed_at_datetime);
             signature.signer_chain_valid =
                 cms_certificate_chain_valid(&signature.contents, signing_time);
+            signature.signer_chain_subjects = cms_chain_subjects(&signature.contents);
         }
         let output_intent = catalog
             .output_intent_profile
@@ -8920,6 +8921,7 @@ fn cms_signature_valid(
 struct ParsedCertificate {
     issuer: Vec<u8>,
     subject: Vec<u8>,
+    subject_common_name: Option<String>,
     serial: Vec<u8>,
     subject_key_identifier: Option<Vec<u8>>,
     rsa_modulus: Option<Vec<u8>>,
@@ -9018,6 +9020,7 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
         parsed.push(ParsedCertificate {
             issuer: issuer.to_vec(),
             subject: subject.to_vec(),
+            subject_common_name: der_common_name(subject),
             serial: trim_integer(serial).to_vec(),
             subject_key_identifier: certificate_subject_key_identifier(&tbs_fields),
             rsa_modulus,
@@ -9081,10 +9084,11 @@ fn datetime_to_utc_seconds(time: DateTime) -> i64 {
         - i64::from(time.utc_offset_minutes) * 60
 }
 
-fn cms_certificate_chain_valid(contents: &[u8], at: Option<DateTime>) -> Option<bool> {
-    let certificates = cms_certificates(contents)?;
-    let sid = cms_signer_identifier(contents);
-    let signer_index = match &sid {
+fn signer_certificate_index(
+    certificates: &[ParsedCertificate],
+    sid: &Option<SignerIdentifier>,
+) -> Option<usize> {
+    match sid {
         Some(SignerIdentifier::IssuerSerial(issuer, serial)) => certificates
             .iter()
             .position(|certificate| certificate.issuer == *issuer && certificate.serial == *serial)
@@ -9096,7 +9100,13 @@ fn cms_certificate_chain_valid(contents: &[u8], at: Option<DateTime>) -> Option<
             })
             .or(Some(0)),
         None => Some(0),
-    }?;
+    }
+}
+
+fn cms_certificate_chain_valid(contents: &[u8], at: Option<DateTime>) -> Option<bool> {
+    let certificates = cms_certificates(contents)?;
+    let sid = cms_signer_identifier(contents);
+    let signer_index = signer_certificate_index(&certificates, &sid)?;
     let mut current = signer_index;
     let mut visited = 0usize;
     loop {
@@ -9132,6 +9142,37 @@ fn cms_certificate_chain_valid(contents: &[u8], at: Option<DateTime>) -> Option<
         }
         current = issuer_index;
     }
+}
+
+fn cms_chain_subjects(contents: &[u8]) -> Vec<String> {
+    let Some(certificates) = cms_certificates(contents) else {
+        return Vec::new();
+    };
+    let sid = cms_signer_identifier(contents);
+    let Some(mut current) = signer_certificate_index(&certificates, &sid) else {
+        return Vec::new();
+    };
+    let mut subjects = Vec::new();
+    for _ in 0..=certificates.len() {
+        let certificate = &certificates[current];
+        if let Some(name) = &certificate.subject_common_name {
+            subjects.push(name.clone());
+        }
+        if certificate.issuer == certificate.subject {
+            break;
+        }
+        let Some(next) = certificates
+            .iter()
+            .position(|candidate| candidate.subject == certificate.issuer)
+        else {
+            break;
+        };
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    subjects
 }
 
 fn digest_byte_ranges<D: sha2::Digest>(
@@ -9518,6 +9559,10 @@ mod signature_digest_tests {
                 })
             ),
             Some(false)
+        );
+        assert_eq!(
+            cms_chain_subjects(&signature.contents),
+            vec!["Test Signer".to_owned(), "Test CA".to_owned()]
         );
         let modulus = hex_bytes(
             "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",

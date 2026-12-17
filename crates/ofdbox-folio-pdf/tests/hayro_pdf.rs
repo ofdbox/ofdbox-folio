@@ -2005,6 +2005,7 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.signatures[0].cms_signature_algorithm, None);
     assert_eq!(info.signatures[0].cms_signature_valid, None);
     assert_eq!(info.signatures[0].signer_chain_valid, None);
+    assert!(info.signatures[0].signer_chain_subjects.is_empty());
     assert_eq!(info.signatures[0].doc_mdp_permission, Some(2));
     let field_mdp = info.signatures[0]
         .field_mdp

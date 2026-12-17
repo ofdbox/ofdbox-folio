@@ -135,7 +135,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   signatures over `signedAttrs` (or, when absent, over the detached `/ByteRange` content)
   are verified against the matched certificate public key and exposed as `cms_signature_valid`; embedded RSA certificate chains are verified to a
   self-signed root and checked against the CMS `signingTime` or PDF `/M` when available,
-  exposed as `signer_chain_valid`, but external trust anchors, current-time checks without
+  exposed as `signer_chain_valid`, with `signer_chain_subjects` listing embedded chain
+  common names signer-first; external trust anchors, current-time checks without
   a signing time, non-RSA public-key algorithms, revocation checks, interactive form
   editing and filling are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
