@@ -639,4 +639,63 @@ fn reads_gradient_patterns_and_shading_matrix() {
     assert!((gradients[0].0 - 2.0).abs() < 1e-9);
     assert!((gradients[0].1 - 2.0).abs() < 1e-9);
     assert!((gradients[0].2 - 5.0).abs() < 1e-9);
+    assert_eq!(
+        page.content
+            .root
+            .children
+            .iter()
+            .find_map(|child| path_clip_depth(child, 0)),
+        Some(1),
+        "pattern fill must be clipped to the fill path"
+    );
+}
+
+#[test]
+fn evaluates_stitching_shading_functions() {
+    let resources = dictionary! {
+        "Shading" => dictionary! {
+            "Sh1" => dictionary! {
+                "ShadingType" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![0.into(), 0.into(), 10.into(), 0.into()],
+                "Function" => dictionary! {
+                    "FunctionType" => 3,
+                    "Functions" => vec![
+                        Object::Dictionary(dictionary! {
+                            "FunctionType" => 2,
+                            "C0" => vec![1.into(), 0.into(), 0.into()],
+                            "C1" => vec![0.into(), 0.into(), 1.into()]
+                        }),
+                        Object::Dictionary(dictionary! {
+                            "FunctionType" => 2,
+                            "C0" => vec![0.into(), 0.into(), 1.into()],
+                            "C1" => vec![0.into(), 1.into(), 0.into()]
+                        })
+                    ],
+                    "Bounds" => vec![0.5.into()],
+                    "Encode" => vec![0.into(), 1.into(), 0.into(), 1.into()]
+                }
+            }
+        }
+    };
+    let mut reader =
+        HayroPdfDocument::open_bytes(single_page_with_content("q /Sh1 sh Q", Some(resources)))
+            .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let gradient = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .and_then(|path| match &path.fill {
+            Some(Paint::LinearGradient(gradient)) => Some(gradient),
+            _ => None,
+        })
+        .expect("gradient");
+    assert_eq!(gradient.stops.len(), 33);
+    let first = gradient.stops.first().expect("first").color;
+    let last = gradient.stops.last().expect("last").color;
+    assert_eq!((first.r, first.g, first.b), (255, 0, 0));
+    assert_eq!((last.r, last.g, last.b), (0, 255, 0));
 }

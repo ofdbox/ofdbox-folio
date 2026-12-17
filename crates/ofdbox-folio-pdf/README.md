@@ -29,10 +29,11 @@ let bytes = write_fixed(&fixed, &PdfOptions::default())?;
 Paths with line width, cap, join, miter limit and dashes (including `ExtGState` line state);
 text (Identity-H and simple fonts, `ToUnicode`, text render modes, character spacing,
 horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
-`sh` axial/radial shadings with shading matrices, PatternType 2 gradient patterns and
-approximate PatternType 1 tiling patterns; Lab and Indexed vector colour spaces; inline
-images; Form XObjects with BBox clipping; nested clipping paths; basic alpha transparency;
-page rotation; outlines and attachments; and encrypted PDFs (user or owner password).
+`sh` axial/radial shadings with shading matrices and sampled/stitching functions,
+PatternType 2 gradient patterns and approximate PatternType 1 tiling patterns; Lab, Indexed
+and Pattern fill colour spaces; inline images; Form XObjects with BBox clipping; nested
+clipping paths; basic alpha transparency; page rotation; outlines and attachments; and
+encrypted PDFs (user or owner password).
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
 and resource tables.
 
@@ -42,15 +43,14 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 
 ## Known Limitations
 
-- PatternType 1 tiling patterns are approximated on a page-grid expansion, and both
-  pattern types paint against the current clip rather than the exact fill path; mesh
-  shadings (types 1 and 4-7), stitching functions and non-pad gradient extension are not
-  yet read.
+- PatternType 1 tiling patterns are approximated on a page-grid expansion; mesh shadings
+  (types 1 and 4-7) and non-pad gradient extension are not yet read. Pattern fills are
+  clipped to the fill path, but patterned strokes are not implemented.
 - ExtGState blend modes, ExtGState soft masks and isolated transparency groups are not
   implemented; only constant alpha and simple image masks are read.
-- Colour support is approximate: Pattern colour spaces in `cs`/`CS`, multi-component
-  DeviceN and ICC profile colour management are not handled; CMYK/spot colours use the
-  simple device model. Lab and Indexed vector colours are supported.
+- Colour support is approximate: multi-component DeviceN and ICC profile colour
+  management are not handled; CMYK/spot colours use the simple device model. Lab, Indexed
+  and Pattern fill colour spaces are supported.
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes that also
   clip glyphs are rendered without the text clip and record one approximation diagnostic
   per page.

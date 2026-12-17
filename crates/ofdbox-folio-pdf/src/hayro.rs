@@ -357,6 +357,16 @@ impl LoadedFont {
 }
 
 #[derive(Clone)]
+enum PatternPaint {
+    Tiling(Arc<Group>),
+    Shading {
+        paint: Paint,
+        area: Rect,
+        transform: Matrix,
+    },
+}
+
+#[derive(Clone)]
 struct State {
     ctm: Matrix,
     font: Option<Arc<LoadedFont>>,
@@ -382,8 +392,8 @@ struct State {
     /// Active clipping paths, in paint coordinates; every `W`/`W*` appends one
     /// and the nested groups intersect them.
     clips: Vec<Arc<Clip>>,
-    /// A tiling pattern was selected by `scn`, so the next fill paints no solid colour.
-    pattern_fill: bool,
+    /// Selected fill pattern paint, applied to the next fill path.
+    fill_pattern: Option<PatternPaint>,
     /// PDF text render mode (`Tr`).
     text_render_mode: u8,
     /// PDF text rise (`Ts`), kept in text-space units.
@@ -414,6 +424,10 @@ enum ColorSpace {
         hival: u32,
         lookup: Arc<[u8]>,
     },
+    /// Pattern colour space; an optional base space serves uncolored patterns.
+    Pattern {
+        base: Option<Box<ColorSpace>>,
+    },
     /// A Separation (spot) colour: the tint reaches the alternate space through a
     /// function, sampled once into a lookup table.
     Separation {
@@ -424,7 +438,7 @@ enum ColorSpace {
 impl ColorSpace {
     fn components(&self) -> usize {
         match self {
-            Self::Gray | Self::Separation { .. } => 1,
+            Self::Gray | Self::Separation { .. } | Self::Pattern { .. } => 1,
             Self::Rgb | Self::Lab { .. } => 3,
             Self::Cmyk => 4,
             Self::Indexed { .. } => 1,
@@ -456,7 +470,7 @@ impl Default for State {
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             clips: Vec::new(),
-            pattern_fill: false,
+            fill_pattern: None,
             text_render_mode: 0,
             rise: 0.0,
             text_clip_warned: false,
@@ -479,6 +493,7 @@ fn color_space_from_name(name: &[u8]) -> ColorSpace {
         b"DeviceGray" | b"G" | b"CalGray" => ColorSpace::Gray,
         b"DeviceRGB" | b"RGB" | b"CalRGB" => ColorSpace::Rgb,
         b"DeviceCMYK" | b"CMYK" => ColorSpace::Cmyk,
+        b"Pattern" => ColorSpace::Pattern { base: None },
         _ => ColorSpace::Rgb,
     }
 }
@@ -581,6 +596,12 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
                 None => *base,
             }
         }
+        b"Pattern" => ColorSpace::Pattern {
+            base: array
+                .iter::<Object<'_>>()
+                .nth(1)
+                .map(|object| Box::new(color_space_from_object(&object))),
+        },
         _ => ColorSpace::Rgb,
     }
 }
@@ -654,6 +675,7 @@ fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
                 .collect();
             rgba_from_components(&components)
         }
+        ColorSpace::Pattern { .. } => None,
     }
 }
 
@@ -720,19 +742,19 @@ fn rgba_from_components(values: &[f64]) -> Option<Rgba> {
 }
 
 /// Samples a tint-transform function at 33 positions into alternate-space values.
-fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
-    const SAMPLES: usize = 32;
+fn sample_function_at(object: &Object<'_>, position: f64) -> Option<Vec<f64>> {
     match object {
         Object::Dict(dictionary) => {
             let kind = dictionary
                 .get::<Object<'_>>(b"FunctionType")
                 .and_then(|object| number_of(&object))?;
-            if kind != 2.0 {
-                return None;
+            if kind == 2.0 {
+                evaluate_function(dictionary, position)
+            } else if kind == 3.0 {
+                evaluate_stitching_function(dictionary, position)
+            } else {
+                None
             }
-            (0..=SAMPLES)
-                .map(|index| evaluate_function(dictionary, index as f64 / SAMPLES as f64))
-                .collect()
         }
         Object::Stream(stream) => {
             let kind = stream
@@ -740,8 +762,8 @@ fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
                 .get::<Object<'_>>(b"FunctionType")
                 .and_then(|object| number_of(&object))?;
             if kind == 4.0 {
-                // A PostScript calculator tint transform, e.g. `{0 0 0 4 -1 roll}`
-                // for "black at the requested tint".
+                // A PostScript calculator function, e.g. `{0 0 0 4 -1 roll}` for
+                // "black at the requested tint".
                 let body = stream.decoded_data().ok()?;
                 let start = body.iter().position(|byte| *byte == b'{')?;
                 let end = body
@@ -749,19 +771,67 @@ fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
                     .rposition(|byte| *byte == b'}')
                     .unwrap_or(body.len());
                 let program = &body[start + 1..end];
-                return (0..=SAMPLES)
-                    .map(|index| evaluate_postscript(program, &[index as f64 / SAMPLES as f64]))
-                    .collect();
+                evaluate_postscript(program, &[position])
+            } else {
+                Some(SampledFunction::new(stream)?.sample(position))
             }
-            let sampled = SampledFunction::new(stream)?;
-            Some(
-                (0..=SAMPLES)
-                    .map(|index| sampled.sample(index as f64 / SAMPLES as f64))
-                    .collect(),
-            )
         }
         _ => None,
     }
+}
+
+fn evaluate_stitching_function(dictionary: &Dict<'_>, position: f64) -> Option<Vec<f64>> {
+    let position = position.clamp(0.0, 1.0);
+    let functions = dictionary.get::<Array<'_>>(b"Functions")?;
+    let bounds: Vec<f64> = dictionary
+        .get::<Array<'_>>(b"Bounds")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_default();
+    let encode: Vec<f64> = dictionary
+        .get::<Array<'_>>(b"Encode")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = functions.iter::<Object<'_>>().count();
+    if count == 0 {
+        return None;
+    }
+    let mut index = 0;
+    while index < bounds.len() && position > bounds[index] {
+        index += 1;
+    }
+    let index = index.min(count - 1);
+    let lower = if index == 0 {
+        0.0
+    } else {
+        *bounds.get(index - 1)?
+    };
+    let upper = bounds.get(index).copied().unwrap_or(1.0);
+    let mut input = position;
+    if upper > lower
+        && let (Some(start), Some(end)) = (encode.get(index * 2), encode.get(index * 2 + 1))
+    {
+        input = start + (position - lower) / (upper - lower) * (end - start);
+    }
+    let function = functions.iter::<Object<'_>>().nth(index)?;
+    sample_function_at(&function, input)
+}
+
+/// Samples a tint-transform function at 33 positions into alternate-space values.
+fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
+    const SAMPLES: usize = 32;
+    (0..=SAMPLES)
+        .map(|index| sample_function_at(object, index as f64 / SAMPLES as f64))
+        .collect()
 }
 
 /// Evaluates the handful of PostScript calculator operators that tint transforms use.
@@ -961,33 +1031,13 @@ fn shading_pattern(
 fn shading_stops(shading: &Dict<'_>) -> Option<Vec<GradientStop>> {
     const SAMPLES: usize = 32;
     let mut stops = Vec::with_capacity(SAMPLES + 1);
-    // `get::<Dict>` also succeeds for a stream's dictionary, so check the function type
-    // before taking the exponential branch; sampled (type 0) functions arrive as streams.
-    let exponential = shading.get::<Dict<'_>>(b"Function").filter(|function| {
-        function
-            .get::<Object<'_>>(b"FunctionType")
-            .and_then(|object| number_of(&object))
-            .is_some_and(|kind| kind == 2.0)
-    });
-    if let Some(function) = exponential {
-        for index in 0..=SAMPLES {
-            let position = index as f64 / SAMPLES as f64;
-            let values = evaluate_function(&function, position)?;
-            stops.push(GradientStop {
-                offset: position,
-                color: rgba_from_components(&values)?,
-            });
-        }
-        return Some(stops);
-    }
-    // A sampled (type 0) function arrives as a stream.
-    let stream = shading.get::<Stream<'_>>(b"Function")?;
-    let sampled = SampledFunction::new(&stream)?;
+    let function = shading.get::<Object<'_>>(b"Function")?;
     for index in 0..=SAMPLES {
         let position = index as f64 / SAMPLES as f64;
+        let values = sample_function_at(&function, position)?;
         stops.push(GradientStop {
             offset: position,
-            color: rgba_from_components(&sampled.sample(position))?,
+            color: rgba_from_components(&values)?,
         });
     }
     Some(stops)
@@ -1142,6 +1192,8 @@ fn tiling_pattern(
     };
     let mut inner_state = State {
         ctm: matrix.then(state.ctm),
+        fill: state.fill,
+        stroke: state.stroke,
         ..State::default()
     };
     execute(
@@ -3029,6 +3081,28 @@ fn color_from_operands(operands: &[&Object<'_>]) -> Option<Rgba> {
     }
 }
 
+fn push_path(
+    scene: &mut Scene,
+    state: &State,
+    path: Arc<Path>,
+    fill: Option<Paint>,
+    stroke: Option<StrokePaint>,
+    rule: FillRule,
+) {
+    let element = Element::Group(Group {
+        transform: state.ctm,
+        children: vec![Element::Path(PathElement {
+            path,
+            transform: Matrix::IDENTITY,
+            fill,
+            stroke,
+            rule,
+        })],
+        ..Group::default()
+    });
+    push_element(scene, state, element);
+}
+
 fn flush_path(
     path: &mut Path,
     state: &State,
@@ -3040,35 +3114,81 @@ fn flush_path(
     if path.is_empty() {
         return;
     }
-    let fill_color = Rgba::new(
-        state.fill.r,
-        state.fill.g,
-        state.fill.b,
-        alpha_value(state.fill_alpha),
-    );
-    let stroke_color = Rgba::new(
-        state.stroke.r,
-        state.stroke.g,
-        state.stroke.b,
-        alpha_value(state.stroke_alpha),
-    );
-    let fill_paint = fill.then_some(Paint::Color(fill_color));
-    let stroke_paint = stroke.then_some(StrokePaint {
-        paint: Paint::Color(stroke_color),
-        style: stroke_style(state),
-    });
-    let element = Element::Group(Group {
-        transform: state.ctm,
-        children: vec![Element::Path(PathElement {
-            path: Arc::new(std::mem::take(path)),
-            transform: Matrix::IDENTITY,
-            fill: fill_paint,
-            stroke: stroke_paint,
+    let path = Arc::new(std::mem::take(path));
+    if fill {
+        if let Some(pattern) = state.fill_pattern.as_ref() {
+            let clip = Arc::new(Clip {
+                path: Arc::new(transformed_path(&path, state.ctm)),
+                rule,
+            });
+            let pattern_element = match pattern {
+                PatternPaint::Tiling(group) => Element::Group(group.as_ref().clone()),
+                PatternPaint::Shading {
+                    paint,
+                    area,
+                    transform,
+                } => {
+                    let mut shape = Path::new();
+                    shape.move_to(Point::new(area.x, area.y));
+                    shape.line_to(Point::new(area.x + area.width, area.y));
+                    shape.line_to(Point::new(area.x + area.width, area.y + area.height));
+                    shape.line_to(Point::new(area.x, area.y + area.height));
+                    shape.close();
+                    Element::Path(PathElement {
+                        path: Arc::new(shape),
+                        transform: *transform,
+                        fill: Some(paint.clone()),
+                        stroke: None,
+                        rule: FillRule::NonZero,
+                    })
+                }
+            };
+            push_element(
+                scene,
+                state,
+                Element::Group(Group {
+                    transform: Matrix::IDENTITY,
+                    clip: Some(clip),
+                    opacity: 1.0,
+                    children: vec![pattern_element],
+                }),
+            );
+        } else {
+            let fill_color = Rgba::new(
+                state.fill.r,
+                state.fill.g,
+                state.fill.b,
+                alpha_value(state.fill_alpha),
+            );
+            push_path(
+                scene,
+                state,
+                Arc::clone(&path),
+                Some(Paint::Color(fill_color)),
+                None,
+                rule,
+            );
+        }
+    }
+    if stroke {
+        let stroke_color = Rgba::new(
+            state.stroke.r,
+            state.stroke.g,
+            state.stroke.b,
+            alpha_value(state.stroke_alpha),
+        );
+        push_path(
+            scene,
+            state,
+            path,
+            None,
+            Some(StrokePaint {
+                paint: Paint::Color(stroke_color),
+                style: stroke_style(state),
+            }),
             rule,
-        })],
-        ..Group::default()
-    });
-    push_element(scene, state, element);
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3216,12 +3336,14 @@ fn execute(
                         (b * 255.0).round().clamp(0.0, 255.0) as u8,
                         255,
                     );
+                    state.fill_pattern = None;
                 }
             }
             b"g" => {
                 if let Some(value) = operands.first().and_then(|object| number_of(object)) {
                     let value = (value * 255.0).round().clamp(0.0, 255.0) as u8;
                     state.fill = Rgba::new(value, value, value, 255);
+                    state.fill_pattern = None;
                 }
             }
             b"RG" => {
@@ -3245,14 +3367,37 @@ fn execute(
                 }
             }
             b"scn" | b"sc" => {
-                // A pattern name selects a paint, not a colour. Tiling patterns are
-                // expanded once over the current clip; a pattern smaller than the fill
-                // area therefore paints a single tile.
-                let mut painted = false;
-                if let Some(Object::Name(name)) = operands.first().copied()
-                    && let Some(group) = tiling_pattern(
+                let pattern_name = operands.iter().find_map(|object| match object {
+                    Object::Name(name) => Some(name.as_ref().to_vec()),
+                    _ => None,
+                });
+                let mut pattern_selected = false;
+                if let Some(name) = pattern_name {
+                    let uncolored = resources
+                        .patterns
+                        .get::<Stream<'_>>(name.as_slice())
+                        .and_then(|pattern| {
+                            pattern
+                                .dict()
+                                .get::<Object<'_>>(b"PaintType")
+                                .and_then(|object| number_of(&object))
+                        })
+                        .is_some_and(|paint_type| (paint_type - 2.0).abs() < f64::EPSILON);
+                    if uncolored && let ColorSpace::Pattern { base: Some(base) } = &state.fill_space
+                    {
+                        let values: Vec<f64> = operands
+                            .iter()
+                            .filter_map(|object| number_of(object))
+                            .collect();
+                        if !values.is_empty()
+                            && let Some(color) = rgba_for_space(base, &values)
+                        {
+                            state.fill = color;
+                        }
+                    }
+                    if let Some(group) = tiling_pattern(
                         &resources.patterns,
-                        name.as_ref(),
+                        name.as_slice(),
                         state,
                         scene.size,
                         fonts,
@@ -3260,41 +3405,25 @@ fn execute(
                         font_cache,
                         font_provider,
                         depth,
-                    )
-                {
-                    push_element(scene, state, Element::Group(group));
-                    // The pattern already covers the clip; the following fill must not
-                    // paint the previous solid colour over it.
-                    state.pattern_fill = true;
-                    painted = true;
-                }
-                if !painted
-                    && let Some(Object::Name(name)) = operands.first().copied()
-                    && let Some((paint, area, transform)) =
-                        shading_pattern(&resources.patterns, name.as_ref(), state)
-                {
-                    let mut path = Path::new();
-                    path.move_to(Point::new(area.x, area.y));
-                    path.line_to(Point::new(area.x + area.width, area.y));
-                    path.line_to(Point::new(area.x + area.width, area.y + area.height));
-                    path.line_to(Point::new(area.x, area.y + area.height));
-                    path.close();
-                    push_element(
-                        scene,
-                        state,
-                        Element::Path(PathElement {
-                            path: Arc::new(path),
+                    ) {
+                        state.fill_pattern = Some(PatternPaint::Tiling(Arc::new(group)));
+                        pattern_selected = true;
+                    } else if let Some((paint, area, transform)) =
+                        shading_pattern(&resources.patterns, name.as_slice(), state)
+                    {
+                        state.fill_pattern = Some(PatternPaint::Shading {
+                            paint,
+                            area,
                             transform,
-                            fill: Some(paint),
-                            stroke: None,
-                            rule: FillRule::NonZero,
-                        }),
-                    );
-                    state.pattern_fill = true;
-                    painted = true;
+                        });
+                        pattern_selected = true;
+                    }
                 }
-                if !painted && let Some(color) = color_in_space(&state.fill_space, &operands) {
+                if !pattern_selected
+                    && let Some(color) = color_in_space(&state.fill_space, &operands)
+                {
                     state.fill = color;
+                    state.fill_pattern = None;
                 }
             }
             b"SCN" | b"SC" => {
@@ -3305,6 +3434,7 @@ fn execute(
             b"cs" => {
                 if let Some(Object::Name(name)) = operands.first().copied() {
                     state.fill_space = color_space(&resources.color_spaces, name.as_ref());
+                    state.fill_pattern = None;
                 }
             }
             b"CS" => {
@@ -3315,6 +3445,7 @@ fn execute(
             b"k" => {
                 if let Some(color) = color_from_operands(&operands) {
                     state.fill = color;
+                    state.fill_pattern = None;
                 }
             }
             b"K" => {
@@ -3402,26 +3533,10 @@ fn execute(
                 current = Point::new(x, y);
             }
             b"f" | b"F" => {
-                flush_path(
-                    &mut path,
-                    state,
-                    scene,
-                    FillRule::NonZero,
-                    !state.pattern_fill,
-                    false,
-                );
-                state.pattern_fill = false;
+                flush_path(&mut path, state, scene, FillRule::NonZero, true, false);
             }
             b"f*" => {
-                flush_path(
-                    &mut path,
-                    state,
-                    scene,
-                    FillRule::EvenOdd,
-                    !state.pattern_fill,
-                    false,
-                );
-                state.pattern_fill = false;
+                flush_path(&mut path, state, scene, FillRule::EvenOdd, true, false);
             }
             b"S" => flush_path(&mut path, state, scene, FillRule::NonZero, false, true),
             b"s" => {
@@ -3429,26 +3544,10 @@ fn execute(
                 flush_path(&mut path, state, scene, FillRule::NonZero, false, true);
             }
             b"B" => {
-                flush_path(
-                    &mut path,
-                    state,
-                    scene,
-                    FillRule::NonZero,
-                    !state.pattern_fill,
-                    true,
-                );
-                state.pattern_fill = false;
+                flush_path(&mut path, state, scene, FillRule::NonZero, true, true);
             }
             b"B*" => {
-                flush_path(
-                    &mut path,
-                    state,
-                    scene,
-                    FillRule::EvenOdd,
-                    !state.pattern_fill,
-                    true,
-                );
-                state.pattern_fill = false;
+                flush_path(&mut path, state, scene, FillRule::EvenOdd, true, true);
             }
             b"b" => {
                 path.close();
