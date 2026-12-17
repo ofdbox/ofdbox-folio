@@ -1814,7 +1814,12 @@ fn reads_acroform_fields_and_signatures() {
         "Rect" => vec![20.into(), 30.into(), 120.into(), 80.into()],
         "Contents" => Object::String(b"Note".to_vec(), StringFormat::Literal),
         "T" => Object::String(b"Bob".to_vec(), StringFormat::Literal),
-        "NM" => Object::String(b"note-1".to_vec(), StringFormat::Literal)
+        "NM" => Object::String(b"note-1".to_vec(), StringFormat::Literal),
+        "M" => Object::String(b"D:20260203040506Z".to_vec(), StringFormat::Literal),
+        "Border" => Object::Array(vec![
+            2.into(),
+            Object::Array(vec![4.into(), 2.into()])
+        ])
     });
     document
         .objects
@@ -1946,6 +1951,20 @@ fn reads_acroform_fields_and_signatures() {
     assert!(!note.has_appearance);
     assert_eq!(note.color, None);
     assert_eq!(note.opacity, None);
+    assert_eq!(
+        note.modified_at,
+        Some(DateTime {
+            year: 2026,
+            month: 2,
+            day: 3,
+            hour: 4,
+            minute: 5,
+            second: 6,
+            utc_offset_minutes: 0,
+        })
+    );
+    assert_eq!(note.border_width, Some(2.0));
+    assert_eq!(note.border_dash, vec![4.0, 2.0]);
     assert_eq!(info.form_fields[1].name, "sig");
     assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
     assert_eq!(info.signatures.len(), 1);

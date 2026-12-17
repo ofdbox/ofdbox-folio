@@ -92,6 +92,12 @@ pub struct AnnotationInfo {
     pub color: Option<Rgba>,
     /// Constant annotation opacity (`/CA`), clamped to 0..=1.
     pub opacity: Option<f32>,
+    /// Modification date (`/M`), when present.
+    pub modified_at: Option<DateTime>,
+    /// Border width from `/Border`, when present.
+    pub border_width: Option<f64>,
+    /// Border dash array from `/Border`, when present.
+    pub border_dash: Vec<f64>,
 }
 
 /// Metadata for one optional content group.

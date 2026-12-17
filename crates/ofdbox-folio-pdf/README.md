@@ -47,8 +47,7 @@ catalog language);
 outlines, attachments (including file-spec creation dates) and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 metadata (subtype, rect, contents, author, name, appearance state, flags, color,
-opacity and normal
-appearance presence), annotation
+opacity, modified date, border width/dash and normal appearance presence), annotation
 appearance streams, AcroForm document flags (`/NeedAppearances`, `/SigFlags`, `/XFA`
 presence and `/CO` calculation order) and
 field metadata (flags, tooltips, options with parallel display and export values, default value,

@@ -611,6 +611,26 @@ fn page_annotations(
                     .is_some_and(|appearance| appearance.get::<Object<'_>>(b"N").is_some()),
                 color,
                 opacity,
+                modified_at: annotation
+                    .get::<Object<'_>>(b"M")
+                    .and_then(|object| pdf_object_text(&object))
+                    .as_deref()
+                    .and_then(parse_pdf_date),
+                border_width: annotation
+                    .get::<Array<'_>>(b"Border")
+                    .and_then(|array| array.iter::<Object<'_>>().next())
+                    .and_then(|object| number_of_object(&object)),
+                border_dash: annotation
+                    .get::<Array<'_>>(b"Border")
+                    .and_then(|array| array.iter::<Object<'_>>().nth(1))
+                    .map(|object| match object {
+                        Object::Array(values) => values
+                            .iter::<Object<'_>>()
+                            .filter_map(|object| number_of_object(&object))
+                            .collect(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default(),
             });
             if subtype == "Widget"
                 && let Some(id) = annotation.obj_id()
