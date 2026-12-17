@@ -539,6 +539,7 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         cms_signing_time: None,
         cms_signature_algorithm: None,
         cms_signature_valid: None,
+        signer_chain_valid: None,
         reason: signature
             .get::<Object<'_>>(b"Reason")
             .and_then(|object| pdf_object_text(&object)),

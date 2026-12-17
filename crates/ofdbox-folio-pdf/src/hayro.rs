@@ -231,6 +231,7 @@ impl HayroPdfDocument {
                         cms_signature_valid(&signature.contents, modulus, exponent);
                 }
             }
+            signature.signer_chain_valid = cms_certificate_chain_valid(&signature.contents);
             if let Some((signing_time, signature_algorithm)) =
                 cms_signer_info_details(&signature.contents)
             {
@@ -8636,6 +8637,171 @@ fn cms_signature_valid(contents: &[u8], modulus: &[u8], exponent: &[u8]) -> Opti
     rsa_pkcs1_verify(signature, modulus, exponent, &digest_info)
 }
 
+struct ParsedCertificate {
+    issuer: Vec<u8>,
+    subject: Vec<u8>,
+    serial: Vec<u8>,
+    subject_key_identifier: Option<Vec<u8>>,
+    rsa_modulus: Option<Vec<u8>>,
+    rsa_exponent: Option<Vec<u8>>,
+    tbs_der: Vec<u8>,
+    signature_algorithm: Option<String>,
+    signature: Option<Vec<u8>>,
+}
+
+fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
+    let mut position = 0usize;
+    let (tag, content) = der_tlv(contents, &mut position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let content_info = der_children(content)?;
+    let content_type = content_info.first()?;
+    if content_type.0 != 0x06
+        || content_type.1 != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]
+    {
+        return None;
+    }
+    let explicit = content_info.iter().find(|(tag, _)| *tag == 0xa0)?.1;
+    let mut signed_position = 0usize;
+    let (tag, signed_data) = der_tlv(explicit, &mut signed_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let certificates = der_children(signed_data)?
+        .into_iter()
+        .find(|(tag, _)| *tag == 0xa0)?
+        .1;
+    let mut parsed = Vec::new();
+    let mut certificate_position = 0usize;
+    while certificate_position < certificates.len() {
+        let (tag, certificate) = der_tlv(certificates, &mut certificate_position)?;
+        if tag != 0x30 {
+            continue;
+        }
+        let certificate_fields = der_children(certificate)?;
+        let Some((tbs_tag, tbs_certificate)) = certificate_fields.first() else {
+            continue;
+        };
+        if *tbs_tag != 0x30 {
+            continue;
+        }
+        let tbs_fields = der_children(tbs_certificate)?;
+        let base = if tbs_fields.first().is_some_and(|(tag, _)| *tag == 0xa0) {
+            1
+        } else {
+            0
+        };
+        let Some((serial_tag, serial)) = tbs_fields.get(base) else {
+            continue;
+        };
+        let Some((issuer_tag, issuer)) = tbs_fields.get(base + 2) else {
+            continue;
+        };
+        let Some((subject_tag, subject)) = tbs_fields.get(base + 4) else {
+            continue;
+        };
+        if *serial_tag != 0x02 || *issuer_tag != 0x30 || *subject_tag != 0x30 {
+            continue;
+        }
+        let rsa_key = tbs_fields
+            .get(base + 5)
+            .filter(|(tag, _)| *tag == 0x30)
+            .and_then(|(_, key_info)| rsa_public_key_from_spki(key_info));
+        let (rsa_modulus, rsa_exponent) = match rsa_key {
+            Some((modulus, exponent)) => (Some(modulus), Some(exponent)),
+            None => (None, None),
+        };
+        let signature_algorithm = certificate_fields
+            .get(1)
+            .filter(|(tag, _)| *tag == 0x30)
+            .and_then(|(_, algorithm)| der_algorithm_oid(algorithm));
+        let signature = certificate_fields
+            .get(2)
+            .filter(|(tag, _)| *tag == 0x03)
+            .and_then(|(_, bit_string)| bit_string.get(1..).map(|value| value.to_vec()));
+        parsed.push(ParsedCertificate {
+            issuer: issuer.to_vec(),
+            subject: subject.to_vec(),
+            serial: trim_integer(serial).to_vec(),
+            subject_key_identifier: certificate_subject_key_identifier(&tbs_fields),
+            rsa_modulus,
+            rsa_exponent,
+            tbs_der: der_encode(0x30, tbs_certificate),
+            signature_algorithm,
+            signature,
+        });
+    }
+    Some(parsed)
+}
+
+fn certificate_signature_digest(oid: &str) -> Option<SignatureDigestAlgorithm> {
+    match oid {
+        "1.2.840.113549.1.1.5" => Some(SignatureDigestAlgorithm::Sha1),
+        "1.2.840.113549.1.1.14" => Some(SignatureDigestAlgorithm::Sha224),
+        "1.2.840.113549.1.1.11" => Some(SignatureDigestAlgorithm::Sha256),
+        "1.2.840.113549.1.1.12" => Some(SignatureDigestAlgorithm::Sha384),
+        "1.2.840.113549.1.1.13" => Some(SignatureDigestAlgorithm::Sha512),
+        _ => None,
+    }
+}
+
+fn verify_certificate_signature(
+    certificate: &ParsedCertificate,
+    issuer: &ParsedCertificate,
+) -> Option<bool> {
+    let algorithm = certificate_signature_digest(certificate.signature_algorithm.as_deref()?)?;
+    let digest = digest_bytes(algorithm, &certificate.tbs_der);
+    let digest_info = digest_info(algorithm, &digest);
+    rsa_pkcs1_verify(
+        certificate.signature.as_deref()?,
+        issuer.rsa_modulus.as_deref()?,
+        issuer.rsa_exponent.as_deref()?,
+        &digest_info,
+    )
+}
+
+fn cms_certificate_chain_valid(contents: &[u8]) -> Option<bool> {
+    let certificates = cms_certificates(contents)?;
+    let sid = cms_signer_identifier(contents);
+    let signer_index = match &sid {
+        Some(SignerIdentifier::IssuerSerial(issuer, serial)) => certificates
+            .iter()
+            .position(|certificate| certificate.issuer == *issuer && certificate.serial == *serial)
+            .or(Some(0)),
+        Some(SignerIdentifier::SubjectKey(key)) => certificates
+            .iter()
+            .position(|certificate| {
+                certificate.subject_key_identifier.as_deref() == Some(key.as_slice())
+            })
+            .or(Some(0)),
+        None => Some(0),
+    }?;
+    let mut current = signer_index;
+    let mut visited = 0usize;
+    loop {
+        visited += 1;
+        if visited > certificates.len() + 1 {
+            return Some(false);
+        }
+        let certificate = &certificates[current];
+        let issuer_index = if certificate.issuer == certificate.subject {
+            current
+        } else {
+            certificates
+                .iter()
+                .position(|candidate| candidate.subject == certificate.issuer)?
+        };
+        if !verify_certificate_signature(certificate, &certificates[issuer_index])? {
+            return Some(false);
+        }
+        if issuer_index == current {
+            return Some(true);
+        }
+        current = issuer_index;
+    }
+}
+
 fn digest_byte_ranges<D: sha2::Digest>(
     raw: &[u8],
     first: (usize, usize),
@@ -8756,20 +8922,25 @@ mod signature_digest_tests {
         );
         let signed_attributes = [attribute.clone(), signing_time_attribute.clone()].concat();
         let signed_attributes_der = der_encode(0x31, &signed_attributes);
-        let digest = hash_bytes::<sha2::Sha256>(&signed_attributes_der);
-        let info = digest_info(SignatureDigestAlgorithm::Sha256, &digest);
-        let padding = modulus.len() - info.len() - 3;
-        let mut encoded = vec![0, 1];
-        encoded.extend(vec![0xff; padding]);
-        encoded.push(0);
-        encoded.extend_from_slice(&info);
-        let signature = pow_mod(
-            &BigUint::from_be_bytes(&encoded),
-            &BigUint::from_be_bytes(&private),
-            &BigUint::from_be_bytes(&modulus),
-        )
-        .expect("signature")
-        .to_be_bytes_len(modulus.len());
+        let sign = |data: &[u8]| -> Vec<u8> {
+            let digest = hash_bytes::<sha2::Sha256>(data);
+            let info = digest_info(SignatureDigestAlgorithm::Sha256, &digest);
+            let padding = modulus.len() - info.len() - 3;
+            let mut encoded = vec![0, 1];
+            encoded.extend(vec![0xff; padding]);
+            encoded.push(0);
+            encoded.extend_from_slice(&info);
+            pow_mod(
+                &BigUint::from_be_bytes(&encoded),
+                &BigUint::from_be_bytes(&private),
+                &BigUint::from_be_bytes(&modulus),
+            )
+            .expect("signature")
+            .to_be_bytes_len(modulus.len())
+        };
+        let signature = sign(&signed_attributes_der);
+        let sha256_rsa_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+        let sha256_rsa_algorithm = der_value(0x30, &der_value(0x06, &sha256_rsa_oid));
         let sid_issuer = der_value(
             0x30,
             &der_value(
@@ -8817,7 +8988,7 @@ mod signature_digest_tests {
                 ),
             )
         };
-        let issuer = sid_issuer;
+        let issuer = sid_issuer.clone();
         let subject = name(b"Test Signer");
         let ski_extension = der_value(
             0x30,
@@ -8840,11 +9011,12 @@ mod signature_digest_tests {
             ]
             .concat(),
         );
+        let ca_spki = spki.clone();
         let tbs_certificate = der_value(
             0x30,
             &[
                 der_value(0x02, &[0x01, 0x02, 0xab]),
-                rsa_algorithm.clone(),
+                sha256_rsa_algorithm.clone(),
                 issuer,
                 der_value(
                     0x30,
@@ -8860,25 +9032,44 @@ mod signature_digest_tests {
             ]
             .concat(),
         );
-        let decoy_tbs = der_value(
+        let certificate_signature = sign(&tbs_certificate);
+        let certificate = der_value(
             0x30,
             &[
-                der_value(0x02, &[1]),
-                rsa_algorithm.clone(),
-                name(b"Other CA"),
-                der_value(0x30, &[]),
-                name(b"Other Signer"),
-                der_value(0x30, &[]),
+                tbs_certificate,
+                sha256_rsa_algorithm.clone(),
+                der_value(0x03, &[vec![0], certificate_signature].concat()),
             ]
             .concat(),
         );
+        let ca_tbs = der_value(
+            0x30,
+            &[
+                der_value(0x02, &[1]),
+                sha256_rsa_algorithm.clone(),
+                sid_issuer.clone(),
+                der_value(
+                    0x30,
+                    &[
+                        der_value(0x17, b"250101000000Z"),
+                        der_value(0x17, b"280101000000Z"),
+                    ]
+                    .concat(),
+                ),
+                sid_issuer,
+                ca_spki,
+            ]
+            .concat(),
+        );
+        let ca_signature = sign(&ca_tbs);
         let decoy = der_value(
             0x30,
-            &[decoy_tbs, rsa_algorithm.clone(), der_value(0x04, &[])].concat(),
-        );
-        let certificate = der_value(
-            0x30,
-            &[tbs_certificate, rsa_algorithm, der_value(0x04, &[])].concat(),
+            &[
+                ca_tbs,
+                sha256_rsa_algorithm,
+                der_value(0x03, &[vec![0], ca_signature].concat()),
+            ]
+            .concat(),
         );
         let signed_data = der_value(
             0x30,
@@ -8962,6 +9153,7 @@ mod signature_digest_tests {
             ..SignatureInfo::default()
         };
         assert_eq!(verify_signature_digest(raw, &signature), Some(true));
+        assert_eq!(cms_certificate_chain_valid(&signature.contents), Some(true));
         let modulus = hex_bytes(
             "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
         );
@@ -9000,7 +9192,7 @@ mod signature_digest_tests {
         );
         assert_eq!(
             certificate.signature_algorithm.as_deref(),
-            Some("1.2.840.113549.1.1.1")
+            Some("1.2.840.113549.1.1.11")
         );
         assert_eq!(
             certificate.public_key_algorithm.as_deref(),

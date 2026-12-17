@@ -221,6 +221,9 @@ pub struct SignatureInfo {
     /// Whether the CMS RSA PKCS#1 v1.5 signature over signedAttrs verifies against
     /// the matched signer certificate public key.
     pub cms_signature_valid: Option<bool>,
+    /// Whether the embedded signer certificate chain verifies to a self-signed root
+    /// using RSA PKCS#1 v1.5 signatures.
+    pub signer_chain_valid: Option<bool>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).
