@@ -41,7 +41,8 @@ clipping paths; basic alpha transparency; page rotation; outlines, attachments a
 labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 appearance streams, AcroForm field metadata (flags, tooltips, options) and signature
-metadata (including byte ranges), optional content group and configuration metadata, and default visibility.
+metadata (sub-filter, byte range, reason, location, contact info), optional content group and
+configuration metadata, and default visibility.
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
 and resource tables.
 

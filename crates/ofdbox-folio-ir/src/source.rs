@@ -102,6 +102,12 @@ pub struct SignatureInfo {
     pub byte_range: Option<[i64; 4]>,
     /// Length of the raw signature contents in bytes.
     pub contents_bytes: usize,
+    /// Reason for signing (`/Reason`).
+    pub reason: Option<String>,
+    /// Signing location (`/Location`).
+    pub location: Option<String>,
+    /// Signer contact information (`/ContactInfo`).
+    pub contact_info: Option<String>,
 }
 
 /// Size limits for untrusted input.

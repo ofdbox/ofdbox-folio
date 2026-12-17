@@ -251,6 +251,15 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
             .and_then(|object| pdf_object_text(&object)),
         byte_range,
         contents_bytes,
+        reason: signature
+            .get::<Object<'_>>(b"Reason")
+            .and_then(|object| pdf_object_text(&object)),
+        location: signature
+            .get::<Object<'_>>(b"Location")
+            .and_then(|object| pdf_object_text(&object)),
+        contact_info: signature
+            .get::<Object<'_>>(b"ContactInfo")
+            .and_then(|object| pdf_object_text(&object)),
     }
 }
 
