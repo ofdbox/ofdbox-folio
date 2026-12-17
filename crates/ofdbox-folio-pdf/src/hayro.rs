@@ -213,6 +213,7 @@ impl HayroPdfDocument {
         let mut catalog = crate::hayro_catalog::read(&pdf);
         let mut metadata = pdf_metadata(&pdf);
         metadata.language = catalog.language.clone();
+        let dss_chain_certificates = parse_certificate_streams(&catalog.dss_certificate_ders);
         let mut signatures = catalog.signatures;
         for signature in &mut signatures {
             signature.digest_matches = verify_signature_digest(pdf.data().as_ref(), signature);
@@ -244,9 +245,13 @@ impl HayroPdfDocument {
                 signature.cms_signature_algorithm = signature_algorithm;
             }
             let signing_time = signature.cms_signing_time.or(signature.signed_at_datetime);
-            signature.signer_chain_valid =
-                cms_certificate_chain_valid(&signature.contents, signing_time);
-            signature.signer_chain_subjects = cms_chain_subjects(&signature.contents);
+            signature.signer_chain_valid = cms_certificate_chain_valid(
+                &signature.contents,
+                signing_time,
+                &dss_chain_certificates,
+            );
+            signature.signer_chain_subjects =
+                cms_chain_subjects(&signature.contents, &dss_chain_certificates);
         }
         let dss_certificate_details = catalog
             .dss_certificate_ders
@@ -8970,7 +8975,10 @@ fn parse_certificate_summary(der: &[u8]) -> Option<DssCertificateInfo> {
     })
 }
 
+#[derive(Clone)]
 struct ParsedCertificate {
+    #[allow(dead_code)]
+    der: Vec<u8>,
     issuer: Vec<u8>,
     subject: Vec<u8>,
     subject_common_name: Option<String>,
@@ -9070,6 +9078,7 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
             .filter(|(tag, _)| *tag == 0x03)
             .and_then(|(_, bit_string)| bit_string.get(1..).map(|value| value.to_vec()));
         parsed.push(ParsedCertificate {
+            der: der_encode(0x30, certificate),
             issuer: issuer.to_vec(),
             subject: subject.to_vec(),
             subject_common_name: der_common_name(subject),
@@ -9085,6 +9094,88 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
         });
     }
     Some(parsed)
+}
+
+fn parse_certificate_content(certificate: &[u8]) -> Option<ParsedCertificate> {
+    let certificate_fields = der_children(certificate)?;
+    let (tbs_tag, tbs_certificate) = certificate_fields.first()?;
+    if *tbs_tag != 0x30 {
+        return None;
+    }
+    let tbs_fields = der_children(tbs_certificate)?;
+    let base = if tbs_fields.first().is_some_and(|(tag, _)| *tag == 0xa0) {
+        1
+    } else {
+        0
+    };
+    let (serial_tag, serial) = tbs_fields.get(base)?;
+    let (issuer_tag, issuer) = tbs_fields.get(base + 2)?;
+    let (subject_tag, subject) = tbs_fields.get(base + 4)?;
+    if *serial_tag != 0x02 || *issuer_tag != 0x30 || *subject_tag != 0x30 {
+        return None;
+    }
+    let rsa_key = tbs_fields
+        .get(base + 5)
+        .filter(|(tag, _)| *tag == 0x30)
+        .and_then(|(_, key_info)| rsa_public_key_from_spki(key_info));
+    let (rsa_modulus, rsa_exponent) = match rsa_key {
+        Some((modulus, exponent)) => (Some(modulus), Some(exponent)),
+        None => (None, None),
+    };
+    let mut not_before = None;
+    let mut not_after = None;
+    if let Some((validity_tag, validity)) = tbs_fields.get(base + 3)
+        && *validity_tag == 0x30
+        && let Some(validity_fields) = der_children(validity)
+    {
+        if let Some((tag, value)) = validity_fields.first() {
+            not_before = certificate_time(*tag, value);
+        }
+        if let Some((tag, value)) = validity_fields.get(1) {
+            not_after = certificate_time(*tag, value);
+        }
+    }
+    let signature_algorithm = certificate_fields
+        .get(1)
+        .filter(|(tag, _)| *tag == 0x30)
+        .and_then(|(_, algorithm)| der_algorithm_oid(algorithm));
+    let signature = certificate_fields
+        .get(2)
+        .filter(|(tag, _)| *tag == 0x03)
+        .and_then(|(_, bit_string)| bit_string.get(1..).map(|value| value.to_vec()));
+    Some(ParsedCertificate {
+        der: der_encode(0x30, certificate),
+        issuer: issuer.to_vec(),
+        subject: subject.to_vec(),
+        subject_common_name: der_common_name(subject),
+        serial: trim_integer(serial).to_vec(),
+        subject_key_identifier: certificate_subject_key_identifier(&tbs_fields),
+        rsa_modulus,
+        rsa_exponent,
+        tbs_der: der_encode(0x30, tbs_certificate),
+        signature_algorithm,
+        signature,
+        not_before,
+        not_after,
+    })
+}
+
+fn parse_certificate_streams(streams: &[Vec<u8>]) -> Vec<ParsedCertificate> {
+    let mut parsed = Vec::new();
+    for stream in streams {
+        let mut position = 0usize;
+        while position < stream.len() {
+            let Some((tag, certificate)) = der_tlv(stream, &mut position) else {
+                break;
+            };
+            if tag == 0x30
+                && let Some(certificate) = parse_certificate_content(certificate)
+            {
+                parsed.push(certificate);
+            }
+        }
+    }
+    parsed
 }
 
 fn certificate_signature_digest(oid: &str) -> Option<SignatureDigestAlgorithm> {
@@ -9155,8 +9246,13 @@ fn signer_certificate_index(
     }
 }
 
-fn cms_certificate_chain_valid(contents: &[u8], at: Option<DateTime>) -> Option<bool> {
-    let certificates = cms_certificates(contents)?;
+fn cms_certificate_chain_valid(
+    contents: &[u8],
+    at: Option<DateTime>,
+    extra_certificates: &[ParsedCertificate],
+) -> Option<bool> {
+    let mut certificates = cms_certificates(contents)?;
+    certificates.extend(extra_certificates.iter().cloned());
     let sid = cms_signer_identifier(contents);
     let signer_index = signer_certificate_index(&certificates, &sid)?;
     let mut current = signer_index;
@@ -9196,10 +9292,11 @@ fn cms_certificate_chain_valid(contents: &[u8], at: Option<DateTime>) -> Option<
     }
 }
 
-fn cms_chain_subjects(contents: &[u8]) -> Vec<String> {
-    let Some(certificates) = cms_certificates(contents) else {
+fn cms_chain_subjects(contents: &[u8], extra_certificates: &[ParsedCertificate]) -> Vec<String> {
+    let Some(mut certificates) = cms_certificates(contents) else {
         return Vec::new();
     };
+    certificates.extend(extra_certificates.iter().cloned());
     let sid = cms_signer_identifier(contents);
     let Some(mut current) = signer_certificate_index(&certificates, &sid) else {
         return Vec::new();
@@ -9320,6 +9417,7 @@ mod signature_digest_tests {
         use_subject_key: bool,
         use_signed_attributes: bool,
         signed_content: &[u8],
+        include_ca: bool,
     ) -> Vec<u8> {
         let sha256_oid = [0x60_u8, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
         let message_digest_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
@@ -9506,7 +9604,14 @@ mod signature_digest_tests {
                 der_value(0x02, &[1]),
                 der_value(0x31, &[]),
                 der_value(0x30, &[]),
-                der_value(0xa0, &[decoy, certificate].concat()),
+                der_value(
+                    0xa0,
+                    &if include_ca {
+                        [decoy, certificate].concat()
+                    } else {
+                        certificate
+                    },
+                ),
                 der_value(0x31, &signer_info),
             ]
             .concat(),
@@ -9573,7 +9678,7 @@ mod signature_digest_tests {
         hasher.update(b"abc");
         hasher.update(b"defg");
         let digest = hasher.finalize().to_vec();
-        let mut contents = test_cms(&digest, false, true, b"abcdefg");
+        let mut contents = test_cms(&digest, false, true, b"abcdefg", true);
         contents.extend_from_slice(&[0, 0, 0, 0]);
         let signature = SignatureInfo {
             sub_filter: Some("adbe.pkcs7.detached".to_owned()),
@@ -9593,7 +9698,8 @@ mod signature_digest_tests {
                     minute: 4,
                     second: 5,
                     utc_offset_minutes: 0,
-                })
+                }),
+                &[],
             ),
             Some(true)
         );
@@ -9608,13 +9714,36 @@ mod signature_digest_tests {
                     minute: 4,
                     second: 5,
                     utc_offset_minutes: 0,
-                })
+                }),
+                &[],
             ),
             Some(false)
         );
         assert_eq!(
-            cms_chain_subjects(&signature.contents),
+            cms_chain_subjects(&signature.contents, &[]),
             vec!["Test Signer".to_owned(), "Test CA".to_owned()]
+        );
+        let embedded_certificates =
+            cms_certificates(&signature.contents).expect("embedded certificates");
+        let ca_der = embedded_certificates[0].der.clone();
+        let extra_certificates = parse_certificate_streams(&[ca_der]);
+        let without_ca = test_cms(&digest, false, true, b"abcdefg", false);
+        let chain_time = Some(DateTime {
+            year: 2026,
+            month: 6,
+            day: 2,
+            hour: 3,
+            minute: 4,
+            second: 5,
+            utc_offset_minutes: 0,
+        });
+        assert_eq!(
+            cms_certificate_chain_valid(&without_ca, chain_time, &[]),
+            None
+        );
+        assert_eq!(
+            cms_certificate_chain_valid(&without_ca, chain_time, &extra_certificates),
+            Some(true)
         );
         let modulus = hex_bytes(
             "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
@@ -9630,7 +9759,7 @@ mod signature_digest_tests {
             ),
             Some(true)
         );
-        let unsigned_contents = test_cms(&digest, false, false, b"abcdefg");
+        let unsigned_contents = test_cms(&digest, false, false, b"abcdefg", true);
         assert_eq!(
             cms_signature_valid(
                 &unsigned_contents,
@@ -9693,9 +9822,9 @@ mod signature_digest_tests {
         );
         assert_eq!(signature_algorithm.as_deref(), Some("1.2.840.113549.1.1.1"));
         let mut tampered = signature.clone();
-        tampered.contents = test_cms(&[0; 32], false, true, b"abcdefg");
+        tampered.contents = test_cms(&[0; 32], false, true, b"abcdefg", true);
         assert_eq!(verify_signature_digest(raw, &tampered), Some(false));
-        let ski_contents = test_cms(&digest, true, true, b"abcdefg");
+        let ski_contents = test_cms(&digest, true, true, b"abcdefg", true);
         let ski_certificate = cms_signer_certificate(&ski_contents).expect("ski certificate");
         assert_eq!(ski_certificate.common_name.as_deref(), Some("Test Signer"));
         let mut unsupported = signature;
