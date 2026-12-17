@@ -2066,3 +2066,62 @@ fn evaluates_optional_content_membership_dictionaries() {
         assert!((actual - expected).abs() < 0.01, "{xs:?}");
     }
 }
+
+#[test]
+fn converts_sampled_devicen_colors() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let function_id = document.add_object(Stream::new(
+        dictionary! {
+            "FunctionType" => 0,
+            "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+            "Size" => vec![2.into(), 2.into()],
+            "BitsPerSample" => 8,
+            "Range" => vec![
+                0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()
+            ],
+            "Encode" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+            "Decode" => vec![0.0.into(), 1.0.into(), 0.0.into(), 1.0.into(), 0.0.into(), 1.0.into()]
+        },
+        vec![0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255],
+    ));
+    let resources = dictionary! {
+        "ColorSpace" => dictionary! {
+            "CS1" => Object::Array(vec![
+                Object::Name(b"DeviceN".to_vec()),
+                Object::Array(vec![
+                    Object::Name(b"A".to_vec()),
+                    Object::Name(b"B".to_vec())
+                ]),
+                Object::Name(b"DeviceRGB".to_vec()),
+                Object::Reference(function_id)
+            ])
+        }
+    };
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/CS1 cs 0 1 scn 0 0 10 10 re f 1 0 scn 20 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set("Resources", resources);
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let colors: Vec<(u8, u8, u8)> = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(find_path)
+        .filter_map(|path| match path.fill {
+            Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors, vec![(255, 0, 0), (0, 255, 0)]);
+}

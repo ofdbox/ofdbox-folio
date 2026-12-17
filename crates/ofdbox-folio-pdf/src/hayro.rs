@@ -756,6 +756,12 @@ enum ColorSpace {
         alternate: Box<ColorSpace>,
         program: Arc<[u8]>,
     },
+    /// Multi-component DeviceN using a Type 0 sampled tint transform.
+    DeviceNSampled {
+        components: usize,
+        alternate: Box<ColorSpace>,
+        sampled: Arc<SampledFunction>,
+    },
 }
 
 impl ColorSpace {
@@ -765,7 +771,9 @@ impl ColorSpace {
             Self::Rgb | Self::Lab { .. } => 3,
             Self::Cmyk => 4,
             Self::Indexed { .. } => 1,
-            Self::DeviceN { components, .. } => *components,
+            Self::DeviceN { components, .. } | Self::DeviceNSampled { components, .. } => {
+                *components
+            }
         }
     }
 }
@@ -912,6 +920,20 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
                     components,
                     alternate,
                     program,
+                }
+            } else if components > 0
+                && let Some(Object::Stream(stream)) = function.as_ref()
+                && stream
+                    .dict()
+                    .get::<Object<'_>>(b"FunctionType")
+                    .and_then(|object| number_of(&object))
+                    .is_some_and(|kind| kind.abs() < f64::EPSILON)
+                && let Some(sampled) = SampledFunction::from_stream(stream)
+            {
+                ColorSpace::DeviceNSampled {
+                    components,
+                    alternate,
+                    sampled: Arc::new(sampled),
                 }
             } else if let Some(function) = function
                 && let Some(samples) = sample_function(&function)
@@ -1071,6 +1093,17 @@ fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
                 return None;
             }
             let outputs = evaluate_postscript(program, &values[..*components])?;
+            rgba_for_space(alternate, &outputs)
+        }
+        ColorSpace::DeviceNSampled {
+            components,
+            alternate,
+            sampled,
+        } => {
+            if values.len() < *components {
+                return None;
+            }
+            let outputs = sampled.evaluate(&values[..*components])?;
             rgba_for_space(alternate, &outputs)
         }
         ColorSpace::Pattern { .. } => None,
@@ -2607,109 +2640,117 @@ fn sample_function_2d(object: &Object<'_>, x: f64, y: f64) -> Option<Vec<f64>> {
     evaluate_postscript(&data[start + 1..end], &[x, y])
 }
 
+#[derive(Clone, Debug)]
+struct SampledFunction {
+    domain: Vec<f64>,
+    encode: Vec<f64>,
+    size: Vec<usize>,
+    decode: Vec<f64>,
+    range: Vec<f64>,
+    bits: usize,
+    data: Arc<[u8]>,
+    outputs: usize,
+    total_samples: usize,
+}
+
+impl SampledFunction {
+    fn from_stream(stream: &Stream<'_>) -> Option<Self> {
+        let dict = stream.dict();
+        let values = |key: &[u8]| {
+            dict.get::<Array<'_>>(key).map(|array| {
+                array
+                    .iter::<Object<'_>>()
+                    .filter_map(|object| number_of(&object))
+                    .collect::<Vec<f64>>()
+            })
+        };
+        let domain = values(b"Domain").unwrap_or_default();
+        let size: Vec<usize> = values(b"Size")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|value| value.max(1.0) as usize)
+            .collect();
+        let range = values(b"Range").unwrap_or_default();
+        let bits = dict
+            .get::<Object<'_>>(b"BitsPerSample")
+            .and_then(|object| number_of(&object))
+            .unwrap_or(8.0) as usize;
+        if bits == 0
+            || bits > 32
+            || size.is_empty()
+            || domain.len() < size.len() * 2
+            || range.len() < 2
+        {
+            return None;
+        }
+        let encode = values(b"Encode").unwrap_or_default();
+        let decode = values(b"Decode").unwrap_or_else(|| range.clone());
+        let outputs = range.len() / 2;
+        let data: Arc<[u8]> = stream.decoded_data().ok()?.into();
+        let total_samples = size
+            .iter()
+            .try_fold(1usize, |total, &value| total.checked_mul(value))?;
+        let total_bits = total_samples.checked_mul(outputs)?.checked_mul(bits)?;
+        if total_bits > data.len().checked_mul(8)? {
+            return None;
+        }
+        Some(Self {
+            domain,
+            encode,
+            size,
+            decode,
+            range,
+            bits,
+            data,
+            outputs,
+            total_samples,
+        })
+    }
+
+    fn evaluate(&self, inputs: &[f64]) -> Option<Vec<f64>> {
+        let mut flat = 0;
+        let mut stride = 1;
+        for (index, &size_i) in self.size.iter().enumerate() {
+            let lower = self.domain[2 * index].min(self.domain[2 * index + 1]);
+            let upper = self.domain[2 * index].max(self.domain[2 * index + 1]);
+            let value = inputs
+                .get(index)
+                .copied()
+                .unwrap_or(lower)
+                .clamp(lower, upper);
+            let (e0, e1) = match (self.encode.get(2 * index), self.encode.get(2 * index + 1)) {
+                (Some(&e0), Some(&e1)) => (e0, e1),
+                _ => (0.0, (size_i.saturating_sub(1)) as f64),
+            };
+            let position = if (upper - lower).abs() > 1.0e-12 {
+                e0 + (value - lower) / (upper - lower) * (e1 - e0)
+            } else {
+                e0
+            };
+            let sample_index = (position.round() as isize).clamp(0, size_i as isize - 1) as usize;
+            flat += sample_index * stride;
+            stride *= size_i;
+        }
+        if flat >= self.total_samples {
+            return None;
+        }
+        let max = ((1_u64 << self.bits) - 1) as f64;
+        let mut values = Vec::with_capacity(self.outputs);
+        for output in 0..self.outputs {
+            let sample_offset = (flat * self.outputs + output) * self.bits;
+            let raw = read_bits(&self.data, sample_offset, self.bits)? as f64 / max;
+            let (d0, d1) = match (self.decode.get(2 * output), self.decode.get(2 * output + 1)) {
+                (Some(&d0), Some(&d1)) => (d0, d1),
+                _ => (self.range[2 * output], self.range[2 * output + 1]),
+            };
+            values.push(d0 + raw * (d1 - d0));
+        }
+        Some(values)
+    }
+}
+
 fn sample_sampled_function(stream: &Stream<'_>, inputs: &[f64]) -> Option<Vec<f64>> {
-    let dict = stream.dict();
-    let domain: Vec<f64> = dict
-        .get::<Array<'_>>(b"Domain")
-        .map(|array| {
-            array
-                .iter::<Object<'_>>()
-                .filter_map(|object| number_of(&object))
-                .collect()
-        })
-        .unwrap_or_default();
-    let size: Vec<usize> = dict
-        .get::<Array<'_>>(b"Size")
-        .map(|array| {
-            array
-                .iter::<Object<'_>>()
-                .filter_map(|object| number_of(&object))
-                .map(|value| value.max(1.0) as usize)
-                .collect()
-        })
-        .unwrap_or_default();
-    let range: Vec<f64> = dict
-        .get::<Array<'_>>(b"Range")
-        .map(|array| {
-            array
-                .iter::<Object<'_>>()
-                .filter_map(|object| number_of(&object))
-                .collect()
-        })
-        .unwrap_or_default();
-    let bits = dict
-        .get::<Object<'_>>(b"BitsPerSample")
-        .and_then(|object| number_of(&object))
-        .unwrap_or(8.0) as usize;
-    if bits == 0 || bits > 32 || size.is_empty() || domain.len() < size.len() * 2 || range.len() < 2
-    {
-        return None;
-    }
-    let encode: Vec<f64> = dict
-        .get::<Array<'_>>(b"Encode")
-        .map(|array| {
-            array
-                .iter::<Object<'_>>()
-                .filter_map(|object| number_of(&object))
-                .collect()
-        })
-        .unwrap_or_default();
-    let decode: Vec<f64> = dict
-        .get::<Array<'_>>(b"Decode")
-        .map(|array| {
-            array
-                .iter::<Object<'_>>()
-                .filter_map(|object| number_of(&object))
-                .collect()
-        })
-        .unwrap_or_else(|| range.clone());
-    let outputs = range.len() / 2;
-    let data = stream.decoded_data().ok()?;
-    let total_samples = size
-        .iter()
-        .try_fold(1usize, |total, &value| total.checked_mul(value))?;
-    let total_bits = total_samples.checked_mul(outputs)?.checked_mul(bits)?;
-    if total_bits > data.len().checked_mul(8)? {
-        return None;
-    }
-    let mut flat = 0;
-    let mut stride = 1;
-    for (index, &size_i) in size.iter().enumerate() {
-        let lower = domain[2 * index].min(domain[2 * index + 1]);
-        let upper = domain[2 * index].max(domain[2 * index + 1]);
-        let value = inputs
-            .get(index)
-            .copied()
-            .unwrap_or(lower)
-            .clamp(lower, upper);
-        let (e0, e1) = match (encode.get(2 * index), encode.get(2 * index + 1)) {
-            (Some(&e0), Some(&e1)) => (e0, e1),
-            _ => (0.0, (size_i.saturating_sub(1)) as f64),
-        };
-        let position = if (upper - lower).abs() > 1.0e-12 {
-            e0 + (value - lower) / (upper - lower) * (e1 - e0)
-        } else {
-            e0
-        };
-        let sample_index = (position.round() as isize).clamp(0, size_i as isize - 1) as usize;
-        flat += sample_index * stride;
-        stride *= size_i;
-    }
-    if flat >= total_samples {
-        return None;
-    }
-    let max = ((1_u64 << bits) - 1) as f64;
-    let mut values = Vec::with_capacity(outputs);
-    for output in 0..outputs {
-        let sample_offset = (flat * outputs + output) * bits;
-        let raw = read_bits(&data, sample_offset, bits)? as f64 / max;
-        let (d0, d1) = match (decode.get(2 * output), decode.get(2 * output + 1)) {
-            (Some(&d0), Some(&d1)) => (d0, d1),
-            _ => (range[2 * output], range[2 * output + 1]),
-        };
-        values.push(d0 + raw * (d1 - d0));
-    }
-    Some(values)
+    SampledFunction::from_stream(stream)?.evaluate(inputs)
 }
 
 fn read_bits(data: &[u8], offset: usize, count: usize) -> Option<u64> {

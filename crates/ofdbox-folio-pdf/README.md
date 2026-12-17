@@ -35,7 +35,7 @@ shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x
 image, with shading
 matrices, linear and concentric radial `/Extend` bounds and sampled/stitching functions;
 tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, Indexed, Pattern fill and
-PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
+PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation; info-dictionary metadata (title,
 author, subject, keywords, creator and creation/modification dates with UTC offsets);
@@ -72,11 +72,12 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
   masks and knockout transparency group semantics are not implemented; pages using them
   paint without those effects and record an `Unsupported` diagnostic.
-- Colour support is approximate: DeviceN with non-PostScript tint transforms is not
-  handled, and ICC profiles are not applied (ICCBased uses `/Alternate` when present or
+- Colour support is approximate: DeviceN with other tint-transform types is not handled,
+  and ICC profiles are not applied (ICCBased uses `/Alternate` when present or
   falls back to its component count); CMYK/spot colours use the simple device model.
-  Lab, Indexed, Pattern fill colour spaces and PostScript multi-component DeviceN are
-  supported, and separation tints resolve through their alternate space.
+  Lab, Indexed, Pattern fill colour spaces and multi-component DeviceN with PostScript
+  calculator or Type 0 sampled tint transforms are supported, and separation tints
+  resolve through their alternate space.
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes 4-7 add glyph
   outlines to the clipping path when the font program can be outlined, otherwise the clip
   is skipped and one approximation diagnostic is recorded per page.
