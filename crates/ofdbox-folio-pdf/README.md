@@ -43,9 +43,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 
 ## Known Limitations
 
-- PatternType 1 tiling patterns are approximated on a page-grid expansion; mesh shadings
-  (types 1 and 4-7) and non-pad gradient extension are not yet read. Pattern fills are
-  clipped to the fill path, but patterned strokes are not implemented.
+- PatternType 1 tiling patterns use `XStep`/`YStep`, `BBox` and the pattern matrix, but the
+  expansion is capped at 4096 tiles (falling back to one tile); mesh shadings (types 1 and
+  4-7) and non-pad gradient extension are not yet read. Pattern fills are clipped to the
+  fill path, but patterned strokes are not implemented.
 - ExtGState blend modes, ExtGState soft masks and isolated transparency groups are not
   implemented; only constant alpha and simple image masks are read.
 - Colour support is approximate: multi-component DeviceN and ICC profile colour

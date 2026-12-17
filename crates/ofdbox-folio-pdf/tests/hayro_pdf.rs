@@ -346,6 +346,14 @@ fn path_clip_depth(element: &Element, clips: usize) -> Option<usize> {
     }
 }
 
+fn count_paths(element: &Element) -> usize {
+    match element {
+        Element::Path(_) => 1,
+        Element::Group(group) => group.children.iter().map(count_paths).sum(),
+        _ => 0,
+    }
+}
+
 fn fixture_page_with_content(content: &str) -> Vec<u8> {
     let mut document =
         Document::load_mem(include_bytes!("fixtures/hayro-simple-text.pdf")).expect("fixture");
@@ -698,4 +706,53 @@ fn evaluates_stitching_shading_functions() {
     let last = gradient.stops.last().expect("last").color;
     assert_eq!((first.r, first.g, first.b), (255, 0, 0));
     assert_eq!((last.r, last.g, last.b), (0, 255, 0));
+}
+
+#[test]
+fn expands_tiling_patterns_with_step_and_matrix() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 20,
+            "YStep" => 15,
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 5.into(), 5.into()]
+        },
+        b"0 0 10 10 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Pattern cs /P1 scn 0 0 100 100 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    assert!(paths > 10, "tiling pattern produced only {paths} tiles");
+    assert_eq!(
+        page.content
+            .root
+            .children
+            .iter()
+            .find_map(|child| path_clip_depth(child, 0)),
+        Some(1),
+        "tiled pattern fill must be clipped to the fill path"
+    );
 }

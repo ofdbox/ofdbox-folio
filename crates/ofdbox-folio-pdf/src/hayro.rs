@@ -1167,21 +1167,8 @@ fn tiling_pattern(
     if kind != 1.0 {
         return None;
     }
-    let matrix = dict
-        .get::<Array<'_>>(b"Matrix")
-        .map(|array| {
-            array
-                .iter::<Object<'_>>()
-                .filter_map(|object| number_of(&object))
-                .collect::<Vec<f64>>()
-        })
-        .filter(|values| values.len() >= 6)
-        .map(|values| {
-            Matrix::new(
-                values[0], values[1], values[2], values[3], values[4], values[5],
-            )
-        })
-        .unwrap_or(Matrix::IDENTITY);
+    let matrix = matrix_from_dict(dict, b"Matrix");
+    let combined = matrix.then(state.ctm);
     let resources = dict.get::<Dict<'_>>(b"Resources").unwrap_or_default();
     let data = pattern.decoded_data().ok()?;
 
@@ -1190,8 +1177,10 @@ fn tiling_pattern(
         root: Group::default(),
         diagnostics: Vec::new(),
     };
+    // Pattern content is interpreted in pattern space; the tile transform below applies
+    // the pattern matrix and the current CTM to every tile.
     let mut inner_state = State {
-        ctm: matrix.then(state.ctm),
+        ctm: Matrix::IDENTITY,
         fill: state.fill,
         stroke: state.stroke,
         ..State::default()
@@ -1210,8 +1199,12 @@ fn tiling_pattern(
     if inner.root.children.is_empty() {
         return None;
     }
-    // Repeat the tile across the page. The pattern matrix defines the cell in the
-    // space the children already live in, so a plain translation is enough.
+    let single = || Group {
+        transform: combined,
+        clip: None,
+        opacity: 1.0,
+        children: inner.root.children.clone(),
+    };
     let bbox = dict
         .get::<Array<'_>>(b"BBox")
         .map(|array| {
@@ -1221,46 +1214,47 @@ fn tiling_pattern(
                 .collect::<Vec<f64>>()
         })
         .filter(|values| values.len() >= 4);
-    let (Some(bbox), true) = (bbox, true) else {
-        return Some(Group {
-            transform: Matrix::IDENTITY,
-            clip: None,
-            opacity: 1.0,
-            children: inner.root.children,
-        });
+    let Some(bbox) = bbox else {
+        return Some(single());
     };
-    let cell_width = (bbox[2] - bbox[0]).abs() * matrix.a.hypot(matrix.b);
-    let cell_height = (bbox[3] - bbox[1]).abs() * matrix.c.hypot(matrix.d);
+    let cell_width = dict
+        .get::<Object<'_>>(b"XStep")
+        .and_then(|object| number_of(&object))
+        .map(f64::abs)
+        .filter(|value| *value > 1.0e-6)
+        .unwrap_or_else(|| (bbox[2] - bbox[0]).abs());
+    let cell_height = dict
+        .get::<Object<'_>>(b"YStep")
+        .and_then(|object| number_of(&object))
+        .map(f64::abs)
+        .filter(|value| *value > 1.0e-6)
+        .unwrap_or_else(|| (bbox[3] - bbox[1]).abs());
     let page_width = size.width / PT_TO_MM;
     let page_height = size.height / PT_TO_MM;
     if !(cell_width > 1.0e-6 && cell_height > 1.0e-6) || !(page_width > 0.0 && page_height > 0.0) {
-        return Some(Group {
-            transform: Matrix::IDENTITY,
-            clip: None,
-            opacity: 1.0,
-            children: inner.root.children,
-        });
+        return Some(single());
     }
-    // The first tile sits at the pattern origin, which is where the fill starts in
-    // practice; further tiles march towards the far edge.
-    let columns = ((page_width / cell_width).ceil() as i32).max(1);
-    let rows = ((page_height / cell_height).ceil() as i32).max(1);
-    if columns <= 0 || rows <= 0 || i64::from(columns) * i64::from(rows) > 512 {
-        // The cell is far smaller than the page; one tile is the safe approximation.
-        return Some(Group {
-            transform: Matrix::IDENTITY,
-            clip: None,
-            opacity: 1.0,
-            children: inner.root.children,
-        });
+    let Some(inverse) = combined.invert() else {
+        return Some(single());
+    };
+    let page = inverse.transform_rect(Rect::new(0.0, 0.0, page_width, page_height));
+    let columns_start = ((page.x - bbox[2]) / cell_width).floor() as i64;
+    let columns_end = ((page.x + page.width - bbox[0]) / cell_width).ceil() as i64;
+    let rows_start = ((page.y - bbox[3]) / cell_height).floor() as i64;
+    let rows_end = ((page.y + page.height - bbox[1]) / cell_height).ceil() as i64;
+    let columns = columns_end - columns_start;
+    let rows = rows_end - rows_start;
+    if columns <= 0 || rows <= 0 || columns.saturating_mul(rows) > 4096 {
+        // A cell far smaller than the page is bounded to one tile rather than an
+        // unbounded group count; the fill clip still limits what is visible.
+        return Some(single());
     }
     let mut children = Vec::with_capacity(inner.root.children.len() * (columns * rows) as usize);
-    for row in 0..rows {
-        for column in 0..columns {
-            let offset_x = f64::from(column) * (cell_width * matrix.a.signum());
-            let offset_y = f64::from(row) * (cell_height * matrix.d.signum());
+    for row in rows_start..rows_end {
+        for column in columns_start..columns_end {
             children.push(Element::Group(Group {
-                transform: Matrix::new(1.0, 0.0, 0.0, 1.0, offset_x, offset_y),
+                transform: Matrix::translate(column as f64 * cell_width, row as f64 * cell_height)
+                    .then(combined),
                 clip: None,
                 opacity: 1.0,
                 children: inner.root.children.clone(),
