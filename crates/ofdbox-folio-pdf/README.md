@@ -94,8 +94,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   trigonometric, rounding, min/max, bitwise and comparison operators, plus braced
   procedures and `if` / `ifelse` / `exec` control flow.
 - Image color-key `/Mask` arrays are applied to uncompressed or Flate-encoded sample
-  streams and 8-bit grayscale/RGB JPEG images; CMYK JPEG, JPEG 2000 and other JPEG
-  layouts do not apply them.
+  streams, 8-bit grayscale/RGB JPEG images and 8-bit JPEG 2000 images; CMYK JPEG and
+  other JPEG pixel layouts do not apply them.
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes 4-7 add glyph
   outlines to the clipping path when the font program can be outlined, otherwise the clip
   is skipped and one approximation diagnostic is recorded per page.

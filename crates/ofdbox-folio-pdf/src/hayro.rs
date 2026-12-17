@@ -5685,6 +5685,7 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
         Some(data) => data.clone(),
         None => stream.raw_data().into_owned(),
     };
+    let mut precomputed_color_key = None;
     let asset = match filter {
         Some(Filter::DctDecode) => {
             let data = raw(stream);
@@ -5738,6 +5739,24 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                 decoded.data_u8()
             };
             let rgba = jpx_to_rgba(&samples, channels, has_alpha);
+            if let Some(ranges) = dict.get::<Array<'_>>(b"Mask") {
+                let bits = dict
+                    .get::<Object<'_>>(b"BitsPerComponent")
+                    .and_then(|object| number_of(&object))
+                    .unwrap_or(8.0);
+                let color_channels = channels.saturating_sub(usize::from(has_alpha));
+                if (bits - 8.0).abs() < f64::EPSILON && color_channels > 0 {
+                    let expanded: Vec<u16> =
+                        samples.iter().map(|value| u16::from(*value)).collect();
+                    precomputed_color_key = color_key_mask_from_samples(
+                        &expanded,
+                        jpx_width as usize,
+                        jpx_height as usize,
+                        color_channels,
+                        &ranges,
+                    );
+                }
+            }
             if rgba.is_empty() || jpx_width == 0 || jpx_height == 0 {
                 diagnose(
                     scene,
@@ -5818,7 +5837,9 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
             None => asset,
         }
     } else if let Some(mask_ranges) = dict.get::<Array<'_>>(b"Mask") {
-        match color_key_mask_asset(stream, dict, &mask_ranges) {
+        let mask =
+            precomputed_color_key.or_else(|| color_key_mask_asset(stream, dict, &mask_ranges));
+        match mask {
             Some(mask) => asset.with_mask(Arc::new(mask)),
             None => asset,
         }
