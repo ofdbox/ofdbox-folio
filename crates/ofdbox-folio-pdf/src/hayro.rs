@@ -3973,13 +3973,6 @@ fn tiling_pattern(
     if inner.root.children.is_empty() {
         return None;
     }
-    let single = || Group {
-        transform: combined,
-        clip: None,
-        opacity: 1.0,
-        children: inner.root.children.clone(),
-        ..Group::default()
-    };
     let bbox = dict
         .get::<Array<'_>>(b"BBox")
         .map(|array| {
@@ -3989,6 +3982,27 @@ fn tiling_pattern(
                 .collect::<Vec<f64>>()
         })
         .filter(|values| values.len() >= 4);
+    let bbox_clip = bbox.as_ref().map(|values| {
+        let (x0, x1) = (values[0].min(values[2]), values[0].max(values[2]));
+        let (y0, y1) = (values[1].min(values[3]), values[1].max(values[3]));
+        let mut path = Path::new();
+        path.move_to(Point::new(x0, y0));
+        path.line_to(Point::new(x1, y0));
+        path.line_to(Point::new(x1, y1));
+        path.line_to(Point::new(x0, y1));
+        path.close();
+        Arc::new(Clip {
+            path: Arc::new(path),
+            rule: FillRule::NonZero,
+        })
+    });
+    let single = || Group {
+        transform: combined,
+        clip: bbox_clip.clone(),
+        opacity: 1.0,
+        children: inner.root.children.clone(),
+        ..Group::default()
+    };
     let Some(bbox) = bbox else {
         return Some(single());
     };
@@ -4030,7 +4044,7 @@ fn tiling_pattern(
             children.push(Element::Group(Group {
                 transform: Matrix::translate(column as f64 * cell_width, row as f64 * cell_height)
                     .then(combined),
-                clip: None,
+                clip: bbox_clip.clone(),
                 opacity: 1.0,
                 children: inner.root.children.clone(),
                 ..Group::default()
