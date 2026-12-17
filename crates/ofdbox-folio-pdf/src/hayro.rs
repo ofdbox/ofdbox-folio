@@ -542,7 +542,7 @@ enum PatternPaint {
     Tiling(Arc<Group>),
     Shading {
         paint: Paint,
-        area: Rect,
+        path: Arc<Path>,
         transform: Matrix,
     },
 }
@@ -1172,7 +1172,7 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
 }
 
 /// Builds the paint for a `/Shading` resource (ShadingType 2 or 3).
-fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect, Matrix)> {
+fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Arc<Path>, Matrix)> {
     let object = shadings.get::<Object<'_>>(name)?;
     let shading = match &object {
         Object::Dict(dictionary) => dictionary,
@@ -1182,7 +1182,79 @@ fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect, Matri
     shading_paint_dict(shading)
 }
 
-fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Rect, Matrix)> {
+fn polygon_shading_path(points: [Point; 4]) -> Arc<Path> {
+    let mut path = Path::new();
+    path.move_to(points[0]);
+    path.line_to(points[1]);
+    path.line_to(points[2]);
+    path.line_to(points[3]);
+    path.close();
+    Arc::new(path)
+}
+
+fn rect_shading_path(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Arc<Path> {
+    // A vertical or horizontal gradient is degenerate along one axis, so pad by the
+    // larger extent: the clip, not this rectangle, decides where the paint lands.
+    let extent = (max_x - min_x).abs().max((max_y - min_y).abs());
+    let pad = extent * 2.0 + 1.0;
+    polygon_shading_path([
+        Point::new(min_x - pad, min_y - pad),
+        Point::new(max_x + pad, min_y - pad),
+        Point::new(max_x + pad, max_y + pad),
+        Point::new(min_x - pad, max_y + pad),
+    ])
+}
+
+fn linear_shading_path(
+    start: Point,
+    end: Point,
+    start_extend: bool,
+    end_extend: bool,
+) -> Arc<Path> {
+    let dx = end.x - start.x;
+    let dy = end.y - start.y;
+    let length = dx.hypot(dy);
+    if length <= 1.0e-9 {
+        return rect_shading_path(start.x, start.y, end.x, end.y);
+    }
+    let ux = dx / length;
+    let uy = dy / length;
+    let nx = -uy;
+    let ny = ux;
+    let big = length * 16.0 + 100_000.0;
+    let t0 = if start_extend { -big / length } else { 0.0 };
+    let t1 = if end_extend { 1.0 + big / length } else { 1.0 };
+    let point = |t: f64, normal: f64| {
+        Point::new(
+            start.x + ux * t * length + nx * normal,
+            start.y + uy * t * length + ny * normal,
+        )
+    };
+    polygon_shading_path([
+        point(t0, -big),
+        point(t1, -big),
+        point(t1, big),
+        point(t0, big),
+    ])
+}
+
+fn shading_extend(shading: &Dict<'_>) -> (bool, bool) {
+    let flags: Vec<bool> = shading
+        .get::<Array<'_>>(b"Extend")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .map(|object| matches!(object, Object::Boolean(true)))
+                .collect()
+        })
+        .unwrap_or_default();
+    (
+        flags.first().copied().unwrap_or(false),
+        flags.get(1).copied().unwrap_or(false),
+    )
+}
+
+fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Arc<Path>, Matrix)> {
     let kind = shading
         .get::<Object<'_>>(b"ShadingType")
         .and_then(|object| number_of(&object))? as i64;
@@ -1197,35 +1269,22 @@ fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Rect, Matrix)> {
         .unwrap_or_default();
     let stops = shading_stops(shading)?;
     let matrix = matrix_from_dict(shading, b"Matrix");
-    let area = |min_x: f64, min_y: f64, max_x: f64, max_y: f64| {
-        // A vertical or horizontal gradient is degenerate along one axis, so pad by the
-        // larger extent: the clip, not this rectangle, decides where the paint lands.
-        let extent = (max_x - min_x).abs().max((max_y - min_y).abs());
-        let pad = extent * 2.0 + 1.0;
-        Rect::new(
-            min_x - pad,
-            min_y - pad,
-            (max_x - min_x).abs() + 2.0 * pad,
-            (max_y - min_y).abs() + 2.0 * pad,
-        )
-    };
-    match kind {
-        2 if coords.len() >= 4 => Some((
-            Paint::LinearGradient(LinearGradient {
-                start: Point::new(coords[0], coords[1]),
-                end: Point::new(coords[2], coords[3]),
-                stops,
-                extend: GradientExtend::Pad,
-            }),
-            area(
-                coords[0].min(coords[2]),
-                coords[1].min(coords[3]),
-                coords[0].max(coords[2]),
-                coords[1].max(coords[3]),
-            ),
-            matrix,
-        )),
-        3 if coords.len() >= 6 => Some((
+    let (paint, path) = match kind {
+        2 if coords.len() >= 4 => {
+            let start = Point::new(coords[0], coords[1]);
+            let end = Point::new(coords[2], coords[3]);
+            let (start_extend, end_extend) = shading_extend(shading);
+            (
+                Paint::LinearGradient(LinearGradient {
+                    start,
+                    end,
+                    stops,
+                    extend: GradientExtend::Pad,
+                }),
+                linear_shading_path(start, end, start_extend, end_extend),
+            )
+        }
+        3 if coords.len() >= 6 => (
             Paint::RadialGradient(RadialGradient {
                 start_center: Point::new(coords[0], coords[1]),
                 start_radius: coords[2].max(0.0),
@@ -1236,16 +1295,16 @@ fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Rect, Matrix)> {
                 eccentricity: 0.0,
                 angle: 0.0,
             }),
-            area(
+            rect_shading_path(
                 coords[0].min(coords[3]) - coords[2].max(coords[5]),
                 coords[1].min(coords[4]) - coords[2].max(coords[5]),
                 coords[0].max(coords[3]) + coords[2].max(coords[5]),
                 coords[1].max(coords[4]) + coords[2].max(coords[5]),
             ),
-            matrix,
-        )),
-        _ => None,
-    }
+        ),
+        _ => return None,
+    };
+    Some((paint, path, matrix))
 }
 
 fn matrix_from_dict(dict: &Dict<'_>, key: &[u8]) -> Matrix {
@@ -1403,7 +1462,7 @@ fn shading_pattern(
     patterns: &Dict<'_>,
     name: &[u8],
     state: &State,
-) -> Option<(Paint, Rect, Matrix)> {
+) -> Option<(Paint, Arc<Path>, Matrix)> {
     let pattern = patterns.get::<Stream<'_>>(name)?;
     let dict = pattern.dict();
     let kind = dict
@@ -1418,11 +1477,11 @@ fn shading_pattern(
         Object::Stream(stream) => stream.dict(),
         _ => return None,
     };
-    let (paint, area, shading_matrix) = shading_paint_dict(shading)?;
+    let (paint, path, shading_matrix) = shading_paint_dict(shading)?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
     Some((
         paint,
-        area,
+        path,
         shading_matrix.then(pattern_matrix).then(state.ctm),
     ))
 }
@@ -3567,23 +3626,15 @@ fn flush_path(
                 PatternPaint::Tiling(group) => Element::Group(group.as_ref().clone()),
                 PatternPaint::Shading {
                     paint,
-                    area,
+                    path,
                     transform,
-                } => {
-                    let mut shape = Path::new();
-                    shape.move_to(Point::new(area.x, area.y));
-                    shape.line_to(Point::new(area.x + area.width, area.y));
-                    shape.line_to(Point::new(area.x + area.width, area.y + area.height));
-                    shape.line_to(Point::new(area.x, area.y + area.height));
-                    shape.close();
-                    Element::Path(PathElement {
-                        path: Arc::new(shape),
-                        transform: *transform,
-                        fill: Some(paint.clone()),
-                        stroke: None,
-                        rule: FillRule::NonZero,
-                    })
-                }
+                } => Element::Path(PathElement {
+                    path: Arc::clone(path),
+                    transform: *transform,
+                    fill: Some(paint.clone()),
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                }),
             };
             push_element(
                 scene,
@@ -3892,12 +3943,12 @@ fn execute(
                     ) {
                         state.fill_pattern = Some(pattern);
                         pattern_selected = true;
-                    } else if let Some((paint, area, transform)) =
+                    } else if let Some((paint, path, transform)) =
                         shading_pattern(&resources.patterns, name.as_slice(), state)
                     {
                         state.fill_pattern = Some(PatternPaint::Shading {
                             paint,
-                            area,
+                            path,
                             transform,
                         });
                         pattern_selected = true;
@@ -4232,22 +4283,14 @@ fn execute(
                                 alpha: state.fill_alpha,
                             }),
                         );
-                    } else if let Some((paint, area, matrix)) =
+                    } else if let Some((paint, path, matrix)) =
                         shading_paint(&resources.shadings, name.as_ref())
                     {
-                        // The clip pushed by `W n` limits the paint; the rectangle covers
-                        // the shading own extent so the gradient coordinates stay meaningful.
-                        let mut path = Path::new();
-                        path.move_to(Point::new(area.x, area.y));
-                        path.line_to(Point::new(area.x + area.width, area.y));
-                        path.line_to(Point::new(area.x + area.width, area.y + area.height));
-                        path.line_to(Point::new(area.x, area.y + area.height));
-                        path.close();
                         push_element(
                             scene,
                             state,
                             Element::Path(PathElement {
-                                path: Arc::new(path),
+                                path,
                                 transform: matrix.then(state.ctm),
                                 fill: Some(paint),
                                 stroke: None,

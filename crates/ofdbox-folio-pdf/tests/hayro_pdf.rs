@@ -1153,3 +1153,37 @@ fn renders_annotation_appearance_streams() {
     let paths: usize = page.content.root.children.iter().map(count_paths).sum();
     assert_eq!(paths, 1, "annotation appearance should be drawn");
 }
+
+#[test]
+fn honors_linear_shading_extend_bounds() {
+    let resources = dictionary! {
+        "Shading" => dictionary! {
+            "S1" => dictionary! {
+                "ShadingType" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![0.into(), 0.into(), 10.into(), 0.into()],
+                "Extend" => vec![Object::Boolean(false), Object::Boolean(false)],
+                "Function" => dictionary! {
+                    "FunctionType" => 2,
+                    "Domain" => vec![0.into(), 1.into()],
+                    "C0" => vec![1.into(), 0.into(), 0.into()],
+                    "C1" => vec![0.into(), 1.into(), 0.into()]
+                }
+            }
+        }
+    };
+    let mut reader =
+        HayroPdfDocument::open_bytes(single_page_with_content("/S1 sh", Some(resources)))
+            .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("shading path");
+    let bounds = path.path.bounds().expect("bounds");
+    assert!((bounds.width - 10.0).abs() < 0.01, "{bounds:?}");
+    assert!(bounds.height > 1000.0, "{bounds:?}");
+}

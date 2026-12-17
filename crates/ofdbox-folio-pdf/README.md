@@ -30,7 +30,8 @@ Paths with line width, cap, join, miter limit and dashes (including `ExtGState` 
 text (Identity-H and simple fonts, `ToUnicode`, text render modes, character spacing,
 horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
 `sh` and PatternType 2 shadings: axial/radial gradients and type-1 function shadings
-sampled into a 32x32 image, with shading matrices and sampled/stitching functions;
+sampled into a 32x32 image, with shading matrices, linear `/Extend` bounds and
+sampled/stitching functions;
 tiling patterns and PatternType 2 gradient patterns; Lab, Indexed, Pattern fill and
 PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
@@ -49,9 +50,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - PatternType 1 tiling patterns use `XStep`/`YStep`, `BBox` and the pattern matrix, but the
   expansion is capped at 4096 tiles (falling back to one tile). ShadingType 1 is sampled at
   32x32 through two-input PostScript calculator functions; other two-input shading
-  functions and mesh shadings (types 4-7) are not read, and non-pad gradient extension is
-  not honored. Pattern fills are clipped to the fill path, but patterned strokes are not
-  implemented.
+  functions and mesh shadings (types 4-7) are not read. Linear shadings honor `/Extend`
+  start and end bounds, but radial shadings still pad their extent regardless of `/Extend`.
+  Pattern fills are clipped to the fill path, but patterned strokes are not implemented.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
   renderers; the wgpu renderer does not apply blend modes. Form XObjects with
   `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
