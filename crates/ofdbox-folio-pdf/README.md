@@ -61,7 +61,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   clipped to their painted paths, with strokes expanded using the current width, cap, join
   and dash settings.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
-  renderers; the wgpu renderer does not apply blend modes. Form XObjects with
+  renderers; the wgpu renderer falls back to CPU rendering for scenes containing
+  non-normal blend modes or isolated groups. Form XObjects with
   `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
   masks and knockout transparency group semantics are not implemented.
 - Colour support is approximate: DeviceN with non-PostScript tint transforms is not

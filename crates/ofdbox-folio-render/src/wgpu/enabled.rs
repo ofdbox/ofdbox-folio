@@ -21,8 +21,9 @@ use ofdbox_folio_ir::{
 use crate::RenderError;
 use crate::cache_budget::{CacheBudget, SharedByteCache};
 use crate::image::{decode_image, decode_image_tier};
+use crate::options::RenderOptions;
 use crate::prepared::{PreparedClip, PreparedCommand, PreparedScene, scene_fingerprint};
-use crate::renderer::RenderCacheStats;
+use crate::renderer::{CpuRenderer, RasterTarget, RenderCacheStats, RenderRegion};
 
 use super::atlas::{GlyphInstance, GpuAtlas};
 use super::image::ImagePipeline;
@@ -1226,6 +1227,59 @@ impl WgpuBackend {
         self.render_prepared_to_target(plan, target, origin_px)
     }
 
+    fn render_prepared_cpu_to_target(
+        &self,
+        prepared: &PreparedScene,
+        target: &WgpuTarget,
+        origin_px: (f64, f64),
+    ) -> Result<(), RenderError> {
+        let background = Rgba::new(
+            (target.background.r * 255.0).round().clamp(0.0, 255.0) as u8,
+            (target.background.g * 255.0).round().clamp(0.0, 255.0) as u8,
+            (target.background.b * 255.0).round().clamp(0.0, 255.0) as u8,
+            (target.background.a * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        let mut renderer = CpuRenderer::new(RenderOptions {
+            background,
+            ..RenderOptions::default()
+        });
+        let mut raster = RasterTarget::from_pixels(target.width, target.height, target.dpi)?;
+        renderer.render_plan_region(
+            prepared,
+            &mut raster,
+            RenderRegion::new(origin_px, target.dpi),
+        )?;
+        let row = usize::try_from(target.width).unwrap_or(0) * 4;
+        let alignment = wgpu_lib::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded = row.div_ceil(alignment) * alignment;
+        let height = usize::try_from(target.height).unwrap_or(0);
+        let mut data = vec![0_u8; padded.saturating_mul(height)];
+        for y in 0..height {
+            data[y * padded..y * padded + row]
+                .copy_from_slice(&raster.data()[y * row..(y + 1) * row]);
+        }
+        self.context.queue.write_texture(
+            wgpu_lib::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu_lib::Origin3d::ZERO,
+                aspect: wgpu_lib::TextureAspect::All,
+            },
+            &data,
+            wgpu_lib::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(u32::try_from(padded).unwrap_or(u32::MAX)),
+                rows_per_image: Some(target.height),
+            },
+            wgpu_lib::Extent3d {
+                width: target.width,
+                height: target.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
     fn render_to_target_with_offset(
         &self,
         scene: &Scene,
@@ -1242,6 +1296,19 @@ impl WgpuBackend {
         target: &WgpuTarget,
         origin_px: (f64, f64),
     ) -> Result<(), RenderError> {
+        let needs_cpu = prepared.commands.iter().any(|command| {
+            matches!(
+                command,
+                PreparedCommand::PushLayer {
+                    blend,
+                    isolated,
+                    ..
+                } if *blend != ofdbox_folio_ir::BlendMode::Normal || *isolated
+            )
+        });
+        if needs_cpu {
+            return self.render_prepared_cpu_to_target(&prepared, target, origin_px);
+        }
         let device_plan = self
             .device_plans
             .lock()
@@ -1977,7 +2044,7 @@ impl WgpuBackend {
             clips: true,
             text_outlines: true,
             images: true,
-            blend_modes: false,
+            blend_modes: true,
         }
     }
 
@@ -2054,6 +2121,7 @@ fn collect_paths(
                 clip,
                 opacity,
                 blend: _,
+                isolated: _,
             } => {
                 if skip_depth > 0 {
                     skip_depth += 1;
@@ -2301,6 +2369,7 @@ fn collect_decorations(
                 clip,
                 opacity,
                 blend: _,
+                isolated: _,
             } => {
                 if skip_depth > 0 {
                     skip_depth += 1;
@@ -3164,7 +3233,8 @@ mod tests {
     use super::{CachedGlyph, GlyphCache, WgpuBackend, WgpuContext, WgpuTarget, collect_paths};
     use crate::prepared::PreparedScene;
     use ofdbox_folio_ir::{
-        Element, FillRule, Group, Matrix, Paint, Path, PathElement, Point, Rgba, Scene, Size,
+        BlendMode, Element, FillRule, Group, Matrix, Paint, Path, PathElement, Point, Rgba, Scene,
+        Size,
     };
 
     fn rectangle(x: f64, y: f64) -> PathElement {
@@ -3181,6 +3251,44 @@ mod tests {
             stroke: None,
             rule: FillRule::NonZero,
         }
+    }
+
+    #[test]
+    fn renders_blend_mode_groups_via_cpu_fallback() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let mut backdrop = rectangle(0.0, 0.0);
+        backdrop.fill = Some(Paint::Color(Rgba::from_rgb(0, 0, 255)));
+        let mut foreground = rectangle(0.0, 0.0);
+        foreground.fill = Some(Paint::Color(Rgba::from_rgb(255, 0, 0)));
+        let root = Group {
+            children: vec![
+                Element::Path(backdrop),
+                Element::Group(Group {
+                    blend: BlendMode::Multiply,
+                    children: vec![Element::Path(foreground)],
+                    ..Group::default()
+                }),
+            ],
+            ..Group::default()
+        };
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            root,
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let index = ((target.height() / 2 * target.width() + target.width() / 2) * 4) as usize;
+        assert!(pixels[index] < 40, "multiply result red: {}", pixels[index]);
+        assert!(
+            pixels[index + 2] < 40,
+            "multiply result blue: {}",
+            pixels[index + 2]
+        );
     }
 
     #[test]
