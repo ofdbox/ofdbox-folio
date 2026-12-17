@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::asset::AttachmentId;
 use crate::fixed::{FixedDocument, OutlineItem, Page, PageInfo};
+use crate::geometry::Rect;
 use crate::meta::{AttachmentInfo, Metadata};
 
 /// Source document format.
@@ -71,7 +72,7 @@ pub struct OptionalContentConfigurationInfo {
 }
 
 /// Metadata for one AcroForm field.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormFieldInfo {
     /// Fully qualified field name.
     pub name: String,
@@ -89,6 +90,19 @@ pub struct FormFieldInfo {
     pub default_value: Option<String>,
     /// Selected choice indices (`/I`).
     pub selected_indices: Vec<i64>,
+    /// Widget annotations attached to the field.
+    pub widgets: Vec<FormFieldWidgetInfo>,
+}
+
+/// Metadata for a form field's widget annotation placement.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FormFieldWidgetInfo {
+    /// Zero-based page index when the widget is attached to a page.
+    pub page: Option<usize>,
+    /// Widget rectangle in page coordinates.
+    pub rect: Rect,
+    /// Current appearance state (`/AS`).
+    pub appearance_state: Option<String>,
 }
 
 /// Metadata for one digital signature dictionary.

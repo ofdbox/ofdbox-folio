@@ -1643,7 +1643,7 @@ fn clips_concentric_radial_shading_to_extend_bounds() {
 
 #[test]
 fn reads_acroform_fields_and_signatures() {
-    let (mut document, pages_id, _pages) = blank_document(1);
+    let (mut document, pages_id, pages) = blank_document(1);
     let text_field = document.add_object(dictionary! {
         "FT" => "Tx",
         "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
@@ -1657,6 +1657,27 @@ fn reads_acroform_fields_and_signatures() {
         "DV" => Object::String(b"Bob".to_vec(), StringFormat::Literal),
         "I" => Object::Array(vec![1.into()])
     });
+    let widget_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Rect" => vec![10.into(), 20.into(), 110.into(), 70.into()],
+        "AS" => "On",
+        "Parent" => Object::Reference(text_field)
+    });
+    document
+        .objects
+        .get_mut(&text_field)
+        .expect("text field")
+        .as_dict_mut()
+        .expect("text field dict")
+        .set("Kids", Object::Array(vec![Object::Reference(widget_id)]));
+    document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict")
+        .set("Annots", Object::Array(vec![Object::Reference(widget_id)]));
     let signature_field = document.add_object(dictionary! {
         "FT" => "Sig",
         "T" => Object::String(b"sig".to_vec(), StringFormat::Literal),
@@ -1696,6 +1717,12 @@ fn reads_acroform_fields_and_signatures() {
     );
     assert_eq!(info.form_fields[0].default_value.as_deref(), Some("Bob"));
     assert_eq!(info.form_fields[0].selected_indices, vec![1]);
+    assert_eq!(info.form_fields[0].widgets.len(), 1);
+    let widget = &info.form_fields[0].widgets[0];
+    assert_eq!(widget.page, Some(0));
+    assert_eq!(widget.rect, Rect::new(10.0, 20.0, 100.0, 50.0));
+    assert_eq!(widget.appearance_state.as_deref(), Some("On"));
+    assert!(info.form_fields[1].widgets.is_empty());
     assert_eq!(info.form_fields[1].name, "sig");
     assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
     assert_eq!(info.signatures.len(), 1);

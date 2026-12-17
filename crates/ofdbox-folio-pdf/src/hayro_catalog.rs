@@ -11,8 +11,9 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AttachmentId, AttachmentInfo, Destination, FormFieldInfo, OptionalContentConfigurationInfo,
-    OptionalContentGroupInfo, OutlineItem, Point, SignatureInfo,
+    AttachmentId, AttachmentInfo, Destination, FormFieldInfo, FormFieldWidgetInfo,
+    OptionalContentConfigurationInfo, OptionalContentGroupInfo, OutlineItem, Point, Rect,
+    SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -238,10 +239,13 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         .get::<Dict>(b"AcroForm")
         .and_then(|form| form.get::<Array>(b"Fields"))
     {
+        let widgets = form_field_widgets(pdf);
         let mut seen = HashSet::new();
         let mut count = 0;
         for field in fields.iter::<Dict<'_>>() {
-            read_form_field(&field, "", None, 0, &mut data, &mut seen, &mut count, 0);
+            read_form_field(
+                &field, "", None, 0, &widgets, &mut data, &mut seen, &mut count, 0,
+            );
         }
     }
     let file_length = pdf.data().as_ref().len() as i64;
@@ -318,12 +322,72 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
     }
 }
 
+fn form_field_widgets(pdf: &Pdf) -> HashMap<ObjectIdentifier, FormFieldWidgetInfo> {
+    let mut widgets = HashMap::new();
+    let pages = pdf.pages();
+    for index in 0..pages.len() {
+        let Some(page) = pages.get(index) else {
+            continue;
+        };
+        let Some(annotations) = page.raw().get::<Array<'_>>(b"Annots") else {
+            continue;
+        };
+        for annotation in annotations.iter::<Dict<'_>>() {
+            if annotation
+                .get::<Name<'_>>(b"Subtype")
+                .is_none_or(|subtype| subtype.as_ref() != b"Widget")
+            {
+                continue;
+            }
+            let Some(id) = annotation.obj_id() else {
+                continue;
+            };
+            let Some(rect) = annotation_rect(&annotation) else {
+                continue;
+            };
+            widgets.insert(
+                id,
+                FormFieldWidgetInfo {
+                    page: Some(index),
+                    rect,
+                    appearance_state: annotation
+                        .get::<Object<'_>>(b"AS")
+                        .and_then(|object| pdf_object_text(&object)),
+                },
+            );
+        }
+    }
+    widgets
+}
+
+fn annotation_rect(annotation: &Dict<'_>) -> Option<Rect> {
+    let values: Vec<f64> = annotation
+        .get::<Array<'_>>(b"Rect")?
+        .iter::<Object<'_>>()
+        .filter_map(|object| match object {
+            Object::Number(number) => Some(number.as_f64()),
+            _ => None,
+        })
+        .collect();
+    if values.len() < 4 {
+        return None;
+    }
+    let (x1, y1, x2, y2) = (values[0], values[1], values[2], values[3]);
+    Some(Rect::new(
+        x1.min(x2),
+        y1.min(y2),
+        (x2 - x1).abs(),
+        (y2 - y1).abs(),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_form_field(
     field: &Dict<'_>,
     prefix: &str,
     inherited_kind: Option<&str>,
     inherited_flags: i64,
+    widgets: &HashMap<ObjectIdentifier, FormFieldWidgetInfo>,
     data: &mut CatalogData,
     seen: &mut HashSet<ObjectIdentifier>,
     count: &mut usize,
@@ -391,6 +455,28 @@ fn read_form_field(
                 .collect()
         })
         .unwrap_or_default();
+    let mut field_widgets = Vec::new();
+    if field
+        .get::<Name<'_>>(b"Subtype")
+        .is_some_and(|subtype| subtype.as_ref() == b"Widget")
+        && let Some(widget) = field.obj_id().and_then(|id| widgets.get(&id))
+    {
+        field_widgets.push(widget.clone());
+    }
+    if let Some(kids) = field.get::<Array<'_>>(b"Kids") {
+        for kid in kids.iter::<Dict<'_>>() {
+            let named = kid
+                .get::<Object<'_>>(b"T")
+                .and_then(|object| pdf_object_text(&object))
+                .is_some_and(|name| !name.is_empty());
+            if named {
+                continue;
+            }
+            if let Some(widget) = kid.obj_id().and_then(|id| widgets.get(&id)) {
+                field_widgets.push(widget.clone());
+            }
+        }
+    }
     if !partial.is_empty() {
         data.form_fields.push(FormFieldInfo {
             name: name.clone(),
@@ -401,6 +487,7 @@ fn read_form_field(
             options,
             default_value,
             selected_indices,
+            widgets: field_widgets,
         });
     }
     if let Some(Object::Dict(signature)) = value_object.as_ref()
@@ -418,6 +505,7 @@ fn read_form_field(
                 &name,
                 kind.as_deref(),
                 flags,
+                widgets,
                 data,
                 seen,
                 count,
