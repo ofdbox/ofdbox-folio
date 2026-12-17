@@ -49,10 +49,11 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   fill path, but patterned strokes are not implemented.
 - ExtGState blend modes, ExtGState soft masks and isolated transparency groups are not
   implemented; only constant alpha and simple image masks are read.
-- Colour support is approximate: DeviceN with non-PostScript tint transforms and ICC
-  profile colour management are not handled; CMYK/spot colours use the simple device
-  model. Lab, Indexed, Pattern fill colour spaces and PostScript multi-component DeviceN
-  are supported.
+- Colour support is approximate: DeviceN with non-PostScript tint transforms is not
+  handled, and ICC profiles are not applied (ICCBased uses `/Alternate` when present or
+  falls back to its component count); CMYK/spot colours use the simple device model.
+  Lab, Indexed, Pattern fill colour spaces and PostScript multi-component DeviceN are
+  supported, and separation tints resolve through their alternate space.
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes that also
   clip glyphs are rendered without the text clip and record one approximation diagnostic
   per page.

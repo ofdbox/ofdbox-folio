@@ -432,6 +432,7 @@ enum ColorSpace {
     /// function, sampled once into a lookup table.
     Separation {
         samples: Vec<Vec<f64>>,
+        alternate: Box<ColorSpace>,
     },
     /// Multi-component DeviceN using a PostScript calculator tint transform.
     DeviceN {
@@ -510,8 +511,11 @@ fn color_space_from_object(object: &Object<'_>) -> ColorSpace {
         Object::Name(name) => color_space_from_name(name.as_ref()),
         Object::Array(array) => color_space_from_array(array),
         Object::Stream(stream) => {
-            let components = stream
-                .dict()
+            let dict = stream.dict();
+            if let Some(alternate) = dict.get::<Object<'_>>(b"Alternate") {
+                return color_space_from_object(&alternate);
+            }
+            let components = dict
                 .get::<Object<'_>>(b"N")
                 .and_then(|object| number_of(&object))
                 .unwrap_or(3.0) as u32;
@@ -532,11 +536,16 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
     match first.as_ref() {
         b"Separation" => {
             // [ /Separation name alternateSpace tintTransform ]
+            let alternate = array
+                .iter::<Object<'_>>()
+                .nth(2)
+                .map(|object| Box::new(color_space_from_object(&object)))
+                .unwrap_or_else(|| Box::new(ColorSpace::Rgb));
             let Some(function) = array.iter::<Object<'_>>().nth(3) else {
                 return ColorSpace::Gray;
             };
             match sample_function(&function) {
-                Some(samples) => ColorSpace::Separation { samples },
+                Some(samples) => ColorSpace::Separation { samples, alternate },
                 None => ColorSpace::Gray,
             }
         }
@@ -585,7 +594,7 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
             } else if let Some(function) = function
                 && let Some(samples) = sample_function(&function)
             {
-                ColorSpace::Separation { samples }
+                ColorSpace::Separation { samples, alternate }
             } else {
                 ColorSpace::Gray
             }
@@ -714,7 +723,7 @@ fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
             let values: Vec<f64> = bytes.iter().map(|byte| f64::from(*byte) / 255.0).collect();
             rgba_for_space(base, &values)
         }
-        ColorSpace::Separation { samples } => {
+        ColorSpace::Separation { samples, alternate } => {
             if samples.is_empty() {
                 return None;
             }
@@ -729,7 +738,7 @@ fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
                 .zip(end)
                 .map(|(from, to)| from + (to - from) * fraction)
                 .collect();
-            rgba_from_components(&components)
+            rgba_for_space(alternate, &components)
         }
         ColorSpace::DeviceN {
             components,

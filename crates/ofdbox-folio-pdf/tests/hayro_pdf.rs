@@ -583,6 +583,45 @@ fn converts_lab_and_indexed_fill_colors() {
 }
 
 #[test]
+fn maps_separation_tints_through_lab_alternate_space() {
+    let resources = dictionary! {
+        "ColorSpace" => dictionary! {
+            "SepCS" => Object::Array(vec![
+                Object::Name(b"Separation".to_vec()),
+                Object::Name(b"Spot".to_vec()),
+                Object::Array(vec![
+                    Object::Name(b"Lab".to_vec()),
+                    Object::Array(vec![0.9642.into(), 1.into(), 0.8249.into()]),
+                    Object::Array(vec![(-100).into(), 100.into(), (-100).into(), 100.into()])
+                ]),
+                Object::Dictionary(dictionary! {
+                    "FunctionType" => 2,
+                    "C0" => vec![0.into(), 0.into(), 0.into()],
+                    "C1" => vec![100.into(), 0.into(), 0.into()]
+                })
+            ])
+        }
+    };
+    let mut reader = HayroPdfDocument::open_bytes(single_page_with_content(
+        "q /SepCS cs 1 sc 0 0 10 10 re f Q",
+        Some(resources),
+    ))
+    .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("path");
+    let Some(Paint::Color(color)) = &path.fill else {
+        panic!("missing fill: {:?}", path.fill);
+    };
+    assert!(color.r > 240 && color.g > 240 && color.b > 240);
+}
+
+#[test]
 fn reads_gradient_patterns_and_shading_matrix() {
     let (mut document, pages_id, pages) = blank_document(1);
     let shading = dictionary! {
