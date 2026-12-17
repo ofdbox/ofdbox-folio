@@ -11,6 +11,7 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, Point, Rect};
 
 use crate::dib;
+use crate::emfplus::{EmfPlus, comment_payload};
 use crate::{
     Brush, Canvas, Error, Font, Object, Pen, Picture, TextAlignX, TextAlignY, TextLine, colorref,
     f32_at, i16_at, i32_at, stroke_of, u16_at, u32_at,
@@ -97,6 +98,8 @@ impl Mapping {
 struct Emf<'r> {
     canvas: Canvas<'r>,
     mapping: Mapping,
+    plus: Option<EmfPlus>,
+    gdi_active: bool,
     dc: Dc,
     saved: Vec<Dc>,
     objects: Vec<Option<Object>>,
@@ -148,12 +151,20 @@ pub(crate) fn read(
             1.0
         },
     );
+    let plus = if EmfPlus::supported(data) {
+        Some(EmfPlus::new(mm_per_px, (frame.0, frame.1)))
+    } else {
+        None
+    };
+    let gdi_active = plus.is_none();
     let mut emf = Emf {
         canvas: Canvas::new(register),
         mapping: Mapping {
             mm_per_px,
             frame: (frame.0, frame.1),
         },
+        plus,
+        gdi_active,
         dc: Dc::default(),
         saved: Vec::new(),
         objects: Vec::new(),
@@ -184,7 +195,26 @@ impl Emf<'_> {
             if kind == 14 {
                 break;
             }
-            self.record(kind, &data[position..position + size]);
+            let record = &data[position..position + size];
+            if kind == 70
+                && self.plus.is_some()
+                && let Some(payload) = comment_payload(record)
+            {
+                self.gdi_active = false;
+                if let Some(plus) = &mut self.plus {
+                    let gdi = plus.playback(payload, &mut self.canvas);
+                    self.gdi_active = gdi;
+                }
+                self.canvas.suppress = !self.gdi_active;
+                position += size;
+                continue;
+            }
+            // Keep the GDI fallback state current while EMF+ is drawing, but
+            // skip its duplicate output. After EmfPlusGetDC the GDI stream
+            // draws until the next EMF+ comment.
+            self.canvas.suppress = !self.gdi_active;
+            self.record(kind, record);
+            self.canvas.suppress = false;
             position += size;
         }
     }

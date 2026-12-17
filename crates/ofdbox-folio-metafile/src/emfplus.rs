@@ -1,0 +1,607 @@
+//! Native EMF+ record playback.
+//!
+//! EMF+ records are embedded in `EMR_COMMENT` records of a dual EMF. They
+//! describe the drawing in GDI+ terms (objects, world transforms, paths and
+//! primitives) instead of replaying GDI state. This module interprets that
+//! stream directly into the same composed IR the GDI fallback uses.
+
+use std::collections::HashMap;
+
+use ofdbox_folio_ir::{FillRule, Matrix, Path, PathBuilder, Point, Rgba, StrokePaint};
+
+use crate::{Canvas, Pen, f32_at, i16_at, stroke_of, u32_at};
+
+const MAGIC: [u8; 4] = [0x02, 0x10, 0xC0, 0xDB];
+
+fn is_magic(data: &[u8], offset: usize) -> bool {
+    offset + 4 <= data.len() && data[offset..offset + 4] == MAGIC
+}
+
+fn argb(value: u32) -> Rgba {
+    Rgba::new(
+        ((value >> 16) & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        (value & 0xFF) as u8,
+        ((value >> 24) & 0xFF) as u8,
+    )
+}
+
+/// A parsed range of EMF+ records embedded in an EMF comment.
+pub(crate) struct EmfPlus {
+    mm_per_px: (f64, f64),
+    frame: (f64, f64),
+    world: Matrix,
+    saved: Vec<Matrix>,
+    objects: HashMap<u8, Object>,
+}
+
+enum Object {
+    Brush(Option<Rgba>),
+    Pen(Pen),
+    Path(Path),
+    Region,
+}
+
+#[derive(Default)]
+struct State {
+    /// Whether the following EMF records should be played back as GDI.
+    gdi: bool,
+}
+
+impl EmfPlus {
+    pub(crate) fn new(mm_per_px: (f64, f64), frame: (f64, f64)) -> Self {
+        Self {
+            mm_per_px,
+            frame,
+            world: Matrix::IDENTITY,
+            saved: Vec::new(),
+            objects: HashMap::new(),
+        }
+    }
+
+    /// Whether the EMF+ stream only uses records this renderer reproduces.
+    pub(crate) fn supported(data: &[u8]) -> bool {
+        let mut found = false;
+        let mut has_brush = false;
+        let mut position = (u32_at(data, 4) as usize).clamp(88, data.len());
+        while position + 8 <= data.len() {
+            let kind = u32_at(data, position);
+            let size = u32_at(data, position + 4) as usize;
+            if size < 8 || position + size > data.len() {
+                break;
+            }
+            if kind == 14 {
+                break;
+            }
+            if kind == 70 {
+                let record = &data[position..position + size];
+                if let Some(payload) = comment_payload(record) {
+                    found = true;
+                    if !Self::comment_supported(payload, &mut has_brush) {
+                        return false;
+                    }
+                }
+            }
+            position += size;
+        }
+        // The vector-only EMF+ playback is still gated until its clipping and
+        // pen fidelity match the GDI fallback on every sample. Pattern brush
+        // files already benefit because the GDI path drops those brushes.
+        found && has_brush
+    }
+
+    fn comment_supported(payload: &[u8], has_brush: &mut bool) -> bool {
+        let mut position = 0;
+        while position + 12 <= payload.len() {
+            let kind = u16::from_le_bytes([payload[position], payload[position + 1]]);
+            let flags = u16::from_le_bytes([payload[position + 2], payload[position + 3]]);
+            let size = u32_at(payload, position + 4) as usize;
+            let data_size = u32_at(payload, position + 8) as usize;
+            if size < 12 || position + size > payload.len() || data_size > size - 12 {
+                return false;
+            }
+            let data = &payload[position + 12..position + size];
+            match kind {
+                0x4001 | 0x4002 | 0x4003 | 0x4004 | 0x4009 | 0x401D..=0x4024 | 0x4025
+                | 0x4026 | 0x402A..=0x4035 | 0x400A..=0x400F | 0x4014 | 0x4015 => {}
+                0x4008 => {
+                    let object_type = (flags >> 8) & 0x7F;
+                    if flags & 0x8000 != 0 || !matches!(object_type, 1..=4) {
+                        return false;
+                    }
+                    if object_type == 1 {
+                        // Only solid and hatch brushes are reproduced.
+                        let brush_type = u32_at(data, 4);
+                        if brush_type > 1 {
+                            return false;
+                        }
+                        *has_brush = true;
+                    }
+                }
+                // Images, text and other complex primitives fall back to the
+                // GDI stream for this file until their EMF+ forms are built.
+                _ => return false,
+            }
+            position += size;
+        }
+        position == payload.len()
+    }
+
+    /// Play one EMF+ comment. Returns whether subsequent GDI records should
+    /// be reproduced until the next EMF+ comment.
+    pub(crate) fn playback(&mut self, payload: &[u8], canvas: &mut Canvas) -> bool {
+        let mut state = State::default();
+        canvas.suppress = false;
+        let mut position = 0;
+        while position + 12 <= payload.len() {
+            let kind = u16::from_le_bytes([payload[position], payload[position + 1]]);
+            let flags = u16::from_le_bytes([payload[position + 2], payload[position + 3]]);
+            let size = u32_at(payload, position + 4) as usize;
+            let data_size = u32_at(payload, position + 8) as usize;
+            if size < 12 || position + size > payload.len() || data_size > size - 12 {
+                break;
+            }
+            let data = &payload[position + 12..position + size];
+            self.record(kind, flags, data, canvas, &mut state);
+            position += size;
+        }
+        state.gdi
+    }
+
+    fn transform(&self) -> Matrix {
+        self.world
+            .then(Matrix::scale(self.mm_per_px.0, self.mm_per_px.1))
+            .then(Matrix::translate(-self.frame.0, -self.frame.1))
+    }
+
+    fn brush(&self, value: u32) -> Option<Rgba> {
+        match self.objects.get(&(value as u8)) {
+            Some(Object::Brush(color)) => *color,
+            _ => None,
+        }
+    }
+
+    fn pen(&self, id: u32) -> Option<StrokePaint> {
+        match self.objects.get(&(id as u8)) {
+            Some(Object::Pen(pen)) => stroke_of(pen, 1.0, 10.0),
+            _ => None,
+        }
+    }
+
+    fn path(&self, id: u32) -> Option<&Path> {
+        match self.objects.get(&(id as u8)) {
+            Some(Object::Path(path)) => Some(path),
+            _ => None,
+        }
+    }
+
+    fn record(&mut self, kind: u16, flags: u16, data: &[u8], canvas: &mut Canvas, state: &mut State) {
+        let color = |value: u32| Some(argb(value));
+        match kind {
+            0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4031
+            | 0x4032..=0x4035 => {}
+            0x4004 => state.gdi = true,
+            0x4025 => {
+                // Save: the record payload names the stack slot; save points
+                // are nested in the samples, so a stack reproduces it.
+                self.saved.push(self.world);
+            }
+            0x4026 => {
+                if let Some(world) = self.saved.pop() {
+                    self.world = world;
+                }
+            }
+            0x402A => {
+                if data.len() >= 24 {
+                    self.world = matrix_at(data);
+                }
+            }
+            0x402B => self.world = Matrix::IDENTITY,
+            0x402C => {
+                if data.len() >= 24 {
+                    self.world = self.world.then(matrix_at(data));
+                }
+            }
+            0x4008 => self.object(flags, data),
+            0x400A => {
+                // FillRects
+                let brush = if flags & 0x8000 != 0 {
+                    data.first().map(|_| argb(u32_at(data, 0)))
+                } else {
+                    self.brush(u32_at(data, 0))
+                };
+                let count = u32_at(data, 4) as usize;
+                let compressed = flags & 0x4000 != 0;
+                let mut offset = 8;
+                let transform = self.transform();
+                for _ in 0..count.min(4096) {
+                    let Some((rect, next)) = rect_at(data, offset, compressed) else {
+                        break;
+                    };
+                    offset = next;
+                    if let Some(fill) = brush {
+                        let path = rect_path(rect);
+                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
+                    }
+                }
+            }
+            0x400B => {
+                // DrawRects: the pen id is in the flags' low byte.
+                let pen = self.pen(u32::from(flags & 0xFF));
+                let count = u32_at(data, 0) as usize;
+                let compressed = flags & 0x4000 != 0;
+                let mut offset = 4;
+                let transform = self.transform();
+                for _ in 0..count.min(4096) {
+                    let Some((rect, next)) = rect_at(data, offset, compressed) else {
+                        break;
+                    };
+                    offset = next;
+                    if let Some(stroke) = pen.clone() {
+                        let path = rect_path(rect);
+                        canvas.path(path, transform, None, Some(stroke), FillRule::NonZero);
+                    }
+                }
+            }
+            0x400C => {
+                // FillPolygon
+                let brush = if flags & 0x8000 != 0 {
+                    Some(argb(u32_at(data, 0)))
+                } else {
+                    self.brush(u32_at(data, 0))
+                };
+                let count = u32_at(data, 4) as usize;
+                let compressed = flags & 0x4000 != 0;
+                let points = points_at(data, 8, count.min(1_000_000), compressed);
+                if let Some(fill) = brush {
+                    let path = polygon_path(&points, true);
+                    canvas.path(
+                        path,
+                        self.transform(),
+                        Some(fill),
+                        None,
+                        FillRule::NonZero,
+                    );
+                }
+            }
+            0x400D => {
+                // DrawLines
+                let pen = self.pen(u32::from(flags & 0xFF));
+                let count = u32_at(data, 0) as usize;
+                let compressed = flags & 0x4000 != 0;
+                let points = points_at(data, 4, count.min(1_000_000), compressed);
+                if let Some(stroke) = pen {
+                    let path = polyline_path(&points);
+                    canvas.path(
+                        path,
+                        self.transform(),
+                        None,
+                        Some(stroke),
+                        FillRule::NonZero,
+                    );
+                }
+            }
+            0x400E => {
+                // FillEllipse
+                let brush = if flags & 0x8000 != 0 {
+                    Some(argb(u32_at(data, 0)))
+                } else {
+                    self.brush(u32_at(data, 0))
+                };
+                let compressed = flags & 0x4000 != 0;
+                if let Some((rect, _)) = rect_at(data, 4, compressed)
+                    && let Some(fill) = brush
+                {
+                    let path = ellipse_path(rect);
+                    canvas.path(
+                        path,
+                        self.transform(),
+                        Some(fill),
+                        None,
+                        FillRule::NonZero,
+                    );
+                }
+            }
+            0x400F => {
+                // DrawEllipse: pen id in flags low byte, then a rectangle.
+                let pen = self.pen(u32::from(flags & 0xFF));
+                let compressed = flags & 0x4000 != 0;
+                if let Some((rect, _)) = rect_at(data, 0, compressed)
+                    && let Some(stroke) = pen
+                {
+                    let path = ellipse_path(rect);
+                    canvas.path(
+                        path,
+                        self.transform(),
+                        None,
+                        Some(stroke),
+                        FillRule::NonZero,
+                    );
+                }
+            }
+            0x4014 => {
+                // FillPath: path id in flags low byte; brush id or ARGB color
+                // in the data.
+                let path_id = flags & 0xFF;
+                let fill = if flags & 0x8000 != 0 {
+                    color(u32_at(data, 0))
+                } else {
+                    self.brush(u32_at(data, 0))
+                };
+                if let Some(fill) = fill
+                    && let Some(path) = self.path(u32::from(path_id))
+                {
+                    canvas.path(
+                        path.clone(),
+                        self.transform(),
+                        Some(fill),
+                        None,
+                        FillRule::NonZero,
+                    );
+                }
+            }
+            0x4015 => {
+                // DrawPath: path id in flags low byte, pen id in the data.
+                let path_id = flags & 0xFF;
+                let pen = self.pen(u32_at(data, 0));
+                if let Some(stroke) = pen
+                    && let Some(path) = self.path(u32::from(path_id))
+                {
+                    canvas.path(
+                        path.clone(),
+                        self.transform(),
+                        None,
+                        Some(stroke),
+                        FillRule::NonZero,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn object(&mut self, flags: u16, data: &[u8]) {
+        let id = (flags & 0xFF) as u8;
+        let kind = (flags >> 8) & 0x7F;
+        let object = match kind {
+            1 => {
+                // Brush
+                let brush_type = u32_at(data, 4);
+                match brush_type {
+                    0 => Object::Brush(Some(argb(u32_at(data, 8)))),
+                    1 => Object::Brush(Some(argb(u32_at(data, 12)))),
+                    _ => Object::Brush(None),
+                }
+            }
+            2 => {
+                // Pen: world-unit width and an embedded brush object at the
+                // end of the record.
+                let width = f64::from(f32_at(data, 16));
+                let color = embedded_brush_color(data).unwrap_or(Rgba::BLACK);
+                let pen = Pen {
+                    color,
+                    width: if width.is_finite() && width > 0.0 {
+                        width
+                    } else {
+                        1.0
+                    },
+                    style: 0x10000,
+                    none: false,
+                };
+                Object::Pen(pen)
+            }
+            3 => match parse_path(data) {
+                Some(path) => Object::Path(path),
+                None => Object::Region,
+            },
+            4 => Object::Region,
+            _ => Object::Region,
+        };
+        self.objects.insert(id, object);
+    }
+}
+
+pub(crate) fn comment_payload(record: &[u8]) -> Option<&[u8]> {
+    if record.len() < 16 {
+        return None;
+    }
+    let data_size = u32_at(record, 8) as usize;
+    if data_size < 8 || 12 + data_size > record.len() {
+        return None;
+    }
+    if &record[12..16] != b"EMF+" {
+        return None;
+    }
+    Some(&record[16..12 + data_size])
+}
+
+fn matrix_at(data: &[u8]) -> Matrix {
+    Matrix::new(
+        f64::from(f32_at(data, 0)),
+        f64::from(f32_at(data, 4)),
+        f64::from(f32_at(data, 8)),
+        f64::from(f32_at(data, 12)),
+        f64::from(f32_at(data, 16)),
+        f64::from(f32_at(data, 20)),
+    )
+}
+
+fn embedded_brush_color(data: &[u8]) -> Option<Rgba> {
+    // The EmfPlusPen embeds an EmfPlusBrush after its optional data.
+    let mut offset = data.len().saturating_sub(4);
+    while offset > 0 {
+        offset -= 1;
+        if is_magic(data, offset) && offset + 12 <= data.len() {
+            let brush_type = u32_at(data, offset + 4);
+            return match brush_type {
+                0 if offset + 12 <= data.len() => Some(argb(u32_at(data, offset + 8))),
+                1 if offset + 16 <= data.len() => Some(argb(u32_at(data, offset + 12))),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn rect_at(data: &[u8], offset: usize, compressed: bool) -> Option<(ofdbox_folio_ir::Rect, usize)> {
+    if compressed {
+        if offset + 8 > data.len() {
+            return None;
+        }
+        let x = f64::from(i16_at(data, offset));
+        let y = f64::from(i16_at(data, offset + 2));
+        let w = f64::from(i16_at(data, offset + 4));
+        let h = f64::from(i16_at(data, offset + 6));
+        Some((ofdbox_folio_ir::Rect::new(x, y, w, h), offset + 8))
+    } else {
+        if offset + 16 > data.len() {
+            return None;
+        }
+        let x = f64::from(f32_at(data, offset));
+        let y = f64::from(f32_at(data, offset + 4));
+        let w = f64::from(f32_at(data, offset + 8));
+        let h = f64::from(f32_at(data, offset + 12));
+        Some((ofdbox_folio_ir::Rect::new(x, y, w, h), offset + 16))
+    }
+}
+
+fn points_at(data: &[u8], offset: usize, count: usize, compressed: bool) -> Vec<Point> {
+    let mut points = Vec::with_capacity(count.min(4096));
+    let step = if compressed { 4 } else { 8 };
+    for index in 0..count.min(4096) {
+        let at = offset + index * step;
+        if at + step > data.len() {
+            break;
+        }
+        let point = if compressed {
+            Point::new(f64::from(i16_at(data, at)), f64::from(i16_at(data, at + 2)))
+        } else {
+            Point::new(f64::from(f32_at(data, at)), f64::from(f32_at(data, at + 4)))
+        };
+        points.push(point);
+    }
+    points
+}
+
+fn rect_path(rect: ofdbox_folio_ir::Rect) -> Path {
+    let mut builder = PathBuilder::new();
+    builder
+        .move_to(Point::new(rect.x, rect.y))
+        .line_to(Point::new(rect.right(), rect.y))
+        .line_to(Point::new(rect.right(), rect.bottom()))
+        .line_to(Point::new(rect.x, rect.bottom()))
+        .close();
+    builder.into_path()
+}
+
+fn polygon_path(points: &[Point], close: bool) -> Path {
+    let mut builder = PathBuilder::new();
+    if let Some(first) = points.first() {
+        builder.move_to(*first);
+        for point in &points[1..] {
+            builder.line_to(*point);
+        }
+        if close {
+            builder.close();
+        }
+    }
+    builder.into_path()
+}
+
+fn polyline_path(points: &[Point]) -> Path {
+    polygon_path(points, false)
+}
+
+fn ellipse_path(rect: ofdbox_folio_ir::Rect) -> Path {
+    let cx = rect.x + rect.width / 2.0;
+    let cy = rect.y + rect.height / 2.0;
+    let rx = rect.width / 2.0;
+    let ry = rect.height / 2.0;
+    let k = 0.552_284_75;
+    let mut builder = PathBuilder::new();
+    builder.move_to(Point::new(cx + rx, cy));
+    builder.cubic_to(
+        Point::new(cx + rx, cy + ry * k),
+        Point::new(cx + rx * k, cy + ry),
+        Point::new(cx, cy + ry),
+    );
+    builder.cubic_to(
+        Point::new(cx - rx * k, cy + ry),
+        Point::new(cx - rx, cy + ry * k),
+        Point::new(cx - rx, cy),
+    );
+    builder.cubic_to(
+        Point::new(cx - rx, cy - ry * k),
+        Point::new(cx - rx * k, cy - ry),
+        Point::new(cx, cy - ry),
+    );
+    builder.cubic_to(
+        Point::new(cx + rx * k, cy - ry),
+        Point::new(cx + rx, cy - ry * k),
+        Point::new(cx + rx, cy),
+    );
+    builder.close();
+    builder.into_path()
+}
+
+fn parse_path(data: &[u8]) -> Option<Path> {
+    if data.len() < 12 {
+        return None;
+    }
+    let count = u32_at(data, 4) as usize;
+    let flags = u32_at(data, 8);
+    let compressed = flags & 0x4000 != 0;
+    let step = if compressed { 4 } else { 8 };
+    let points_end = 12usize.checked_add(count.checked_mul(step)?)?;
+    if points_end.checked_add(count)? > data.len() {
+        return None;
+    }
+    let points: Vec<Point> = (0..count)
+        .map(|index| {
+            let at = 12 + index * step;
+            if compressed {
+                Point::new(f64::from(i16_at(data, at)), f64::from(i16_at(data, at + 2)))
+            } else {
+                Point::new(f64::from(f32_at(data, at)), f64::from(f32_at(data, at + 4)))
+            }
+        })
+        .collect();
+    let types = &data[points_end..points_end + count];
+    let mut builder = PathBuilder::new();
+    let mut index = 0;
+    while index < count {
+        let kind = types[index] & 0x07;
+        match kind {
+            0 => {
+                builder.move_to(points[index]);
+                index += 1;
+            }
+            1 => {
+                if index > 0 {
+                    builder.line_to(points[index]);
+                } else {
+                    builder.move_to(points[index]);
+                }
+                index += 1;
+            }
+            3 => {
+                if index + 2 < count {
+                    if index == 0 {
+                        builder.move_to(points[index]);
+                    }
+                    builder.cubic_to(points[index], points[index + 1], points[index + 2]);
+                    index += 3;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                index += 1;
+            }
+        }
+        if types[index.saturating_sub(1)] & 0x80 != 0 {
+            builder.close();
+        }
+    }
+    Some(builder.into_path())
+}

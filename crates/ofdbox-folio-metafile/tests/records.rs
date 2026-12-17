@@ -407,3 +407,56 @@ fn a_wmf_stretched_bitmap_is_drawn_at_its_destination() {
         Some((8, 8))
     );
 }
+
+fn plus_record(kind: u16, flags: u16, data: &[u8]) -> Vec<u8> {
+    let size = 12 + data.len();
+    let mut bytes = vec![0_u8; size];
+    bytes[0..2].copy_from_slice(&kind.to_le_bytes());
+    bytes[2..4].copy_from_slice(&flags.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    bytes[12..].copy_from_slice(data);
+    bytes
+}
+
+fn plus_comment(records: &[Vec<u8>]) -> Vec<u8> {
+    let stream: Vec<u8> = records.iter().flatten().copied().collect();
+    let size = 16 + stream.len();
+    let mut bytes = vec![0_u8; size];
+    bytes[0..4].copy_from_slice(&70_u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[8..12].copy_from_slice(&((4 + stream.len()) as u32).to_le_bytes());
+    bytes[12..16].copy_from_slice(b"EMF+");
+    bytes[16..].copy_from_slice(&stream);
+    bytes
+}
+
+#[test]
+fn emf_plus_hatch_brush_fills_its_rectangles() {
+    let mut object = Vec::new();
+    object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    object.extend_from_slice(&1_u32.to_le_bytes());
+    object.extend_from_slice(&0_u32.to_le_bytes());
+    object.extend_from_slice(&0xFF11_2233_u32.to_le_bytes());
+    object.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    let mut rects = Vec::new();
+    rects.extend_from_slice(&1_u32.to_le_bytes());
+    rects.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [10.0_f32, 20.0, 30.0, 40.0] {
+        rects.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(0x4001, 1, &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0]),
+        plus_record(0x4008, 0x0101, &object),
+        plus_record(0x400A, 0x0000, &rects),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let shape = shape(&picture.items[0]);
+    assert_eq!(shape.fill, Some(Paint::Color(Rgba::new(0x11, 0x22, 0x33, 255))));
+    let bounds = path(shape).bounds().expect("the rectangle has bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (10.0, 20.0, 30.0, 40.0)
+    );
+}
