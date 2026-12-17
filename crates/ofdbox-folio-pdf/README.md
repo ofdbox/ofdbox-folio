@@ -91,9 +91,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with PostScript calculator or Type 0 sampled tint transforms
   are supported, and separation tints resolve through their alternate space. PostScript
-  calculator functions support arithmetic, stack, exponential/logarithmic,
-  trigonometric, rounding, min/max, bitwise and comparison operators, plus braced
-  procedures and `if` / `ifelse` / `exec` control flow.
+  calculator functions support arithmetic (including `idiv` and `mod`), stack,
+  exponential/logarithmic, trigonometric, rounding, `cvi`/`cvr` conversions,
+  min/max, bitwise and comparison operators, plus braced procedures and
+  `if` / `ifelse` / `exec` control flow.
 - Image color-key `/Mask` arrays are applied to uncompressed or Flate-encoded sample
   streams, 8-bit grayscale/RGB JPEG images and 8-bit JPEG 2000 images; CMYK JPEG and
   other JPEG pixel layouts do not apply them.

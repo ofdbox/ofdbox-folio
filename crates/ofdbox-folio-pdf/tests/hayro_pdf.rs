@@ -2849,7 +2849,7 @@ fn evaluates_extended_postscript_calculator_operators() {
     let (mut document, pages_id, pages) = blank_document(1);
     let function_id = document.add_object(Stream::new(
         dictionary! { "FunctionType" => 4 },
-        b"{ dup 60 mul sin exch pop 0 0 }".to_vec(),
+        b"{ dup 60 mul 1 idiv 25 mod 5 add sin exch pop 0 0 }".to_vec(),
     ));
     let content_id = document.add_object(Stream::new(
         dictionary! {},
@@ -2889,8 +2889,9 @@ fn evaluates_extended_postscript_calculator_operators() {
             _ => None,
         })
         .expect("separation fill");
+    let expected = (10.0_f64.to_radians().sin() * 255.0).round() as i32;
     assert!(
-        (color.0 as i32 - 128).abs() <= 2 && color.1 == 0 && color.2 == 0,
+        (color.0 as i32 - expected).abs() <= 2 && color.1 == 0 && color.2 == 0,
         "{color:?}"
     );
 }

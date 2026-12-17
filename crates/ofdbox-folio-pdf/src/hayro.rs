@@ -2213,7 +2213,7 @@ fn execute_postscript(
                 push(stack, value);
             }
             "neg" | "abs" | "exp" | "ln" | "log" | "sqrt" | "sin" | "cos" | "floor" | "ceiling"
-            | "round" | "truncate" | "not" => {
+            | "round" | "truncate" | "not" | "cvi" | "cvr" => {
                 let value = pop_ps_number(stack)?;
                 let result = match word {
                     "neg" => -value,
@@ -2231,10 +2231,26 @@ fn execute_postscript(
                     "floor" => value.floor(),
                     "ceiling" => value.ceil(),
                     "round" => value.round(),
-                    "truncate" => value.trunc(),
+                    "truncate" | "cvi" => value.trunc(),
+                    "cvr" => value,
                     _ => (!(value as i64)) as f64,
                 };
                 push(stack, result);
+            }
+            "idiv" | "mod" => {
+                let right = pop_ps_number(stack)? as i64;
+                let left = pop_ps_number(stack)? as i64;
+                if right == 0 {
+                    return None;
+                }
+                push(
+                    stack,
+                    if word == "idiv" {
+                        (left / right) as f64
+                    } else {
+                        (left % right) as f64
+                    },
+                );
             }
             "atan" => {
                 let x = pop_ps_number(stack)?;
