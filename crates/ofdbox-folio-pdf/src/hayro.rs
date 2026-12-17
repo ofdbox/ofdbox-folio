@@ -22,9 +22,9 @@ use ofdbox_folio_ir::{
     AssetId, AttachmentId, BlendMode, Clip, Cluster, Diagnostic, DiagnosticCode, DocumentInfo,
     DocumentSource, Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun,
     GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
-    LinearGradient, Matrix, Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path,
-    PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene, Severity, Size, SourceFormat,
-    StrokePaint, StrokeStyle, TextElement,
+    LinearGradient, LinkArea, LinkTarget, Matrix, Metadata, Page as FixedPage, PageError, PageInfo,
+    Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene, Severity, Size,
+    SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
 
 use ttf_parser::Face;
@@ -184,6 +184,53 @@ impl HayroPdfDocument {
     }
 }
 
+fn pdf_links(page: &Page<'_>, transform: Matrix) -> Vec<LinkArea> {
+    let Some(annotations) = page.raw().get::<Array<'_>>(b"Annots") else {
+        return Vec::new();
+    };
+    let mut links = Vec::new();
+    for annotation in annotations.iter::<Dict<'_>>() {
+        let subtype = annotation.get::<Name<'_>>(b"Subtype");
+        if !subtype.is_some_and(|subtype| subtype.as_ref() == b"Link") {
+            continue;
+        }
+        let Some(rect) = annotation.get::<Array<'_>>(b"Rect") else {
+            continue;
+        };
+        let values: Vec<f64> = rect
+            .iter::<Object<'_>>()
+            .filter_map(|object| number_of(&object))
+            .collect();
+        if values.len() < 4 {
+            continue;
+        }
+        let x0 = values[0].min(values[2]);
+        let y0 = values[1].min(values[3]);
+        let x1 = values[0].max(values[2]);
+        let y1 = values[1].max(values[3]);
+        let rect = transform.transform_rect(Rect::new(x0, y0, x1 - x0, y1 - y0));
+        let Some(action) = annotation.get::<Dict<'_>>(b"A") else {
+            continue;
+        };
+        let action_type = action.get::<Name<'_>>(b"S");
+        if !action_type.is_some_and(|kind| kind.as_ref() == b"URI") {
+            continue;
+        }
+        let Some(Object::String(uri)) = action.get::<Object<'_>>(b"URI") else {
+            continue;
+        };
+        let uri = String::from_utf8_lossy(uri.as_bytes()).into_owned();
+        if uri.is_empty() {
+            continue;
+        }
+        links.push(LinkArea {
+            rect,
+            target: LinkTarget::Uri(uri),
+        });
+    }
+    links
+}
+
 impl DocumentSource for HayroPdfDocument {
     fn info(&self) -> &DocumentInfo {
         &self.info
@@ -271,8 +318,10 @@ impl DocumentSource for HayroPdfDocument {
             label: None,
         };
         let text = crate::text_layer::build_text_layer(&scene, index);
+        let links = pdf_links(page, root);
         let mut page = FixedPage::new(info, scene);
         page.text = text;
+        page.links = links;
         Ok(page)
     }
 

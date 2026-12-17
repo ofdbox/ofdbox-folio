@@ -33,7 +33,7 @@ horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMa
 PatternType 2 gradient patterns and tiling patterns; Lab, Indexed, Pattern fill and
 PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping; nested
 clipping paths; basic alpha transparency; page rotation; outlines and attachments; and
-encrypted PDFs (user or owner password).
+encrypted PDFs (user or owner password) and URI link annotations.
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
 and resource tables.
 
@@ -59,8 +59,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes that also
   clip glyphs are rendered without the text clip and record one approximation diagnostic
   per page.
-- Document annotations, AcroForm fields, optional content groups and signatures are not
-  read.
+- URI link annotations are read into `Page::links`; other annotations, AcroForm fields,
+  optional content groups and signatures are not read.
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.
 - An `/Encrypt` inlined directly in the trailer is first rewritten as an indirect object

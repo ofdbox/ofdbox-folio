@@ -6,7 +6,8 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    BlendMode, DocumentSource, Element, LineCap, LineJoin, Paint, PathElement, TextElement,
+    BlendMode, DocumentSource, Element, LineCap, LineJoin, LinkTarget, Paint, PathElement,
+    TextElement,
 };
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
@@ -875,4 +876,37 @@ fn reads_ext_g_state_blend_modes() {
             .iter()
             .any(|child| has_blend(child, BlendMode::Multiply))
     );
+}
+
+#[test]
+fn reads_uri_link_annotations() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let action_id = document.add_object(dictionary! {
+        "S" => "URI",
+        "URI" => Object::String(b"https://example.com/".to_vec(), StringFormat::Literal)
+    });
+    let annotation_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![10.into(), 10.into(), 100.into(), 50.into()],
+        "A" => Object::Reference(action_id)
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Annots", vec![Object::Reference(annotation_id)]);
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert_eq!(page.links.len(), 1);
+    assert_eq!(
+        page.links[0].target,
+        LinkTarget::Uri("https://example.com/".to_owned())
+    );
+    let rect = page.links[0].rect;
+    assert!((rect.width - 90.0 * PT_TO_MM).abs() < 0.01);
+    assert!((rect.height - 40.0 * PT_TO_MM).abs() < 0.01);
 }
