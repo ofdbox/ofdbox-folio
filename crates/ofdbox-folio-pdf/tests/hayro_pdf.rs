@@ -5,7 +5,9 @@
 use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
-use ofdbox_folio_ir::DocumentSource;
+use ofdbox_folio_ir::{
+    DocumentSource, Element, LineCap, LineJoin, Paint, PathElement, Scene, TextElement,
+};
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
 
@@ -296,4 +298,227 @@ fn classifies_encrypted_pdf_passwords() {
     let owner = include_bytes!("fixtures/encrypted_owner.pdf");
     let reader = HayroPdfDocument::open_bytes(owner.to_vec()).expect("permission-only");
     assert_eq!(reader.info().page_count, 1);
+}
+
+fn single_page_with_content(content: &str, resources: Option<lopdf::Dictionary>) -> Vec<u8> {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    if let Some(resources) = resources {
+        page.set("Resources", resources);
+    }
+    finish(&mut document, pages_id, dictionary! {})
+}
+
+fn find_path<'a>(element: &'a Element) -> Option<&'a PathElement> {
+    match element {
+        Element::Path(path) => Some(path),
+        Element::Group(group) => group.children.iter().find_map(find_path),
+        _ => None,
+    }
+}
+
+fn find_text<'a>(element: &'a Element) -> Option<&'a TextElement> {
+    match element {
+        Element::Text(text) => Some(text),
+        Element::Group(group) => group.children.iter().find_map(find_text),
+        _ => None,
+    }
+}
+
+fn path_clip_depth(element: &Element, clips: usize) -> Option<usize> {
+    match element {
+        Element::Path(_) => Some(clips),
+        Element::Group(group) => {
+            let clips = clips + usize::from(group.clip.is_some());
+            group
+                .children
+                .iter()
+                .find_map(|child| path_clip_depth(child, clips))
+        }
+        _ => None,
+    }
+}
+
+fn fixture_page_with_content(content: &str) -> Vec<u8> {
+    let mut document =
+        Document::load_mem(include_bytes!("fixtures/hayro-simple-text.pdf")).expect("fixture");
+    let page_id = *document.get_pages().values().next().expect("page");
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+    let page = document
+        .objects
+        .get_mut(&page_id)
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("save");
+    bytes
+}
+
+#[test]
+fn reads_line_styles_and_ext_g_state_stroke_state() {
+    let mut reader = HayroPdfDocument::open_bytes(single_page_with_content(
+        "q 2 w 1 J 1 j 5 M [3 4] 1 d 0 0 m 100 100 l S Q",
+        None,
+    ))
+    .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("path");
+    let stroke = path.stroke.as_ref().expect("stroke");
+    assert!((stroke.style.width - 2.0 * PT_TO_MM).abs() < 1e-9);
+    assert_eq!(stroke.style.cap, LineCap::Round);
+    assert_eq!(stroke.style.join, LineJoin::Round);
+    assert!((stroke.style.miter_limit - 5.0).abs() < 1e-9);
+    assert_eq!(stroke.style.dash, vec![3.0 * PT_TO_MM, 4.0 * PT_TO_MM]);
+    assert!((stroke.style.dash_offset - PT_TO_MM).abs() < 1e-9);
+
+    let resources = dictionary! {
+        "ExtGState" => dictionary! {
+            "GS1" => dictionary! {
+                "LW" => 3.0,
+                "LC" => 2.0,
+                "LJ" => 1.0,
+                "ML" => 6.0,
+                "D" => Object::Array(vec![
+                    Object::Array(vec![2.into(), 5.into()]),
+                    1.into()
+                ])
+            }
+        }
+    };
+    let mut reader = HayroPdfDocument::open_bytes(single_page_with_content(
+        "q /GS1 gs 0 0 m 50 50 l S Q",
+        Some(resources),
+    ))
+    .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("path");
+    let stroke = path.stroke.as_ref().expect("stroke");
+    assert!((stroke.style.width - 3.0 * PT_TO_MM).abs() < 1e-9);
+    assert_eq!(stroke.style.cap, LineCap::Square);
+    assert_eq!(stroke.style.join, LineJoin::Round);
+    assert!((stroke.style.miter_limit - 6.0).abs() < 1e-9);
+    assert_eq!(stroke.style.dash, vec![2.0 * PT_TO_MM, 5.0 * PT_TO_MM]);
+    assert!((stroke.style.dash_offset - PT_TO_MM).abs() < 1e-9);
+}
+
+#[test]
+fn intersects_nested_clips_and_form_bbox_clips() {
+    let mut reader = HayroPdfDocument::open_bytes(single_page_with_content(
+        "0 0 100 100 re W n 50 0 100 100 re W n 0 0 50 50 re f",
+        None,
+    ))
+    .expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert_eq!(
+        page.content
+            .root
+            .children
+            .iter()
+            .find_map(|child| path_clip_depth(child, 0)),
+        Some(2)
+    );
+
+    let (mut document, pages_id, pages) = blank_document(1);
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 20.into()]
+        },
+        b"0 0 100 100 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/Fm1 Do".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! { "XObject" => dictionary! { "Fm1" => form_id } },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert_eq!(
+        page.content
+            .root
+            .children
+            .iter()
+            .find_map(|child| path_clip_depth(child, 0)),
+        Some(1)
+    );
+    assert!(
+        page.content
+            .root
+            .children
+            .iter()
+            .find_map(find_path)
+            .is_some()
+    );
+}
+
+#[test]
+fn reads_text_render_modes_and_rise() {
+    let bytes = fixture_page_with_content(
+        "q BT /Arial 24 Tf 1 0 0 1 40 120 Tm 2 Tr 0 1 0 rg 2 0 0 RG 3 Ts [<002b>] TJ ET Q",
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let text = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_text)
+        .expect("text");
+    assert_eq!(text.run.glyphs.len(), 1);
+    assert!((text.run.glyphs[0].y - 3.0).abs() < 1e-9);
+    let Some(Paint::Color(fill)) = text.fill.as_ref() else {
+        panic!("fill missing: {:?}", text.fill);
+    };
+    assert_eq!((fill.r, fill.g, fill.b), (0, 255, 0));
+    let stroke = text.stroke.as_ref().expect("stroke");
+    let Paint::Color(color) = &stroke.paint else {
+        panic!("stroke paint: {:?}", stroke.paint);
+    };
+    assert_eq!((color.r, color.g, color.b), (255, 0, 0));
+    assert!((stroke.style.width - PT_TO_MM).abs() < 1e-9);
+
+    let bytes =
+        fixture_page_with_content("q BT /Arial 24 Tf 1 0 0 1 40 120 Tm 3 Tr [<002b>] TJ ET Q");
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let text = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_text)
+        .expect("invisible text still in the text layer");
+    assert!(text.fill.is_none());
+    assert!(text.stroke.is_none());
 }

@@ -26,7 +26,14 @@ let bytes = write_fixed(&fixed, &PdfOptions::default())?;
 
 ### Reading Coverage
 
-Paths, text (Identity-H and simple fonts, `ToUnicode`, `Tr` render mode, character spacing and horizontal scaling), images (including CCITT G3/G4), `sh` shading and PatternType 2 gradient patterns, inline images, Form XObjects, clipping, transparency, page rotation, outlines and attachments, and encrypted PDFs (user or owner password). `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names and resource tables.
+Paths with line width, cap, join, miter limit and dashes (including `ExtGState` line state);
+text (Identity-H and simple fonts, `ToUnicode`, text render modes, character spacing,
+horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
+`sh` axial/radial shadings and approximate PatternType 1 tiling patterns; inline images;
+Form XObjects with BBox clipping; nested clipping paths; basic alpha transparency; page
+rotation; outlines and attachments; and encrypted PDFs (user or owner password).
+`PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
+and resource tables.
 
 ### Writing Coverage
 
@@ -34,9 +41,24 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 
 ## Known Limitations
 
-- PatternType 1 tiling patterns and JPEG2000 are not yet read.
-- TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is decoded to PNG first.
-- An `/Encrypt` inlined directly in the trailer is first rewritten as an indirect object and forces an xref rebuild, so opening large encrypted files is noticeably slower the first time.
+- PatternType 1 tiling patterns are approximated on a page-grid expansion; PatternType 2
+  gradient patterns are not handled through `scn`, and mesh shadings (types 1 and 4-7),
+  stitching functions and non-pad gradient extension are not yet read.
+- ExtGState blend modes, ExtGState soft masks and isolated transparency groups are not
+  implemented; only constant alpha and simple image masks are read.
+- Colour support is approximate: Lab, Pattern colour spaces, multi-component DeviceN and
+  ICC profile colour management are not handled; CMYK/spot colours use the simple device
+  model.
+- Type 3 fonts and vertical Type0 writing are not read; text rendering modes that also
+  clip glyphs are rendered without the text clip and record one approximation diagnostic
+  per page.
+- Document annotations, AcroForm fields, optional content groups and signatures are not
+  read.
+- TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
+  decoded to PNG first.
+- An `/Encrypt` inlined directly in the trailer is first rewritten as an indirect object
+  and forces an xref rebuild, so opening large encrypted files is noticeably slower the
+  first time.
 
 ## See Also
 

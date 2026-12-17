@@ -1,9 +1,10 @@
-//! Feature-gated hayro-syntax based PDF source.
+//! Default feature-gated `hayro-syntax` PDF source.
 //!
-//! This is the first migration step: it builds Fixed IR text and path content with
-//! `hayro-syntax` alone (no `lopdf`), so the frontend migration can be validated
-//! incrementally. Images, Form XObjects, clipping and basic transparency are ported;
-//! soft masks, shadings, patterns and complex colour spaces are not built yet.
+//! The lazy page content interpreter converts PDF operators into Fixed IR: paths and
+//! line styles, text (ToUnicode, text render modes, spacing and rise), images, Form
+//! XObjects, nested clipping, shadings, tiling patterns and basic transparency.
+//! Soft-mask groups, blend modes, mesh shadings, full colour management and document
+//! annotations/forms are not implemented here yet.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -20,9 +21,10 @@ use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
     AssetId, AttachmentId, Clip, Cluster, Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource,
     Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend,
-    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, Metadata,
-    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect,
-    Rgba, Rotation, Scene, Severity, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
+    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient,
+    Matrix, Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point,
+    RadialGradient, Rect, Rgba, Rotation, Scene, Severity, Size, SourceFormat, StrokePaint,
+    StrokeStyle, TextElement,
 };
 
 use ttf_parser::Face;
@@ -370,11 +372,24 @@ struct State {
     fill: Rgba,
     stroke: Rgba,
     line_width: f64,
+    line_cap: LineCap,
+    line_join: LineJoin,
+    line_dash: Vec<f64>,
+    line_dash_offset: f64,
+    line_miter_limit: f64,
     fill_alpha: f32,
     stroke_alpha: f32,
-    clip: Option<Arc<Clip>>,
+    /// Active clipping paths, in paint coordinates; every `W`/`W*` appends one
+    /// and the nested groups intersect them.
+    clips: Vec<Arc<Clip>>,
     /// A tiling pattern was selected by `scn`, so the next fill paints no solid colour.
     pattern_fill: bool,
+    /// PDF text render mode (`Tr`).
+    text_render_mode: u8,
+    /// PDF text rise (`Ts`), kept in text-space units.
+    rise: f64,
+    /// One diagnostic per page when a text rendering mode also requests a glyph clip.
+    text_clip_warned: bool,
     /// Current fill colour space (0 = device gray, 1 = RGB, 3 = RGB blend, 4 = CMYK,
     /// plus the tint transform of a Separation space).
     fill_space: ColorSpace,
@@ -411,10 +426,18 @@ impl Default for State {
             fill: Rgba::BLACK,
             stroke: Rgba::BLACK,
             line_width: 1.0,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            line_dash: Vec::new(),
+            line_dash_offset: 0.0,
+            line_miter_limit: 10.0,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
-            clip: None,
+            clips: Vec::new(),
             pattern_fill: false,
+            text_render_mode: 0,
+            rise: 0.0,
+            text_clip_warned: false,
             fill_space: ColorSpace::default(),
             stroke_space: ColorSpace::default(),
         }
@@ -994,6 +1017,93 @@ fn tiling_pattern(
         opacity: 1.0,
         children,
     })
+}
+
+fn stroke_style(state: &State) -> StrokeStyle {
+    StrokeStyle {
+        width: state.line_width * PT_TO_MM,
+        cap: state.line_cap,
+        join: state.line_join,
+        dash: state
+            .line_dash
+            .iter()
+            .map(|value| value * PT_TO_MM)
+            .collect(),
+        dash_offset: state.line_dash_offset * PT_TO_MM,
+        miter_limit: state.line_miter_limit,
+    }
+}
+
+fn line_cap(value: f64) -> Option<LineCap> {
+    match value.round() as i32 {
+        0 => Some(LineCap::Butt),
+        1 => Some(LineCap::Round),
+        2 => Some(LineCap::Square),
+        _ => None,
+    }
+}
+
+fn line_join(value: f64) -> Option<LineJoin> {
+    match value.round() as i32 {
+        0 => Some(LineJoin::Miter),
+        1 => Some(LineJoin::Round),
+        2 => Some(LineJoin::Bevel),
+        _ => None,
+    }
+}
+
+fn parse_dash(object: &Object<'_>, phase: f64) -> Option<(Vec<f64>, f64)> {
+    let Object::Array(array) = object else {
+        return None;
+    };
+    let values: Vec<f64> = array
+        .iter::<Object<'_>>()
+        .filter_map(|item| number_of(&item))
+        .collect();
+    if !values.len().is_multiple_of(2) {
+        return None;
+    }
+    Some((
+        values.into_iter().map(|value| value.max(0.0)).collect(),
+        phase.max(0.0),
+    ))
+}
+
+fn apply_graphics_state(ext: &Dict<'_>, state: &mut State) {
+    let number = |key: &[u8]| {
+        ext.get::<Object<'_>>(key)
+            .and_then(|object| number_of(&object))
+    };
+    if let Some(value) = number(b"LW") {
+        state.line_width = value.max(0.0);
+    }
+    if let Some(value) = number(b"LC").and_then(line_cap) {
+        state.line_cap = value;
+    }
+    if let Some(value) = number(b"LJ").and_then(line_join) {
+        state.line_join = value;
+    }
+    if let Some(value) = number(b"ML") {
+        state.line_miter_limit = value.max(1.0);
+    }
+    if let Some(Object::Array(array)) = ext.get::<Object<'_>>(b"D") {
+        let mut iter = array.iter::<Object<'_>>();
+        if let Some(dash) = iter.next()
+            && let Some((values, offset)) = parse_dash(
+                &dash,
+                iter.next().and_then(|item| number_of(&item)).unwrap_or(0.0),
+            )
+        {
+            state.line_dash = values;
+            state.line_dash_offset = offset;
+        }
+    }
+    if let Some(value) = number(b"ca") {
+        state.fill_alpha = value.clamp(0.0, 1.0) as f32;
+    }
+    if let Some(value) = number(b"CA") {
+        state.stroke_alpha = value.clamp(0.0, 1.0) as f32;
+    }
 }
 
 fn number_of(object: &Object<'_>) -> Option<f64> {
@@ -1654,7 +1764,7 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         glyphs.push(Glyph {
             id: glyph_id,
             x,
-            y: 0.0,
+            y: state.rise,
             advance,
         });
         x += advance;
@@ -1667,19 +1777,39 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         .then(Matrix::scale(1.0, -1.0))
         .then(state.text_matrix)
         .then(state.ctm);
-    let fill = Rgba::new(
-        state.fill.r,
-        state.fill.g,
-        state.fill.b,
-        alpha_value(state.fill_alpha),
-    );
+    let mode = state.text_render_mode;
+    let fill = matches!(mode, 0 | 2 | 4 | 6).then(|| {
+        Paint::Color(Rgba::new(
+            state.fill.r,
+            state.fill.g,
+            state.fill.b,
+            alpha_value(state.fill_alpha),
+        ))
+    });
+    let stroke = matches!(mode, 1 | 2 | 5 | 6).then(|| StrokePaint {
+        paint: Paint::Color(Rgba::new(
+            state.stroke.r,
+            state.stroke.g,
+            state.stroke.b,
+            alpha_value(state.stroke_alpha),
+        )),
+        style: stroke_style(state),
+    });
+    if mode >= 4 && !state.text_clip_warned {
+        state.text_clip_warned = true;
+        diagnose(
+            scene,
+            DiagnosticCode::Approximation,
+            "PDF text rendering mode includes glyph clipping; the clip was not applied",
+        );
+    }
     let element = TextElement {
         font: Arc::clone(&font.asset),
         font_size: state.font_size,
         transform,
         run,
-        fill: Some(Paint::Color(fill)),
-        stroke: None,
+        fill,
+        stroke,
     };
     push_element(scene, state, Element::Text(element));
     state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
@@ -1714,16 +1844,18 @@ fn transformed_path(path: &Path, matrix: Matrix) -> Path {
 }
 
 fn push_element(scene: &mut Scene, state: &State, element: Element) {
-    if let Some(clip) = &state.clip {
-        scene.root.children.push(Element::Group(Group {
+    // Every active clip wraps the element once: nested groups intersect their clip
+    // paths, whereas a single group would only keep the last clip.
+    let mut element = element;
+    for clip in state.clips.iter().rev() {
+        element = Element::Group(Group {
             transform: Matrix::IDENTITY,
             clip: Some(Arc::clone(clip)),
             opacity: 1.0,
             children: vec![element],
-        }));
-    } else {
-        scene.root.children.push(element);
+        });
     }
+    scene.root.children.push(element);
 }
 
 fn alpha_value(alpha: f32) -> u8 {
@@ -2719,10 +2851,7 @@ fn flush_path(
     let fill_paint = fill.then_some(Paint::Color(fill_color));
     let stroke_paint = stroke.then_some(StrokePaint {
         paint: Paint::Color(stroke_color),
-        style: StrokeStyle {
-            width: state.line_width * PT_TO_MM,
-            ..StrokeStyle::default()
-        },
+        style: stroke_style(state),
     });
     let element = Element::Group(Group {
         transform: state.ctm,
@@ -2856,6 +2985,19 @@ fn execute(
             b"Tz" => {
                 if let Some(value) = operands.first().and_then(|object| number_of(object)) {
                     state.horizontal_scale = value / 100.0;
+                }
+            }
+            b"Tr" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    let mode = value.round() as i32;
+                    if (0..=7).contains(&mode) {
+                        state.text_render_mode = mode as u8;
+                    }
+                }
+            }
+            b"Ts" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.rise = value;
                 }
             }
             b"rg" => {
@@ -3090,7 +3232,44 @@ fn execute(
             b"n" => path = Path::new(),
             b"w" => {
                 if let Some(value) = operands.first().and_then(|object| number_of(object)) {
-                    state.line_width = value;
+                    state.line_width = value.max(0.0);
+                }
+            }
+            b"J" => {
+                if let Some(cap) = operands
+                    .first()
+                    .and_then(|object| number_of(object))
+                    .and_then(line_cap)
+                {
+                    state.line_cap = cap;
+                }
+            }
+            b"j" => {
+                if let Some(join) = operands
+                    .first()
+                    .and_then(|object| number_of(object))
+                    .and_then(line_join)
+                {
+                    state.line_join = join;
+                }
+            }
+            b"M" => {
+                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
+                    state.line_miter_limit = value.max(1.0);
+                }
+            }
+            b"d" => {
+                if let Some(dash) = operands.first().copied()
+                    && let Some((values, offset)) = parse_dash(
+                        dash,
+                        operands
+                            .get(1)
+                            .and_then(|object| number_of(object))
+                            .unwrap_or(0.0),
+                    )
+                {
+                    state.line_dash = values;
+                    state.line_dash_offset = offset;
                 }
             }
             b"W" | b"W*" => {
@@ -3100,7 +3279,7 @@ fn execute(
                     } else {
                         FillRule::NonZero
                     };
-                    state.clip = Some(Arc::new(Clip {
+                    state.clips.push(Arc::new(Clip {
                         path: Arc::new(transformed_path(&path, state.ctm)),
                         rule,
                     }));
@@ -3110,18 +3289,7 @@ fn execute(
                 if let Some(Object::Name(name)) = operands.first().copied()
                     && let Some(ext) = resources.ext_g_states.get::<Dict<'_>>(name.as_ref())
                 {
-                    if let Some(alpha) = ext
-                        .get::<Object<'_>>(b"ca")
-                        .and_then(|object| number_of(&object))
-                    {
-                        state.fill_alpha = alpha as f32;
-                    }
-                    if let Some(alpha) = ext
-                        .get::<Object<'_>>(b"CA")
-                        .and_then(|object| number_of(&object))
-                    {
-                        state.stroke_alpha = alpha as f32;
-                    }
+                    apply_graphics_state(&ext, state);
                 }
             }
             b"Do" => {
@@ -3159,6 +3327,34 @@ fn execute(
                             .unwrap_or(Matrix::IDENTITY);
                         let saved = state.clone();
                         state.ctm = form_matrix.then(state.ctm);
+                        if let Some(bbox) = stream.dict().get::<Array<'_>>(b"BBox") {
+                            let values: Vec<f64> = bbox
+                                .iter::<Object<'_>>()
+                                .filter_map(|object| number_of(&object))
+                                .collect();
+                            if values.len() >= 4 {
+                                let corners = [
+                                    (values[0], values[1]),
+                                    (values[2], values[1]),
+                                    (values[2], values[3]),
+                                    (values[0], values[3]),
+                                ];
+                                let mut clip = Path::new();
+                                for (index, (x, y)) in corners.into_iter().enumerate() {
+                                    let point = state.ctm.transform_point(Point::new(x, y));
+                                    if index == 0 {
+                                        clip.move_to(point);
+                                    } else {
+                                        clip.line_to(point);
+                                    }
+                                }
+                                clip.close();
+                                state.clips.push(Arc::new(Clip {
+                                    path: Arc::new(clip),
+                                    rule: FillRule::NonZero,
+                                }));
+                            }
+                        }
                         if let Ok(data) = stream.decoded_data() {
                             execute(
                                 &data,
