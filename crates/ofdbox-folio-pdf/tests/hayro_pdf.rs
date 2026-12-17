@@ -1971,6 +1971,8 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.signatures[0].signer_common_name, None);
     assert_eq!(info.signatures[0].signer_issuer_common_name, None);
     assert_eq!(info.signatures[0].signer_serial_number, None);
+    assert_eq!(info.signatures[0].signer_not_before, None);
+    assert_eq!(info.signatures[0].signer_not_after, None);
     assert_eq!(info.signatures[0].doc_mdp_permission, Some(2));
     let field_mdp = info.signatures[0]
         .field_mdp

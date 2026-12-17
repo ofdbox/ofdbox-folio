@@ -219,6 +219,8 @@ impl HayroPdfDocument {
                 signature.signer_common_name = certificate.common_name;
                 signature.signer_issuer_common_name = certificate.issuer_common_name;
                 signature.signer_serial_number = certificate.serial_number;
+                signature.signer_not_before = certificate.not_before;
+                signature.signer_not_after = certificate.not_after;
             }
         }
         let output_intent = catalog
@@ -7889,6 +7891,50 @@ struct CmsSignerCertificate {
     common_name: Option<String>,
     issuer_common_name: Option<String>,
     serial_number: Option<String>,
+    not_before: Option<DateTime>,
+    not_after: Option<DateTime>,
+}
+
+fn certificate_time(tag: u8, value: &[u8]) -> Option<DateTime> {
+    let text = std::str::from_utf8(value).ok()?;
+    let text = text.strip_suffix('Z').unwrap_or(text);
+    let (year, rest) = match tag {
+        0x17 if text.len() >= 12 => {
+            let year: i32 = text.get(0..2)?.parse().ok()?;
+            let year = if year >= 50 { 1900 + year } else { 2000 + year };
+            (year, text.get(2..)?)
+        }
+        0x18 if text.len() >= 14 => {
+            let year: i32 = text.get(0..4)?.parse().ok()?;
+            (year, text.get(4..)?)
+        }
+        _ => return None,
+    };
+    if rest.len() < 10 {
+        return None;
+    }
+    let month: u8 = rest.get(0..2)?.parse().ok()?;
+    let day: u8 = rest.get(2..4)?.parse().ok()?;
+    let hour: u8 = rest.get(4..6)?.parse().ok()?;
+    let minute: u8 = rest.get(6..8)?.parse().ok()?;
+    let second: u8 = rest.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    Some(DateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        utc_offset_minutes: 0,
+    })
 }
 
 fn certificate_serial_number(serial: &[u8]) -> Option<String> {
@@ -7964,10 +8010,25 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
         if *issuer_tag != 0x30 || *subject_tag != 0x30 {
             continue;
         }
+        let mut not_before = None;
+        let mut not_after = None;
+        if let Some((validity_tag, validity)) = tbs_fields.get(base + 3)
+            && *validity_tag == 0x30
+            && let Some(validity_fields) = der_children(validity)
+        {
+            if let Some((tag, value)) = validity_fields.first() {
+                not_before = certificate_time(*tag, value);
+            }
+            if let Some((tag, value)) = validity_fields.get(1) {
+                not_after = certificate_time(*tag, value);
+            }
+        }
         return Some(CmsSignerCertificate {
             common_name: der_common_name(subject),
             issuer_common_name: der_common_name(issuer),
             serial_number: certificate_serial_number(serial),
+            not_before,
+            not_after,
         });
     }
     None
@@ -8106,7 +8167,14 @@ mod signature_digest_tests {
                 der_value(0x02, &[0x01, 0x02, 0xab]),
                 der_value(0x30, &[]),
                 issuer,
-                der_value(0x30, &[]),
+                der_value(
+                    0x30,
+                    &[
+                        der_value(0x17, b"260101000000Z"),
+                        der_value(0x17, b"270101000000Z"),
+                    ]
+                    .concat(),
+                ),
                 subject,
                 der_value(0x30, &[]),
             ]
@@ -8158,6 +8226,30 @@ mod signature_digest_tests {
         assert_eq!(certificate.common_name.as_deref(), Some("Test Signer"));
         assert_eq!(certificate.issuer_common_name.as_deref(), Some("Test CA"));
         assert_eq!(certificate.serial_number.as_deref(), Some("0102AB"));
+        assert_eq!(
+            certificate.not_before,
+            Some(DateTime {
+                year: 2026,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                utc_offset_minutes: 0,
+            })
+        );
+        assert_eq!(
+            certificate.not_after,
+            Some(DateTime {
+                year: 2027,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                utc_offset_minutes: 0,
+            })
+        );
         let mut tampered = signature.clone();
         tampered.contents = test_cms(&[0; 32]);
         assert_eq!(verify_signature_digest(raw, &tampered), Some(false));

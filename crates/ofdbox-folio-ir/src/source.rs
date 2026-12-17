@@ -198,6 +198,10 @@ pub struct SignatureInfo {
     pub signer_issuer_common_name: Option<String>,
     /// Serial number of the first signer certificate as uppercase hex, when present.
     pub signer_serial_number: Option<String>,
+    /// Validity start (`notBefore`) of the first signer certificate, when present.
+    pub signer_not_before: Option<DateTime>,
+    /// Validity end (`notAfter`) of the first signer certificate, when present.
+    pub signer_not_after: Option<DateTime>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).
