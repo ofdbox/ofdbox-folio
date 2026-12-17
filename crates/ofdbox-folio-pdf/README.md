@@ -107,8 +107,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - URI and internal GoTo link annotations are read into `Page::links` using one area
   per `/QuadPoints` quadrilateral or the `/Rect` fallback, `/AP /N` appearance streams are rendered with `/AS` state
   selection (including Widget appearances, falling back to the inherited field `/V` or
-  `Off`), annotation `/CA` constant opacity and appearance `/BBox` clipping, while
-  Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata and signature
+  `Off`, and rotating widgets by `/MK /R`), annotation `/CA` constant opacity and
+  appearance `/BBox` clipping, while Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata and signature
   dictionaries are exposed on `DocumentInfo` (including byte-range coverage), but
   interactive form editing, filling and cryptographic signature validation are not
   implemented. Optional content groups honor the default

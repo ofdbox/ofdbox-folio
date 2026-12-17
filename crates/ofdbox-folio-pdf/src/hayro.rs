@@ -413,7 +413,22 @@ fn render_annotations(
             1.0
         };
         let placement = Matrix::new(sx, 0.0, 0.0, sy, rx0 - min_x * sx, ry0 - min_y * sy);
-        let form_transform = matrix.then(placement);
+        let rotation_degrees = annotation
+            .get::<Dict<'_>>(b"MK")
+            .and_then(|characteristics| characteristics.get::<Object<'_>>(b"R"))
+            .and_then(|object| number_of(&object))
+            .unwrap_or(0.0) as i64;
+        let normalized_rotation = rotation_degrees.rem_euclid(360);
+        let rotation = if normalized_rotation == 0 {
+            Matrix::IDENTITY
+        } else {
+            let center_x = (rx0 + rx1) / 2.0;
+            let center_y = (ry0 + ry1) / 2.0;
+            Matrix::translate(-center_x, -center_y)
+                .then(Matrix::rotate((normalized_rotation as f64).to_radians()))
+                .then(Matrix::translate(center_x, center_y))
+        };
+        let form_transform = matrix.then(placement).then(rotation);
         let form_resources = stream
             .dict()
             .get::<Dict<'_>>(b"Resources")

@@ -3736,3 +3736,56 @@ fn expands_tiling_patterns_with_user_unit() {
         "UserUnit page pattern expansion should emit tiles: {paths}"
     );
 }
+
+#[test]
+fn rotates_widget_appearances_with_mk_rotation() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()]
+        },
+        b"1 0 0 rg 0 0 5 10 re f".to_vec(),
+    ));
+    let widget_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Rect" => vec![10.into(), 10.into(), 30.into(), 30.into()],
+        "F" => 4,
+        "MK" => dictionary! { "R" => 180 },
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) }
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Annots", Object::Array(vec![Object::Reference(widget_id)]));
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let py = height - 1 - ((20 * 96) / 72) as usize;
+    let pixel = |px: usize, data: &[u8]| {
+        let offset = (py * width + px) * 4;
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let left = pixel(((14 * 96) / 72) as usize, target.data());
+    let right = pixel(((26 * 96) / 72) as usize, target.data());
+    assert!(
+        left[0] > 230 && left[1] > 230 && left[2] > 230,
+        "rotated left half should be white: {left:?}"
+    );
+    assert!(
+        right[0] > 200 && right[1] < 50 && right[2] < 50,
+        "rotated right half should be red: {right:?}"
+    );
+}
