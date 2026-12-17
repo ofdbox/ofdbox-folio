@@ -1447,6 +1447,9 @@ fn sample_function_2d(object: &Object<'_>, x: f64, y: f64) -> Option<Vec<f64>> {
         .dict()
         .get::<Object<'_>>(b"FunctionType")
         .and_then(|object| number_of(&object))?;
+    if (kind - 0.0).abs() < f64::EPSILON {
+        return sample_sampled_function(stream, &[x, y]);
+    }
     if (kind - 4.0).abs() > f64::EPSILON {
         return None;
     }
@@ -1457,6 +1460,101 @@ fn sample_function_2d(object: &Object<'_>, x: f64, y: f64) -> Option<Vec<f64>> {
         .rposition(|byte| *byte == b'}')
         .unwrap_or(data.len());
     evaluate_postscript(&data[start + 1..end], &[x, y])
+}
+
+fn sample_sampled_function(stream: &Stream<'_>, inputs: &[f64]) -> Option<Vec<f64>> {
+    let dict = stream.dict();
+    let domain: Vec<f64> = dict
+        .get::<Array<'_>>(b"Domain")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_default();
+    let size: Vec<usize> = dict
+        .get::<Array<'_>>(b"Size")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .map(|value| value.max(1.0) as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    let range: Vec<f64> = dict
+        .get::<Array<'_>>(b"Range")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bits = dict
+        .get::<Object<'_>>(b"BitsPerSample")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(8.0) as usize;
+    if bits != 8 || size.is_empty() || domain.len() < size.len() * 2 || range.len() < 2 {
+        return None;
+    }
+    let encode: Vec<f64> = dict
+        .get::<Array<'_>>(b"Encode")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_default();
+    let decode: Vec<f64> = dict
+        .get::<Array<'_>>(b"Decode")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_else(|| range.clone());
+    let outputs = range.len() / 2;
+    let data = stream.decoded_data().ok()?;
+    let mut flat = 0;
+    let mut stride = 1;
+    for (index, &size_i) in size.iter().enumerate() {
+        let lower = domain[2 * index].min(domain[2 * index + 1]);
+        let upper = domain[2 * index].max(domain[2 * index + 1]);
+        let value = inputs
+            .get(index)
+            .copied()
+            .unwrap_or(lower)
+            .clamp(lower, upper);
+        let (e0, e1) = match (encode.get(2 * index), encode.get(2 * index + 1)) {
+            (Some(&e0), Some(&e1)) => (e0, e1),
+            _ => (0.0, (size_i.saturating_sub(1)) as f64),
+        };
+        let position = if (upper - lower).abs() > 1.0e-12 {
+            e0 + (value - lower) / (upper - lower) * (e1 - e0)
+        } else {
+            e0
+        };
+        let sample_index = (position.round() as isize).clamp(0, size_i as isize - 1) as usize;
+        flat += sample_index * stride;
+        stride *= size_i;
+    }
+    if flat.checked_mul(outputs)?.checked_add(outputs)? > data.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(outputs);
+    for output in 0..outputs {
+        let raw = f64::from(data[flat * outputs + output]) / 255.0;
+        let (d0, d1) = match (decode.get(2 * output), decode.get(2 * output + 1)) {
+            (Some(&d0), Some(&d1)) => (d0, d1),
+            _ => (range[2 * output], range[2 * output + 1]),
+        };
+        values.push(d0 + raw * (d1 - d0));
+    }
+    Some(values)
 }
 
 /// Resolves a PatternType 2 gradient pattern into its paint, extent and transform.

@@ -1122,6 +1122,58 @@ fn samples_type1_shadings_into_images() {
 }
 
 #[test]
+fn samples_type1_shadings_with_type0_functions() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let samples = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+    let function_id = document.add_object(Stream::new(
+        dictionary! {
+            "FunctionType" => 0,
+            "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+            "Size" => vec![2.into(), 2.into()],
+            "BitsPerSample" => 8,
+            "Range" => vec![
+                0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()
+            ]
+        },
+        samples,
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! {
+                "S1" => dictionary! {
+                    "ShadingType" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+                    "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+                    "Function" => Object::Reference(function_id)
+                }
+            }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let image = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_image)
+        .expect("type 1 shading image");
+    assert_eq!(image.image.pixel_width, 32);
+    assert_eq!(image.image.pixel_height, 32);
+}
+
+#[test]
 fn renders_annotation_appearance_streams() {
     let (mut document, pages_id, pages) = blank_document(1);
     let appearance_id = document.add_object(Stream::new(
