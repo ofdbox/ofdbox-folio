@@ -277,6 +277,20 @@ fn writes_path_commands() {
 }
 
 #[test]
+fn applies_path_element_transform() {
+    let mut scene = scene();
+    rect_path(&mut scene);
+    let Some(Element::Path(path)) = scene.root.children.last_mut() else {
+        panic!("expected a path element");
+    };
+    path.transform = Matrix::new(2.0, 0.0, 0.0, 2.0, 3.0, 4.0);
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("2 0 0 2 3 4 cm"));
+    assert!(text.contains("10 10 m"));
+}
+
+#[test]
 fn writes_image_xobject() {
     let mut png_bytes = Vec::new();
     {
@@ -1055,4 +1069,26 @@ fn tiny_path_transforms_keep_their_scale() {
     let text = pdf_text(&pdf);
     assert!(text.contains("0.000012"), "tiny scale was rounded away");
     assert!(text.contains("0 0.502 0 rg"));
+}
+
+#[test]
+fn small_matrix_scales_keep_relative_precision() {
+    let mut group = Group::new(Matrix::new(0.0069402795, 0.0, 0.0, 0.0069402795, 8.0, 6.0));
+    group.children.push(Element::Path(PathElement {
+        path: Arc::new({
+            let mut path = Path::new();
+            path.move_to(Point::new(0.0, 0.0));
+            path.line_to(Point::new(18000.0, 0.0));
+            path
+        }),
+        transform: Matrix::IDENTITY,
+        fill: Some(Paint::Color(Rgba::from_rgb(0, 0, 0))),
+        stroke: None,
+        rule: FillRule::NonZero,
+    }));
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(group));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("0.0069403"), "small transform scale lost precision");
 }

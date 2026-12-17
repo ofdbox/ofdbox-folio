@@ -1246,6 +1246,11 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn path_element(&mut self, element: &PathElement, opacity: f32) {
+        let transformed = element.transform != Matrix::IDENTITY;
+        if transformed {
+            self.raw("q\n");
+            self.matrix(element.transform);
+        }
         if let Some(paint) = &element.fill {
             let alpha = opacity * paint_alpha(paint);
             self.raw("q\n");
@@ -1276,6 +1281,9 @@ impl<'a> ContentBuilder<'a> {
             self.set_stroke_color(color);
             self.set_stroke_style(&stroke.style);
             self.raw("S\nQ\n");
+        }
+        if transformed {
+            self.raw("Q\n");
         }
     }
 
@@ -1321,12 +1329,12 @@ impl<'a> ContentBuilder<'a> {
                 .then(element.transform);
             self.raw(&format!(
                 "{} {} {} {} {} {} Tm\n",
-                number(transform.a),
-                number(transform.b),
-                number(transform.c),
-                number(transform.d),
-                number(transform.e),
-                number(transform.f)
+                matrix_number(transform.a),
+                matrix_number(transform.b),
+                matrix_number(transform.c),
+                matrix_number(transform.d),
+                matrix_number(transform.e),
+                matrix_number(transform.f)
             ));
             self.raw(&format!("<{glyph_id:04X}> Tj\n"));
         }
@@ -1493,12 +1501,12 @@ impl<'a> ContentBuilder<'a> {
         if matrix != Matrix::IDENTITY {
             self.raw(&format!(
                 "{} {} {} {} {} {} cm\n",
-                number(matrix.a),
-                number(matrix.b),
-                number(matrix.c),
-                number(matrix.d),
-                number(matrix.e),
-                number(matrix.f)
+                matrix_number(matrix.a),
+                matrix_number(matrix.b),
+                matrix_number(matrix.c),
+                matrix_number(matrix.d),
+                matrix_number(matrix.e),
+                matrix_number(matrix.f)
             ));
         }
     }
@@ -1832,7 +1840,26 @@ fn number(value: f64) -> String {
     } else {
         format!("{value:.4}")
     };
-    let mut text = text;
+    trim_number(text)
+}
+
+/// Matrix entries need relative precision: a transform scale around 0.007
+/// rounded to four decimals shifts every point by about half a percent.
+fn matrix_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".to_owned();
+    }
+    let magnitude = value.abs();
+    let decimals = if magnitude > 0.0 && magnitude < 1.0 {
+        let leading = (-magnitude.log10()).ceil() as i32;
+        (4 + leading.max(0)).clamp(4, 16) as usize
+    } else {
+        4
+    };
+    trim_number(format!("{value:.decimals$}"))
+}
+
+fn trim_number(mut text: String) -> String {
     while text.ends_with('0') {
         text.pop();
     }
