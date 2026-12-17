@@ -1058,7 +1058,7 @@ fn sample_function_at(object: &Object<'_>, position: f64) -> Option<Vec<f64>> {
                 let program = &body[start + 1..end];
                 evaluate_postscript(program, &[position])
             } else {
-                Some(SampledFunction::new(stream)?.sample(position))
+                Some(sample_sampled_function(stream, &[position])?)
             }
         }
         _ => None,
@@ -1604,7 +1604,8 @@ fn sample_sampled_function(stream: &Stream<'_>, inputs: &[f64]) -> Option<Vec<f6
         .get::<Object<'_>>(b"BitsPerSample")
         .and_then(|object| number_of(&object))
         .unwrap_or(8.0) as usize;
-    if bits != 8 || size.is_empty() || domain.len() < size.len() * 2 || range.len() < 2 {
+    if bits == 0 || bits > 32 || size.is_empty() || domain.len() < size.len() * 2 || range.len() < 2
+    {
         return None;
     }
     let encode: Vec<f64> = dict
@@ -1627,6 +1628,13 @@ fn sample_sampled_function(stream: &Stream<'_>, inputs: &[f64]) -> Option<Vec<f6
         .unwrap_or_else(|| range.clone());
     let outputs = range.len() / 2;
     let data = stream.decoded_data().ok()?;
+    let total_samples = size
+        .iter()
+        .try_fold(1usize, |total, &value| total.checked_mul(value))?;
+    let total_bits = total_samples.checked_mul(outputs)?.checked_mul(bits)?;
+    if total_bits > data.len().checked_mul(8)? {
+        return None;
+    }
     let mut flat = 0;
     let mut stride = 1;
     for (index, &size_i) in size.iter().enumerate() {
@@ -1650,12 +1658,14 @@ fn sample_sampled_function(stream: &Stream<'_>, inputs: &[f64]) -> Option<Vec<f6
         flat += sample_index * stride;
         stride *= size_i;
     }
-    if flat.checked_mul(outputs)?.checked_add(outputs)? > data.len() {
+    if flat >= total_samples {
         return None;
     }
+    let max = ((1_u64 << bits) - 1) as f64;
     let mut values = Vec::with_capacity(outputs);
     for output in 0..outputs {
-        let raw = f64::from(data[flat * outputs + output]) / 255.0;
+        let sample_offset = (flat * outputs + output) * bits;
+        let raw = read_bits(&data, sample_offset, bits)? as f64 / max;
         let (d0, d1) = match (decode.get(2 * output), decode.get(2 * output + 1)) {
             (Some(&d0), Some(&d1)) => (d0, d1),
             _ => (range[2 * output], range[2 * output + 1]),
@@ -1663,6 +1673,17 @@ fn sample_sampled_function(stream: &Stream<'_>, inputs: &[f64]) -> Option<Vec<f6
         values.push(d0 + raw * (d1 - d0));
     }
     Some(values)
+}
+
+fn read_bits(data: &[u8], offset: usize, count: usize) -> Option<u64> {
+    let mut value = 0_u64;
+    for bit_index in 0..count {
+        let index = offset + bit_index;
+        let byte = *data.get(index / 8)?;
+        let bit = (byte >> (7 - (index % 8))) & 1;
+        value = (value << 1) | u64::from(bit);
+    }
+    Some(value)
 }
 
 /// Resolves a PatternType 2 gradient pattern into its paint, extent and transform.
@@ -1707,63 +1728,6 @@ fn shading_stops(shading: &Dict<'_>) -> Option<Vec<GradientStop>> {
         });
     }
     Some(stops)
-}
-
-/// A type-0 (sampled) function, one input and one or more outputs.
-struct SampledFunction {
-    samples: Vec<u8>,
-    inputs: usize,
-    outputs: usize,
-    bits: usize,
-}
-
-impl SampledFunction {
-    fn new(stream: &Stream<'_>) -> Option<Self> {
-        let dict = stream.dict();
-        let bits = dict
-            .get::<Object<'_>>(b"BitsPerSample")
-            .and_then(|object| number_of(&object))
-            .unwrap_or(8.0) as usize;
-        if bits != 8 {
-            return None;
-        }
-        let size = dict.get::<Array<'_>>(b"Size")?;
-        let inputs = size.iter::<Object<'_>>().count().max(1);
-        let outputs = dict
-            .get::<Array<'_>>(b"Range")?
-            .iter::<Object<'_>>()
-            .count()
-            / 2;
-        if outputs == 0 {
-            return None;
-        }
-        let samples = stream.decoded_data().ok()?.into_owned();
-        Some(Self {
-            samples,
-            inputs,
-            outputs,
-            bits,
-        })
-    }
-
-    /// Samples the table at `position` in `0..=1` (one input dimension).
-    fn sample(&self, position: f64) -> Vec<f64> {
-        if self.inputs != 1 {
-            return Vec::new();
-        }
-        let steps = self.samples.len() / self.outputs;
-        if steps == 0 {
-            return Vec::new();
-        }
-        let scaled = position.clamp(0.0, 1.0) * (steps - 1) as f64;
-        let index = (scaled.round() as usize).min(steps - 1);
-        let start = index * self.outputs;
-        let max = ((1_u32 << self.bits) - 1) as f64;
-        self.samples[start..start + self.outputs]
-            .iter()
-            .map(|value| f64::from(*value) / max)
-            .collect()
-    }
 }
 
 /// Evaluates a type-2 (exponential) PDF function.

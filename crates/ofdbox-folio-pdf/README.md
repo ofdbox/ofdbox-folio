@@ -51,8 +51,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 
 - PatternType 1 tiling patterns use `XStep`/`YStep`, `BBox` and the pattern matrix, but the
   expansion is capped at 4096 tiles (falling back to one tile). ShadingType 1 is sampled at
-  32x32 through two-input PostScript calculator and 8-bit Type 0 sampled functions; other
-  two-input shading functions and mesh shadings (types 4-7) are not read. Linear shadings
+  32x32 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
+  per sample); other two-input shading functions and mesh shadings (types 4-7) are not
+  read. Linear shadings
   honor `/Extend` start and end bounds; concentric radial shadings with a non-extended end
   clip to their circle (with an inner hole when the start is not extended), while other
   radial cases still pad. Pattern fills are clipped to the fill path, but patterned
