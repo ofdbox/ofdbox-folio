@@ -817,6 +817,7 @@ fn decode_rgba(image: &ImageAsset, max_pixels: u64) -> Result<DecodedImage, PdfE
     let mut decoded = match format {
         ImageFormat::Png => decode_png(&image.encoded, max_pixels)?,
         ImageFormat::Jpeg => decode_jpeg(&image.encoded, max_pixels)?,
+        ImageFormat::Gif => decode_gif(&image.encoded, max_pixels)?,
         ImageFormat::Jbig2 => decode_jbig2(&image.encoded)?,
         ImageFormat::Bmp => decode_bmp(&image.encoded)?,
         other => {
@@ -977,6 +978,53 @@ fn decode_jpeg(data: &[u8], max_pixels: u64) -> Result<DecodedImage, PdfError> {
     Ok(DecodedImage {
         width: u32::from(info.width),
         height: u32::from(info.height),
+        rgba,
+    })
+}
+
+/// Decode the first frame of a GIF onto its logical screen.
+fn decode_gif(data: &[u8], max_pixels: u64) -> Result<DecodedImage, PdfError> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let mut decoder = options
+        .read_info(Cursor::new(data))
+        .map_err(|error| PdfError::Image(error.to_string()))?;
+    let width = u32::from(decoder.width());
+    let height = u32::from(decoder.height());
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(PdfError::Image(
+            "image pixel count exceeds the limit".to_owned(),
+        ));
+    }
+    let frame = decoder
+        .read_next_frame()
+        .map_err(|error| PdfError::Image(error.to_string()))?
+        .ok_or_else(|| PdfError::Image("the GIF has no frame".to_owned()))?;
+    let canvas_width = width as usize;
+    let canvas_height = height as usize;
+    let mut rgba = vec![0_u8; canvas_width * canvas_height * 4];
+    let left = usize::from(frame.left);
+    let top = usize::from(frame.top);
+    let frame_width = usize::from(frame.width);
+    let frame_height = usize::from(frame.height);
+    for y in 0..frame_height {
+        let target_y = top + y;
+        if target_y >= canvas_height {
+            break;
+        }
+        for x in 0..frame_width {
+            let target_x = left + x;
+            if target_x >= canvas_width {
+                break;
+            }
+            let source = (y * frame_width + x) * 4;
+            let target = (target_y * canvas_width + target_x) * 4;
+            rgba[target..target + 4].copy_from_slice(&frame.buffer[source..source + 4]);
+        }
+    }
+    Ok(DecodedImage {
+        width,
+        height,
         rgba,
     })
 }
