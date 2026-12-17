@@ -46,7 +46,8 @@ appearance streams, AcroForm field metadata (flags, tooltips, options, default v
 selected indices, default appearance, quadding, max length and widget
 placement/appearance state/rotation) and signature
 metadata (sub-filter, byte range, reason, location, contact info), optional content group and
-configuration metadata, and default visibility.
+configuration metadata, membership dictionaries (`/OCGs`, `/P`, `/VE`) and default
+visibility.
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
 and resource tables.
 
@@ -86,8 +87,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
-  metadata on `DocumentInfo` and selectable through the hayro document API, but nested
-  membership and viewer toggles are not exposed.
+  metadata on `DocumentInfo` and selectable through the hayro document API; optional-content
+  membership dictionaries (`/OCGs`, `/P`, `/VE`) are evaluated, but viewer toggles are
+  not exposed.
 - Page labels follow `/PageLabels` number trees (`/Nums` and `/Kids`).
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.

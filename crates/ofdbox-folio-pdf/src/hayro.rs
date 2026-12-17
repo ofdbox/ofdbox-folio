@@ -1,10 +1,9 @@
 //! Default feature-gated `hayro-syntax` PDF source.
 //!
 //! The lazy page content interpreter converts PDF operators into Fixed IR: paths and
-//! line styles, text (ToUnicode, text render modes, spacing and rise), images, Form
-//! XObjects, nested clipping, shadings, tiling patterns and basic transparency.
-//! Soft-mask groups, blend modes, mesh shadings, full colour management and document
-//! annotations/forms are not implemented here yet.
+//! line styles, text, images, Form XObjects, nested clipping, shadings, patterns,
+//! blend modes, annotations, form appearances and optional content. Soft masks,
+//! knockout groups, interactive forms and cryptographic validation remain out of scope.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -5076,6 +5075,73 @@ fn flush_path(
     }
 }
 
+fn ocg_dict_hidden(
+    group: &Dict<'_>,
+    hidden_ocgs: &HashSet<ObjectIdentifier>,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if let Some(id) = group.obj_id()
+        && hidden_ocgs.contains(&id)
+    {
+        return true;
+    }
+    let Some(ocgs) = group.get::<Array<'_>>(b"OCGs") else {
+        return false;
+    };
+    if let Some(expression) = group.get::<Array<'_>>(b"VE")
+        && let Some(visible) = ocg_visibility_expression(&expression, hidden_ocgs, depth + 1)
+    {
+        return !visible;
+    }
+    let members: Vec<bool> = ocgs
+        .iter::<Dict<'_>>()
+        .map(|member| !ocg_dict_hidden(&member, hidden_ocgs, depth + 1))
+        .collect();
+    let policy = group
+        .get::<Name<'_>>(b"P")
+        .map(|name| name.as_ref().to_vec());
+    let visible = match policy.as_deref() {
+        Some(b"AllOn") => members.iter().all(|visible| *visible),
+        Some(b"AnyOff") => members.iter().any(|visible| !*visible),
+        Some(b"AllOff") => members.iter().all(|visible| !*visible),
+        _ => members.iter().any(|visible| *visible),
+    };
+    !visible
+}
+
+fn ocg_visibility_expression(
+    expression: &Array<'_>,
+    hidden_ocgs: &HashSet<ObjectIdentifier>,
+    depth: usize,
+) -> Option<bool> {
+    if depth > 16 {
+        return None;
+    }
+    let mut values = expression.iter::<Object<'_>>();
+    let Some(Object::Name(operator)) = values.next() else {
+        return None;
+    };
+    let operands: Vec<Object<'_>> = values.collect();
+    let evaluate = |operand: &Object<'_>| match operand {
+        Object::Dict(dict) => Some(!ocg_dict_hidden(dict, hidden_ocgs, depth + 1)),
+        Object::Array(array) => ocg_visibility_expression(array, hidden_ocgs, depth + 1),
+        _ => None,
+    };
+    match operator.as_ref() {
+        b"Not" => operands.first().and_then(evaluate).map(|visible| !visible),
+        b"And" => operands.iter().try_fold(true, |all, operand| {
+            evaluate(operand).map(|visible| all && visible)
+        }),
+        b"Or" => operands.iter().try_fold(false, |any, operand| {
+            evaluate(operand).map(|visible| any || visible)
+        }),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute(
     data: &[u8],
@@ -5109,19 +5175,17 @@ fn execute(
             continue;
         }
         if matches!(operator, b"BDC" | b"BMC") {
+            let target = operands.get(1).copied();
             let hidden = operator == b"BDC"
                 && operands.first().is_some_and(
                     |object| matches!(object, Object::Name(tag) if tag.as_ref() == b"OC"),
                 )
-                && match operands.get(1) {
+                && match target {
                     Some(Object::Name(name)) => resources
                         .properties
                         .get::<Dict<'_>>(name.as_ref())
-                        .and_then(|group| group.obj_id())
-                        .is_some_and(|id| state.hidden_ocgs.contains(&id)),
-                    Some(Object::Dict(group)) => group
-                        .obj_id()
-                        .is_some_and(|id| state.hidden_ocgs.contains(&id)),
+                        .is_some_and(|group| ocg_dict_hidden(&group, &state.hidden_ocgs, 0)),
+                    Some(Object::Dict(group)) => ocg_dict_hidden(group, &state.hidden_ocgs, 0),
                     _ => false,
                 };
             state.ocg_stack.push(hidden);

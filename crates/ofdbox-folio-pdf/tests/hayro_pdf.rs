@@ -1919,3 +1919,105 @@ fn reads_document_info_metadata() {
         })
     );
 }
+
+#[test]
+fn evaluates_optional_content_membership_dictionaries() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let first = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::String(b"First".to_vec(), StringFormat::Literal)
+    });
+    let second = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::String(b"Second".to_vec(), StringFormat::Literal)
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/OC /AllOn BDC 0 0 10 10 re f EMC \
+          /OC /AnyOn BDC 20 0 10 10 re f EMC \
+          /OC /AllOff BDC 40 0 10 10 re f EMC \
+          /OC /AnyOff BDC 60 0 10 10 re f EMC \
+          /OC /VeOr BDC 80 0 10 10 re f EMC \
+          /OC /VeNot BDC 100 0 10 10 re f EMC"
+            .to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Properties" => dictionary! {
+                "AllOn" => Object::Dictionary(dictionary! {
+                    "Type" => "OCMD",
+                    "OCGs" => vec![Object::Reference(first), Object::Reference(second)],
+                    "P" => "AllOn"
+                }),
+                "AnyOn" => Object::Dictionary(dictionary! {
+                    "Type" => "OCMD",
+                    "OCGs" => vec![Object::Reference(first), Object::Reference(second)],
+                    "P" => "AnyOn"
+                }),
+                "AllOff" => Object::Dictionary(dictionary! {
+                    "Type" => "OCMD",
+                    "OCGs" => vec![Object::Reference(first), Object::Reference(second)],
+                    "P" => "AllOff"
+                }),
+                "AnyOff" => Object::Dictionary(dictionary! {
+                    "Type" => "OCMD",
+                    "OCGs" => vec![Object::Reference(first), Object::Reference(second)],
+                    "P" => "AnyOff"
+                }),
+                "VeOr" => Object::Dictionary(dictionary! {
+                    "Type" => "OCMD",
+                    "OCGs" => vec![Object::Reference(first), Object::Reference(second)],
+                    "VE" => Object::Array(vec![
+                        Object::Name(b"Or".to_vec()),
+                        Object::Reference(first),
+                        Object::Reference(second)
+                    ])
+                }),
+                "VeNot" => Object::Dictionary(dictionary! {
+                    "Type" => "OCMD",
+                    "OCGs" => vec![Object::Reference(first), Object::Reference(second)],
+                    "VE" => Object::Array(vec![
+                        Object::Name(b"Not".to_vec()),
+                        Object::Reference(first)
+                    ])
+                })
+            }
+        },
+    );
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "OCProperties" => dictionary! {
+                "OCGs" => vec![Object::Reference(first), Object::Reference(second)],
+                "D" => dictionary! {
+                    "BaseState" => "ON",
+                    "OFF" => vec![Object::Reference(first)]
+                }
+            }
+        },
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut xs: Vec<f64> = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(find_path)
+        .map(|path| path.path.bounds().expect("path bounds").x)
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    assert_eq!(xs.len(), 4, "membership policy/expression results: {xs:?}");
+    for (actual, expected) in xs.iter().zip([20.0, 60.0, 80.0, 100.0]) {
+        assert!((actual - expected).abs() < 0.01, "{xs:?}");
+    }
+}
