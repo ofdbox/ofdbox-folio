@@ -721,9 +721,27 @@ fn page_annotations(
                     .and_then(|object| number_of_object(&object))
                     .map(|value| value as i64)
                     .unwrap_or(0);
-                let (background_color, border_color) = annotation
+                let (background_color, border_color, caption, icon) = annotation
                     .get::<Dict<'_>>(b"MK")
                     .map(|appearance| {
+                        let caption = appearance
+                            .get::<Object<'_>>(b"CA")
+                            .and_then(|object| match object {
+                                Object::String(string) => {
+                                    Some(decode_pdf_string(string.as_bytes()))
+                                }
+                                _ => None,
+                            })
+                            .filter(|value| !value.is_empty());
+                        let icon =
+                            appearance
+                                .get::<Object<'_>>(b"I")
+                                .and_then(|object| match object {
+                                    Object::Name(name) => {
+                                        Some(String::from_utf8_lossy(name.as_ref()).into_owned())
+                                    }
+                                    _ => None,
+                                });
                         (
                             appearance
                                 .get::<Array<'_>>(b"BG")
@@ -731,9 +749,11 @@ fn page_annotations(
                             appearance
                                 .get::<Array<'_>>(b"BC")
                                 .and_then(|array| annotation_color(&array)),
+                            caption,
+                            icon,
                         )
                     })
-                    .unwrap_or((None, None));
+                    .unwrap_or((None, None, None, None));
                 let flags = annotation
                     .get::<Object<'_>>(b"F")
                     .and_then(|object| number_of_object(&object))
@@ -747,6 +767,8 @@ fn page_annotations(
                         rotation,
                         background_color,
                         border_color,
+                        caption,
+                        icon,
                         flags,
                     },
                 );

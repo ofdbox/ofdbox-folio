@@ -224,6 +224,10 @@ pub struct FormFieldWidgetInfo {
     pub background_color: Option<Rgba>,
     /// Widget border color (`/MK /BC`), when present.
     pub border_color: Option<Rgba>,
+    /// Widget caption text (`/MK /CA`), when present.
+    pub caption: Option<String>,
+    /// Widget icon name (`/MK /I`), when present.
+    pub icon: Option<String>,
     /// Annotation flags (`/F`).
     pub flags: Option<i64>,
 }

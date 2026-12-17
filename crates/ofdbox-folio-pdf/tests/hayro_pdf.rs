@@ -1804,7 +1804,9 @@ fn reads_acroform_fields_and_signatures() {
         "MK" => dictionary! {
             "R" => 90,
             "BG" => vec![1.into(), 0.into(), 0.into()],
-            "BC" => vec![0.into(), 1.into(), 0.into()]
+            "BC" => vec![0.into(), 1.into(), 0.into()],
+            "CA" => Object::String(b"Name field".to_vec(), StringFormat::Literal),
+            "I" => Object::Name(b"Check".to_vec())
         },
         "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
         "Parent" => Object::Reference(text_field)
@@ -1996,6 +1998,8 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(widget.rotation, 90);
     assert_eq!(widget.background_color, Some(Rgba::new(255, 0, 0, 255)));
     assert_eq!(widget.border_color, Some(Rgba::new(0, 255, 0, 255)));
+    assert_eq!(widget.caption.as_deref(), Some("Name field"));
+    assert_eq!(widget.icon.as_deref(), Some("Check"));
     assert_eq!(widget.flags, Some(4));
     assert!(info.form_fields[1].widgets.is_empty());
     assert_eq!(info.annotations.len(), 2);
