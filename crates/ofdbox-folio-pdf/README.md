@@ -34,8 +34,8 @@ sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and 
 shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x64
 image, with shading
 matrices, linear and concentric radial `/Extend` bounds and sampled/stitching functions;
-tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, Indexed, Pattern fill and
-PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
+tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, CalGray/CalRGB,
+matrix/TRC ICCBased, Indexed, Pattern fill and PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation; info-dictionary metadata (title,
 author, subject, keywords, creator and creation/modification dates with UTC offsets);
@@ -72,12 +72,13 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
   masks and knockout transparency group semantics are not implemented; pages using them
   paint without those effects and record an `Unsupported` diagnostic.
-- Colour support is approximate: DeviceN with other tint-transform types is not handled,
-  and ICC profiles are not applied (ICCBased uses `/Alternate` when present or
-  falls back to its component count); CMYK/spot colours use the simple device model.
-  Lab, Indexed, Pattern fill colour spaces and multi-component DeviceN with PostScript
-  calculator or Type 0 sampled tint transforms are supported, and separation tints
-  resolve through their alternate space.
+- Colour support is approximate: DeviceN with other tint-transform types is not handled;
+  ICC matrix/TRC RGB and gray profiles are converted through XYZ with Bradford
+  adaptation, while LUT/CMYK ICC profiles fall back to `/Alternate` or component count
+  and ICCBased images still use their component count. CMYK/spot colours use the simple
+  device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
+  multi-component DeviceN with PostScript calculator or Type 0 sampled tint transforms
+  are supported, and separation tints resolve through their alternate space.
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes 4-7 add glyph
   outlines to the clipping path when the font program can be outlined, otherwise the clip
   is skipped and one approximation diagnostic is recorded per page.

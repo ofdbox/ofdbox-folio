@@ -722,6 +722,75 @@ struct State {
     stroke_space: ColorSpace,
 }
 
+/// Tone reproduction curve for a calibrated or ICC colour space.
+#[derive(Clone, Debug)]
+enum ToneCurve {
+    Gamma(f64),
+    Table(Arc<[f64]>),
+    Parametric { kind: u8, params: [f64; 7] },
+}
+
+impl ToneCurve {
+    fn decode(&self, value: f64) -> f64 {
+        let value = value.clamp(0.0, 1.0);
+        match self {
+            Self::Gamma(gamma) => {
+                if (*gamma - 1.0).abs() < 1.0e-12 {
+                    value
+                } else {
+                    value.powf(*gamma)
+                }
+            }
+            Self::Table(table) => {
+                if table.len() < 2 {
+                    return value;
+                }
+                let position = value * (table.len() - 1) as f64;
+                let index = (position.floor() as usize).min(table.len() - 2);
+                let fraction = position - index as f64;
+                table[index] + (table[index + 1] - table[index]) * fraction
+            }
+            Self::Parametric { kind, params } => {
+                let g = params[0];
+                match kind {
+                    0 => value.powf(g),
+                    1 => {
+                        let threshold = -params[2] / params[1];
+                        if value >= threshold {
+                            (params[1] * value + params[2]).max(0.0).powf(g)
+                        } else {
+                            0.0
+                        }
+                    }
+                    2 => {
+                        let threshold = -params[2] / params[1];
+                        if value >= threshold {
+                            (params[1] * value + params[2]).max(0.0).powf(g) + params[3]
+                        } else {
+                            params[3]
+                        }
+                    }
+                    3 => {
+                        if value >= params[4] {
+                            (params[1] * value + params[2]).max(0.0).powf(g)
+                        } else {
+                            params[3] * value
+                        }
+                    }
+                    4 => {
+                        if value >= params[4] {
+                            (params[1] * value + params[2]).max(0.0).powf(g) + params[5]
+                        } else {
+                            params[3] * value + params[6]
+                        }
+                    }
+                    _ => value,
+                }
+            }
+        }
+    }
+}
+
 /// The colour space a fill or stroke currently uses.
 #[derive(Clone, Debug, Default)]
 enum ColorSpace {
@@ -729,6 +798,17 @@ enum ColorSpace {
     Gray,
     Rgb,
     Cmyk,
+    /// CalGray or an ICC matrix/TRC gray profile.
+    CalGray {
+        white: [f64; 3],
+        curve: ToneCurve,
+    },
+    /// CalRGB or an ICC matrix/TRC RGB profile.
+    CalRgb {
+        white: [f64; 3],
+        curves: [ToneCurve; 3],
+        matrix: [f64; 9],
+    },
     /// CIE L*a*b* with PDF white point and component range.
     Lab {
         white: [f64; 3],
@@ -767,8 +847,8 @@ enum ColorSpace {
 impl ColorSpace {
     fn components(&self) -> usize {
         match self {
-            Self::Gray | Self::Separation { .. } | Self::Pattern { .. } => 1,
-            Self::Rgb | Self::Lab { .. } => 3,
+            Self::Gray | Self::Separation { .. } | Self::Pattern { .. } | Self::CalGray { .. } => 1,
+            Self::Rgb | Self::Lab { .. } | Self::CalRgb { .. } => 3,
             Self::Cmyk => 4,
             Self::Indexed { .. } => 1,
             Self::DeviceN { components, .. } | Self::DeviceNSampled { components, .. } => {
@@ -841,6 +921,9 @@ fn color_space_from_object(object: &Object<'_>) -> ColorSpace {
         Object::Name(name) => color_space_from_name(name.as_ref()),
         Object::Array(array) => color_space_from_array(array),
         Object::Stream(stream) => {
+            if let Some(space) = icc_color_space(stream) {
+                return space;
+            }
             let dict = stream.dict();
             if let Some(alternate) = dict.get::<Object<'_>>(b"Alternate") {
                 return color_space_from_object(&alternate);
@@ -943,6 +1026,72 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
                 ColorSpace::Gray
             }
         }
+        b"CalGray" | b"CalRGB" => {
+            let dict = match array.iter::<Object<'_>>().nth(1) {
+                Some(Object::Dict(dict)) => Some(dict),
+                _ => None,
+            };
+            let numbers = |key: &[u8]| -> Vec<f64> {
+                dict.as_ref()
+                    .and_then(|dict| dict.get::<Array<'_>>(key))
+                    .map(|array| {
+                        array
+                            .iter::<Object<'_>>()
+                            .filter_map(|object| number_of(&object))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let white_values = numbers(b"WhitePoint");
+            let white = if white_values.len() >= 3 {
+                [white_values[0], white_values[1], white_values[2]]
+            } else {
+                [0.9505, 1.0, 1.089]
+            };
+            if first.as_ref() == b"CalGray" {
+                let gamma = dict
+                    .as_ref()
+                    .and_then(|dict| dict.get::<Object<'_>>(b"Gamma"))
+                    .and_then(|object| number_of(&object))
+                    .unwrap_or(1.0);
+                ColorSpace::CalGray {
+                    white,
+                    curve: ToneCurve::Gamma(gamma),
+                }
+            } else {
+                let gamma_values = numbers(b"Gamma");
+                let gamma = if gamma_values.len() >= 3 {
+                    [gamma_values[0], gamma_values[1], gamma_values[2]]
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                let matrix_values = numbers(b"Matrix");
+                let matrix = if matrix_values.len() >= 9 {
+                    [
+                        matrix_values[0],
+                        matrix_values[1],
+                        matrix_values[2],
+                        matrix_values[3],
+                        matrix_values[4],
+                        matrix_values[5],
+                        matrix_values[6],
+                        matrix_values[7],
+                        matrix_values[8],
+                    ]
+                } else {
+                    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+                };
+                ColorSpace::CalRgb {
+                    white,
+                    curves: [
+                        ToneCurve::Gamma(gamma[0]),
+                        ToneCurve::Gamma(gamma[1]),
+                        ToneCurve::Gamma(gamma[2]),
+                    ],
+                    matrix,
+                }
+            }
+        }
         b"ICCBased" => array
             .iter::<Object<'_>>()
             .nth(1)
@@ -1015,6 +1164,119 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
     }
 }
 
+fn be_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn s15_fixed(data: &[u8], offset: usize) -> Option<f64> {
+    Some(f64::from(be_u32(data, offset)? as i32) / 65536.0)
+}
+
+fn icc_tag<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    let count = be_u32(data, 128)? as usize;
+    if count > 4096 {
+        return None;
+    }
+    for index in 0..count {
+        let base = 132 + index * 12;
+        if data.get(base..base + 4)? != tag {
+            continue;
+        }
+        let offset = be_u32(data, base + 4)? as usize;
+        let size = be_u32(data, base + 8)? as usize;
+        return data.get(offset..offset.checked_add(size)?);
+    }
+    None
+}
+
+fn icc_xyz(tag: &[u8]) -> Option<[f64; 3]> {
+    if tag.get(0..4)? != b"XYZ " {
+        return None;
+    }
+    Some([s15_fixed(tag, 8)?, s15_fixed(tag, 12)?, s15_fixed(tag, 16)?])
+}
+
+fn icc_curve(tag: &[u8]) -> Option<ToneCurve> {
+    match tag.get(0..4)? {
+        b"curv" => {
+            let count = be_u32(tag, 8)? as usize;
+            if count == 0 {
+                Some(ToneCurve::Gamma(1.0))
+            } else if count == 1 {
+                Some(ToneCurve::Gamma(f64::from(be_u16(tag, 12)?) / 256.0))
+            } else if count <= 4096 {
+                let table: Vec<f64> = (0..count)
+                    .map(|index| be_u16(tag, 12 + index * 2).map(|v| f64::from(v) / 65535.0))
+                    .collect::<Option<_>>()?;
+                Some(ToneCurve::Table(Arc::from(table)))
+            } else {
+                None
+            }
+        }
+        b"para" => {
+            let kind = be_u16(tag, 8)?;
+            let count = match kind {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                4 => 7,
+                _ => return None,
+            };
+            let mut params = [0.0_f64; 7];
+            for (index, value) in params.iter_mut().enumerate().take(count) {
+                *value = s15_fixed(tag, 12 + index * 4)?;
+            }
+            Some(ToneCurve::Parametric {
+                kind: kind as u8,
+                params,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn icc_color_space(stream: &Stream<'_>) -> Option<ColorSpace> {
+    let data = stream.decoded_data().ok()?;
+    if data.len() < 132 {
+        return None;
+    }
+    match data.get(16..20)? {
+        b"RGB " => {
+            let red = icc_xyz(icc_tag(&data, b"rXYZ")?)?;
+            let green = icc_xyz(icc_tag(&data, b"gXYZ")?)?;
+            let blue = icc_xyz(icc_tag(&data, b"bXYZ")?)?;
+            let red_curve = icc_curve(icc_tag(&data, b"rTRC")?)?;
+            let green_curve = icc_curve(icc_tag(&data, b"gTRC")?)?;
+            let blue_curve = icc_curve(icc_tag(&data, b"bTRC")?)?;
+            let white = [0.9642, 1.0, 0.8249];
+            let matrix = [
+                red[0], green[0], blue[0], red[1], green[1], blue[1], red[2], green[2], blue[2],
+            ];
+            Some(ColorSpace::CalRgb {
+                white,
+                curves: [red_curve, green_curve, blue_curve],
+                matrix,
+            })
+        }
+        b"GRAY" => {
+            let companion = icc_tag(&data, b"kTRC").and_then(icc_curve)?;
+            let white = [0.9642, 1.0, 0.8249];
+            Some(ColorSpace::CalGray {
+                white,
+                curve: companion,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Converts operands of `sc`/`scn` through the current colour space.
 fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>]) -> Option<Rgba> {
     let values: Vec<f64> = operands
@@ -1049,6 +1311,30 @@ fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
         ColorSpace::Cmyk => {
             (values.len() >= 4).then(|| cmyk_to_rgba(values[0], values[1], values[2], values[3]))
         }
+        ColorSpace::CalGray { white, curve } => {
+            let linear = curve.decode(values.first().copied().unwrap_or(0.0));
+            let (x, y, z) = adapt_to_d50(
+                white[0] * linear,
+                white[1] * linear,
+                white[2] * linear,
+                *white,
+            );
+            Some(xyz_to_rgba(x, y, z))
+        }
+        ColorSpace::CalRgb {
+            white,
+            curves,
+            matrix,
+        } => (values.len() >= 3).then(|| {
+            let red = curves[0].decode(values[0]);
+            let green = curves[1].decode(values[1]);
+            let blue = curves[2].decode(values[2]);
+            let x = matrix[0] * red + matrix[1] * green + matrix[2] * blue;
+            let y = matrix[3] * red + matrix[4] * green + matrix[5] * blue;
+            let z = matrix[6] * red + matrix[7] * green + matrix[8] * blue;
+            let (x, y, z) = adapt_to_d50(x, y, z, *white);
+            xyz_to_rgba(x, y, z)
+        }),
         ColorSpace::Lab { white, range } => (values.len() >= 3).then(|| {
             let lightness = values[0].clamp(0.0, 100.0);
             let a = values[1].clamp(range[2], range[3]);
@@ -1110,6 +1396,49 @@ fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
     }
 }
 
+fn adapt_to_d50(x: f64, y: f64, z: f64, white: [f64; 3]) -> (f64, f64, f64) {
+    let cone = |x: f64, y: f64, z: f64| {
+        (
+            0.8951 * x + 0.2664 * y - 0.1614 * z,
+            -0.7502 * x + 1.7135 * y + 0.0367 * z,
+            0.0389 * x - 0.0685 * y + 1.0296 * z,
+        )
+    };
+    let source = cone(white[0], white[1], white[2]);
+    if source.0.abs() < 1e-9 || source.1.abs() < 1e-9 || source.2.abs() < 1e-9 {
+        return (x, y, z);
+    }
+    let destination = cone(0.9642, 1.0, 0.8249);
+    let current = cone(x, y, z);
+    let adapted = (
+        current.0 * destination.0 / source.0,
+        current.1 * destination.1 / source.1,
+        current.2 * destination.2 / source.2,
+    );
+    (
+        0.986_992_9 * adapted.0 - 0.147_054_3 * adapted.1 + 0.159_962_7 * adapted.2,
+        0.432_305_3 * adapted.0 + 0.518_360_3 * adapted.1 + 0.049_291_2 * adapted.2,
+        -0.008_528_7 * adapted.0 + 0.040_042_8 * adapted.1 + 0.968_486_7 * adapted.2,
+    )
+}
+
+fn xyz_to_rgba(x: f64, y: f64, z: f64) -> Rgba {
+    // CIE XYZ (D50) to linear sRGB, then sRGB companding.
+    let red = 3.133_856_1 * x - 1.616_866_7 * y - 0.490_614_6 * z;
+    let green = -0.978_768_4 * x + 1.916_141_5 * y + 0.033_454_0 * z;
+    let blue = 0.071_945_3 * x - 0.228_991_4 * y + 1.405_242_7 * z;
+    let gamma = |value: f64| {
+        let value = value.clamp(0.0, 1.0);
+        let encoded = if value <= 0.003_130_8 {
+            12.92 * value
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round() as u8
+    };
+    Rgba::new(gamma(red), gamma(green), gamma(blue), 255)
+}
+
 fn lab_to_rgba(lightness: f64, a: f64, b: f64, white: [f64; 3]) -> Rgba {
     let fy = (lightness + 16.0) / 116.0;
     let fx = fy + a / 500.0;
@@ -1125,20 +1454,7 @@ fn lab_to_rgba(lightness: f64, a: f64, b: f64, white: [f64; 3]) -> Rgba {
     let x = white[0] * inverse(fx);
     let y = white[1] * inverse(fy);
     let z = white[2] * inverse(fz);
-    // CIE XYZ (D50) to linear sRGB, then sRGB companding.
-    let red = 3.133_856_1 * x - 1.616_866_7 * y - 0.490_614_6 * z;
-    let green = -0.978_768_4 * x + 1.916_141_5 * y + 0.033_454_0 * z;
-    let blue = 0.071_945_3 * x - 0.228_991_4 * y + 1.405_242_7 * z;
-    let gamma = |value: f64| {
-        let value = value.clamp(0.0, 1.0);
-        let encoded = if value <= 0.003_130_8 {
-            12.92 * value
-        } else {
-            1.055 * value.powf(1.0 / 2.4) - 0.055
-        };
-        (encoded * 255.0).round() as u8
-    };
-    Rgba::new(gamma(red), gamma(green), gamma(blue), 255)
+    xyz_to_rgba(x, y, z)
 }
 
 fn cmyk_to_rgba(c: f64, m: f64, y: f64, k: f64) -> Rgba {

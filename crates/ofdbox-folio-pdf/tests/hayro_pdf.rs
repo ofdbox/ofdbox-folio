@@ -2125,3 +2125,150 @@ fn converts_sampled_devicen_colors() {
         .collect();
     assert_eq!(colors, vec![(255, 0, 0), (0, 255, 0)]);
 }
+
+fn icc_xyz_tag(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let mut tag = b"XYZ \0\0\0\0".to_vec();
+    for value in [x, y, z] {
+        tag.extend_from_slice(&((value * 65536.0).round() as i32).to_be_bytes());
+    }
+    tag
+}
+
+fn icc_gamma_one_curve() -> Vec<u8> {
+    let mut tag = b"curv\0\0\0\0".to_vec();
+    tag.extend_from_slice(&1_u32.to_be_bytes());
+    tag.extend_from_slice(&256_u16.to_be_bytes());
+    tag
+}
+
+fn build_icc_matrix_profile() -> Vec<u8> {
+    let tags: Vec<([u8; 4], Vec<u8>)> = vec![
+        (*b"rXYZ", icc_xyz_tag(1.0, 0.0, 0.0)),
+        (*b"gXYZ", icc_xyz_tag(0.0, 1.0, 0.0)),
+        (*b"bXYZ", icc_xyz_tag(0.0, 0.0, 1.0)),
+        (*b"rTRC", icc_gamma_one_curve()),
+        (*b"gTRC", icc_gamma_one_curve()),
+        (*b"bTRC", icc_gamma_one_curve()),
+        (*b"wtpt", icc_xyz_tag(0.9642, 1.0, 0.8249)),
+    ];
+    let table_len = 132 + 12 * tags.len();
+    let mut profile = vec![0_u8; table_len];
+    profile[16..20].copy_from_slice(b"RGB ");
+    profile[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+    for (index, (signature, payload)) in tags.iter().enumerate() {
+        while !profile.len().is_multiple_of(4) {
+            profile.push(0);
+        }
+        let offset = profile.len();
+        profile.extend_from_slice(payload);
+        let entry = 132 + index * 12;
+        profile[entry..entry + 4].copy_from_slice(signature);
+        profile[entry + 4..entry + 8].copy_from_slice(&(offset as u32).to_be_bytes());
+        profile[entry + 8..entry + 12].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    }
+    profile
+}
+
+#[test]
+fn converts_calibrated_gray_and_rgb_colors() {
+    let resources = dictionary! {
+        "ColorSpace" => dictionary! {
+            "CalGrayCS" => Object::Array(vec![
+                Object::Name(b"CalGray".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "WhitePoint" => vec![0.9505.into(), 1.into(), 1.089.into()],
+                    "Gamma" => 2.0
+                })
+            ]),
+            "CalRGBCS" => Object::Array(vec![
+                Object::Name(b"CalRGB".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "WhitePoint" => vec![0.9642.into(), 1.into(), 0.8249.into()],
+                    "Gamma" => vec![1.into(), 1.into(), 1.into()],
+                    "Matrix" => vec![
+                        1.into(), 0.into(), 0.into(),
+                        0.into(), 1.into(), 0.into(),
+                        0.into(), 0.into(), 1.into()
+                    ]
+                })
+            ])
+        }
+    };
+    let mut reader = HayroPdfDocument::open_bytes(single_page_with_content(
+        "/CalGrayCS cs 0.5 scn 0 0 10 10 re f \
+         /CalRGBCS cs 0.9642 1 0.8249 scn 20 0 10 10 re f",
+        Some(resources),
+    ))
+    .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let colors: Vec<(u8, u8, u8)> = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(find_path)
+        .filter_map(|path| match path.fill {
+            Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors.len(), 2);
+    let gray = colors[0];
+    assert_eq!(gray.0, gray.1);
+    assert_eq!(gray.1, gray.2);
+    assert!((120..=160).contains(&gray.0), "{gray:?}");
+    let white = colors[1];
+    assert!(
+        white.0 >= 245 && white.1 >= 245 && white.2 >= 245,
+        "{white:?}"
+    );
+}
+
+#[test]
+fn converts_icc_matrix_profile_colors() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let profile_id = document.add_object(Stream::new(
+        dictionary! { "N" => 3 },
+        build_icc_matrix_profile(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Icc cs 0.9642 1 0.8249 scn 0 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! {
+                "Icc" => Object::Array(vec![
+                    Object::Name(b"ICCBased".to_vec()),
+                    Object::Reference(profile_id)
+                ])
+            }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let color = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .and_then(|path| match path.fill {
+            Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
+            _ => None,
+        })
+        .expect("ICC fill");
+    assert!(
+        color.0 >= 245 && color.1 >= 245 && color.2 >= 245,
+        "{color:?}"
+    );
+}
