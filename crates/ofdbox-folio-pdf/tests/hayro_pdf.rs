@@ -3275,3 +3275,64 @@ fn applies_annotation_constant_opacity() {
     );
     assert_eq!(opaque, 0, "appearance should not paint fully opaque");
 }
+
+#[test]
+fn inherits_page_resources_in_tiling_patterns() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 10,
+            "YStep" => 10
+        },
+        b"/C1 cs 0 scn 0 0 10 10 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Pattern cs /P1 scn 0 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! {
+                "C1" => Object::Array(vec![
+                    Object::Name(b"Indexed".to_vec()),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    1.into(),
+                    Object::String(vec![255, 0, 0, 0, 0, 255], StringFormat::Literal)
+                ]),
+                "Pattern" => "Pattern"
+            },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let red = target
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 50 && pixel[2] < 50)
+        .count();
+    assert!(
+        red > 0,
+        "pattern should inherit the page colour space resource"
+    );
+}

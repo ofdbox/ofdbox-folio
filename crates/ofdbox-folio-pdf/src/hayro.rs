@@ -3916,6 +3916,7 @@ fn evaluate_function(dictionary: &Dict<'_>, position: f64) -> Option<Vec<f64>> {
 #[allow(clippy::too_many_arguments)]
 fn tiling_pattern(
     patterns: &Dict<'_>,
+    parent_resources: &Resources<'_>,
     name: &[u8],
     state: &State,
     size: Size,
@@ -3938,7 +3939,10 @@ fn tiling_pattern(
     }
     let matrix = matrix_from_dict(dict, b"Matrix");
     let combined = matrix.then(state.ctm);
-    let resources = dict.get::<Dict<'_>>(b"Resources").unwrap_or_default();
+    let pattern_resources = dict
+        .get::<Dict<'_>>(b"Resources")
+        .map(Resources::new)
+        .unwrap_or_else(|| parent_resources.clone());
     let data = pattern.decoded_data().ok()?;
 
     let mut inner = Scene {
@@ -3952,11 +3956,12 @@ fn tiling_pattern(
         ctm: Matrix::IDENTITY,
         fill: state.fill,
         stroke: state.stroke,
+        hidden_ocgs: Arc::clone(&state.hidden_ocgs),
         ..State::default()
     };
     execute(
         &data,
-        &Resources::new(resources),
+        &pattern_resources,
         &mut inner_state,
         &mut inner,
         fonts,
@@ -6676,6 +6681,7 @@ fn execute(
                     }
                     if let Some(group) = tiling_pattern(
                         &resources.patterns,
+                        resources,
                         name.as_slice(),
                         state,
                         scene.size,
@@ -6746,6 +6752,7 @@ fn execute(
                     }
                     if let Some(group) = tiling_pattern(
                         &resources.patterns,
+                        resources,
                         name.as_slice(),
                         state,
                         scene.size,
