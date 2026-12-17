@@ -1953,14 +1953,94 @@ fn sample_function(object: &Object<'_>) -> Option<Vec<Vec<f64>>> {
 }
 
 /// Evaluates the handful of PostScript calculator operators that tint transforms use.
-fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
-    let mut stack: Vec<f64> = inputs.to_vec();
-    let text = String::from_utf8_lossy(program);
-    for token in text.split_ascii_whitespace() {
-        match token {
-            "{" | "}" => continue,
+#[derive(Clone, Debug)]
+enum PostScriptToken {
+    Word(String),
+    Procedure(Vec<PostScriptToken>),
+}
+
+#[derive(Clone, Debug)]
+enum PostScriptValue {
+    Number(f64),
+    Procedure(Vec<PostScriptToken>),
+}
+
+fn parse_postscript(program: &str) -> Option<Vec<PostScriptToken>> {
+    let mut stack: Vec<Vec<PostScriptToken>> = vec![Vec::new()];
+    let mut chars = program.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '%' {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if character.is_whitespace() {
+            continue;
+        }
+        if character == '{' {
+            stack.push(Vec::new());
+            continue;
+        }
+        if character == '}' {
+            let finished = stack.pop()?;
+            if stack.is_empty() {
+                return None;
+            }
+            stack.last_mut()?.push(PostScriptToken::Procedure(finished));
+            continue;
+        }
+        let mut word = String::new();
+        word.push(character);
+        while let Some(&next) = chars.peek() {
+            if next.is_whitespace() || next == '{' || next == '}' || next == '%' {
+                break;
+            }
+            word.push(chars.next()?);
+        }
+        stack.last_mut()?.push(PostScriptToken::Word(word));
+    }
+    if stack.len() == 1 { stack.pop() } else { None }
+}
+
+fn pop_ps_number(stack: &mut Vec<PostScriptValue>) -> Option<f64> {
+    match stack.pop()? {
+        PostScriptValue::Number(value) => Some(value),
+        PostScriptValue::Procedure(_) => None,
+    }
+}
+
+fn pop_ps_procedure(stack: &mut Vec<PostScriptValue>) -> Option<Vec<PostScriptToken>> {
+    match stack.pop()? {
+        PostScriptValue::Procedure(procedure) => Some(procedure),
+        PostScriptValue::Number(_) => None,
+    }
+}
+
+fn execute_postscript(
+    tokens: &[PostScriptToken],
+    stack: &mut Vec<PostScriptValue>,
+    depth: usize,
+) -> Option<()> {
+    if depth > 64 {
+        return None;
+    }
+    let push = |stack: &mut Vec<PostScriptValue>, value: f64| {
+        stack.push(PostScriptValue::Number(value));
+    };
+    for token in tokens {
+        let word = match token {
+            PostScriptToken::Procedure(procedure) => {
+                stack.push(PostScriptValue::Procedure(procedure.clone()));
+                continue;
+            }
+            PostScriptToken::Word(word) => word.as_str(),
+        };
+        match word {
             "dup" => {
-                let value = *stack.last()?;
+                let value = stack.last()?.clone();
                 stack.push(value);
             }
             "exch" => {
@@ -1974,26 +2054,65 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
                 stack.pop()?;
             }
             "roll" => {
-                let shift = stack.pop()? as i64;
-                let count = stack.pop()? as i64;
-                let length = stack.len();
-                if count < 0 || count as usize > length {
+                let shift = pop_ps_number(stack)? as i64;
+                let count = pop_ps_number(stack)? as i64;
+                if count < 0 || count as usize > stack.len() {
                     return None;
                 }
-                let start = length - count as usize;
+                let start = stack.len() - count as usize;
                 let slice = stack[start..].to_vec();
                 let count = slice.len() as i64;
+                if count == 0 {
+                    continue;
+                }
                 for (offset, value) in slice.iter().enumerate() {
-                    // Positive shift rolls towards the top of the stack, so an element
-                    // moves down by the inverse amount.
                     let target = (((offset as i64 + shift) % count) + count) % count;
-                    stack[start + target as usize] = *value;
+                    stack[start + target as usize] = value.clone();
                 }
             }
+            "copy" => {
+                let count = pop_ps_number(stack)? as i64;
+                if count < 0 || count as usize > stack.len() {
+                    return None;
+                }
+                let start = stack.len() - count as usize;
+                let values = stack[start..].to_vec();
+                stack.extend(values);
+            }
+            "index" => {
+                let index = pop_ps_number(stack)? as i64;
+                if index < 0 || index as usize >= stack.len() {
+                    return None;
+                }
+                let value = stack[stack.len() - 1 - index as usize].clone();
+                stack.push(value);
+            }
+            "if" => {
+                let procedure = pop_ps_procedure(stack)?;
+                let condition = pop_ps_number(stack)?;
+                if condition != 0.0 {
+                    execute_postscript(&procedure, stack, depth + 1)?;
+                }
+            }
+            "ifelse" => {
+                let false_procedure = pop_ps_procedure(stack)?;
+                let true_procedure = pop_ps_procedure(stack)?;
+                let condition = pop_ps_number(stack)?;
+                let procedure = if condition != 0.0 {
+                    true_procedure
+                } else {
+                    false_procedure
+                };
+                execute_postscript(&procedure, stack, depth + 1)?;
+            }
+            "exec" => {
+                let procedure = pop_ps_procedure(stack)?;
+                execute_postscript(&procedure, stack, depth + 1)?;
+            }
             "add" | "sub" | "mul" | "div" => {
-                let right = stack.pop()?;
-                let left = stack.pop()?;
-                let value = match token {
+                let right = pop_ps_number(stack)?;
+                let left = pop_ps_number(stack)?;
+                let value = match word {
                     "add" => left + right,
                     "sub" => left - right,
                     "mul" => left * right,
@@ -2004,75 +2123,53 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
                         left / right
                     }
                 };
-                stack.push(value);
+                push(stack, value);
             }
-            "neg" => {
-                let value = stack.pop()?;
-                stack.push(-value);
-            }
-            "abs" => {
-                let value = stack.pop()?;
-                stack.push(value.abs());
-            }
-            "exp" => {
-                let exponent = stack.pop()?;
-                let base = stack.pop()?;
-                stack.push(base.powf(exponent));
-            }
-            "ln" => {
-                let value = stack.pop()?;
-                stack.push(value.ln());
-            }
-            "log" => {
-                let value = stack.pop()?;
-                stack.push(value.log10());
-            }
-            "sqrt" => {
-                let value = stack.pop()?;
-                stack.push(value.sqrt());
-            }
-            "sin" => {
-                let value = stack.pop()?;
-                stack.push(value.to_radians().sin());
-            }
-            "cos" => {
-                let value = stack.pop()?;
-                stack.push(value.to_radians().cos());
+            "neg" | "abs" | "exp" | "ln" | "log" | "sqrt" | "sin" | "cos" | "floor" | "ceiling"
+            | "round" | "truncate" | "not" => {
+                let value = pop_ps_number(stack)?;
+                let result = match word {
+                    "neg" => -value,
+                    "abs" => value.abs(),
+                    "exp" => {
+                        let exponent = value;
+                        let base = pop_ps_number(stack)?;
+                        base.powf(exponent)
+                    }
+                    "ln" => value.ln(),
+                    "log" => value.log10(),
+                    "sqrt" => value.sqrt(),
+                    "sin" => value.to_radians().sin(),
+                    "cos" => value.to_radians().cos(),
+                    "floor" => value.floor(),
+                    "ceiling" => value.ceil(),
+                    "round" => value.round(),
+                    "truncate" => value.trunc(),
+                    _ => (!(value as i64)) as f64,
+                };
+                push(stack, result);
             }
             "atan" => {
-                let x = stack.pop()?;
-                let y = stack.pop()?;
-                stack.push(y.atan2(x).to_degrees());
-            }
-            "floor" => {
-                let value = stack.pop()?;
-                stack.push(value.floor());
-            }
-            "ceiling" => {
-                let value = stack.pop()?;
-                stack.push(value.ceil());
-            }
-            "round" => {
-                let value = stack.pop()?;
-                stack.push(value.round());
-            }
-            "truncate" => {
-                let value = stack.pop()?;
-                stack.push(value.trunc());
+                let x = pop_ps_number(stack)?;
+                let y = pop_ps_number(stack)?;
+                push(stack, y.atan2(x).to_degrees());
             }
             "min" | "max" => {
-                let right = stack.pop()?;
-                let left = stack.pop()?;
-                stack.push(if token == "min" {
-                    left.min(right)
-                } else {
-                    left.max(right)
-                });
+                let right = pop_ps_number(stack)?;
+                let left = pop_ps_number(stack)?;
+                push(
+                    stack,
+                    if word == "min" {
+                        left.min(right)
+                    } else {
+                        left.max(right)
+                    },
+                );
             }
             "and" | "or" | "xor" | "bitshift" => {
-                let right = stack.pop()? as i64;
-                let left = stack.pop()? as i64;
-                stack.push(match token {
+                let right = pop_ps_number(stack)? as i64;
+                let left = pop_ps_number(stack)? as i64;
+                let result = match word {
                     "and" => left & right,
                     "or" => left | right,
                     "xor" => left ^ right,
@@ -2083,18 +2180,15 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
                             left.wrapping_shr(right.unsigned_abs() as u32)
                         }
                     }
-                } as f64);
+                };
+                push(stack, result as f64);
             }
-            "not" => {
-                let value = stack.pop()? as i64;
-                stack.push((!value) as f64);
-            }
-            "true" => stack.push(1.0),
-            "false" => stack.push(0.0),
+            "true" => push(stack, 1.0),
+            "false" => push(stack, 0.0),
             "eq" | "ne" | "gt" | "ge" | "lt" | "le" => {
-                let right = stack.pop()?;
-                let left = stack.pop()?;
-                let result = match token {
+                let right = pop_ps_number(stack)?;
+                let left = pop_ps_number(stack)?;
+                let result = match word {
                     "eq" => left == right,
                     "ne" => left != right,
                     "gt" => left > right,
@@ -2102,32 +2196,34 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
                     "lt" => left < right,
                     _ => left <= right,
                 };
-                stack.push(if result { 1.0 } else { 0.0 });
-            }
-            "copy" => {
-                let count = stack.pop()? as i64;
-                if count < 0 || count as usize > stack.len() {
-                    return None;
-                }
-                let start = stack.len() - count as usize;
-                let values = stack[start..].to_vec();
-                stack.extend(values);
-            }
-            "index" => {
-                let index = stack.pop()? as i64;
-                if index < 0 || index as usize >= stack.len() {
-                    return None;
-                }
-                let value = stack[stack.len() - 1 - index as usize];
-                stack.push(value);
+                push(stack, if result { 1.0 } else { 0.0 });
             }
             other => {
                 let value: f64 = other.parse().ok()?;
-                stack.push(value);
+                push(stack, value);
             }
         }
     }
-    Some(stack)
+    Some(())
+}
+
+fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
+    let text = String::from_utf8_lossy(program);
+    let tokens = parse_postscript(&text)?;
+    let mut stack: Vec<PostScriptValue> = inputs
+        .iter()
+        .copied()
+        .map(PostScriptValue::Number)
+        .collect();
+    execute_postscript(&tokens, &mut stack, 0)?;
+    let mut values = Vec::with_capacity(stack.len());
+    for value in stack {
+        match value {
+            PostScriptValue::Number(value) => values.push(value),
+            PostScriptValue::Procedure(_) => return None,
+        }
+    }
+    Some(values)
 }
 
 /// Builds the paint for a `/Shading` resource (ShadingType 2 or 3).

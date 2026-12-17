@@ -2802,3 +2802,54 @@ fn evaluates_extended_postscript_calculator_operators() {
         "{color:?}"
     );
 }
+
+#[test]
+fn evaluates_postscript_conditionals() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let function_id = document.add_object(Stream::new(
+        dictionary! { "FunctionType" => 4 },
+        b"{ dup 0.8 lt { pop 0.25 } { pop 0.5 } ifelse 0 0 }".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Sep cs 0.5 scn 0 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! {
+                "Sep" => Object::Array(vec![
+                    Object::Name(b"Separation".to_vec()),
+                    Object::Name(b"Spot".to_vec()),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    Object::Reference(function_id)
+                ])
+            }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let color = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .and_then(|path| match path.fill {
+            Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
+            _ => None,
+        })
+        .expect("separation fill");
+    assert!(
+        (color.0 as i32 - 64).abs() <= 2 && color.1 == 0 && color.2 == 0,
+        "{color:?}"
+    );
+}
