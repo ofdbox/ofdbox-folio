@@ -310,8 +310,10 @@ fn field_value_state(annotation: &Dict<'_>) -> Option<Vec<u8>> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_annotations(
     page: &Page<'_>,
+    page_root: Matrix,
     scene: &mut Scene,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
     next_asset_id: &Cell<u64>,
@@ -418,6 +420,7 @@ fn render_annotations(
             .map(Resources::new)
             .unwrap_or_else(|| page.resources().clone());
         let mut state = State {
+            page_root,
             hidden_ocgs: Arc::clone(hidden_ocgs),
             ctm: form_transform,
             ..State::default()
@@ -647,6 +650,7 @@ impl DocumentSource for HayroPdfDocument {
             diagnostics: Vec::new(),
         };
         let mut state = State {
+            page_root: root,
             hidden_ocgs: Arc::clone(hidden_ocgs),
             ..State::default()
         };
@@ -666,6 +670,7 @@ impl DocumentSource for HayroPdfDocument {
         }
         render_annotations(
             page,
+            root,
             &mut scene,
             &mut fonts,
             next_asset_id,
@@ -792,6 +797,8 @@ enum PatternPaint {
 #[derive(Clone)]
 struct State {
     ctm: Matrix,
+    /// Page root transform from PDF user space to scene millimetres.
+    page_root: Matrix,
     font: Option<Arc<LoadedFont>>,
     /// Name of the font the last `Tf` selected, for diagnostics.
     font_name: Option<String>,
@@ -1001,6 +1008,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             ctm: Matrix::IDENTITY,
+            page_root: Matrix::IDENTITY,
             font: None,
             font_name: None,
             font_size: 0.0,
@@ -3992,6 +4000,7 @@ fn tiling_pattern(
     // the pattern matrix and the current CTM to every tile.
     let mut inner_state = State {
         ctm: Matrix::IDENTITY,
+        page_root: state.page_root,
         fill: state.fill,
         stroke: state.stroke,
         hidden_ocgs: Arc::clone(&state.hidden_ocgs),
@@ -4057,15 +4066,20 @@ fn tiling_pattern(
         .map(f64::abs)
         .filter(|value| *value > 1.0e-6)
         .unwrap_or_else(|| (bbox[3] - bbox[1]).abs());
-    let page_width = size.width / PT_TO_MM;
-    let page_height = size.height / PT_TO_MM;
-    if !(cell_width > 1.0e-6 && cell_height > 1.0e-6) || !(page_width > 0.0 && page_height > 0.0) {
+    if !(cell_width > 1.0e-6 && cell_height > 1.0e-6) {
         return Some(single());
     }
     let Some(inverse) = combined.invert() else {
         return Some(single());
     };
-    let page = inverse.transform_rect(Rect::new(0.0, 0.0, page_width, page_height));
+    let Some(root_inverse) = state.page_root.invert() else {
+        return Some(single());
+    };
+    let visible = root_inverse.transform_rect(Rect::new(0.0, 0.0, size.width, size.height));
+    if !(visible.width > 0.0 && visible.height > 0.0) {
+        return Some(single());
+    }
+    let page = inverse.transform_rect(visible);
     let columns_start = ((page.x - bbox[2]) / cell_width).floor() as i64;
     let columns_end = ((page.x + page.width - bbox[0]) / cell_width).ceil() as i64;
     let rows_start = ((page.y - bbox[3]) / cell_height).floor() as i64;
