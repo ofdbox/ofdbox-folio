@@ -75,8 +75,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - URI and internal GoTo link annotations are read into `Page::links`; `/AP /N` appearance
   streams are rendered with `/AS` state selection (including Widget appearances), while
   Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata and signature
-  dictionaries are exposed on `DocumentInfo`, but interactive form editing, filling and
-  signature validation are not implemented. Optional content groups honor the default
+  dictionaries are exposed on `DocumentInfo` (including byte-range coverage), but
+  interactive form editing, filling and cryptographic signature validation are not
+  implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
   metadata but not applied, and nested membership and viewer toggles are not exposed.

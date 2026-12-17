@@ -108,6 +108,8 @@ pub struct SignatureInfo {
     pub location: Option<String>,
     /// Signer contact information (`/ContactInfo`).
     pub contact_info: Option<String>,
+    /// Whether the `/ByteRange` covers the whole file except the signature gap.
+    pub covers_whole_file: bool,
 }
 
 /// Size limits for untrusted input.

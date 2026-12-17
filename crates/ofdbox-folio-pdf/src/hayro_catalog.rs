@@ -201,7 +201,18 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             read_form_field(&field, "", None, 0, &mut data, &mut seen, &mut count, 0);
         }
     }
+    let file_length = pdf.data().as_ref().len() as i64;
+    for signature in &mut data.signatures {
+        signature.covers_whole_file = byte_range_covers_file(signature.byte_range, file_length);
+    }
     data
+}
+
+fn byte_range_covers_file(byte_range: Option<[i64; 4]>, file_length: i64) -> bool {
+    let Some([a, b, c, d]) = byte_range else {
+        return false;
+    };
+    a == 0 && b >= 0 && c >= a + b && d >= 0 && c + d == file_length
 }
 
 fn pdf_object_text(object: &Object<'_>) -> Option<String> {
@@ -260,6 +271,7 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         contact_info: signature
             .get::<Object<'_>>(b"ContactInfo")
             .and_then(|object| pdf_object_text(&object)),
+        covers_whole_file: false,
     }
 }
 
@@ -861,4 +873,17 @@ fn embedded_stream<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::byte_range_covers_file;
+
+    #[test]
+    fn checks_signature_byte_range_coverage() {
+        assert!(byte_range_covers_file(Some([0, 100, 120, 80]), 200));
+        assert!(!byte_range_covers_file(Some([10, 90, 120, 80]), 200));
+        assert!(!byte_range_covers_file(Some([0, 100, 110, 80]), 200));
+        assert!(!byte_range_covers_file(None, 200));
+    }
 }

@@ -1629,6 +1629,7 @@ fn reads_acroform_fields_and_signatures() {
         Some("D:20260101120000Z")
     );
     assert_eq!(info.signatures[0].byte_range, Some([0, 10, 20, 30]));
+    assert!(!info.signatures[0].covers_whole_file);
     assert_eq!(info.signatures[0].contents_bytes, 3);
     assert_eq!(info.signatures[0].reason.as_deref(), Some("Approval"));
     assert_eq!(info.signatures[0].location.as_deref(), Some("Office"));
