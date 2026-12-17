@@ -93,9 +93,11 @@ impl ParaOverlay {
         }
         if let Some(value) = self.space_before {
             style.space_before = value;
+            style.space_before_lines = None;
         }
         if let Some(value) = self.space_after {
             style.space_after = value;
+            style.space_after_lines = None;
         }
         if let Some(value) = self.space_before_lines {
             style.space_before_lines = Some(value);
@@ -2545,6 +2547,25 @@ mod tests {
         assert_eq!(ctx.theme_font_runs, 1);
         ctx.finish();
         assert!(!ctx.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn absolute_paragraph_spacing_clears_inherited_line_spacing() {
+        let mut style = ofdbox_folio_ir::ParaStyle {
+            space_before_lines: Some(0.0),
+            space_after_lines: Some(0.0),
+            ..Default::default()
+        };
+        let overlay = super::ParaOverlay {
+            space_before: Some(Twips::from_pt(6.0)),
+            space_after: Some(Twips::from_pt(6.0)),
+            ..Default::default()
+        };
+        overlay.apply(&mut style);
+        assert_eq!(style.space_before, Twips::from_pt(6.0));
+        assert_eq!(style.space_after, Twips::from_pt(6.0));
+        assert_eq!(style.space_before_lines, None);
+        assert_eq!(style.space_after_lines, None);
     }
 
     #[test]

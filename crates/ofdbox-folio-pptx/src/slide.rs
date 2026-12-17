@@ -56,6 +56,12 @@ pub(crate) enum PartRequest<'a> {
         /// The chart relationship id.
         rel_id: &'a str,
     },
+    /// An embedded OLE object's VML preview image, looked up by its VML shape
+    /// id (`o:spid` on the object, or the shape's `id` when it has none).
+    OlePreview {
+        /// The VML shape id.
+        spid: &'a str,
+    },
 }
 
 /// What a part a slide points at turned out to be.
@@ -66,8 +72,119 @@ pub(crate) enum Part {
     Chart(Arc<str>),
     /// A chart's user-shape drawing XML (`c:userShapes`).
     ChartUserShapes(Arc<str>),
+    /// An embedded OLE object's preview image and crop.
+    OlePreview(Arc<OlePreview>),
     /// A SmartArt diagram's stored drawing XML.
     DiagramDrawing(Arc<str>),
+}
+
+/// An embedded OLE object's preview picture from the slide's VML drawing.
+pub(crate) struct OlePreview {
+    /// The preview image source, raster or vector metafile.
+    source: ImageSource,
+    /// The crop fractions declared on the VML `v:imagedata`.
+    crop: Crop,
+}
+
+impl OlePreview {
+    /// Combine an image source with the crop read from its VML shape.
+    pub(crate) fn new(source: ImageSource, crop: Crop) -> Self {
+        Self { source, crop }
+    }
+}
+
+/// Read the preview of the VML shape `spid` from a VML drawing part.
+///
+/// Returns the `v:imagedata` relationship id and its crop fractions.
+pub(crate) fn vml_preview(text: &str, spid: &str) -> Option<(String, Crop)> {
+    let mut reader = XmlReader::from_str(text);
+    let mut matching = false;
+    let mut found: Option<(String, Crop)> = None;
+    loop {
+        match reader.read_event().ok()? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "shape" => {
+                    matching = attr(&element, "spid").as_deref() == Some(spid)
+                        || attr(&element, "id").as_deref() == Some(spid);
+                }
+                "imagedata" if matching => {
+                    if let Some(image) = vml_image(&element) {
+                        found = Some(image);
+                    }
+                }
+                _ => {}
+            },
+            quick_xml::events::Event::Empty(element) => {
+                if element.local_name().as_ref() == "imagedata"
+                    && matching
+                    && let Some(image) = vml_image(&element)
+                {
+                    found = Some(image);
+                }
+            }
+            quick_xml::events::Event::End(element) => {
+                if element.local_name().as_ref() == "shape" && matching {
+                    if found.is_some() {
+                        return found;
+                    }
+                    matching = false;
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    found
+}
+
+fn vml_image(element: &quick_xml::events::BytesStart<'_>) -> Option<(String, Crop)> {
+    let rel_id = attr(element, "relid")?;
+    Some((
+        rel_id,
+        Crop {
+            left: vml_fraction(attr(element, "cropleft").as_deref()),
+            top: vml_fraction(attr(element, "croptop").as_deref()),
+            right: vml_fraction(attr(element, "cropright").as_deref()),
+            bottom: vml_fraction(attr(element, "cropbottom").as_deref()),
+        },
+    ))
+}
+
+/// A VML percentage: `xxxxf` is fixed-point 1/65536, `xx%` a percentage and a
+/// plain value a fraction.
+fn vml_fraction(value: Option<&str>) -> f64 {
+    let Some(text) = value.map(str::trim) else {
+        return 0.0;
+    };
+    if let Some(fixed) = text.strip_suffix(['f', 'F']) {
+        return fixed
+            .parse::<f64>()
+            .map(|value| value / 65_536.0)
+            .unwrap_or(0.0);
+    }
+    if let Some(percent) = text.strip_suffix('%') {
+        return percent
+            .parse::<f64>()
+            .map(|value| value / 100.0)
+            .unwrap_or(0.0);
+    }
+    text.parse::<f64>().unwrap_or(0.0)
+}
+
+/// Place an embedded object's preview image in its graphic frame.
+pub(crate) fn compose_ole_preview(
+    preview: &OlePreview,
+    xfrm: Xfrm,
+    ctx: &mut ParseCtx,
+) -> ComposedItem {
+    match &preview.source {
+        ImageSource::Raster(asset) => {
+            composed_picture(*asset, preview.crop.clamped(), 1.0, xfrm, None)
+        }
+        ImageSource::Metafile(picture) => {
+            metafile_picture(picture, preview.crop.clamped(), 1.0, xfrm, None, ctx)
+        }
+    }
 }
 
 /// What a picture's relationship resolves to.
@@ -104,6 +221,8 @@ pub(crate) struct SlideContent {
     pub items: Vec<ComposedItem>,
     /// Page background declared by the slide itself.
     pub background: Option<PageBackground>,
+    /// The slide declares `showMasterSp="0"`: master shapes are hidden.
+    pub hide_master_shapes: bool,
     /// Diagnostics collected while reading.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -139,6 +258,7 @@ pub(crate) fn read(
     let mut reader = XmlReader::from_str(text);
     let mut items = Vec::new();
     let mut background = None;
+    let mut hide_master_shapes = false;
     let mut ctx = ParseCtx {
         theme,
         color_map,
@@ -148,6 +268,12 @@ pub(crate) fn read(
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "sld" => {
+                    hide_master_shapes = matches!(
+                        attr(&element, "showMasterSp").as_deref(),
+                        Some("0" | "false")
+                    );
+                }
                 "bg" => {
                     background =
                         parse_background(&mut reader, &mut ctx, resolve_image, page_size)?;
@@ -170,6 +296,7 @@ pub(crate) fn read(
     Ok(SlideContent {
         items,
         background,
+        hide_master_shapes,
         diagnostics: ctx.diagnostics,
     })
 }
@@ -1028,6 +1155,13 @@ pub(crate) fn parse_picture(
             );
             return Ok(None);
         }
+        Ok(Part::OlePreview(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a picture's relationship names an OLE preview; the picture was skipped",
+            );
+            return Ok(None);
+        }
         Ok(Part::DiagramDrawing(_)) => {
             ctx.warn(
                 DiagnosticCode::Image,
@@ -1440,5 +1574,29 @@ mod tests {
         .clamped();
         assert!(1.0 - crop.left - crop.right > 0.0);
         assert!(1.0 - crop.top - crop.bottom > 0.0);
+    }
+
+    #[test]
+    fn vml_preview_reads_fixed_point_crop() {
+        let text = r#"<xml xmlns:v="urn:schemas-microsoft-com:vml"
+              xmlns:o="urn:schemas-microsoft-com:office:office">
+            <v:shape id="Object_x0020_2" o:spid="_x0000_s3074">
+              <v:imagedata o:relid="rId1" croptop="7099f" cropleft="25089f"
+                cropright="-1682f"/>
+            </v:shape></xml>"#;
+        let (rel_id, crop) = super::vml_preview(text, "_x0000_s3074").expect("preview");
+        assert_eq!(rel_id, "rId1");
+        assert!((crop.left - 25_089.0 / 65_536.0).abs() < 1e-9);
+        assert!((crop.top - 7_099.0 / 65_536.0).abs() < 1e-9);
+        assert!((crop.right + 1_682.0 / 65_536.0).abs() < 1e-9);
+        assert!(crop.bottom.abs() < 1e-9);
+        assert!(super::vml_preview(text, "_x0000_s0").is_none());
+
+        // Shapes without `o:spid` are matched by their plain id.
+        let by_id = r#"<xml xmlns:v="urn:schemas-microsoft-com:vml"
+              xmlns:o="urn:schemas-microsoft-com:office:office">
+            <v:shape id="_x0000_s9317"><v:imagedata o:relid="rId2"/></v:shape></xml>"#;
+        let (rel_id, _) = super::vml_preview(by_id, "_x0000_s9317").expect("preview");
+        assert_eq!(rel_id, "rId2");
     }
 }

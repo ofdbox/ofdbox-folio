@@ -70,6 +70,7 @@ pub(crate) fn read_frame_scaled(
     let mut preview: Option<ComposedItem> = None;
     let mut saw_preview = false;
     let mut embedded_object = false;
+    let mut ole_spid: Option<String> = None;
     // `a:graphic` and `a:graphicData` are the only children this descends into,
     // so a depth counter is enough to know which end tag closes the frame.
     let mut depth = 0_usize;
@@ -81,6 +82,7 @@ pub(crate) fn read_frame_scaled(
                 }
                 "oleObj" => {
                     embedded_object = true;
+                    ole_spid = attr(&element, "spid");
                     depth += 1;
                 }
                 "pic" => {
@@ -111,6 +113,10 @@ pub(crate) fn read_frame_scaled(
             },
             Event::Empty(element) => match element.local_name().as_ref() {
                 "chart" => chart_rel = chart_reference(&element),
+                "oleObj" => {
+                    embedded_object = true;
+                    ole_spid = attr(&element, "spid");
+                }
                 "relIds" => {
                     diagram_rel = diagram_rel
                         .take()
@@ -144,9 +150,23 @@ pub(crate) fn read_frame_scaled(
         return Ok(Some((picture, false)));
     }
     if embedded_object {
-        // Only an object without a preview picture reaches this point: one
-        // whose preview failed to parse has already been reported.
+        // A fallback `p:pic` is reported by the caller's picture arms; when
+        // there is none, PowerPoint's VML drawing holds the object's preview.
         if !saw_preview {
+            if let Some(spid) = ole_spid.as_deref() {
+                match resolve(crate::slide::PartRequest::OlePreview { spid }) {
+                    Ok(crate::slide::Part::OlePreview(preview)) => {
+                        let frame = xfrm.unwrap_or_default();
+                        let item = crate::slide::compose_ole_preview(&preview, frame, ctx);
+                        return Ok(Some((item, false)));
+                    }
+                    Ok(_) => {}
+                    Err(message) => {
+                        ctx.warn(DiagnosticCode::Image, message);
+                        return Ok(None);
+                    }
+                }
+            }
             ctx.warn(
                 DiagnosticCode::Approximation,
                 "an embedded object has no preview picture; it was not drawn",
@@ -258,6 +278,14 @@ pub(crate) fn read_frame_scaled(
             ctx.warn(
                 DiagnosticCode::Image,
                 "a chart's relationship names a diagram; the chart was skipped",
+            );
+            ctx.skipped_frames += 1;
+            Ok(None)
+        }
+        Ok(crate::slide::Part::OlePreview(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a chart's relationship names an OLE preview; the chart was skipped",
             );
             ctx.skipped_frames += 1;
             Ok(None)

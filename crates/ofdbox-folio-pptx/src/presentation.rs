@@ -139,6 +139,17 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                                 )
                                 .map(crate::slide::Part::ChartUserShapes)
                             }
+                            crate::slide::PartRequest::OlePreview { spid } => {
+                                resolve_ole_preview(
+                                    &mut package,
+                                    &slide_relations,
+                                    spid,
+                                    &mut media_cache,
+                                    &mut metafile_cache,
+                                    &mut document.resources,
+                                )
+                                .map(crate::slide::Part::OlePreview)
+                            }
                             crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
                                 resolve_diagram(
                                     &mut package,
@@ -160,7 +171,13 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                         ) {
                             Ok(content) => {
                                 if let Some(template) = &template {
-                                    page.items = template.items.clone();
+                                    if content.hide_master_shapes {
+                                        page.items = template.items
+                                            [template.master_item_count..]
+                                            .to_vec();
+                                    } else {
+                                        page.items = template.items.clone();
+                                    }
                                 }
                                 page.items.extend(content.items);
                                 // The slide's own background hides the layout's
@@ -326,6 +343,15 @@ fn load_layouts(
                     )
                     .map(crate::slide::Part::ChartUserShapes)
                 }
+                crate::slide::PartRequest::OlePreview { spid } => resolve_ole_preview(
+                    package,
+                    &master_relations,
+                    spid,
+                    media_cache,
+                    metafile_cache,
+                    resources,
+                )
+                .map(crate::slide::Part::OlePreview),
                 crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
                     resolve_diagram(package, &master_relations, data_rel_id, chart_cache)
                         .map(crate::slide::Part::DiagramDrawing)
@@ -380,6 +406,17 @@ fn load_layouts(
                             chart_cache,
                         )
                         .map(crate::slide::Part::ChartUserShapes)
+                    }
+                    crate::slide::PartRequest::OlePreview { spid } => {
+                        resolve_ole_preview(
+                            package,
+                            &layout_relations,
+                            spid,
+                            media_cache,
+                            metafile_cache,
+                            resources,
+                        )
+                        .map(crate::slide::Part::OlePreview)
                     }
                     crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
                         resolve_diagram(package, &layout_relations, data_rel_id, chart_cache)
@@ -513,6 +550,42 @@ fn resolve_chart(
     let xml: Arc<str> = Arc::from(text);
     cache.insert(relation.target.clone(), Arc::clone(&xml));
     Ok(xml)
+}
+
+/// Resolve an embedded object's VML preview: find the `v:shape` whose id (or
+/// `o:spid`) is `spid`, read its `v:imagedata`, then resolve that image through
+/// the VML drawing part's own relationships.
+fn resolve_ole_preview(
+    package: &mut Package<'_>,
+    relations: &HashMap<String, Relation>,
+    spid: &str,
+    media_cache: &mut HashMap<String, AssetId>,
+    metafiles: &mut HashMap<String, Arc<crate::slide::MetafilePicture>>,
+    resources: &mut ResourceStore,
+) -> Result<Arc<crate::slide::OlePreview>, String> {
+    let drawings: Vec<String> = relations
+        .values()
+        .filter(|relation| relation.kind.ends_with("/vmlDrawing") && !relation.external)
+        .map(|relation| relation.target.clone())
+        .collect();
+    for target in drawings {
+        let Some(text) = package
+            .read_text(&target)
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        let Some((rel_id, crop)) = crate::slide::vml_preview(&text, spid) else {
+            continue;
+        };
+        let vml_relations = package.relations(&target).map_err(|error| error.to_string())?;
+        let relation = vml_relations
+            .get(&rel_id)
+            .ok_or_else(|| "an embedded object's preview image relationship is missing".to_owned())?;
+        let source = resolve_image(package, Some(relation), media_cache, metafiles, resources, &[])?;
+        return Ok(Arc::new(crate::slide::OlePreview::new(source, crop)));
+    }
+    Err("an embedded object has no VML preview image; it was not drawn".to_owned())
 }
 
 /// Resolve a chart's user-shape drawing: charts relate their `c:userShapes`

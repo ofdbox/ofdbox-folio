@@ -90,7 +90,30 @@ impl LineSpan {
 ///
 /// `first_width` is used for the first line of a paragraph (already reduced by
 /// the first-line indent) and `width` for the remaining lines.
+#[cfg(test)]
 pub(crate) fn break_lines(pieces: &[Piece], first_width: f64, width: f64) -> Vec<LineSpan> {
+    break_lines_sized(pieces, first_width, width, 0.0)
+}
+
+/// Like [`break_lines`], with `font_size` (millimetres) selecting the hinted
+/// advance slack: PowerPoint's hinted glyph advances for large text can be a
+/// few tenths of a percent narrower than the unhinted design widths.
+pub(crate) fn break_lines_sized(
+    pieces: &[Piece],
+    first_width: f64,
+    width: f64,
+    font_size: f64,
+) -> Vec<LineSpan> {
+    let slack = if font_size >= 6.6 { 0.006 } else { 0.0 };
+    break_lines_with_slack(pieces, first_width, width, slack)
+}
+
+fn break_lines_with_slack(
+    pieces: &[Piece],
+    first_width: f64,
+    width: f64,
+    slack: f64,
+) -> Vec<LineSpan> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut available = first_width.max(1.0);
@@ -138,7 +161,10 @@ pub(crate) fn break_lines(pieces: &[Piece], first_width: f64, width: f64) -> Vec
             if piece.is_break() {
                 break;
             }
-            if end > start && used + piece.width > available + 1e-9 {
+            // PowerPoint measures the line with hinted font advances, which
+            // can be a few tenths of a percent narrower than the unhinted
+            // design widths used here; allow that small slack before wrapping.
+            if end > start && used + piece.width > available * (1.0 + slack) + 1e-9 {
                 break;
             }
             used += piece.width;
@@ -289,7 +315,7 @@ fn is_cjk(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Piece, break_lines};
+    use super::{Piece, break_lines, break_lines_sized};
 
     fn text(spec: &[(char, f64)]) -> Vec<Piece> {
         spec.iter()
@@ -395,5 +421,14 @@ mod tests {
         let lines = break_lines(&pieces, 5.0, 5.0);
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(lines[1].len(), 1);
+    }
+
+    #[test]
+    fn large_text_allows_hinted_advance_slack() {
+        let pieces = text(&[('a', 1.0), ('b', 1.006)]);
+        assert_eq!(break_lines(&pieces, 2.0, 2.0).len(), 2);
+        // Large text gets the hinted-advance slack; small text does not.
+        assert_eq!(break_lines_sized(&pieces, 2.0, 2.0, 7.0).len(), 1);
+        assert_eq!(break_lines_sized(&pieces, 2.0, 2.0, 6.0).len(), 2);
     }
 }

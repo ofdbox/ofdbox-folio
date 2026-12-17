@@ -485,10 +485,14 @@ impl Builder<'_, '_> {
             };
             section.blocks = blocks.to_vec();
         }
+        // Composed documents come from PresentationML, where paragraph
+        // spacing before and after are added rather than collapsed.
+        let mut options = self.options.clone();
+        options.additive_paragraph_spacing = true;
         crate::engine::layout_with_wrap(
             &document,
             &mut *self.fonts,
-            self.options.clone(),
+            options,
             flow.wrap == BoxWrap::NoWrap,
         )
     }
