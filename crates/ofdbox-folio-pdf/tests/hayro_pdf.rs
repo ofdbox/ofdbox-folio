@@ -3789,3 +3789,69 @@ fn rotates_widget_appearances_with_mk_rotation() {
         "rotated right half should be red: {right:?}"
     );
 }
+
+#[test]
+fn applies_decode_to_jpeg_soft_masks() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let mask_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 8,
+            "Height" => 8,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceGray",
+            "Filter" => "DCTDecode",
+            "Decode" => vec![1.into(), 0.into()]
+        },
+        include_bytes!("fixtures/stamp.jpg").to_vec(),
+    ));
+    let image_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 8,
+            "Height" => 8,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceGray",
+            "SMask" => Object::Reference(mask_id)
+        },
+        vec![0; 64],
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q 40 0 0 40 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let dark = target
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] < 120 && pixel[1] < 120 && pixel[2] < 120)
+        .count();
+    assert!(
+        dark > 100,
+        "inverted JPEG soft mask should darken image: {dark}"
+    );
+}

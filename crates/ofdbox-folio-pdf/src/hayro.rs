@@ -5572,6 +5572,27 @@ fn decode_leading_filters(filters: &[Filter], data: &[u8]) -> Option<Vec<u8>> {
     Some(current)
 }
 
+fn decode_jpeg_mask_luminance(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let pixels = decoder.decode().ok()?;
+    let luminance = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => pixels,
+        jpeg_decoder::PixelFormat::RGB24 => pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|pixel| {
+                ((u16::from(pixel[0]) * 77 + u16::from(pixel[1]) * 150 + u16::from(pixel[2]) * 29)
+                    / 256) as u8
+            })
+            .collect(),
+        _ => return None,
+    };
+    Some((u32::from(info.width), u32::from(info.height), luminance))
+}
+
 fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     let dict = stream.dict();
     let width = dict
@@ -5592,6 +5613,26 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     // A JPEG soft mask is passed to the renderer as-is: the decoder already produces
     // single-channel pixels for it.
     if stream.filters().last() == Some(&Filter::DctDecode) {
+        let decode = image_decode(dict);
+        if !decode.is_empty()
+            && let Some((mask_width, mask_height, luminance)) =
+                decode_jpeg_mask_luminance(&stream.raw_data())
+            && mask_width == width
+            && mask_height == height
+        {
+            let mut rgba = Vec::with_capacity(luminance.len() * 4);
+            for value in luminance {
+                let value = decode_component(u16::from(value), 255, &decode, 0);
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
+            let encoded = encode_png_rgba(width, height, &rgba);
+            return Some(ImageAsset::new(
+                ImageFormat::Png,
+                Arc::from(encoded),
+                width,
+                height,
+            ));
+        }
         let raw = stream.raw_data().into_owned();
         return Some(ImageAsset::new(
             ImageFormat::Jpeg,
@@ -5621,6 +5662,7 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
         if decoded.len() < (mask_width as usize * mask_height as usize) * 4 {
             return None;
         }
+        let decode = image_decode(dict);
         let mut rgba = Vec::with_capacity(decoded.len());
         for pixel in decoded.as_chunks::<4>().0 {
             // A gray mask carries the same value in every channel; a colour mask is
@@ -5628,6 +5670,7 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
             let luminance =
                 ((u16::from(pixel[0]) * 77 + u16::from(pixel[1]) * 150 + u16::from(pixel[2]) * 29)
                     / 256) as u8;
+            let luminance = decode_component(u16::from(luminance), 255, &decode, 0);
             rgba.extend_from_slice(&[luminance, luminance, luminance, 255]);
         }
         let encoded = encode_png_rgba(mask_width, mask_height, &rgba);

@@ -29,7 +29,8 @@ let bytes = write_fixed(&fixed, &PdfOptions::default())?;
 Paths with line width, cap, join, miter limit and dashes (including `ExtGState` line state);
 text (Identity-H and simple fonts, `ToUnicode`, text render modes including glyph clipping,
 character spacing, horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000,
-calibrated/ICC matrix colour, color-key `/Mask` arrays and `/SMask`/`/Mask`);
+calibrated/ICC matrix colour, color-key `/Mask` arrays and `/SMask`/`/Mask`
+(including soft-mask `/Decode` mapping);
 `sh` and PatternType 2 shadings: axial/radial gradients, type-1 function shadings
 sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and mesh
 shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x64
