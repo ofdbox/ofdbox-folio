@@ -6,7 +6,7 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    DocumentSource, Element, LineCap, LineJoin, Paint, PathElement, Scene, TextElement,
+    DocumentSource, Element, LineCap, LineJoin, Paint, PathElement, TextElement,
 };
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
@@ -316,7 +316,7 @@ fn single_page_with_content(content: &str, resources: Option<lopdf::Dictionary>)
     finish(&mut document, pages_id, dictionary! {})
 }
 
-fn find_path<'a>(element: &'a Element) -> Option<&'a PathElement> {
+fn find_path(element: &Element) -> Option<&PathElement> {
     match element {
         Element::Path(path) => Some(path),
         Element::Group(group) => group.children.iter().find_map(find_path),
@@ -324,7 +324,7 @@ fn find_path<'a>(element: &'a Element) -> Option<&'a PathElement> {
     }
 }
 
-fn find_text<'a>(element: &'a Element) -> Option<&'a TextElement> {
+fn find_text(element: &Element) -> Option<&TextElement> {
     match element {
         Element::Text(text) => Some(text),
         Element::Group(group) => group.children.iter().find_map(find_text),
