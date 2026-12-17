@@ -3566,9 +3566,18 @@ fn shading_type1_pattern(
         return None;
     }
     let shading_object = dict.get::<Object<'_>>(b"Shading")?;
+    let shading_dict = match &shading_object {
+        Object::Dict(dictionary) => dictionary,
+        Object::Stream(stream) => stream.dict(),
+        _ => return None,
+    };
     let (image, rect, transform) = shading_raster_object(&shading_object, next_asset_id)?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
     let transform = transform.then(pattern_matrix).then(state.ctm);
+    let clip = shading_bbox_dict(shading_dict).map(|bbox| {
+        let shading_matrix = matrix_from_dict(shading_dict, b"Matrix");
+        bbox_clip(bbox, shading_matrix.then(pattern_matrix).then(state.ctm))
+    });
     let group = Group {
         children: vec![Element::Image(ImageElement {
             image,
@@ -3576,6 +3585,7 @@ fn shading_type1_pattern(
             transform,
             alpha: state.fill_alpha,
         })],
+        clip,
         ..Group::default()
     };
     Some(PatternPaint::Tiling(Arc::new(group)))

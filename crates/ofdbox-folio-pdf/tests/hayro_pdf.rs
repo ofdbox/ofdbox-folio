@@ -3075,3 +3075,75 @@ fn clips_shadings_to_bbox() {
     assert!((bounds.width - 20.0).abs() < 0.01, "{bounds:?}");
     assert!((bounds.height - 40.0).abs() < 0.01, "{bounds:?}");
 }
+
+#[test]
+fn clips_sampled_shading_patterns_to_bbox() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let function_id = document.add_object(Stream::new(
+        dictionary! { "FunctionType" => 4 },
+        b"{ pop pop 1 0 0 }".to_vec(),
+    ));
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 2,
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 5.into(), 5.into()],
+            "Shading" => dictionary! {
+                "ShadingType" => 1,
+                "ColorSpace" => "DeviceRGB",
+                "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+                "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+                "BBox" => vec![0.25.into(), 0.25.into(), 0.75.into(), 0.75.into()],
+                "Function" => Object::Reference(function_id)
+            }
+        },
+        Vec::new(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Pattern cs /P1 scn 0 0 50 50 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    fn find_image_clip_bounds(element: &Element) -> Option<Rect> {
+        match element {
+            Element::Group(group) => {
+                if let Some(clip) = &group.clip
+                    && group
+                        .children
+                        .iter()
+                        .any(|child| matches!(child, Element::Image(_)))
+                {
+                    return clip.path.bounds();
+                }
+                group.children.iter().find_map(find_image_clip_bounds)
+            }
+            _ => None,
+        }
+    }
+    let bounds = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_image_clip_bounds)
+        .expect("sampled pattern BBox clip");
+    assert!((bounds.x - 5.25).abs() < 0.001, "{bounds:?}");
+    assert!((bounds.y - 5.25).abs() < 0.001, "{bounds:?}");
+    assert!((bounds.width - 0.5).abs() < 0.001, "{bounds:?}");
+    assert!((bounds.height - 0.5).abs() < 0.001, "{bounds:?}");
+}

@@ -35,7 +35,7 @@ sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and 
 shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x64
 image, with shading
 matrices, linear and concentric radial `/Extend` bounds, `/BBox` clipping for
-sampled, Type 2/3 and gradient-pattern shadings, and sampled/stitching functions;
+sampled/Type 2/3 shadings and shading patterns, and sampled/stitching functions;
 tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, CalGray/CalRGB,
 matrix/TRC and A2B0/A2B1/A2B2 Clut8/Clut16/lutAtoB ICCBased, Indexed, Pattern fill and PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
