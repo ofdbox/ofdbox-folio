@@ -388,6 +388,7 @@ fn render_annotations(
             1.0
         };
         let placement = Matrix::new(sx, 0.0, 0.0, sy, rx0 - min_x * sx, ry0 - min_y * sy);
+        let form_transform = matrix.then(placement);
         let form_resources = stream
             .dict()
             .get::<Dict<'_>>(b"Resources")
@@ -395,7 +396,7 @@ fn render_annotations(
             .unwrap_or_else(|| page.resources().clone());
         let mut state = State {
             hidden_ocgs: Arc::clone(hidden_ocgs),
-            ctm: matrix.then(placement),
+            ctm: form_transform,
             ..State::default()
         };
         let mut clip = Path::new();
@@ -406,6 +407,26 @@ fn render_annotations(
         clip.close();
         state.clips.push(Arc::new(Clip {
             path: Arc::new(clip),
+            rule: FillRule::NonZero,
+        }));
+        let (bx0, bx1) = (bbox[0].min(bbox[2]), bbox[0].max(bbox[2]));
+        let (by0, by1) = (bbox[1].min(bbox[3]), bbox[1].max(bbox[3]));
+        let mut bbox_clip = Path::new();
+        for (index, (x, y)) in [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)]
+            .into_iter()
+            .enumerate()
+        {
+            let point = form_transform.transform_point(Point::new(x, y));
+            let point = Point::new(point.x, point.y);
+            if index == 0 {
+                bbox_clip.move_to(point);
+            } else {
+                bbox_clip.line_to(point);
+            }
+        }
+        bbox_clip.close();
+        state.clips.push(Arc::new(Clip {
+            path: Arc::new(bbox_clip),
             rule: FillRule::NonZero,
         }));
         if let Ok(data) = stream.decoded_data() {

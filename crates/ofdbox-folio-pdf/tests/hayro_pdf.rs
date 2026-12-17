@@ -3442,3 +3442,65 @@ fn clips_tiling_patterns_to_bbox() {
     assert!(red > 50, "pattern cell should paint: {red}");
     assert!(red < 400, "pattern cell must be clipped to its BBox: {red}");
 }
+
+#[test]
+fn clips_annotation_appearances_to_bbox() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Matrix" => vec![
+                half.into(), half.into(), (-half).into(), half.into(), 0.into(), 0.into()
+            ]
+        },
+        b"1 0 0 rg 0 0 30 30 re f".to_vec(),
+    ));
+    let annotation_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "FreeText",
+        "Rect" => vec![10.into(), 10.into(), 30.into(), 30.into()],
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) }
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set(
+        "Annots",
+        Object::Array(vec![Object::Reference(annotation_id)]),
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let pixels = target.data();
+    let px = ((11 * 96) / 72) as usize;
+    let py = height - 1 - ((29 * 96) / 72) as usize;
+    let offset = (py * width + px) * 4;
+    let corner = &pixels[offset..offset + 4];
+    assert!(
+        corner[0] > 230 && corner[1] > 230 && corner[2] > 230,
+        "appearance corner outside BBox must stay clipped: {corner:?}"
+    );
+    let red = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 50 && pixel[2] < 50)
+        .count();
+    assert!(
+        red > 50,
+        "rotated appearance BBox should still paint: {red}"
+    );
+}
