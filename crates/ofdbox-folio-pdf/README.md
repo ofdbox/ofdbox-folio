@@ -50,7 +50,7 @@ opacity and normal
 appearance presence), annotation
 appearance streams, AcroForm document flags (`/NeedAppearances`, `/SigFlags`, `/XFA`
 presence and `/CO` calculation order) and
-field metadata (flags, tooltips, options, default value,
+field metadata (flags, tooltips, options including export/display pairs, default value,
 selected indices, default appearance, quadding, max length and widget
 placement/appearance state/rotation) and signature
 metadata (sub-filter, signed time, byte range coverage, reason, location, contact info

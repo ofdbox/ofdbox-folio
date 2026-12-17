@@ -710,7 +710,13 @@ fn read_form_field(
         .map(|array| {
             array
                 .iter::<Object<'_>>()
-                .filter_map(|object| pdf_object_text(&object))
+                .filter_map(|object| match object {
+                    Object::Array(pair) => pair
+                        .iter::<Object<'_>>()
+                        .filter_map(|item| pdf_object_text(&item))
+                        .last(),
+                    other => pdf_object_text(&other),
+                })
                 .collect()
         })
         .unwrap_or_default();

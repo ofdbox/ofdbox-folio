@@ -3658,3 +3658,38 @@ fn uses_each_link_quad_point_as_separate_link_area() {
         assert!((link.rect.height - 10.0 * PT_TO_MM).abs() < 0.01);
     }
 }
+
+#[test]
+fn reads_choice_option_display_values() {
+    let (mut document, pages_id, _pages) = blank_document(1);
+    let choice_id = document.add_object(dictionary! {
+        "FT" => "Ch",
+        "T" => Object::String(b"choice".to_vec(), StringFormat::Literal),
+        "Opt" => Object::Array(vec![
+            Object::Array(vec![
+                Object::String(b"a".to_vec(), StringFormat::Literal),
+                Object::String(b"Alpha".to_vec(), StringFormat::Literal)
+            ]),
+            Object::Array(vec![
+                Object::String(b"b".to_vec(), StringFormat::Literal),
+                Object::String(b"Beta".to_vec(), StringFormat::Literal)
+            ])
+        ])
+    });
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "AcroForm" => dictionary! {
+                "Fields" => vec![Object::Reference(choice_id)]
+            }
+        },
+    );
+    let reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let info = reader.info();
+    assert_eq!(info.form_fields.len(), 1);
+    assert_eq!(
+        info.form_fields[0].options,
+        vec!["Alpha".to_owned(), "Beta".to_owned()]
+    );
+}
