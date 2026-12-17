@@ -857,8 +857,10 @@ struct IccLut {
     outputs: usize,
     grid: usize,
     matrix: Option<[f64; 9]>,
+    matrix_after_clut: bool,
     input_tables: Vec<Vec<f64>>,
-    clut: Vec<f64>,
+    middle_tables: Option<Vec<Vec<f64>>>,
+    clut: Option<Vec<f64>>,
     output_tables: Vec<Vec<f64>>,
     xyz_scale: f64,
     pcs_lab: bool,
@@ -1304,6 +1306,18 @@ fn icc_matrix_color_space(data: &[u8]) -> Option<ColorSpace> {
 }
 
 impl IccLut {
+    fn apply_matrix(values: &mut Vec<f64>, matrix: [f64; 9]) {
+        if values.len() != 3 {
+            return;
+        }
+        let (r, g, b) = (values[0], values[1], values[2]);
+        *values = vec![
+            (matrix[0] * r + matrix[1] * g + matrix[2] * b).clamp(0.0, 1.0),
+            (matrix[3] * r + matrix[4] * g + matrix[5] * b).clamp(0.0, 1.0),
+            (matrix[6] * r + matrix[7] * g + matrix[8] * b).clamp(0.0, 1.0),
+        ];
+    }
+
     fn evaluate(&self, inputs: &[f64]) -> Option<Vec<f64>> {
         if inputs.len() < self.inputs {
             return None;
@@ -1312,47 +1326,57 @@ impl IccLut {
             .iter()
             .map(|value| value.clamp(0.0, 1.0))
             .collect();
-        if let Some(matrix) = self.matrix
-            && values.len() == 3
+        if !self.matrix_after_clut
+            && let Some(matrix) = self.matrix
         {
-            let (r, g, b) = (values[0], values[1], values[2]);
-            values = vec![
-                (matrix[0] * r + matrix[1] * g + matrix[2] * b).clamp(0.0, 1.0),
-                (matrix[3] * r + matrix[4] * g + matrix[5] * b).clamp(0.0, 1.0),
-                (matrix[6] * r + matrix[7] * g + matrix[8] * b).clamp(0.0, 1.0),
-            ];
+            Self::apply_matrix(&mut values, matrix);
         }
         for (index, value) in values.iter_mut().enumerate() {
             *value = lookup_curve(self.input_tables.get(index)?, *value);
         }
-        let grid = self.grid;
-        let grid_max = (grid - 1) as f64;
-        let mut coordinates = Vec::with_capacity(self.inputs);
-        for value in &values {
-            let position = value.clamp(0.0, 1.0) * grid_max;
-            let index = (position.floor() as usize).min(grid - 1);
-            coordinates.push((index, position - index as f64));
-        }
-        let mut strides = vec![1usize; self.inputs];
-        for index in (0..self.inputs.saturating_sub(1)).rev() {
-            strides[index] = strides[index + 1] * grid;
-        }
-        let mut outputs = vec![0.0_f64; self.outputs];
-        for corner in 0..(1usize << self.inputs) {
-            let mut weight = 1.0_f64;
-            let mut flat = 0usize;
-            for (input, &(base, fraction)) in coordinates.iter().enumerate() {
-                let upper = (corner >> input) & 1 == 1;
-                weight *= if upper { fraction } else { 1.0 - fraction };
-                let coordinate = (base + usize::from(upper)).min(grid - 1);
-                flat += coordinate * strides[input];
+        let mut outputs = if let Some(clut) = &self.clut {
+            let grid = self.grid;
+            let grid_max = (grid - 1) as f64;
+            let mut coordinates = Vec::with_capacity(self.inputs);
+            for value in &values {
+                let position = value.clamp(0.0, 1.0) * grid_max;
+                let index = (position.floor() as usize).min(grid - 1);
+                coordinates.push((index, position - index as f64));
             }
-            if weight == 0.0 {
-                continue;
+            let mut strides = vec![1usize; self.inputs];
+            for index in (0..self.inputs.saturating_sub(1)).rev() {
+                strides[index] = strides[index + 1] * grid;
             }
-            let sample = flat.checked_mul(self.outputs)?;
-            for (output_index, result) in outputs.iter_mut().enumerate() {
-                *result += weight * self.clut.get(sample + output_index)?;
+            let mut outputs = vec![0.0_f64; self.outputs];
+            for corner in 0..(1usize << self.inputs) {
+                let mut weight = 1.0_f64;
+                let mut flat = 0usize;
+                for (input, &(base, fraction)) in coordinates.iter().enumerate() {
+                    let upper = (corner >> input) & 1 == 1;
+                    weight *= if upper { fraction } else { 1.0 - fraction };
+                    let coordinate = (base + usize::from(upper)).min(grid - 1);
+                    flat += coordinate * strides[input];
+                }
+                if weight == 0.0 {
+                    continue;
+                }
+                let sample = flat.checked_mul(self.outputs)?;
+                for (output_index, result) in outputs.iter_mut().enumerate() {
+                    *result += weight * clut.get(sample + output_index)?;
+                }
+            }
+            outputs
+        } else {
+            values
+        };
+        if self.matrix_after_clut
+            && let Some(matrix) = self.matrix
+        {
+            Self::apply_matrix(&mut outputs, matrix);
+        }
+        if let Some(tables) = &self.middle_tables {
+            for (index, value) in outputs.iter_mut().enumerate() {
+                *value = lookup_curve(tables.get(index)?, *value);
             }
         }
         for (index, value) in outputs.iter_mut().enumerate() {
@@ -1378,6 +1402,9 @@ fn lookup_curve(table: &[f64], value: f64) -> f64 {
 fn icc_lut_color_space(data: &[u8]) -> Option<ColorSpace> {
     let tag = icc_tag(data, b"A2B0")?;
     let kind = tag.get(0..4)?;
+    if kind == b"mAB " {
+        return icc_lut_ab_space(data, tag);
+    }
     let (entries_in, entries_out, bits) = match kind {
         b"mft1" => (256usize, 256usize, 8u32),
         b"mft2" => (
@@ -1444,10 +1471,126 @@ fn icc_lut_color_space(data: &[u8]) -> Option<ColorSpace> {
             outputs,
             grid,
             matrix,
+            matrix_after_clut: false,
             input_tables,
-            clut,
+            middle_tables: None,
+            clut: Some(clut),
             output_tables,
             xyz_scale,
+            pcs_lab,
+        }),
+    })
+}
+
+fn icc_curve_from_sequence(tag: &[u8], offset: usize) -> Option<(ToneCurve, usize)> {
+    let signature = tag.get(offset..offset + 4)?;
+    let size = match signature {
+        b"curv" => {
+            let count = be_u32(tag, offset + 8)? as usize;
+            12usize.checked_add(count.checked_mul(2)?)?
+        }
+        b"para" => {
+            let kind = be_u16(tag, offset + 8)?;
+            let count = match kind {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                3 => 5,
+                4 => 7,
+                _ => return None,
+            };
+            12 + count * 4
+        }
+        _ => return None,
+    };
+    let curve = icc_curve(tag.get(offset..offset.checked_add(size)?)?)?;
+    Some((curve, size))
+}
+
+fn icc_curve_array(tag: &[u8], offset: usize, count: usize) -> Option<Vec<Vec<f64>>> {
+    let mut cursor = offset;
+    let mut tables = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (curve, size) = icc_curve_from_sequence(tag, cursor)?;
+        cursor = cursor.checked_add(size)?;
+        tables.push(
+            (0..=512)
+                .map(|index| curve.decode(index as f64 / 512.0))
+                .collect(),
+        );
+    }
+    Some(tables)
+}
+
+fn icc_lut_ab_space(data: &[u8], tag: &[u8]) -> Option<ColorSpace> {
+    let inputs = usize::from(*tag.get(8)?);
+    let outputs = usize::from(*tag.get(9)?);
+    if inputs == 0 || inputs > 4 || outputs < 3 {
+        return None;
+    }
+    let b_offset = be_u32(tag, 12)? as usize;
+    let matrix_offset = be_u32(tag, 16)? as usize;
+    let m_offset = be_u32(tag, 20)? as usize;
+    let clut_offset = be_u32(tag, 24)? as usize;
+    let a_offset = be_u32(tag, 28)? as usize;
+    if clut_offset == 0 {
+        return None;
+    }
+    let matrix = if matrix_offset == 0 {
+        None
+    } else {
+        let mut values = [0.0_f64; 9];
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = s15_fixed(tag, matrix_offset + index * 4)?;
+        }
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        values
+            .iter()
+            .zip(identity)
+            .any(|(left, right)| (*left - right).abs() > 1.0e-6)
+            .then_some(values)
+    };
+    let input_tables = icc_curve_array(tag, a_offset, inputs)?;
+    let middle_tables = icc_curve_array(tag, m_offset, outputs)?;
+    let output_tables = icc_curve_array(tag, b_offset, outputs)?;
+    let grid = usize::from(*tag.get(clut_offset)?);
+    if grid < 2 {
+        return None;
+    }
+    let precision = usize::from(*tag.get(clut_offset + 1)?);
+    let (bits, max) = match precision {
+        1 => (8u32, 255.0),
+        2 => (16u32, 65535.0),
+        _ => return None,
+    };
+    let count = grid
+        .checked_pow(u32::try_from(inputs).ok()?)?
+        .checked_mul(outputs)?;
+    let data_offset = clut_offset + 2;
+    let clut: Vec<f64> = (0..count)
+        .map(|index| {
+            let raw = if bits == 8 {
+                f64::from(*tag.get(data_offset + index)?)
+            } else {
+                f64::from(be_u16(tag, data_offset + index * 2)?)
+            };
+            Some(raw / max)
+        })
+        .collect::<Option<_>>()?;
+    let pcs_lab = data.get(20..24) == Some(b"Lab ");
+    Some(ColorSpace::IccLut {
+        components: inputs,
+        lut: Arc::new(IccLut {
+            inputs,
+            outputs,
+            grid,
+            matrix,
+            matrix_after_clut: true,
+            input_tables,
+            middle_tables: Some(middle_tables),
+            clut: Some(clut),
+            output_tables,
+            xyz_scale: 1.0,
             pcs_lab,
         }),
     })

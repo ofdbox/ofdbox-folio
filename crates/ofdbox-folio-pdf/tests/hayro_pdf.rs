@@ -2464,3 +2464,116 @@ fn converts_icc_lut_profile_colors() {
         colors[1]
     );
 }
+
+fn push_icc_gamma_one_curve(data: &mut Vec<u8>) {
+    data.extend_from_slice(b"curv\0\0\0\0");
+    data.extend_from_slice(&1_u32.to_be_bytes());
+    data.extend_from_slice(&256_u16.to_be_bytes());
+}
+
+fn build_icc_lut_ab_profile() -> Vec<u8> {
+    let mut tag = vec![0_u8; 32];
+    tag[0..4].copy_from_slice(b"mAB ");
+    tag[8] = 4;
+    tag[9] = 3;
+    let a_offset = tag.len() as u32;
+    for _ in 0..4 {
+        push_icc_gamma_one_curve(&mut tag);
+    }
+    let clut_offset = tag.len() as u32;
+    tag.push(2);
+    tag.push(2);
+    for sample in 0..16 {
+        if sample == 15 {
+            tag.extend_from_slice(&0_u16.to_be_bytes());
+            tag.extend_from_slice(&32768_u16.to_be_bytes());
+            tag.extend_from_slice(&32768_u16.to_be_bytes());
+        } else {
+            tag.extend_from_slice(&65535_u16.to_be_bytes());
+            tag.extend_from_slice(&32768_u16.to_be_bytes());
+            tag.extend_from_slice(&32768_u16.to_be_bytes());
+        }
+    }
+    let m_offset = tag.len() as u32;
+    for _ in 0..3 {
+        push_icc_gamma_one_curve(&mut tag);
+    }
+    let b_offset = tag.len() as u32;
+    for _ in 0..3 {
+        push_icc_gamma_one_curve(&mut tag);
+    }
+    tag[12..16].copy_from_slice(&b_offset.to_be_bytes());
+    tag[16..20].copy_from_slice(&0_u32.to_be_bytes());
+    tag[20..24].copy_from_slice(&m_offset.to_be_bytes());
+    tag[24..28].copy_from_slice(&clut_offset.to_be_bytes());
+    tag[28..32].copy_from_slice(&a_offset.to_be_bytes());
+    let mut profile = vec![0_u8; 132 + 12];
+    profile[16..20].copy_from_slice(b"CMYK");
+    profile[20..24].copy_from_slice(b"Lab ");
+    profile[128..132].copy_from_slice(&1_u32.to_be_bytes());
+    while !profile.len().is_multiple_of(4) {
+        profile.push(0);
+    }
+    let offset = profile.len();
+    profile.extend_from_slice(&tag);
+    profile[132..136].copy_from_slice(b"A2B0");
+    profile[136..140].copy_from_slice(&(offset as u32).to_be_bytes());
+    profile[140..144].copy_from_slice(&(tag.len() as u32).to_be_bytes());
+    profile
+}
+
+#[test]
+fn converts_icc_lut_atob_profile_colors() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let profile_id = document.add_object(Stream::new(
+        dictionary! { "N" => 4 },
+        build_icc_lut_ab_profile(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/CS cs 0 0 0 0 scn 0 0 10 10 re f 1 1 1 1 scn 20 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS" => Object::Array(vec![
+                    Object::Name(b"ICCBased".to_vec()),
+                    Object::Reference(profile_id)
+                ])
+            }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let colors: Vec<(u8, u8, u8)> = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(find_path)
+        .filter_map(|path| match path.fill {
+            Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors.len(), 2);
+    assert!(
+        colors[0].0 >= 245 && colors[0].1 >= 245 && colors[0].2 >= 245,
+        "mAB white: {:?}",
+        colors[0]
+    );
+    assert!(
+        colors[1].0 < 10 && colors[1].1 < 10 && colors[1].2 < 10,
+        "mAB black: {:?}",
+        colors[1]
+    );
+}
