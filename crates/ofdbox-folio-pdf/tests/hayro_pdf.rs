@@ -1,4 +1,4 @@
-﻿//! hayro-syntax backend tests for outlines, attachments and passwords.
+//! hayro-syntax backend tests for outlines, attachments and passwords.
 
 #![cfg(feature = "hayro-syntax")]
 
@@ -3146,4 +3146,68 @@ fn clips_sampled_shading_patterns_to_bbox() {
     assert!((bounds.y - 5.25).abs() < 0.001, "{bounds:?}");
     assert!((bounds.width - 0.5).abs() < 0.001, "{bounds:?}");
     assert!((bounds.height - 0.5).abs() < 0.001, "{bounds:?}");
+}
+
+#[test]
+fn applies_color_key_mask_to_jpeg2000_images() {
+    fn render(masked: bool) -> Vec<u8> {
+        let (mut document, pages_id, pages) = blank_document(1);
+        let mut image = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 3,
+            "Height" => 5,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceGray",
+            "Filter" => "JPXDecode"
+        };
+        if masked {
+            image.set("Mask", Object::Array(vec![0.into(), 255.into()]));
+        }
+        let image_id = document.add_object(Stream::new(
+            image,
+            include_bytes!("fixtures/tiny.j2k").to_vec(),
+        ));
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"q 30 0 0 50 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page = document
+            .objects
+            .get_mut(&pages[0])
+            .expect("page")
+            .as_dict_mut()
+            .expect("page dict");
+        page.set("Contents", content_id);
+        page.set(
+            "Resources",
+            dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+            },
+        );
+        let bytes = finish(&mut document, pages_id, dictionary! {});
+        let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        target.data().to_vec()
+    }
+    let unmasked = render(false);
+    let masked = render(true);
+    let dark = |data: &[u8]| {
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] < 200)
+            .count()
+    };
+    assert!(dark(&unmasked) > 0, "unmasked JPX image should paint");
+    assert_eq!(
+        dark(&masked),
+        0,
+        "fully color-keyed JPX image should be transparent"
+    );
 }
