@@ -403,11 +403,33 @@ enum ColorSpace {
     Gray,
     Rgb,
     Cmyk,
+    /// CIE L*a*b* with PDF white point and component range.
+    Lab {
+        white: [f64; 3],
+        range: [f64; 6],
+    },
+    /// Indexed colour lookup into a base colour space.
+    Indexed {
+        base: Box<ColorSpace>,
+        hival: u32,
+        lookup: Arc<[u8]>,
+    },
     /// A Separation (spot) colour: the tint reaches the alternate space through a
     /// function, sampled once into a lookup table.
     Separation {
         samples: Vec<Vec<f64>>,
     },
+}
+
+impl ColorSpace {
+    fn components(&self) -> usize {
+        match self {
+            Self::Gray | Self::Separation { .. } => 1,
+            Self::Rgb | Self::Lab { .. } => 3,
+            Self::Cmyk => 4,
+            Self::Indexed { .. } => 1,
+        }
+    }
 }
 
 impl Default for State {
@@ -446,50 +468,120 @@ impl Default for State {
 
 /// Resolves a colour space name from the resources into something `sc`/`scn` can use.
 fn color_space(spaces: &Dict<'_>, name: &[u8]) -> ColorSpace {
+    match spaces.get::<Object<'_>>(name) {
+        Some(object) => color_space_from_object(&object),
+        None => color_space_from_name(name),
+    }
+}
+
+fn color_space_from_name(name: &[u8]) -> ColorSpace {
     match name {
         b"DeviceGray" | b"G" | b"CalGray" => ColorSpace::Gray,
         b"DeviceRGB" | b"RGB" | b"CalRGB" => ColorSpace::Rgb,
         b"DeviceCMYK" | b"CMYK" => ColorSpace::Cmyk,
-        _ => {
-            let Some(Object::Array(array)) = spaces.get::<Object<'_>>(name) else {
-                return ColorSpace::Rgb;
-            };
-            let Some(first) = array.iter::<Name<'_>>().next() else {
-                return ColorSpace::Rgb;
-            };
-            match first.as_ref() {
-                b"Separation" | b"DeviceN" => {
-                    // [ /Separation name alternateSpace tintTransform ] (the same shape
-                    // for a DeviceN with a single component).
-                    let Some(function) = array.iter::<Object<'_>>().nth(3) else {
-                        return ColorSpace::Gray;
-                    };
-                    match sample_function(&function) {
-                        Some(samples) => ColorSpace::Separation { samples },
-                        None => ColorSpace::Gray,
-                    }
-                }
-                b"ICCBased" => {
-                    let components = array
-                        .iter::<Object<'_>>()
-                        .nth(1)
-                        .and_then(|object| match object {
-                            Object::Stream(stream) => stream
-                                .dict()
-                                .get::<Object<'_>>(b"N")
-                                .and_then(|object| number_of(&object)),
-                            _ => None,
-                        })
-                        .unwrap_or(3.0);
-                    match components as u32 {
-                        1 => ColorSpace::Gray,
-                        4 => ColorSpace::Cmyk,
-                        _ => ColorSpace::Rgb,
-                    }
-                }
+        _ => ColorSpace::Rgb,
+    }
+}
+
+fn color_space_from_object(object: &Object<'_>) -> ColorSpace {
+    match object {
+        Object::Name(name) => color_space_from_name(name.as_ref()),
+        Object::Array(array) => color_space_from_array(array),
+        Object::Stream(stream) => {
+            let components = stream
+                .dict()
+                .get::<Object<'_>>(b"N")
+                .and_then(|object| number_of(&object))
+                .unwrap_or(3.0) as u32;
+            match components {
+                1 => ColorSpace::Gray,
+                4 => ColorSpace::Cmyk,
                 _ => ColorSpace::Rgb,
             }
         }
+        _ => ColorSpace::Rgb,
+    }
+}
+
+fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
+    let Some(first) = array.iter::<Name<'_>>().next() else {
+        return ColorSpace::Rgb;
+    };
+    match first.as_ref() {
+        b"Separation" | b"DeviceN" => {
+            // [ /Separation name alternateSpace tintTransform ] (the same shape
+            // for a DeviceN with a single component).
+            let Some(function) = array.iter::<Object<'_>>().nth(3) else {
+                return ColorSpace::Gray;
+            };
+            match sample_function(&function) {
+                Some(samples) => ColorSpace::Separation { samples },
+                None => ColorSpace::Gray,
+            }
+        }
+        b"ICCBased" => array
+            .iter::<Object<'_>>()
+            .nth(1)
+            .map(|object| color_space_from_object(&object))
+            .unwrap_or(ColorSpace::Rgb),
+        b"Lab" => {
+            let numbers = |index: usize| {
+                array
+                    .iter::<Object<'_>>()
+                    .nth(index)
+                    .map(|object| match object {
+                        Object::Array(values) => values
+                            .iter::<Object<'_>>()
+                            .filter_map(|item| number_of(&item))
+                            .collect::<Vec<f64>>(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default()
+            };
+            let white = numbers(1);
+            let white = if white.len() >= 3 {
+                [white[0], white[1], white[2]]
+            } else {
+                [0.9642, 1.0, 0.8249]
+            };
+            let range = numbers(2);
+            let range = if range.len() >= 4 {
+                [0.0, 100.0, range[0], range[1], range[2], range[3]]
+            } else {
+                [0.0, 100.0, -100.0, 100.0, -100.0, 100.0]
+            };
+            ColorSpace::Lab { white, range }
+        }
+        b"Indexed" | b"I" => {
+            let base = array
+                .iter::<Object<'_>>()
+                .nth(1)
+                .map(|object| Box::new(color_space_from_object(&object)))
+                .unwrap_or_else(|| Box::new(ColorSpace::Rgb));
+            let hival = array
+                .iter::<Object<'_>>()
+                .nth(2)
+                .and_then(|object| number_of(&object))
+                .unwrap_or(255.0)
+                .clamp(0.0, 255.0) as u32;
+            let lookup = match array.iter::<Object<'_>>().nth(3) {
+                Some(Object::String(string)) => Some(Arc::<[u8]>::from(string.as_bytes().to_vec())),
+                Some(Object::Stream(stream)) => stream
+                    .decoded_data()
+                    .ok()
+                    .map(|data| Arc::<[u8]>::from(data.into_owned())),
+                _ => None,
+            };
+            match lookup {
+                Some(lookup) => ColorSpace::Indexed {
+                    base,
+                    hival,
+                    lookup,
+                },
+                None => *base,
+            }
+        }
+        _ => ColorSpace::Rgb,
     }
 }
 
@@ -503,6 +595,11 @@ fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>]) -> Option<Rgba> 
         // A pattern name is not a colour.
         return None;
     }
+    let space = space.clone();
+    rgba_for_space(&space, &values)
+}
+
+fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
     let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     match space {
         ColorSpace::Gray => Some(Rgba::new(
@@ -522,6 +619,24 @@ fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>]) -> Option<Rgba> 
         ColorSpace::Cmyk => {
             (values.len() >= 4).then(|| cmyk_to_rgba(values[0], values[1], values[2], values[3]))
         }
+        ColorSpace::Lab { white, range } => (values.len() >= 3).then(|| {
+            let lightness = values[0].clamp(0.0, 100.0);
+            let a = values[1].clamp(range[2], range[3]);
+            let b = values[2].clamp(range[4], range[5]);
+            lab_to_rgba(lightness, a, b, *white)
+        }),
+        ColorSpace::Indexed {
+            base,
+            hival,
+            lookup,
+        } => {
+            let index = values[0].round().clamp(0.0, f64::from(*hival)) as usize;
+            let components = base.components();
+            let start = index.checked_mul(components)?;
+            let bytes = lookup.get(start..start + components)?;
+            let values: Vec<f64> = bytes.iter().map(|byte| f64::from(*byte) / 255.0).collect();
+            rgba_for_space(base, &values)
+        }
         ColorSpace::Separation { samples } => {
             if samples.is_empty() {
                 return None;
@@ -540,6 +655,37 @@ fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>]) -> Option<Rgba> 
             rgba_from_components(&components)
         }
     }
+}
+
+fn lab_to_rgba(lightness: f64, a: f64, b: f64, white: [f64; 3]) -> Rgba {
+    let fy = (lightness + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let inverse = |value: f64| {
+        let delta = 6.0 / 29.0;
+        if value > delta {
+            value.powi(3)
+        } else {
+            3.0 * delta * delta * (value - 4.0 / 29.0)
+        }
+    };
+    let x = white[0] * inverse(fx);
+    let y = white[1] * inverse(fy);
+    let z = white[2] * inverse(fz);
+    // CIE XYZ (D50) to linear sRGB, then sRGB companding.
+    let red = 3.133_856_1 * x - 1.616_866_7 * y - 0.490_614_6 * z;
+    let green = -0.978_768_4 * x + 1.916_141_5 * y + 0.033_454_0 * z;
+    let blue = 0.071_945_3 * x - 0.228_991_4 * y + 1.405_242_7 * z;
+    let gamma = |value: f64| {
+        let value = value.clamp(0.0, 1.0);
+        let encoded = if value <= 0.003_130_8 {
+            12.92 * value
+        } else {
+            1.055 * value.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round() as u8
+    };
+    Rgba::new(gamma(red), gamma(green), gamma(blue), 255)
 }
 
 fn cmyk_to_rgba(c: f64, m: f64, y: f64, k: f64) -> Rgba {
@@ -690,8 +836,17 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
 }
 
 /// Builds the paint for a `/Shading` resource (ShadingType 2 or 3).
-fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect)> {
-    let shading = shadings.get::<Dict<'_>>(name)?;
+fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect, Matrix)> {
+    let object = shadings.get::<Object<'_>>(name)?;
+    let shading = match &object {
+        Object::Dict(dictionary) => dictionary,
+        Object::Stream(stream) => stream.dict(),
+        _ => return None,
+    };
+    shading_paint_dict(shading)
+}
+
+fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Rect, Matrix)> {
     let kind = shading
         .get::<Object<'_>>(b"ShadingType")
         .and_then(|object| number_of(&object))? as i64;
@@ -704,7 +859,8 @@ fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect)> {
                 .collect()
         })
         .unwrap_or_default();
-    let stops = shading_stops(&shading)?;
+    let stops = shading_stops(shading)?;
+    let matrix = matrix_from_dict(shading, b"Matrix");
     let area = |min_x: f64, min_y: f64, max_x: f64, max_y: f64| {
         // A vertical or horizontal gradient is degenerate along one axis, so pad by the
         // larger extent: the clip, not this rectangle, decides where the paint lands.
@@ -731,6 +887,7 @@ fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect)> {
                 coords[0].max(coords[2]),
                 coords[1].max(coords[3]),
             ),
+            matrix,
         )),
         3 if coords.len() >= 6 => Some((
             Paint::RadialGradient(RadialGradient {
@@ -749,9 +906,56 @@ fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Rect)> {
                 coords[0].max(coords[3]) + coords[2].max(coords[5]),
                 coords[1].max(coords[4]) + coords[2].max(coords[5]),
             ),
+            matrix,
         )),
         _ => None,
     }
+}
+
+fn matrix_from_dict(dict: &Dict<'_>, key: &[u8]) -> Matrix {
+    dict.get::<Array<'_>>(key)
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect::<Vec<f64>>()
+        })
+        .filter(|values| values.len() >= 6)
+        .map(|values| {
+            Matrix::new(
+                values[0], values[1], values[2], values[3], values[4], values[5],
+            )
+        })
+        .unwrap_or(Matrix::IDENTITY)
+}
+
+/// Resolves a PatternType 2 gradient pattern into its paint, extent and transform.
+fn shading_pattern(
+    patterns: &Dict<'_>,
+    name: &[u8],
+    state: &State,
+) -> Option<(Paint, Rect, Matrix)> {
+    let pattern = patterns.get::<Stream<'_>>(name)?;
+    let dict = pattern.dict();
+    let kind = dict
+        .get::<Object<'_>>(b"PatternType")
+        .and_then(|object| number_of(&object))?;
+    if (kind - 2.0).abs() > f64::EPSILON {
+        return None;
+    }
+    let shading_object = dict.get::<Object<'_>>(b"Shading")?;
+    let shading = match &shading_object {
+        Object::Dict(dictionary) => dictionary,
+        Object::Stream(stream) => stream.dict(),
+        _ => return None,
+    };
+    let (paint, area, shading_matrix) = shading_paint_dict(shading)?;
+    let pattern_matrix = matrix_from_dict(dict, b"Matrix");
+    Some((
+        paint,
+        area,
+        shading_matrix.then(pattern_matrix).then(state.ctm),
+    ))
 }
 
 fn shading_stops(shading: &Dict<'_>) -> Option<Vec<GradientStop>> {
@@ -1902,13 +2106,13 @@ impl ImageColorSpace {
 
 fn image_color_space(dict: &Dict<'_>) -> Option<ImageColorSpace> {
     let object = dict.get::<Object<'_>>(b"ColorSpace")?;
-    color_space_from_object(&object)
+    image_color_space_from_object(&object)
 }
 
-fn color_space_from_object(object: &Object<'_>) -> Option<ImageColorSpace> {
+fn image_color_space_from_object(object: &Object<'_>) -> Option<ImageColorSpace> {
     match object {
-        Object::Name(name) => color_space_from_name(name.as_ref()),
-        Object::Array(array) => color_space_from_array(array),
+        Object::Name(name) => image_color_space_from_name(name.as_ref()),
+        Object::Array(array) => image_color_space_from_array(array),
         Object::Stream(stream) => {
             let components = stream
                 .dict()
@@ -1925,7 +2129,7 @@ fn color_space_from_object(object: &Object<'_>) -> Option<ImageColorSpace> {
     }
 }
 
-fn color_space_from_name(name: &[u8]) -> Option<ImageColorSpace> {
+fn image_color_space_from_name(name: &[u8]) -> Option<ImageColorSpace> {
     match name {
         b"DeviceGray" | b"CalGray" => Some(ImageColorSpace::Gray),
         b"DeviceRGB" | b"CalRGB" => Some(ImageColorSpace::Rgb),
@@ -1934,7 +2138,7 @@ fn color_space_from_name(name: &[u8]) -> Option<ImageColorSpace> {
     }
 }
 
-fn color_space_from_array(array: &Array<'_>) -> Option<ImageColorSpace> {
+fn image_color_space_from_array(array: &Array<'_>) -> Option<ImageColorSpace> {
     let first = array.iter::<Name<'_>>().next()?;
     match first.as_ref() {
         b"Indexed" | b"I" => {
@@ -1943,7 +2147,7 @@ fn color_space_from_array(array: &Array<'_>) -> Option<ImageColorSpace> {
             let base = array
                 .iter::<Object<'_>>()
                 .nth(1)
-                .and_then(|object| color_space_from_object(&object))
+                .and_then(|object| image_color_space_from_object(&object))
                 .unwrap_or(ImageColorSpace::Rgb);
             let hival = array
                 .iter::<Object<'_>>()
@@ -1981,7 +2185,7 @@ fn color_space_from_array(array: &Array<'_>) -> Option<ImageColorSpace> {
         }
         b"CalGray" => Some(ImageColorSpace::Gray),
         b"CalRGB" => Some(ImageColorSpace::Rgb),
-        _ => color_space_from_name(first.as_ref()),
+        _ => image_color_space_from_name(first.as_ref()),
     }
 }
 
@@ -3064,6 +3268,31 @@ fn execute(
                     state.pattern_fill = true;
                     painted = true;
                 }
+                if !painted
+                    && let Some(Object::Name(name)) = operands.first().copied()
+                    && let Some((paint, area, transform)) =
+                        shading_pattern(&resources.patterns, name.as_ref(), state)
+                {
+                    let mut path = Path::new();
+                    path.move_to(Point::new(area.x, area.y));
+                    path.line_to(Point::new(area.x + area.width, area.y));
+                    path.line_to(Point::new(area.x + area.width, area.y + area.height));
+                    path.line_to(Point::new(area.x, area.y + area.height));
+                    path.close();
+                    push_element(
+                        scene,
+                        state,
+                        Element::Path(PathElement {
+                            path: Arc::new(path),
+                            transform,
+                            fill: Some(paint),
+                            stroke: None,
+                            rule: FillRule::NonZero,
+                        }),
+                    );
+                    state.pattern_fill = true;
+                    painted = true;
+                }
                 if !painted && let Some(color) = color_in_space(&state.fill_space, &operands) {
                     state.fill = color;
                 }
@@ -3384,7 +3613,8 @@ fn execute(
             }
             b"sh" => {
                 if let Some(Object::Name(name)) = operands.first().copied()
-                    && let Some((paint, area)) = shading_paint(&resources.shadings, name.as_ref())
+                    && let Some((paint, area, matrix)) =
+                        shading_paint(&resources.shadings, name.as_ref())
                 {
                     // The clip pushed by `W n` limits the paint; the rectangle covers
                     // the shading own extent so the gradient coordinates stay meaningful.
@@ -3399,7 +3629,7 @@ fn execute(
                         state,
                         Element::Path(PathElement {
                             path: Arc::new(path),
-                            transform: state.ctm,
+                            transform: matrix.then(state.ctm),
                             fill: Some(paint),
                             stroke: None,
                             rule: FillRule::NonZero,

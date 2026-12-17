@@ -522,3 +522,121 @@ fn reads_text_render_modes_and_rise() {
     assert!(text.fill.is_none());
     assert!(text.stroke.is_none());
 }
+
+#[test]
+fn converts_lab_and_indexed_fill_colors() {
+    let resources = dictionary! {
+        "ColorSpace" => dictionary! {
+            "LabCS" => Object::Array(vec![
+                Object::Name(b"Lab".to_vec()),
+                Object::Array(vec![0.9642.into(), 1.into(), 0.8249.into()]),
+                Object::Array(vec![(-100).into(), 100.into(), (-100).into(), 100.into()])
+            ]),
+            "IdxCS" => Object::Array(vec![
+                Object::Name(b"Indexed".to_vec()),
+                Object::Name(b"DeviceRGB".to_vec()),
+                1.into(),
+                lopdf::Object::String(vec![255, 0, 0, 0, 255, 0], StringFormat::Hexadecimal)
+            ])
+        }
+    };
+    let mut reader = HayroPdfDocument::open_bytes(single_page_with_content(
+        "q /LabCS cs 50 0 0 sc 0 0 10 10 re f \
+         /IdxCS cs 1 sc 20 0 10 10 re f Q",
+        Some(resources),
+    ))
+    .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut fills = Vec::new();
+    fn collect_fills(element: &Element, fills: &mut Vec<(u8, u8, u8)>) {
+        match element {
+            Element::Path(path) => {
+                if let Some(Paint::Color(color)) = &path.fill {
+                    fills.push((color.r, color.g, color.b));
+                }
+            }
+            Element::Group(group) => {
+                for child in &group.children {
+                    collect_fills(child, fills);
+                }
+            }
+            _ => {}
+        }
+    }
+    for child in &page.content.root.children {
+        collect_fills(child, &mut fills);
+    }
+    assert_eq!(fills.len(), 2, "fills: {fills:?}");
+    let (r, g, b) = fills[0];
+    assert_eq!(r, g);
+    assert_eq!(g, b);
+    assert!((100..=140).contains(&r), "Lab gray was {r}");
+    assert_eq!(fills[1], (0, 255, 0), "indexed lookup");
+}
+
+#[test]
+fn reads_gradient_patterns_and_shading_matrix() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let shading = dictionary! {
+        "ShadingType" => 2,
+        "ColorSpace" => "DeviceRGB",
+        "Coords" => vec![0.into(), 0.into(), 10.into(), 0.into()],
+        "Function" => dictionary! {
+            "FunctionType" => 2,
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()]
+        },
+        "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 5.into(), 5.into()]
+    };
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 2,
+            "Shading" => shading
+        },
+        Vec::new(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Pattern cs /P1 scn 0 0 50 50 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut gradients = Vec::new();
+    fn collect_gradients(element: &Element, gradients: &mut Vec<(f64, f64, f64)>) {
+        match element {
+            Element::Path(path) => {
+                if let Some(Paint::LinearGradient(_)) = &path.fill {
+                    gradients.push((path.transform.a, path.transform.d, path.transform.e));
+                }
+            }
+            Element::Group(group) => {
+                for child in &group.children {
+                    collect_gradients(child, gradients);
+                }
+            }
+            _ => {}
+        }
+    }
+    for child in &page.content.root.children {
+        collect_gradients(child, &mut gradients);
+    }
+    assert_eq!(gradients.len(), 1, "gradients: {gradients:?}");
+    assert!((gradients[0].0 - 2.0).abs() < 1e-9);
+    assert!((gradients[0].1 - 2.0).abs() < 1e-9);
+    assert!((gradients[0].2 - 5.0).abs() < 1e-9);
+}
