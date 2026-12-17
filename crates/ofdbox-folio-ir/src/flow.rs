@@ -667,6 +667,8 @@ pub enum LinkTarget {
     Uri(String),
     /// An anchor within the document.
     Anchor(crate::asset::AnchorId),
+    /// A page within the document.
+    Page(usize),
 }
 
 /// An automatic table-of-contents block.

@@ -186,7 +186,7 @@ impl HayroPdfDocument {
     }
 }
 
-fn pdf_links(page: &Page<'_>, transform: Matrix) -> Vec<LinkArea> {
+fn pdf_links(page: &Page<'_>, transform: Matrix, pdf: &Pdf) -> Vec<LinkArea> {
     let Some(annotations) = page.raw().get::<Array<'_>>(b"Annots") else {
         return Vec::new();
     };
@@ -211,24 +211,28 @@ fn pdf_links(page: &Page<'_>, transform: Matrix) -> Vec<LinkArea> {
         let x1 = values[0].max(values[2]);
         let y1 = values[1].max(values[3]);
         let rect = transform.transform_rect(Rect::new(x0, y0, x1 - x0, y1 - y0));
-        let Some(action) = annotation.get::<Dict<'_>>(b"A") else {
+        let target = annotation
+            .get::<Dict<'_>>(b"A")
+            .filter(|action| {
+                action
+                    .get::<Name<'_>>(b"S")
+                    .is_some_and(|kind| kind.as_ref() == b"URI")
+            })
+            .and_then(|action| match action.get::<Object<'_>>(b"URI") {
+                Some(Object::String(uri)) => {
+                    let uri = String::from_utf8_lossy(uri.as_bytes()).into_owned();
+                    (!uri.is_empty()).then_some(LinkTarget::Uri(uri))
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                crate::hayro_catalog::link_destination(pdf, &annotation)
+                    .map(|destination| LinkTarget::Page(destination.page))
+            });
+        let Some(target) = target else {
             continue;
         };
-        let action_type = action.get::<Name<'_>>(b"S");
-        if !action_type.is_some_and(|kind| kind.as_ref() == b"URI") {
-            continue;
-        }
-        let Some(Object::String(uri)) = action.get::<Object<'_>>(b"URI") else {
-            continue;
-        };
-        let uri = String::from_utf8_lossy(uri.as_bytes()).into_owned();
-        if uri.is_empty() {
-            continue;
-        }
-        links.push(LinkArea {
-            rect,
-            target: LinkTarget::Uri(uri),
-        });
+        links.push(LinkArea { rect, target });
     }
     links
 }
@@ -324,7 +328,7 @@ impl DocumentSource for HayroPdfDocument {
             label: None,
         };
         let text = crate::text_layer::build_text_layer(&scene, index);
-        let links = pdf_links(page, root);
+        let links = pdf_links(page, root, pdf);
         let mut page = FixedPage::new(info, scene);
         page.text = text;
         page.links = links;

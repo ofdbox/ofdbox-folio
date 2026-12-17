@@ -105,6 +105,19 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     data
 }
 
+/// Resolves an annotation or action destination to a page and point.
+pub(crate) fn link_destination(pdf: &Pdf, annotation: &Dict<'_>) -> Option<Destination> {
+    let catalog = root_catalog(pdf)?;
+    let walker = OutlineWalker {
+        pdf,
+        page_indices: page_indices(pdf),
+        destinations: named_destinations(&catalog),
+        seen: HashSet::new(),
+        count: 0,
+    };
+    walker.destination_of(annotation)
+}
+
 fn root_catalog<'a>(pdf: &'a Pdf) -> Option<Dict<'a>> {
     let xref = pdf.xref();
     xref.get::<Dict<'a>>(xref.root_id())

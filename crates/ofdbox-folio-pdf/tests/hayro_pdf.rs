@@ -950,3 +950,36 @@ fn hides_optional_content_groups_from_default_configuration() {
     let paths: usize = page.content.root.children.iter().map(count_paths).sum();
     assert_eq!(paths, 1, "hidden OCG content must not be drawn");
 }
+
+#[test]
+fn resolves_internal_link_destinations() {
+    let (mut document, pages_id, pages) = blank_document(2);
+    let action_id = document.add_object(dictionary! {
+        "S" => "GoTo",
+        "D" => Object::Array(vec![
+            Object::Reference(pages[1]),
+            Object::Name(b"XYZ".to_vec()),
+            0.into(),
+            0.into(),
+            Object::Null
+        ])
+    });
+    let annotation_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![10.into(), 10.into(), 100.into(), 50.into()],
+        "A" => Object::Reference(action_id)
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Annots", vec![Object::Reference(annotation_id)]);
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert_eq!(page.links.len(), 1);
+    assert_eq!(page.links[0].target, LinkTarget::Page(1));
+}
