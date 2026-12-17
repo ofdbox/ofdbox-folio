@@ -42,7 +42,7 @@ clipping paths; basic alpha transparency; page rotation and `/UserUnit` scaling;
 info-dictionary metadata (title,
 author, subject, keywords, creator, creation/modification dates with UTC offsets and
 catalog language);
-outlines, attachments and page labels; and
+outlines, attachments (including file-spec creation dates) and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 metadata (subtype, rect, contents, author, name, appearance state, flags and normal
 appearance presence), annotation

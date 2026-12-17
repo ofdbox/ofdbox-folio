@@ -11,9 +11,9 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, Destination, FieldMdpInfo,
-    FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
-    OutlineItem, Point, Rect, SignatureInfo,
+    AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime, Destination,
+    FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo,
+    OptionalContentGroupInfo, OutlineItem, Point, Rect, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -299,7 +299,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 name: file.name,
                 format: file.format,
                 size: file.size,
-                created: None,
+                created: file.created,
             });
             data.attachment_streams.push((id, file.stream));
         }
@@ -352,6 +352,76 @@ fn byte_range_covers_file(byte_range: Option<[i64; 4]>, file_length: i64) -> boo
         return false;
     };
     a == 0 && b >= 0 && c >= a + b && d >= 0 && c + d == file_length
+}
+
+fn parse_pdf_date(text: &str) -> Option<DateTime> {
+    let text = text.trim();
+    let digits = text.strip_prefix("D:").unwrap_or(text);
+    let bytes = digits.as_bytes();
+    let number = |start: usize, length: usize, default: u32| -> Option<u32> {
+        if start >= bytes.len() {
+            return Some(default);
+        }
+        if start + length > bytes.len() {
+            return None;
+        }
+        let mut value = 0_u32;
+        for &byte in &bytes[start..start + length] {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            value = value * 10 + u32::from(byte - b'0');
+        }
+        Some(value)
+    };
+    let year = number(0, 4, 0)?;
+    let month = number(4, 2, 1)?;
+    let day = number(6, 2, 1)?;
+    let hour = number(8, 2, 0)?;
+    let minute = number(10, 2, 0)?;
+    let second = number(12, 2, 0)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut utc_offset_minutes = 0_i16;
+    if let Some(&sign) = bytes.get(14)
+        && (sign == b'+' || sign == b'-')
+    {
+        let timezone: Vec<u8> = bytes[15..]
+            .iter()
+            .copied()
+            .filter(u8::is_ascii_digit)
+            .take(4)
+            .collect();
+        if timezone.len() < 2 {
+            return None;
+        }
+        let hours = u32::from(timezone[0] - b'0') * 10 + u32::from(timezone[1] - b'0');
+        let minutes = if timezone.len() >= 4 {
+            u32::from(timezone[2] - b'0') * 10 + u32::from(timezone[3] - b'0')
+        } else {
+            0
+        };
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        let offset = (hours as i16) * 60 + minutes as i16;
+        utc_offset_minutes = if sign == b'-' { -offset } else { offset };
+    }
+    Some(DateTime {
+        year: year as i32,
+        month: month as u8,
+        day: day as u8,
+        hour: hour as u8,
+        minute: minute as u8,
+        second: second as u8,
+        utc_offset_minutes,
+    })
 }
 
 fn pdf_object_text(object: &Object<'_>) -> Option<String> {
@@ -1157,6 +1227,7 @@ struct EmbeddedFile {
     format: Option<String>,
     stream: ObjectIdentifier,
     size: u64,
+    created: Option<DateTime>,
 }
 
 fn embedded_file<'a>(pdf: &'a Pdf, tree_key: &[u8], value: Object<'a>) -> Option<EmbeddedFile> {
@@ -1188,11 +1259,17 @@ fn embedded_file<'a>(pdf: &'a Pdf, tree_key: &[u8], value: Object<'a>) -> Option
     let size = stream
         .decoded()
         .map_or_else(|_| stream.raw_data().len() as u64, |data| data.len() as u64);
+    let created = specification
+        .get::<Dict<'_>>(b"Params")
+        .and_then(|params| params.get::<Object<'_>>(b"CreationDate"))
+        .and_then(|object| pdf_object_text(&object))
+        .and_then(|text| parse_pdf_date(&text));
     Some(EmbeddedFile {
         name,
         format,
         stream: stream_id,
         size,
+        created,
     })
 }
 

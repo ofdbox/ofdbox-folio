@@ -231,6 +231,9 @@ fn reads_embedded_files_with_unicode_names_and_filters() {
         "Type" => "Filespec",
         "F" => Object::String(b"notes.bin".to_vec(), StringFormat::Literal),
         "EF" => dictionary! { "F" => Object::Reference(binary_stream) },
+        "Params" => dictionary! {
+            "CreationDate" => Object::String(b"D:20260101120000+08'00'".to_vec(), StringFormat::Literal)
+        }
     });
     let leaf = document.add_object(dictionary! {
         "Names" => Object::Array(vec![
@@ -262,6 +265,18 @@ fn reads_embedded_files_with_unicode_names_and_filters() {
     assert_eq!(binary.format.as_deref(), Some("bin"));
     assert_eq!(binary.size, 3);
     assert_eq!(
+        binary.created,
+        Some(DateTime {
+            year: 2026,
+            month: 1,
+            day: 1,
+            hour: 12,
+            minute: 0,
+            second: 0,
+            utc_offset_minutes: 480
+        })
+    );
+    assert_eq!(
         &reader.load_attachment(binary.id).expect("binary")[..],
         b"abc"
     );
@@ -271,6 +286,7 @@ fn reads_embedded_files_with_unicode_names_and_filters() {
         .find(|attachment| attachment.name == "说明.txt")
         .expect("unicode attachment");
     assert_eq!(unicode.format.as_deref(), Some("text/plain"));
+    assert_eq!(unicode.created, None);
     assert_eq!(unicode.size, payload.len() as u64);
     assert_eq!(
         &reader.load_attachment(unicode.id).expect("unicode")[..],
