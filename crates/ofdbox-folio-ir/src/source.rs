@@ -73,6 +73,23 @@ pub struct AcroFormInfo {
     pub dss_ocsps: usize,
     /// Keys of per-signature VRI entries (`/DSS /VRI`).
     pub vri_keys: Vec<String>,
+    /// Parsed summaries of certificates embedded in `/DSS /Certs`.
+    pub dss_certificate_details: Vec<DssCertificateInfo>,
+}
+
+/// Metadata for one certificate in a document security store.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DssCertificateInfo {
+    /// Subject common name, when present.
+    pub subject_common_name: Option<String>,
+    /// Issuer common name, when present.
+    pub issuer_common_name: Option<String>,
+    /// Serial number as uppercase hex.
+    pub serial_number: Option<String>,
+    /// Validity start, when present.
+    pub not_before: Option<DateTime>,
+    /// Validity end, when present.
+    pub not_after: Option<DateTime>,
 }
 
 /// Metadata for one page annotation.

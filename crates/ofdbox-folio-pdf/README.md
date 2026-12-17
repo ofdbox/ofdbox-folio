@@ -49,8 +49,9 @@ encrypted PDFs (user or owner password), URI and internal link annotations, anno
 metadata (subtype, rect, contents, author, name, appearance state, flags, color,
 opacity, modified date, border width/dash and normal appearance presence), annotation
 appearance streams, AcroForm document flags (`/NeedAppearances`, `/SigFlags`, `/XFA`
-presence and `/CO` calculation order), document security store counts (`/DSS`
-certificates/CRLs/OCSP responses and `/VRI` keys) and
+presence and `/CO` calculation order), document security store metadata (`/DSS`
+certificate/CRL/OCSP counts, `/VRI` keys and certificate subject/issuer/serial/validity
+summaries) and
 field metadata (flags, tooltips, options with parallel display and export values, default value,
 selected indices, default appearance, quadding, max length and widget
 placement/appearance state/rotation/flags) and signature

@@ -45,6 +45,8 @@ pub(crate) struct CatalogData {
     pub(crate) annotations: Vec<AnnotationInfo>,
     /// AcroForm document-level flags.
     pub(crate) acroform: AcroFormInfo,
+    /// Raw DER bytes of `/DSS /Certs` streams.
+    pub(crate) dss_certificate_ders: Vec<Vec<u8>>,
     /// Optional content group object ids keyed by display name.
     pub(crate) ocg_ids: HashMap<String, ObjectIdentifier>,
     /// Document language (`/Lang`).
@@ -69,6 +71,7 @@ impl CatalogData {
             ocg_config_hidden: HashMap::new(),
             annotations: Vec::new(),
             acroform: AcroFormInfo::default(),
+            dss_certificate_ders: Vec::new(),
             ocg_ids: HashMap::new(),
             language: None,
             output_intent_profile: None,
@@ -319,11 +322,16 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     let mut dss_crls = 0;
     let mut dss_ocsps = 0;
     let mut vri_keys = Vec::new();
+    let mut dss_certificate_ders = Vec::new();
     if let Some(dss) = catalog.get::<Dict<'_>>(b"DSS") {
-        dss_certificates = dss
-            .get::<Array<'_>>(b"Certs")
-            .map(|array| array.iter::<Stream<'_>>().count())
-            .unwrap_or(0);
+        if let Some(certs) = dss.get::<Array<'_>>(b"Certs") {
+            for stream in certs.iter::<Stream<'_>>() {
+                dss_certificates += 1;
+                if let Ok(data) = stream.decoded_data() {
+                    dss_certificate_ders.push(data.into_owned());
+                }
+            }
+        }
         dss_crls = dss
             .get::<Array<'_>>(b"CRLs")
             .map(|array| array.iter::<Stream<'_>>().count())
@@ -340,6 +348,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             vri_keys.sort();
         }
     }
+    data.dss_certificate_ders = dss_certificate_ders;
     if let Some(form) = catalog.get::<Dict<'_>>(b"AcroForm") {
         data.acroform = AcroFormInfo {
             need_appearances: form
@@ -356,6 +365,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             dss_crls,
             dss_ocsps,
             vri_keys,
+            dss_certificate_details: Vec::new(),
         };
         if let Some(fields) = form.get::<Array<'_>>(b"Fields") {
             let mut seen = HashSet::new();

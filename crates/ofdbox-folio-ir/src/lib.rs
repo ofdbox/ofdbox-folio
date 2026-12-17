@@ -51,8 +51,8 @@ pub use paint::{
 };
 pub use path::{Path, PathBuilder, PathSegment};
 pub use source::{
-    AcroFormInfo, AnnotationInfo, DocumentError, DocumentInfo, DocumentSource, FieldMdpInfo,
-    FixedDocumentSource, FormFieldInfo, FormFieldWidgetInfo, Limits,
+    AcroFormInfo, AnnotationInfo, DocumentError, DocumentInfo, DocumentSource, DssCertificateInfo,
+    FieldMdpInfo, FixedDocumentSource, FormFieldInfo, FormFieldWidgetInfo, Limits,
     OptionalContentConfigurationInfo, OptionalContentGroupInfo, PageError, SignatureInfo,
     SourceFormat,
 };

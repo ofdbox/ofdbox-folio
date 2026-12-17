@@ -19,11 +19,12 @@ use hayro_syntax::page::Rotation as HayroRotation;
 use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
     AssetId, AttachmentId, BlendMode, Clip, Cluster, DateTime, Diagnostic, DiagnosticCode,
-    DocumentInfo, DocumentSource, Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph,
-    GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap,
-    LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata, Page as FixedPage, PageError,
-    PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene,
-    Severity, SignatureInfo, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
+    DocumentInfo, DocumentSource, DssCertificateInfo, Element, FillRule, FontAsset, FontProvider,
+    FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
+    ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata,
+    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect,
+    Rgba, Rotation, Scene, Severity, SignatureInfo, Size, SourceFormat, StrokePaint, StrokeStyle,
+    TextElement,
 };
 
 use ttf_parser::Face;
@@ -209,7 +210,7 @@ impl HayroPdfDocument {
                     }
                 },
             )?;
-        let catalog = crate::hayro_catalog::read(&pdf);
+        let mut catalog = crate::hayro_catalog::read(&pdf);
         let mut metadata = pdf_metadata(&pdf);
         metadata.language = catalog.language.clone();
         let mut signatures = catalog.signatures;
@@ -247,6 +248,12 @@ impl HayroPdfDocument {
                 cms_certificate_chain_valid(&signature.contents, signing_time);
             signature.signer_chain_subjects = cms_chain_subjects(&signature.contents);
         }
+        let dss_certificate_details = catalog
+            .dss_certificate_ders
+            .iter()
+            .filter_map(|der| parse_certificate_summary(der))
+            .collect();
+        catalog.acroform.dss_certificate_details = dss_certificate_details;
         let output_intent = catalog
             .output_intent_profile
             .as_deref()
@@ -8916,6 +8923,51 @@ fn cms_signature_valid(
     };
     let digest_info = digest_info(algorithm, &digest);
     rsa_pkcs1_verify(signature, modulus, exponent, &digest_info)
+}
+
+fn parse_certificate_summary(der: &[u8]) -> Option<DssCertificateInfo> {
+    let mut position = 0usize;
+    let (tag, content) = der_tlv(der, &mut position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let certificate_fields = der_children(content)?;
+    let (tbs_tag, tbs_certificate) = certificate_fields.first()?;
+    if *tbs_tag != 0x30 {
+        return None;
+    }
+    let tbs_fields = der_children(tbs_certificate)?;
+    let base = if tbs_fields.first().is_some_and(|(tag, _)| *tag == 0xa0) {
+        1
+    } else {
+        0
+    };
+    let (serial_tag, serial) = tbs_fields.get(base)?;
+    let (issuer_tag, issuer) = tbs_fields.get(base + 2)?;
+    let (subject_tag, subject) = tbs_fields.get(base + 4)?;
+    if *serial_tag != 0x02 || *issuer_tag != 0x30 || *subject_tag != 0x30 {
+        return None;
+    }
+    let mut not_before = None;
+    let mut not_after = None;
+    if let Some((validity_tag, validity)) = tbs_fields.get(base + 3)
+        && *validity_tag == 0x30
+        && let Some(validity_fields) = der_children(validity)
+    {
+        if let Some((tag, value)) = validity_fields.first() {
+            not_before = certificate_time(*tag, value);
+        }
+        if let Some((tag, value)) = validity_fields.get(1) {
+            not_after = certificate_time(*tag, value);
+        }
+    }
+    Some(DssCertificateInfo {
+        subject_common_name: der_common_name(subject),
+        issuer_common_name: der_common_name(issuer),
+        serial_number: certificate_serial_number(serial),
+        not_before,
+        not_after,
+    })
 }
 
 struct ParsedCertificate {

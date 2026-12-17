@@ -1866,7 +1866,7 @@ fn reads_acroform_fields_and_signatures() {
             ])
         }
     });
-    let dss_cert = document.add_object(Stream::new(dictionary! {}, vec![1, 2, 3]));
+    let dss_cert = document.add_object(Stream::new(dictionary! {}, test_der_certificate()));
     let dss_crl = document.add_object(Stream::new(dictionary! {}, vec![4, 5, 6]));
     let dss_ocsp = document.add_object(Stream::new(dictionary! {}, vec![7, 8, 9]));
     let bytes = finish(
@@ -1902,6 +1902,26 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.acroform.dss_crls, 1);
     assert_eq!(info.acroform.dss_ocsps, 1);
     assert_eq!(info.acroform.vri_keys, vec!["ABCDEF".to_owned()]);
+    assert_eq!(info.acroform.dss_certificate_details.len(), 1);
+    let dss_certificate = &info.acroform.dss_certificate_details[0];
+    assert_eq!(
+        dss_certificate.subject_common_name.as_deref(),
+        Some("DSS Cert")
+    );
+    assert_eq!(dss_certificate.issuer_common_name, None);
+    assert_eq!(dss_certificate.serial_number.as_deref(), Some("01"));
+    assert_eq!(
+        dss_certificate.not_before,
+        Some(DateTime {
+            year: 2026,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            utc_offset_minutes: 0,
+        })
+    );
     assert_eq!(
         info.acroform.calculation_order,
         vec!["sig".to_owned(), "name".to_owned()]
@@ -4794,4 +4814,63 @@ fn renders_type3_glyph_procedures_as_vectors() {
         pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80,
         "Type3 glyph should be painted red at the text position: {pixel:?}"
     );
+}
+
+fn test_der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut output = vec![tag];
+    let length = content.len();
+    if length < 0x80 {
+        output.push(length as u8);
+    } else {
+        let bytes = length.to_be_bytes();
+        let start = bytes
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(bytes.len() - 1);
+        let significant = &bytes[start..];
+        output.push(0x80 | significant.len() as u8);
+        output.extend_from_slice(significant);
+    }
+    output.extend_from_slice(content);
+    output
+}
+
+fn test_der_certificate() -> Vec<u8> {
+    let name = test_der_tlv(
+        0x30,
+        &test_der_tlv(
+            0x31,
+            &test_der_tlv(
+                0x30,
+                &[
+                    test_der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                    test_der_tlv(0x0c, b"DSS Cert"),
+                ]
+                .concat(),
+            ),
+        ),
+    );
+    let tbs = test_der_tlv(
+        0x30,
+        &[
+            test_der_tlv(0x02, &[1]),
+            test_der_tlv(0x30, &[]),
+            test_der_tlv(0x30, &[]),
+            test_der_tlv(
+                0x30,
+                &[
+                    test_der_tlv(0x17, b"260101000000Z"),
+                    test_der_tlv(0x17, b"270101000000Z"),
+                ]
+                .concat(),
+            ),
+            name,
+            test_der_tlv(0x30, &[]),
+        ]
+        .concat(),
+    );
+    test_der_tlv(
+        0x30,
+        &[tbs, test_der_tlv(0x30, &[]), test_der_tlv(0x03, &[0])].concat(),
+    )
 }
