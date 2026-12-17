@@ -125,8 +125,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   bytes with SHA-1/224/256/384/512 and exposed as `digest_matches`; the first signer
   certificate's common name, issuer common name, hex serial number and
   `notBefore`/`notAfter` validity dates are exposed as `signer_common_name`,
-  `signer_issuer_common_name`, `signer_serial_number`, `signer_not_before` and
-  `signer_not_after`, but certificate chains,
+  `signer_issuer_common_name`, `signer_serial_number`, `signer_not_before`,
+  `signer_not_after`, `signer_signature_algorithm` and `signer_public_key_algorithm`
+  (algorithm OIDs), but certificate chains,
   public-key signature verification, revocation checks, interactive form editing and
   filling are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names

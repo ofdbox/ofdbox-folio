@@ -221,6 +221,8 @@ impl HayroPdfDocument {
                 signature.signer_serial_number = certificate.serial_number;
                 signature.signer_not_before = certificate.not_before;
                 signature.signer_not_after = certificate.not_after;
+                signature.signer_signature_algorithm = certificate.signature_algorithm;
+                signature.signer_public_key_algorithm = certificate.public_key_algorithm;
             }
         }
         let output_intent = catalog
@@ -7893,6 +7895,37 @@ struct CmsSignerCertificate {
     serial_number: Option<String>,
     not_before: Option<DateTime>,
     not_after: Option<DateTime>,
+    signature_algorithm: Option<String>,
+    public_key_algorithm: Option<String>,
+}
+
+fn der_oid_string(oid: &[u8]) -> Option<String> {
+    let first = *oid.first()?;
+    let mut text = format!("{}.{}", first / 40, first % 40);
+    let mut value = 0u64;
+    let mut pending = false;
+    for byte in &oid[1..] {
+        pending = true;
+        value = value
+            .checked_mul(128)?
+            .checked_add(u64::from(byte & 0x7f))?;
+        if byte & 0x80 == 0 {
+            text.push('.');
+            text.push_str(&value.to_string());
+            value = 0;
+            pending = false;
+        }
+    }
+    (!pending).then_some(text)
+}
+
+fn der_algorithm_oid(algorithm: &[u8]) -> Option<String> {
+    let mut position = 0usize;
+    let (tag, oid) = der_tlv(algorithm, &mut position)?;
+    if tag != 0x06 {
+        return None;
+    }
+    der_oid_string(oid)
 }
 
 fn certificate_time(tag: u8, value: &[u8]) -> Option<DateTime> {
@@ -8023,12 +8056,29 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
                 not_after = certificate_time(*tag, value);
             }
         }
+        let signature_algorithm = certificate_fields
+            .get(1)
+            .filter(|(tag, _)| *tag == 0x30)
+            .and_then(|(_, algorithm)| der_algorithm_oid(algorithm));
+        let public_key_algorithm = tbs_fields
+            .get(base + 5)
+            .filter(|(tag, _)| *tag == 0x30)
+            .and_then(|(_, key_info)| {
+                let mut key_position = 0usize;
+                let (tag, algorithm) = der_tlv(key_info, &mut key_position)?;
+                if tag != 0x30 {
+                    return None;
+                }
+                der_algorithm_oid(algorithm)
+            });
         return Some(CmsSignerCertificate {
             common_name: der_common_name(subject),
             issuer_common_name: der_common_name(issuer),
             serial_number: certificate_serial_number(serial),
             not_before,
             not_after,
+            signature_algorithm,
+            public_key_algorithm,
         });
     }
     None
@@ -8159,13 +8209,15 @@ mod signature_digest_tests {
                 ),
             )
         };
+        let rsa_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+        let rsa_algorithm = der_value(0x30, &der_value(0x06, &rsa_oid));
         let issuer = name(b"Test CA");
         let subject = name(b"Test Signer");
         let tbs_certificate = der_value(
             0x30,
             &[
                 der_value(0x02, &[0x01, 0x02, 0xab]),
-                der_value(0x30, &[]),
+                rsa_algorithm.clone(),
                 issuer,
                 der_value(
                     0x30,
@@ -8176,13 +8228,13 @@ mod signature_digest_tests {
                     .concat(),
                 ),
                 subject,
-                der_value(0x30, &[]),
+                der_value(0x30, &rsa_algorithm.clone()),
             ]
             .concat(),
         );
         let certificate = der_value(
             0x30,
-            &[tbs_certificate, der_value(0x30, &[]), der_value(0x04, &[])].concat(),
+            &[tbs_certificate, rsa_algorithm, der_value(0x04, &[])].concat(),
         );
         let signed_data = der_value(
             0x30,
@@ -8249,6 +8301,14 @@ mod signature_digest_tests {
                 second: 0,
                 utc_offset_minutes: 0,
             })
+        );
+        assert_eq!(
+            certificate.signature_algorithm.as_deref(),
+            Some("1.2.840.113549.1.1.1")
+        );
+        assert_eq!(
+            certificate.public_key_algorithm.as_deref(),
+            Some("1.2.840.113549.1.1.1")
         );
         let mut tampered = signature.clone();
         tampered.contents = test_cms(&[0; 32]);

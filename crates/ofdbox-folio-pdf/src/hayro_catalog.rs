@@ -534,6 +534,8 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         signer_serial_number: None,
         signer_not_before: None,
         signer_not_after: None,
+        signer_signature_algorithm: None,
+        signer_public_key_algorithm: None,
         reason: signature
             .get::<Object<'_>>(b"Reason")
             .and_then(|object| pdf_object_text(&object)),

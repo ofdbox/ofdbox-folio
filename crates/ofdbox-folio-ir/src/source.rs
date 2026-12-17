@@ -202,6 +202,10 @@ pub struct SignatureInfo {
     pub signer_not_before: Option<DateTime>,
     /// Validity end (`notAfter`) of the first signer certificate, when present.
     pub signer_not_after: Option<DateTime>,
+    /// Signature algorithm OID of the first signer certificate, when present.
+    pub signer_signature_algorithm: Option<String>,
+    /// Subject public-key algorithm OID of the first signer certificate, when present.
+    pub signer_public_key_algorithm: Option<String>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).
