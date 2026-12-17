@@ -1785,7 +1785,19 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>, PdfError> {
 }
 
 fn number(value: f64) -> String {
-    let mut text = format!("{value:.4}");
+    if !value.is_finite() {
+        return "0".to_owned();
+    }
+    let magnitude = value.abs();
+    // Tiny transforms (EMF+ often uses scales around 1e-5) collapse a whole
+    // shape to a point if they are rounded to the usual four decimals.
+    let text = if magnitude > 0.0 && magnitude < 0.0001 {
+        let decimals = ((-magnitude.log10()).ceil() as usize + 8).clamp(12, 16);
+        format!("{value:.decimals$}")
+    } else {
+        format!("{value:.4}")
+    };
+    let mut text = text;
     while text.ends_with('0') {
         text.pop();
     }
