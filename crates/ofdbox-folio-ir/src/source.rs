@@ -49,6 +49,17 @@ pub struct DocumentInfo {
     pub optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
     /// Metadata for page annotations.
     pub annotations: Vec<AnnotationInfo>,
+    /// AcroForm document-level flags.
+    pub acroform: AcroFormInfo,
+}
+
+/// Document-level AcroForm metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcroFormInfo {
+    /// Whether appearance streams need to be regenerated (`/NeedAppearances`).
+    pub need_appearances: bool,
+    /// Digital signature flags (`/SigFlags`).
+    pub signature_flags: i64,
 }
 
 /// Metadata for one page annotation.
@@ -283,6 +294,7 @@ impl FixedDocumentSource {
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
             annotations: Vec::new(),
+            acroform: AcroFormInfo::default(),
         };
         Self { document, info }
     }

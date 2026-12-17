@@ -42,7 +42,8 @@ author, subject, keywords, creator and creation/modification dates with UTC offs
 outlines, attachments and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 metadata (subtype, rect, contents, author, name and appearance state), annotation
-appearance streams, AcroForm field metadata (flags, tooltips, options, default value,
+appearance streams, AcroForm document flags (`/NeedAppearances`, `/SigFlags`) and
+field metadata (flags, tooltips, options, default value,
 selected indices, default appearance, quadding, max length and widget
 placement/appearance state/rotation) and signature
 metadata (sub-filter, byte range, reason, location, contact info), optional content group and

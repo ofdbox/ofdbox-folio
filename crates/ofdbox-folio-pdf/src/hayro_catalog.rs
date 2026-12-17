@@ -11,9 +11,9 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AnnotationInfo, AttachmentId, AttachmentInfo, Destination, FormFieldInfo, FormFieldWidgetInfo,
-    OptionalContentConfigurationInfo, OptionalContentGroupInfo, OutlineItem, Point, Rect,
-    SignatureInfo,
+    AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, Destination, FormFieldInfo,
+    FormFieldWidgetInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo, OutlineItem,
+    Point, Rect, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -43,6 +43,8 @@ pub(crate) struct CatalogData {
     pub(crate) ocg_config_hidden: HashMap<String, HashSet<ObjectIdentifier>>,
     /// Metadata for page annotations.
     pub(crate) annotations: Vec<AnnotationInfo>,
+    /// AcroForm document-level flags.
+    pub(crate) acroform: AcroFormInfo,
 }
 
 impl CatalogData {
@@ -58,6 +60,7 @@ impl CatalogData {
             optional_content_configurations: Vec::new(),
             ocg_config_hidden: HashMap::new(),
             annotations: Vec::new(),
+            acroform: AcroFormInfo::default(),
         }
     }
 }
@@ -238,18 +241,27 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             data.attachment_streams.push((id, file.stream));
         }
     }
-    if let Some(fields) = catalog
-        .get::<Dict>(b"AcroForm")
-        .and_then(|form| form.get::<Array>(b"Fields"))
-    {
-        let (widgets, annotations_info) = page_annotations(pdf);
-        data.annotations = annotations_info;
-        let mut seen = HashSet::new();
-        let mut count = 0;
-        for field in fields.iter::<Dict<'_>>() {
-            read_form_field(
-                &field, "", None, 0, None, None, &widgets, &mut data, &mut seen, &mut count, 0,
-            );
+    let (widgets, annotations_info) = page_annotations(pdf);
+    data.annotations = annotations_info;
+    if let Some(form) = catalog.get::<Dict<'_>>(b"AcroForm") {
+        data.acroform = AcroFormInfo {
+            need_appearances: form
+                .get::<Object<'_>>(b"NeedAppearances")
+                .is_some_and(|flag| matches!(flag, Object::Boolean(true))),
+            signature_flags: form
+                .get::<Object<'_>>(b"SigFlags")
+                .and_then(|object| number_of_object(&object))
+                .map(|value| value as i64)
+                .unwrap_or(0),
+        };
+        if let Some(fields) = form.get::<Array<'_>>(b"Fields") {
+            let mut seen = HashSet::new();
+            let mut count = 0;
+            for field in fields.iter::<Dict<'_>>() {
+                read_form_field(
+                    &field, "", None, 0, None, None, &widgets, &mut data, &mut seen, &mut count, 0,
+                );
+            }
         }
     }
     let file_length = pdf.data().as_ref().len() as i64;

@@ -211,6 +211,7 @@ impl OfdDocument {
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
             annotations: Vec::new(),
+            acroform: ofdbox_folio_ir::AcroFormInfo::default(),
         };
         Ok(Self {
             reader,
