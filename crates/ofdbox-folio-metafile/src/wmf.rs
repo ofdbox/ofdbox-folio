@@ -33,8 +33,8 @@ pub(crate) fn looks(data: &[u8]) -> bool {
 struct Dc {
     win_org: (f64, f64),
     win_ext: (f64, f64),
+    has_window_extent: bool,
     vp_org: (f64, f64),
-    map_mode: u32,
     pen: Pen,
     brush: Brush,
     font: Font,
@@ -48,8 +48,8 @@ impl Default for Dc {
         Self {
             win_org: (0.0, 0.0),
             win_ext: (1.0, 1.0),
+            has_window_extent: false,
             vp_org: (0.0, 0.0),
-            map_mode: 1,
             pen: Pen::default(),
             brush: Brush::default(),
             font: Font::default(),
@@ -70,8 +70,10 @@ struct Mapping {
 
 impl Mapping {
     fn matrix(&self, dc: &Dc) -> Matrix {
-        let scale = if dc.map_mode == 7 || dc.map_mode == 8 {
-            // An anisotropic mapping maps the window extent onto the picture's frame.
+        // WMF window/viewport extents map logical coordinates onto the
+        // placeable bounding box. A negative window extent flips that axis
+        // (common for Y in y-up drawing coordinates).
+        let scale = if dc.has_window_extent {
             let sx = if dc.win_ext.0 != 0.0 {
                 self.frame_extent.0 / dc.win_ext.0
             } else {
@@ -246,11 +248,11 @@ impl Wmf<'_> {
             0x020C => {
                 // SetWindowExt: Y then X
                 self.dc.win_ext = (f64::from(i16_at(params, 2)), f64::from(i16_at(params, 0)));
+                self.dc.has_window_extent = true;
             }
             0x020F => {
                 self.dc.vp_org = (f64::from(i16_at(params, 2)), f64::from(i16_at(params, 0)));
             }
-            0x0103 => self.dc.map_mode = u32::from(u16_at(params, 0)),
             0x0106 => self.dc.poly_fill = i32::from(i16_at(params, 0)),
             0x012E => self.dc.text_align = u32::from(u16_at(params, 0)),
             0x0209 => self.dc.text_color = colorref(u32_at(params, 0)),

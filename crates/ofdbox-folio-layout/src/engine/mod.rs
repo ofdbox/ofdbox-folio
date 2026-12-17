@@ -44,8 +44,6 @@ pub const LAYOUT_VERSION: &str = "layout-0.1";
 
 /// Default step (millimeters) a tab advances by when no explicit tab stop is
 /// declared.
-const DEFAULT_TAB_STEP: f64 = 12.5;
-
 /// Left indent of the note area (millimeters).
 const NOTE_INDENT: f64 = 8.0;
 
@@ -188,6 +186,9 @@ pub struct LayoutOptions {
     /// Add space after and the next space before (PowerPoint); by default
     /// they collapse to the larger value (Word).
     pub additive_paragraph_spacing: bool,
+    /// Distance between default tab stops; Word uses half an inch and
+    /// PowerPoint a full inch.
+    pub default_tab_step: f64,
 }
 
 impl Default for LayoutOptions {
@@ -196,6 +197,7 @@ impl Default for LayoutOptions {
             default_image_dpi: 96.0,
             endnote_title: "Endnotes".to_owned(),
             additive_paragraph_spacing: false,
+            default_tab_step: 12.5,
         }
     }
 }
