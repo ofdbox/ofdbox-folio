@@ -315,6 +315,31 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     }
     let (widgets, annotations_info) = page_annotations(pdf);
     data.annotations = annotations_info;
+    let mut dss_certificates = 0;
+    let mut dss_crls = 0;
+    let mut dss_ocsps = 0;
+    let mut vri_keys = Vec::new();
+    if let Some(dss) = catalog.get::<Dict<'_>>(b"DSS") {
+        dss_certificates = dss
+            .get::<Array<'_>>(b"Certs")
+            .map(|array| array.iter::<Stream<'_>>().count())
+            .unwrap_or(0);
+        dss_crls = dss
+            .get::<Array<'_>>(b"CRLs")
+            .map(|array| array.iter::<Stream<'_>>().count())
+            .unwrap_or(0);
+        dss_ocsps = dss
+            .get::<Array<'_>>(b"OCSPs")
+            .map(|array| array.iter::<Stream<'_>>().count())
+            .unwrap_or(0);
+        if let Some(vri) = dss.get::<Dict<'_>>(b"VRI") {
+            vri_keys = vri
+                .keys()
+                .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
+                .collect();
+            vri_keys.sort();
+        }
+    }
     if let Some(form) = catalog.get::<Dict<'_>>(b"AcroForm") {
         data.acroform = AcroFormInfo {
             need_appearances: form
@@ -327,6 +352,10 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 .unwrap_or(0),
             has_xfa: form.get::<Object<'_>>(b"XFA").is_some(),
             calculation_order: Vec::new(),
+            dss_certificates,
+            dss_crls,
+            dss_ocsps,
+            vri_keys,
         };
         if let Some(fields) = form.get::<Array<'_>>(b"Fields") {
             let mut seen = HashSet::new();

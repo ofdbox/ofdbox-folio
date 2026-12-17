@@ -65,6 +65,14 @@ pub struct AcroFormInfo {
     pub has_xfa: bool,
     /// Field names in calculation order (`/CO`).
     pub calculation_order: Vec<String>,
+    /// Number of embedded certificates in the document security store (`/DSS /Certs`).
+    pub dss_certificates: usize,
+    /// Number of embedded CRLs in the document security store (`/DSS /CRLs`).
+    pub dss_crls: usize,
+    /// Number of embedded OCSP responses in the document security store (`/DSS /OCSPs`).
+    pub dss_ocsps: usize,
+    /// Keys of per-signature VRI entries (`/DSS /VRI`).
+    pub vri_keys: Vec<String>,
 }
 
 /// Metadata for one page annotation.

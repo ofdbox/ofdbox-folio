@@ -1866,6 +1866,9 @@ fn reads_acroform_fields_and_signatures() {
             ])
         }
     });
+    let dss_cert = document.add_object(Stream::new(dictionary! {}, vec![1, 2, 3]));
+    let dss_crl = document.add_object(Stream::new(dictionary! {}, vec![4, 5, 6]));
+    let dss_ocsp = document.add_object(Stream::new(dictionary! {}, vec![7, 8, 9]));
     let bytes = finish(
         &mut document,
         pages_id,
@@ -1879,6 +1882,14 @@ fn reads_acroform_fields_and_signatures() {
                     Object::Reference(signature_field),
                     Object::Reference(text_field)
                 ]
+            },
+            "DSS" => dictionary! {
+                "Certs" => vec![Object::Reference(dss_cert)],
+                "CRLs" => vec![Object::Reference(dss_crl)],
+                "OCSPs" => vec![Object::Reference(dss_ocsp)],
+                "VRI" => dictionary! {
+                    "ABCDEF" => dictionary! {}
+                }
             }
         },
     );
@@ -1887,6 +1898,10 @@ fn reads_acroform_fields_and_signatures() {
     assert!(info.acroform.need_appearances);
     assert_eq!(info.acroform.signature_flags, 3);
     assert!(info.acroform.has_xfa);
+    assert_eq!(info.acroform.dss_certificates, 1);
+    assert_eq!(info.acroform.dss_crls, 1);
+    assert_eq!(info.acroform.dss_ocsps, 1);
+    assert_eq!(info.acroform.vri_keys, vec!["ABCDEF".to_owned()]);
     assert_eq!(
         info.acroform.calculation_order,
         vec!["sig".to_owned(), "name".to_owned()]
