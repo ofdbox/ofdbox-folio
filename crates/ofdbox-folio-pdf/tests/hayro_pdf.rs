@@ -1127,7 +1127,7 @@ fn wraps_isolated_transparency_form_groups() {
             "Type" => "XObject",
             "Subtype" => "Form",
             "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
-            "Group" => dictionary! { "S" => "Transparency", "I" => true }
+            "Group" => dictionary! { "S" => "Transparency", "I" => true, "K" => true }
         },
         b"0 0 10 10 re f".to_vec(),
     ));
@@ -1151,6 +1151,45 @@ fn wraps_isolated_transparency_form_groups() {
     assert!(
         page.content.root.children.iter().any(has_isolated),
         "isolated Form group should become an isolated Group"
+    );
+    assert!(
+        page.content.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == DiagnosticCode::Unsupported
+                && diagnostic.message.contains("knockout")
+        }),
+        "knockout groups should be reported as unsupported"
+    );
+}
+
+#[test]
+fn diagnoses_unsupported_soft_masks() {
+    let resources = dictionary! {
+        "ExtGState" => dictionary! {
+            "GS1" => dictionary! {
+                "SMask" => dictionary! { "S" => "Luminosity", "G" => dictionary! {} }
+            }
+        }
+    };
+    let mut reader = HayroPdfDocument::open_bytes(single_page_with_content(
+        "/GS1 gs 0 0 10 10 re f",
+        Some(resources),
+    ))
+    .expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert_eq!(
+        page.content
+            .root
+            .children
+            .iter()
+            .map(count_paths)
+            .sum::<usize>(),
+        1
+    );
+    assert!(
+        page.content.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == DiagnosticCode::Unsupported && diagnostic.message.contains("SMask")
+        }),
+        "soft masks should be reported as unsupported"
     );
 }
 

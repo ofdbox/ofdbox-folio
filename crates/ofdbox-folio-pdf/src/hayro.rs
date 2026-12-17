@@ -681,6 +681,10 @@ struct State {
     rise: f64,
     /// One diagnostic per page when a text rendering mode also requests a glyph clip.
     text_clip_warned: bool,
+    /// One diagnostic per page when an ExtGState soft mask is encountered.
+    smask_warned: bool,
+    /// One diagnostic per page when a knockout transparency group is encountered.
+    knockout_warned: bool,
     /// Optional content groups hidden by the catalog default configuration.
     hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
     /// Marked-content stack; `true` entries skip drawing until their `EMC`.
@@ -769,6 +773,8 @@ impl Default for State {
             text_render_mode: 0,
             rise: 0.0,
             text_clip_warned: false,
+            smask_warned: false,
+            knockout_warned: false,
             hidden_ocgs: Arc::new(HashSet::new()),
             ocg_stack: Vec::new(),
             fill_space: ColorSpace::default(),
@@ -5605,6 +5611,18 @@ fn execute(
                     && let Some(ext) = resources.ext_g_states.get::<Dict<'_>>(name.as_ref())
                 {
                     apply_graphics_state(&ext, state);
+                    if let Some(mask) = ext.get::<Object<'_>>(b"SMask")
+                        && !matches!(mask, Object::Null(_))
+                        && !matches!(&mask, Object::Name(value) if value.as_ref() == b"None")
+                        && !state.smask_warned
+                    {
+                        state.smask_warned = true;
+                        diagnose(
+                            scene,
+                            DiagnosticCode::Unsupported,
+                            "ExtGState soft mask (/SMask) is not implemented; painting without it",
+                        );
+                    }
                 }
             }
             b"Do" => {
@@ -5670,18 +5688,28 @@ fn execute(
                                 }));
                             }
                         }
-                        let isolated =
-                            stream
-                                .dict()
-                                .get::<Dict<'_>>(b"Group")
-                                .is_some_and(|group| {
-                                    group
-                                        .get::<Name<'_>>(b"S")
-                                        .is_some_and(|subtype| subtype.as_ref() == b"Transparency")
-                                        && group.get::<Object<'_>>(b"I").is_some_and(|flag| {
-                                            matches!(flag, Object::Boolean(true))
-                                        })
-                                });
+                        let group = stream.dict().get::<Dict<'_>>(b"Group");
+                        if group
+                            .as_ref()
+                            .and_then(|group| group.get::<Object<'_>>(b"K"))
+                            .is_some_and(|flag| matches!(flag, Object::Boolean(true)))
+                            && !state.knockout_warned
+                        {
+                            state.knockout_warned = true;
+                            diagnose(
+                                scene,
+                                DiagnosticCode::Unsupported,
+                                "transparency group knockout (/K true) is not implemented; painting as non-knockout",
+                            );
+                        }
+                        let isolated = group.as_ref().is_some_and(|group| {
+                            group
+                                .get::<Name<'_>>(b"S")
+                                .is_some_and(|subtype| subtype.as_ref() == b"Transparency")
+                                && group
+                                    .get::<Object<'_>>(b"I")
+                                    .is_some_and(|flag| matches!(flag, Object::Boolean(true)))
+                        });
                         let before = scene.root.children.len();
                         if let Ok(data) = stream.decoded_data() {
                             execute(

@@ -65,7 +65,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   renderers; the wgpu renderer falls back to CPU rendering for scenes containing
   non-normal blend modes or isolated groups. Form XObjects with
   `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
-  masks and knockout transparency group semantics are not implemented.
+  masks and knockout transparency group semantics are not implemented; pages using them
+  paint without those effects and record an `Unsupported` diagnostic.
 - Colour support is approximate: DeviceN with non-PostScript tint transforms is not
   handled, and ICC profiles are not applied (ICCBased uses `/Alternate` when present or
   falls back to its component count); CMYK/spot colours use the simple device model.
