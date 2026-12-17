@@ -6,11 +6,12 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    BlendMode, DocumentSource, Element, ImageElement, LineCap, LineJoin, LinkTarget, Paint,
-    PathElement, Rect, TextElement,
+    BlendMode, DiagnosticCode, DocumentSource, Element, ImageElement, LineCap, LineJoin,
+    LinkTarget, Paint, PathElement, Rect, TextElement,
 };
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
+use ofdbox_folio_render::{CpuRenderer, RasterTarget};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
 
@@ -1679,4 +1680,50 @@ fn paints_strokes_with_tiling_patterns() {
         .expect("stroke pattern clip bounds");
     assert!((bounds.width - 50.0).abs() < 0.05, "{bounds:?}");
     assert!((bounds.height - 2.0).abs() < 0.05, "{bounds:?}");
+}
+
+#[test]
+fn clips_page_contents_from_glyph_outlines() {
+    let bytes = fixture_page_with_content(
+        "q BT /Arial 24 Tf 1 0 0 1 40 120 Tm 7 Tr [<002b>] TJ ET 0 0 1 rg 0 0 200 400 re f Q",
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert!(
+        !page
+            .content
+            .diagnostics
+            .iter()
+            .any(
+                |diagnostic| diagnostic.code == DiagnosticCode::Approximation
+                    && diagnostic.message.contains("glyph clipping")
+            ),
+        "glyph clip should be built from outlines"
+    );
+    let bounds = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(first_clip_bounds)
+        .expect("glyph clip path");
+    assert!(bounds.width > 0.0 && bounds.height > 0.0, "{bounds:?}");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let data = target.data();
+    let blue = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[2] > 200 && pixel[0] < 50 && pixel[1] < 50 && pixel[3] > 0)
+        .count();
+    let total = data.len() / 4;
+    assert!(blue > 0, "clipped fill should be visible inside the glyph");
+    assert!(
+        blue < total / 10,
+        "clipped fill should be limited to glyph outlines: {blue}/{total}"
+    );
 }

@@ -3632,12 +3632,14 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
     if glyphs.is_empty() {
         return;
     }
-    let run = Arc::new(GlyphRun::new(text, glyphs, clusters));
     let transform = Matrix::scale(state.horizontal_scale, 1.0)
         .then(Matrix::scale(1.0, -1.0))
         .then(state.text_matrix)
         .then(state.ctm);
     let mode = state.text_render_mode;
+    let clip_path =
+        (mode >= 4).then(|| glyph_outline_path(face, &glyphs, state.font_size, transform));
+    let run = Arc::new(GlyphRun::new(text, glyphs, clusters));
     let fill = matches!(mode, 0 | 2 | 4 | 6).then(|| {
         Paint::Color(Rgba::new(
             state.fill.r,
@@ -3655,14 +3657,6 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         )),
         style: stroke_style(state),
     });
-    if mode >= 4 && !state.text_clip_warned {
-        state.text_clip_warned = true;
-        diagnose(
-            scene,
-            DiagnosticCode::Approximation,
-            "PDF text rendering mode includes glyph clipping; the clip was not applied",
-        );
-    }
     let element = TextElement {
         font: Arc::clone(&font.asset),
         font_size: state.font_size,
@@ -3672,7 +3666,86 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
         stroke,
     };
     push_element(scene, state, Element::Text(element));
+    if let Some(clip_path) = clip_path {
+        if clip_path.is_empty() {
+            if !state.text_clip_warned {
+                state.text_clip_warned = true;
+                diagnose(
+                    scene,
+                    DiagnosticCode::Approximation,
+                    "PDF text rendering mode includes glyph clipping; no glyph outlines were available",
+                );
+            }
+        } else {
+            state.clips.push(Arc::new(Clip {
+                path: Arc::new(clip_path),
+                rule: FillRule::NonZero,
+            }));
+        }
+    }
     state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
+}
+
+struct GlyphPathBuilder<'a> {
+    path: &'a mut Path,
+    transform: Matrix,
+}
+
+impl GlyphPathBuilder<'_> {
+    fn point(&self, x: f32, y: f32) -> Point {
+        let point = self
+            .transform
+            .transform_point(Point::new(f64::from(x), f64::from(y)));
+        Point::new(point.x, point.y)
+    }
+}
+
+impl ttf_parser::OutlineBuilder for GlyphPathBuilder<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path.move_to(self.point(x, y));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path.line_to(self.point(x, y));
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.path.quadratic_to(self.point(x1, y1), self.point(x, y));
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.path
+            .cubic_to(self.point(x1, y1), self.point(x2, y2), self.point(x, y));
+    }
+
+    fn close(&mut self) {
+        self.path.close();
+    }
+}
+
+fn glyph_outline_path(
+    face: &Face<'_>,
+    glyphs: &[Glyph],
+    font_size: f64,
+    transform: Matrix,
+) -> Path {
+    let units = f64::from(face.units_per_em());
+    let scale = font_size / units;
+    let mut path = Path::new();
+    for glyph in glyphs {
+        let Some(glyph_id) = u16::try_from(glyph.id).ok() else {
+            continue;
+        };
+        let glyph_transform = Matrix::scale(scale, -scale)
+            .then(Matrix::translate(glyph.x, glyph.y))
+            .then(transform);
+        let mut builder = GlyphPathBuilder {
+            path: &mut path,
+            transform: glyph_transform,
+        };
+        let _ = face.outline_glyph(ttf_parser::GlyphId(glyph_id), &mut builder);
+    }
+    path
 }
 
 fn transformed_path(path: &Path, matrix: Matrix) -> Path {

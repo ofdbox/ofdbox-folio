@@ -27,8 +27,8 @@ let bytes = write_fixed(&fixed, &PdfOptions::default())?;
 ### Reading Coverage
 
 Paths with line width, cap, join, miter limit and dashes (including `ExtGState` line state);
-text (Identity-H and simple fonts, `ToUnicode`, text render modes, character spacing,
-horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
+text (Identity-H and simple fonts, `ToUnicode`, text render modes including glyph clipping,
+character spacing, horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
 `sh` and PatternType 2 shadings: axial/radial gradients, type-1 function shadings
 sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and mesh
 shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x64
@@ -69,9 +69,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   falls back to its component count); CMYK/spot colours use the simple device model.
   Lab, Indexed, Pattern fill colour spaces and PostScript multi-component DeviceN are
   supported, and separation tints resolve through their alternate space.
-- Type 3 fonts and vertical Type0 writing are not read; text rendering modes that also
-  clip glyphs are rendered without the text clip and record one approximation diagnostic
-  per page.
+- Type 3 fonts and vertical Type0 writing are not read; text rendering modes 4-7 add glyph
+  outlines to the clipping path when the font program can be outlined, otherwise the clip
+  is skipped and one approximation diagnostic is recorded per page.
 - URI and internal GoTo link annotations are read into `Page::links`; `/AP /N` appearance
   streams are rendered with `/AS` state selection (including Widget appearances), while
   Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata and signature
