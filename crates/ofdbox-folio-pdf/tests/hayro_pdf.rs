@@ -6,8 +6,8 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    BlendMode, DocumentSource, Element, LineCap, LineJoin, LinkTarget, Paint, PathElement,
-    TextElement,
+    BlendMode, DocumentSource, Element, ImageElement, LineCap, LineJoin, LinkTarget, Paint,
+    PathElement, TextElement,
 };
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
@@ -359,6 +359,14 @@ fn has_isolated(element: &Element) -> bool {
     match element {
         Element::Group(group) => group.isolated || group.children.iter().any(has_isolated),
         _ => false,
+    }
+}
+
+fn find_image(element: &Element) -> Option<&ImageElement> {
+    match element {
+        Element::Image(image) => Some(image),
+        Element::Group(group) => group.children.iter().find_map(find_image),
+        _ => None,
     }
 }
 
@@ -1024,4 +1032,47 @@ fn wraps_isolated_transparency_form_groups() {
         page.content.root.children.iter().any(has_isolated),
         "isolated Form group should become an isolated Group"
     );
+}
+
+#[test]
+fn samples_type1_shadings_into_images() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let function_id = document.add_object(Stream::new(
+        dictionary! { "FunctionType" => 4 },
+        b"{ pop pop 1 0 0 }".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! {
+                "S1" => dictionary! {
+                    "ShadingType" => 1,
+                    "ColorSpace" => "DeviceRGB",
+                    "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+                    "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+                    "Function" => Object::Reference(function_id)
+                }
+            }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let image = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_image)
+        .expect("type 1 shading image");
+    assert_eq!(image.image.pixel_width, 32);
+    assert_eq!(image.image.pixel_height, 32);
 }

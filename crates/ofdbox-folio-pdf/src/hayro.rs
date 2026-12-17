@@ -1143,6 +1143,139 @@ fn matrix_from_dict(dict: &Dict<'_>, key: &[u8]) -> Matrix {
         .unwrap_or(Matrix::IDENTITY)
 }
 
+/// Samples a type-1 (function) shading into a small image.
+fn shading_type1_dict(
+    shading: &Dict<'_>,
+    next_asset_id: &Cell<u64>,
+) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    let kind = shading
+        .get::<Object<'_>>(b"ShadingType")
+        .and_then(|object| number_of(&object))? as i64;
+    if kind != 1 {
+        return None;
+    }
+    let domain: Vec<f64> = shading
+        .get::<Array<'_>>(b"Domain")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![0.0, 1.0, 0.0, 1.0]);
+    if domain.len() < 4 {
+        return None;
+    }
+    let function = shading.get::<Object<'_>>(b"Function")?;
+    let space = shading
+        .get::<Object<'_>>(b"ColorSpace")
+        .map(|object| color_space_from_object(&object));
+    let width = 32_u32;
+    let height = 32_u32;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for py in 0..height {
+        for px in 0..width {
+            let x = domain[0] + (f64::from(px) + 0.5) / f64::from(width) * (domain[1] - domain[0]);
+            let y = domain[3] - (f64::from(py) + 0.5) / f64::from(height) * (domain[3] - domain[2]);
+            let values = sample_function_2d(&function, x, y)?;
+            let color = space
+                .as_ref()
+                .and_then(|space| rgba_for_space(space, &values))
+                .or_else(|| rgba_from_components(&values))?;
+            rgba.extend_from_slice(&[color.r, color.g, color.b, 255]);
+        }
+    }
+    let png = encode_png_rgba(width, height, &rgba);
+    let id = next_asset_id.get() + 1;
+    next_asset_id.set(id);
+    let image = Arc::new(
+        ImageAsset::new(ImageFormat::Png, Arc::from(png), width, height).with_id(AssetId::new(id)),
+    );
+    let matrix = matrix_from_dict(shading, b"Matrix");
+    let local = Matrix::new(
+        (domain[1] - domain[0]) / f64::from(width),
+        0.0,
+        0.0,
+        -(domain[3] - domain[2]) / f64::from(height),
+        domain[0],
+        domain[3],
+    );
+    Some((
+        image,
+        Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+        local.then(matrix),
+    ))
+}
+
+fn shading_type1(
+    shadings: &Dict<'_>,
+    name: &[u8],
+    next_asset_id: &Cell<u64>,
+) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    let object = shadings.get::<Object<'_>>(name)?;
+    let shading = match &object {
+        Object::Dict(dictionary) => dictionary,
+        Object::Stream(stream) => stream.dict(),
+        _ => return None,
+    };
+    shading_type1_dict(shading, next_asset_id)
+}
+
+fn shading_type1_pattern(
+    patterns: &Dict<'_>,
+    name: &[u8],
+    state: &State,
+    next_asset_id: &Cell<u64>,
+) -> Option<PatternPaint> {
+    let pattern = patterns.get::<Stream<'_>>(name)?;
+    let dict = pattern.dict();
+    let kind = dict
+        .get::<Object<'_>>(b"PatternType")
+        .and_then(|object| number_of(&object))?;
+    if (kind - 2.0).abs() > f64::EPSILON {
+        return None;
+    }
+    let shading_object = dict.get::<Object<'_>>(b"Shading")?;
+    let shading = match &shading_object {
+        Object::Dict(dictionary) => dictionary,
+        Object::Stream(stream) => stream.dict(),
+        _ => return None,
+    };
+    let (image, rect, transform) = shading_type1_dict(shading, next_asset_id)?;
+    let pattern_matrix = matrix_from_dict(dict, b"Matrix");
+    let transform = transform.then(pattern_matrix).then(state.ctm);
+    let group = Group {
+        children: vec![Element::Image(ImageElement {
+            image,
+            rect,
+            transform,
+            alpha: state.fill_alpha,
+        })],
+        ..Group::default()
+    };
+    Some(PatternPaint::Tiling(Arc::new(group)))
+}
+
+fn sample_function_2d(object: &Object<'_>, x: f64, y: f64) -> Option<Vec<f64>> {
+    let Object::Stream(stream) = object else {
+        return None;
+    };
+    let kind = stream
+        .dict()
+        .get::<Object<'_>>(b"FunctionType")
+        .and_then(|object| number_of(&object))?;
+    if (kind - 4.0).abs() > f64::EPSILON {
+        return None;
+    }
+    let data = stream.decoded_data().ok()?;
+    let start = data.iter().position(|byte| *byte == b'{')?;
+    let end = data
+        .iter()
+        .rposition(|byte| *byte == b'}')
+        .unwrap_or(data.len());
+    evaluate_postscript(&data[start + 1..end], &[x, y])
+}
+
 /// Resolves a PatternType 2 gradient pattern into its paint, extent and transform.
 fn shading_pattern(
     patterns: &Dict<'_>,
@@ -3629,6 +3762,14 @@ fn execute(
                     ) {
                         state.fill_pattern = Some(PatternPaint::Tiling(Arc::new(group)));
                         pattern_selected = true;
+                    } else if let Some(pattern) = shading_type1_pattern(
+                        &resources.patterns,
+                        name.as_slice(),
+                        state,
+                        next_asset_id,
+                    ) {
+                        state.fill_pattern = Some(pattern);
+                        pattern_selected = true;
                     } else if let Some((paint, area, transform)) =
                         shading_pattern(&resources.patterns, name.as_slice(), state)
                     {
@@ -3955,29 +4096,43 @@ fn execute(
                 }
             }
             b"sh" => {
-                if let Some(Object::Name(name)) = operands.first().copied()
-                    && let Some((paint, area, matrix)) =
+                if let Some(Object::Name(name)) = operands.first().copied() {
+                    if let Some((image, rect, transform)) =
+                        shading_type1(&resources.shadings, name.as_ref(), next_asset_id)
+                    {
+                        push_element(
+                            scene,
+                            state,
+                            Element::Image(ImageElement {
+                                image,
+                                rect,
+                                transform: transform.then(state.ctm),
+                                alpha: state.fill_alpha,
+                            }),
+                        );
+                    } else if let Some((paint, area, matrix)) =
                         shading_paint(&resources.shadings, name.as_ref())
-                {
-                    // The clip pushed by `W n` limits the paint; the rectangle covers
-                    // the shading own extent so the gradient coordinates stay meaningful.
-                    let mut path = Path::new();
-                    path.move_to(Point::new(area.x, area.y));
-                    path.line_to(Point::new(area.x + area.width, area.y));
-                    path.line_to(Point::new(area.x + area.width, area.y + area.height));
-                    path.line_to(Point::new(area.x, area.y + area.height));
-                    path.close();
-                    push_element(
-                        scene,
-                        state,
-                        Element::Path(PathElement {
-                            path: Arc::new(path),
-                            transform: matrix.then(state.ctm),
-                            fill: Some(paint),
-                            stroke: None,
-                            rule: FillRule::NonZero,
-                        }),
-                    );
+                    {
+                        // The clip pushed by `W n` limits the paint; the rectangle covers
+                        // the shading own extent so the gradient coordinates stay meaningful.
+                        let mut path = Path::new();
+                        path.move_to(Point::new(area.x, area.y));
+                        path.line_to(Point::new(area.x + area.width, area.y));
+                        path.line_to(Point::new(area.x + area.width, area.y + area.height));
+                        path.line_to(Point::new(area.x, area.y + area.height));
+                        path.close();
+                        push_element(
+                            scene,
+                            state,
+                            Element::Path(PathElement {
+                                path: Arc::new(path),
+                                transform: matrix.then(state.ctm),
+                                fill: Some(paint),
+                                stroke: None,
+                                rule: FillRule::NonZero,
+                            }),
+                        );
+                    }
                 }
             }
             _ => {}
