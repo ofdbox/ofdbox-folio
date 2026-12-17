@@ -902,7 +902,7 @@ fn scale_block(block: &mut Block, scale: f64) {
                 scale_inline(inline, scale);
             }
             if let Some(mark) = paragraph.mark.as_mut() {
-                mark.size = scale_twips(mark.size, scale);
+                mark.size = scale_font_size(mark.size, scale);
             }
         }
         Block::Table(table) => {
@@ -919,7 +919,7 @@ fn scale_block(block: &mut Block, scale: f64) {
 
 fn scale_inline(inline: &mut Inline, scale: f64) {
     match inline {
-        Inline::Text(run) => run.style.size = scale_twips(run.style.size, scale),
+        Inline::Text(run) => run.style.size = scale_font_size(run.style.size, scale),
         Inline::Link(link) => {
             for inner in &mut link.runs {
                 scale_inline(inner, scale);
@@ -927,6 +927,12 @@ fn scale_inline(inline: &mut Inline, scale: f64) {
         }
         _ => {}
     }
+}
+
+/// PowerPoint rounds an auto-fit font size to a whole point.
+fn scale_font_size(value: Twips, scale: f64) -> Twips {
+    let points = (value.0 as f64 / 20.0 * scale).round().max(0.5);
+    Twips::from_pt(points)
 }
 
 fn scale_twips(value: Twips, scale: f64) -> Twips {
@@ -2510,6 +2516,22 @@ mod tests {
             ctx.diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.message.contains("18 pt"))
+        );
+    }
+
+    #[test]
+    fn an_autofit_scale_snaps_font_sizes_to_whole_points() {
+        assert_eq!(
+            super::scale_font_size(Twips::from_pt(44.0), 0.9),
+            Twips::from_pt(40.0)
+        );
+        assert_eq!(
+            super::scale_font_size(Twips::from_pt(32.0), 0.925),
+            Twips::from_pt(30.0)
+        );
+        assert_eq!(
+            super::scale_font_size(Twips::from_pt(32.0), 0.625),
+            Twips::from_pt(20.0)
         );
     }
 

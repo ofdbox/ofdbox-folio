@@ -1130,13 +1130,15 @@ impl<'a> Engine<'a> {
         let mut style = style;
         if style.space_before_lines.is_some() || style.space_after_lines.is_some() {
             let empty = LineSpan { start: 0, end: 0 };
-            let single = self.max_size(&pieces, &empty) * self.font_metrics(&pieces, &empty).1;
-            // PowerPoint's percentage paragraph spacing follows the line-spacing
-            // multiple (its single spacing is a `MultipleEm(1.0)`); Word's
-            // `w:beforeLines` does not, and Word never uses `MultipleEm`.
+            let size = self.max_size(&pieces, &empty);
+            let single = size * self.font_metrics(&pieces, &empty).1;
+            // PowerPoint's percentage paragraph spacing follows the line height
+            // (at least 1.2 times the font size) and its line-spacing multiple
+            // (single spacing is a `MultipleEm(1.0)`); Word's `w:beforeLines`
+            // does not, and Word never uses `MultipleEm`.
             let single = match style.line_spacing {
                 LineSpacing::MultipleEm(factor) if factor.is_finite() && factor > 0.0 => {
-                    single * factor
+                    single.max(size * 1.2) * factor
                 }
                 _ => single,
             };
