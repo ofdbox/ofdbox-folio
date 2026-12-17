@@ -7895,6 +7895,7 @@ fn der_common_name(name: &[u8]) -> Option<String> {
     None
 }
 
+#[derive(Clone)]
 struct CmsSignerCertificate {
     common_name: Option<String>,
     issuer_common_name: Option<String>,
@@ -7992,7 +7993,63 @@ fn certificate_serial_number(serial: &[u8]) -> Option<String> {
     Some(text)
 }
 
+fn trim_integer(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
+    if start == bytes.len() {
+        bytes.get(bytes.len().saturating_sub(1)..).unwrap_or(&[])
+    } else {
+        &bytes[start..]
+    }
+}
+
+fn cms_signer_issuer_serial(contents: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut position = 0usize;
+    let (tag, content) = der_tlv(contents, &mut position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let content_info = der_children(content)?;
+    let content_type = content_info.first()?;
+    if content_type.0 != 0x06
+        || content_type.1 != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]
+    {
+        return None;
+    }
+    let explicit = content_info.iter().find(|(tag, _)| *tag == 0xa0)?.1;
+    let mut signed_position = 0usize;
+    let (tag, signed_data) = der_tlv(explicit, &mut signed_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let signer_infos = der_children(signed_data)?
+        .into_iter()
+        .rev()
+        .find(|(tag, _)| *tag == 0x31)?
+        .1;
+    let mut signer_position = 0usize;
+    let (tag, signer_info) = der_tlv(signer_infos, &mut signer_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let signer_fields = der_children(signer_info)?;
+    let (sid_tag, sid) = signer_fields.get(1)?;
+    if *sid_tag != 0x30 {
+        return None;
+    }
+    let sid_fields = der_children(sid)?;
+    let (issuer_tag, issuer) = sid_fields.first()?;
+    let (serial_tag, serial) = sid_fields.get(1)?;
+    if *issuer_tag != 0x30 || *serial_tag != 0x02 {
+        return None;
+    }
+    Some((issuer.to_vec(), trim_integer(serial).to_vec()))
+}
+
 fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
+    let sid = cms_signer_issuer_serial(contents);
     let mut position = 0usize;
     let (tag, content) = der_tlv(contents, &mut position)?;
     if tag != 0x30 {
@@ -8016,6 +8073,7 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
         .find(|(tag, _)| *tag == 0xa0)?
         .1;
     let mut certificate_position = 0usize;
+    let mut fallback = None;
     while certificate_position < certificates.len() {
         let (tag, certificate) = der_tlv(certificates, &mut certificate_position)?;
         if tag != 0x30 {
@@ -8077,7 +8135,7 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
                 }
                 der_algorithm_oid(algorithm)
             });
-        return Some(CmsSignerCertificate {
+        let details = CmsSignerCertificate {
             common_name: der_common_name(subject),
             issuer_common_name: der_common_name(issuer),
             serial_number: certificate_serial_number(serial),
@@ -8085,9 +8143,18 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
             not_after,
             signature_algorithm,
             public_key_algorithm,
-        });
+        };
+        if let Some((sid_issuer, sid_serial)) = &sid
+            && sid_issuer.as_slice() == *issuer
+            && sid_serial.as_slice() == trim_integer(serial)
+        {
+            return Some(details);
+        }
+        if fallback.is_none() {
+            fallback = Some(details);
+        }
     }
-    None
+    fallback
 }
 
 fn cms_signer_info_details(contents: &[u8]) -> Option<(Option<DateTime>, Option<String>)> {
@@ -8268,11 +8335,28 @@ mod signature_digest_tests {
             ]
             .concat(),
         );
+        let sid_issuer = der_value(
+            0x30,
+            &der_value(
+                0x31,
+                &der_value(
+                    0x30,
+                    &[
+                        der_value(0x06, &[0x55_u8, 0x04, 0x03]),
+                        der_value(0x0c, b"Test CA"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
         let signer_info = der_value(
             0x30,
             &[
                 der_value(0x02, &[1]),
-                der_value(0x30, &[]),
+                der_value(
+                    0x30,
+                    &[sid_issuer.clone(), der_value(0x02, &[0x01, 0x02, 0xab])].concat(),
+                ),
                 digest_algorithm,
                 der_value(0xa0, &[attribute, signing_time_attribute].concat()),
                 rsa_algorithm.clone(),
@@ -8293,7 +8377,7 @@ mod signature_digest_tests {
                 ),
             )
         };
-        let issuer = name(b"Test CA");
+        let issuer = sid_issuer;
         let subject = name(b"Test Signer");
         let tbs_certificate = der_value(
             0x30,
@@ -8314,6 +8398,22 @@ mod signature_digest_tests {
             ]
             .concat(),
         );
+        let decoy_tbs = der_value(
+            0x30,
+            &[
+                der_value(0x02, &[1]),
+                rsa_algorithm.clone(),
+                name(b"Other CA"),
+                der_value(0x30, &[]),
+                name(b"Other Signer"),
+                der_value(0x30, &[]),
+            ]
+            .concat(),
+        );
+        let decoy = der_value(
+            0x30,
+            &[decoy_tbs, rsa_algorithm.clone(), der_value(0x04, &[])].concat(),
+        );
         let certificate = der_value(
             0x30,
             &[tbs_certificate, rsa_algorithm, der_value(0x04, &[])].concat(),
@@ -8324,7 +8424,7 @@ mod signature_digest_tests {
                 der_value(0x02, &[1]),
                 der_value(0x31, &[]),
                 der_value(0x30, &[]),
-                der_value(0xa0, &certificate),
+                der_value(0xa0, &[decoy, certificate].concat()),
                 der_value(0x31, &signer_info),
             ]
             .concat(),
