@@ -1004,3 +1004,27 @@ fn opens_permission_only_encrypted_pdf() {
     let document = open_reader(bytes, None).expect("open");
     assert_eq!(document.info().page_count, 1);
 }
+
+#[test]
+fn tiny_path_transforms_keep_their_scale() {
+    let mut path = Path::new();
+    path.move_to(Point::new(0.0, 0.0));
+    path.line_to(Point::new(1_000_000.0, 0.0));
+    path.line_to(Point::new(1_000_000.0, 500_000.0));
+    path.line_to(Point::new(0.0, 500_000.0));
+    path.close();
+    let mut group = Group::new(Matrix::new(0.000012, 0.0, 0.0, 0.000012, 10.0, 20.0));
+    group.children.push(Element::Path(PathElement {
+        path: Arc::new(path),
+        transform: Matrix::IDENTITY,
+        fill: Some(Paint::Color(Rgba::from_rgb(0, 128, 0))),
+        stroke: None,
+        rule: FillRule::NonZero,
+    }));
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(group));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("0.000012"), "tiny scale was rounded away");
+    assert!(text.contains("0 0.502 0 rg"));
+}
