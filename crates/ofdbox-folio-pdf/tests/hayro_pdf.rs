@@ -4713,7 +4713,7 @@ fn inherits_acroform_field_metadata_from_parents() {
 #[test]
 fn renders_type3_glyph_procedures_as_vectors() {
     let (mut document, pages_id, pages) = blank_document(1);
-    let glyph_id = document.add_object(Stream::new(
+    let glyph_form_id = document.add_object(Stream::new(
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Form",
@@ -4721,6 +4721,7 @@ fn renders_type3_glyph_procedures_as_vectors() {
         },
         b"0 0 1000 1000 re f".to_vec(),
     ));
+    let glyph_id = document.add_object(Stream::new(dictionary! {}, b"/Glyph Do".to_vec()));
     let font_id = document.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type3",
@@ -4737,7 +4738,9 @@ fn renders_type3_glyph_procedures_as_vectors() {
         "FirstChar" => 65,
         "LastChar" => 65,
         "Widths" => vec![1000.into()],
-        "Resources" => dictionary! {}
+        "Resources" => dictionary! {
+            "XObject" => dictionary! { "Glyph" => Object::Reference(glyph_form_id) }
+        }
     });
     let content_id = document.add_object(Stream::new(
         dictionary! {},

@@ -874,6 +874,7 @@ enum PatternPaint {
 
 #[derive(Clone)]
 struct Type3Font {
+    name: Vec<u8>,
     char_procs: HashMap<u32, Arc<[u8]>>,
     widths: Option<Vec<f64>>,
     first_char: u32,
@@ -4793,6 +4794,7 @@ fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> 
         Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)
     };
     Some(Arc::new(Type3Font {
+        name: name.as_ref().to_vec(),
         char_procs: procs,
         widths,
         first_char,
@@ -5437,6 +5439,12 @@ fn show_type3_text(
         return;
     }
     let mode = state.text_render_mode;
+    let glyph_resources = resources
+        .fonts
+        .get::<Dict<'_>>(font.name.as_slice())
+        .and_then(|dict| dict.get::<Dict<'_>>(b"Resources"))
+        .map(Resources::new);
+    let glyph_resources = glyph_resources.as_ref().unwrap_or(resources);
     let mut x = 0.0;
     for code in bytes.iter().map(|byte| u32::from(*byte)) {
         let width = font
@@ -5481,7 +5489,7 @@ fn show_type3_text(
             glyph_state.clips.clear();
             execute(
                 data,
-                resources,
+                glyph_resources,
                 &mut glyph_state,
                 &mut glyph_scene,
                 fonts,
