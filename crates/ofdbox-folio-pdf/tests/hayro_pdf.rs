@@ -1916,6 +1916,18 @@ fn reads_acroform_fields_and_signatures() {
         info.signatures[0].signed_at.as_deref(),
         Some("D:20260101120000Z")
     );
+    assert_eq!(
+        info.signatures[0].signed_at_datetime,
+        Some(DateTime {
+            year: 2026,
+            month: 1,
+            day: 1,
+            hour: 12,
+            minute: 0,
+            second: 0,
+            utc_offset_minutes: 0
+        })
+    );
     assert_eq!(info.signatures[0].byte_range, Some([0, 10, 20, 30]));
     assert!(!info.signatures[0].covers_whole_file);
     assert_eq!(info.signatures[0].contents_bytes, 3);

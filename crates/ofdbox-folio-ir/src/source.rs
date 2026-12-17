@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::asset::AttachmentId;
 use crate::fixed::{FixedDocument, OutlineItem, Page, PageInfo};
 use crate::geometry::Rect;
-use crate::meta::{AttachmentInfo, Metadata};
+use crate::meta::{AttachmentInfo, DateTime, Metadata};
 
 /// Source document format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -168,6 +168,8 @@ pub struct SignatureInfo {
     pub sub_filter: Option<String>,
     /// Signing time string (`M`).
     pub signed_at: Option<String>,
+    /// Parsed signing time (`M`) as a PDF date.
+    pub signed_at_datetime: Option<DateTime>,
     /// Byte range covered by the signature (`/ByteRange`).
     pub byte_range: Option<[i64; 4]>,
     /// Length of the raw signature contents in bytes.

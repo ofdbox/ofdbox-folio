@@ -497,6 +497,10 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
             }
         }
     }
+    let signed_at = signature
+        .get::<Object<'_>>(b"M")
+        .and_then(|object| pdf_object_text(&object));
+    let signed_at_datetime = signed_at.as_deref().and_then(parse_pdf_date);
     SignatureInfo {
         name: signature
             .get::<Object<'_>>(b"Name")
@@ -508,9 +512,8 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         sub_filter: signature
             .get::<Object<'_>>(b"SubFilter")
             .and_then(|object| pdf_object_text(&object)),
-        signed_at: signature
-            .get::<Object<'_>>(b"M")
-            .and_then(|object| pdf_object_text(&object)),
+        signed_at,
+        signed_at_datetime,
         byte_range,
         contents_bytes,
         reason: signature
