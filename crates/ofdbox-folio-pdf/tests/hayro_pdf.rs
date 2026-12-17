@@ -2692,3 +2692,62 @@ fn converts_icc_curve_only_ab_profile_colors() {
         colors[1]
     );
 }
+
+#[test]
+fn applies_color_key_image_masks() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let image_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 2,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceRGB",
+            "Mask" => Object::Array(vec![
+                255.into(), 255.into(), 0.into(), 0.into(), 0.into(), 0.into()
+            ])
+        },
+        vec![255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255],
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q 20 0 0 20 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let data = target.data();
+    let pixels = data.as_chunks::<4>().0;
+    let red = pixels
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 50 && pixel[2] < 50)
+        .count();
+    let blue = pixels
+        .iter()
+        .filter(|pixel| pixel[0] < 50 && pixel[1] < 50 && pixel[2] > 200)
+        .count();
+    assert_eq!(red, 0, "masked red pixels should be transparent");
+    assert!(
+        blue > 10,
+        "unmasked blue pixels should remain visible: {blue}"
+    );
+}

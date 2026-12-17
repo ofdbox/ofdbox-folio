@@ -5190,6 +5190,57 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
 }
 
 /// Decodes a stencil `/Mask` into a grayscale asset the renderer multiplies in.
+fn color_key_mask_asset(
+    stream: &Stream<'_>,
+    dict: &Dict<'_>,
+    ranges: &Array<'_>,
+) -> Option<ImageAsset> {
+    let width = dict
+        .get::<Object<'_>>(b"Width")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as usize;
+    let height = dict
+        .get::<Object<'_>>(b"Height")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let bits = dict
+        .get::<Object<'_>>(b"BitsPerComponent")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(8.0) as u32;
+    let space = image_color_space(dict)?;
+    let components = space.components() as usize;
+    let values: Vec<f64> = ranges
+        .iter::<Object<'_>>()
+        .filter_map(|object| number_of(&object))
+        .collect();
+    if values.len() < components * 2 {
+        return None;
+    }
+    let data = stream.decoded_data().ok()?;
+    let samples = unpack_samples(&data, width, height, bits, components)?;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for pixel in samples.chunks_exact(components) {
+        let masked = (0..components).all(|index| {
+            let lower = values[2 * index].min(values[2 * index + 1]);
+            let upper = values[2 * index].max(values[2 * index + 1]);
+            let sample = f64::from(pixel[index]);
+            sample >= lower && sample <= upper
+        });
+        let value = if masked { 0 } else { 255 };
+        rgba.extend_from_slice(&[value, value, value, 255]);
+    }
+    let encoded = encode_png_rgba(width as u32, height as u32, &rgba);
+    Some(ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(encoded),
+        width as u32,
+        height as u32,
+    ))
+}
+
 fn stencil_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     let dict = stream.dict();
     let width = dict
@@ -5453,6 +5504,11 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
         // A stencil `/Mask` selects which pixels of the image exist at all. Ignoring
         // it painted the filler colour stored under the transparent region.
         match stencil_mask_asset(&mask_stream) {
+            Some(mask) => asset.with_mask(Arc::new(mask)),
+            None => asset,
+        }
+    } else if let Some(mask_ranges) = dict.get::<Array<'_>>(b"Mask") {
+        match color_key_mask_asset(stream, dict, &mask_ranges) {
             Some(mask) => asset.with_mask(Arc::new(mask)),
             None => asset,
         }

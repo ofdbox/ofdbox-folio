@@ -29,7 +29,7 @@ let bytes = write_fixed(&fixed, &PdfOptions::default())?;
 Paths with line width, cap, join, miter limit and dashes (including `ExtGState` line state);
 text (Identity-H and simple fonts, `ToUnicode`, text render modes including glyph clipping,
 character spacing, horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000,
-calibrated/ICC matrix colour and `/SMask`/`/Mask`);
+calibrated/ICC matrix colour, color-key `/Mask` arrays and `/SMask`/`/Mask`);
 `sh` and PatternType 2 shadings: axial/radial gradients, type-1 function shadings
 sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and mesh
 shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x64
@@ -87,6 +87,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with PostScript calculator or Type 0 sampled tint transforms
   are supported, and separation tints resolve through their alternate space.
+- Image color-key `/Mask` arrays are applied to uncompressed or Flate-encoded sample
+  streams; masks on DCT/JPX-coded image streams are not applied.
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes 4-7 add glyph
   outlines to the clipping path when the font program can be outlined, otherwise the clip
   is skipped and one approximation diagnostic is recorded per page.
