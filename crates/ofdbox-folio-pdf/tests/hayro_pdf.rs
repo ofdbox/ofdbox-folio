@@ -1084,6 +1084,47 @@ fn honors_ocg_base_state_off_and_on_list() {
         .expect("reset visible rect");
     assert!(reset_bounds.x > 15.0, "{reset_bounds:?}");
     assert!(!reader.select_optional_content_configuration(Some("Missing")));
+    assert!(reader.set_optional_content_group_visibility("One", true));
+    let page = reader.load_page(0).expect("page with toggled group");
+    assert_eq!(
+        page.content
+            .root
+            .children
+            .iter()
+            .map(count_paths)
+            .sum::<usize>(),
+        2
+    );
+    assert!(reader.set_optional_content_group_visibility("Two", false));
+    let page = reader.load_page(0).expect("page with hidden group");
+    let toggled_bounds = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .and_then(|path| path.path.bounds())
+        .expect("toggled visible rect");
+    assert!(toggled_bounds.x < 5.0, "{toggled_bounds:?}");
+    assert_eq!(
+        page.content
+            .root
+            .children
+            .iter()
+            .map(count_paths)
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(
+        reader
+            .info()
+            .optional_content_groups
+            .iter()
+            .map(|group| group.visible)
+            .collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    assert!(!reader.set_optional_content_group_visibility("Missing", true));
 }
 
 #[test]

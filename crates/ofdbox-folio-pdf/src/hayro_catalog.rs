@@ -45,6 +45,8 @@ pub(crate) struct CatalogData {
     pub(crate) annotations: Vec<AnnotationInfo>,
     /// AcroForm document-level flags.
     pub(crate) acroform: AcroFormInfo,
+    /// Optional content group object ids keyed by display name.
+    pub(crate) ocg_ids: HashMap<String, ObjectIdentifier>,
 }
 
 impl CatalogData {
@@ -61,6 +63,7 @@ impl CatalogData {
             ocg_config_hidden: HashMap::new(),
             annotations: Vec::new(),
             acroform: AcroFormInfo::default(),
+            ocg_ids: HashMap::new(),
         }
     }
 }
@@ -118,6 +121,11 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 }
             }
         }
+        data.ocg_ids = all
+            .iter()
+            .filter(|(_, name)| !name.is_empty())
+            .map(|(id, name)| (name.clone(), *id))
+            .collect();
         let names: HashMap<ObjectIdentifier, String> =
             all.iter().map(|(id, name)| (*id, name.clone())).collect();
         data.optional_content_groups = all

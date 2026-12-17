@@ -57,6 +57,7 @@ pub struct HayroPdfDocument {
     hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
     default_hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
     ocg_config_hidden: HashMap<String, Arc<HashSet<ObjectIdentifier>>>,
+    ocg_ids: HashMap<String, ObjectIdentifier>,
     next_asset_id: Cell<u64>,
     font_cache: FontCache,
     font_provider: Option<Box<dyn FontProvider>>,
@@ -234,6 +235,7 @@ impl HayroPdfDocument {
             hidden_ocgs: Arc::clone(&default_hidden_ocgs),
             default_hidden_ocgs,
             ocg_config_hidden,
+            ocg_ids: catalog.ocg_ids,
             next_asset_id: Cell::new(0),
             font_cache: RefCell::new(HashMap::new()),
             font_provider: None,
@@ -256,6 +258,30 @@ impl HayroPdfDocument {
                 None => false,
             },
         }
+    }
+
+    /// Toggles one optional content group by display name for subsequently loaded
+    /// pages, returning `false` when no group has that name.
+    pub fn set_optional_content_group_visibility(&mut self, name: &str, visible: bool) -> bool {
+        let Some(&id) = self.ocg_ids.get(name) else {
+            return false;
+        };
+        let mut hidden = (*self.hidden_ocgs).clone();
+        if visible {
+            hidden.remove(&id);
+        } else {
+            hidden.insert(id);
+        }
+        self.hidden_ocgs = Arc::new(hidden);
+        if let Some(group) = self
+            .info
+            .optional_content_groups
+            .iter_mut()
+            .find(|group| group.name == name)
+        {
+            group.visible = visible;
+        }
+        true
     }
 
     fn page(&self, index: usize) -> Result<&Page<'_>, PdfError> {

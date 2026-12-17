@@ -47,8 +47,8 @@ field metadata (flags, tooltips, options, default value,
 selected indices, default appearance, quadding, max length and widget
 placement/appearance state/rotation) and signature
 metadata (sub-filter, byte range, reason, location, contact info), optional content group and
-configuration metadata, membership dictionaries (`/OCGs`, `/P`, `/VE`) and default
-visibility.
+configuration metadata, membership dictionaries (`/OCGs`, `/P`, `/VE`), default
+visibility and individual group toggles.
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
 and resource tables.
 
@@ -89,7 +89,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
   metadata on `DocumentInfo` and selectable through the hayro document API; optional-content
-  membership dictionaries (`/OCGs`, `/P`, `/VE`) are evaluated, but viewer toggles are
+  membership dictionaries (`/OCGs`, `/P`, `/VE`) are evaluated and individual group
+  visibility can be toggled through the hayro document API, but viewer UI toggles are
   not exposed.
 - Page labels follow `/PageLabels` number trees (`/Nums` and `/Kids`).
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
