@@ -135,7 +135,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   (algorithm OIDs); signed `signingTime` and the SignerInfo signature algorithm are
   exposed as `cms_signing_time` and `cms_signature_algorithm`, and RSA PKCS#1 v1.5
   signatures over `signedAttrs` (or, when absent, over the detached `/ByteRange` content)
-  are verified against the matched certificate public key and exposed as `cms_signature_valid`; RSA certificate chains using CMS certificates plus `/DSS /Certs` are verified to a
+  are verified against the matched certificate public key (from CMS or `/DSS /Certs`)
+  and exposed as `cms_signature_valid`; RSA certificate chains using CMS certificates plus `/DSS /Certs` are verified to a
   self-signed root and checked against the CMS `signingTime` or PDF `/M` when available,
   exposed as `signer_chain_valid`, with `signer_chain_subjects` listing chain
   common names signer-first; external trust anchors, current-time checks without
