@@ -1761,10 +1761,22 @@ fn reads_acroform_fields_and_signatures() {
             "Reason" => Object::String(b"Approval".to_vec(), StringFormat::Literal),
             "Location" => Object::String(b"Office".to_vec(), StringFormat::Literal),
             "ContactInfo" => Object::String(b"alice@example.com".to_vec(), StringFormat::Literal),
-            "Reference" => Object::Array(vec![Object::Dictionary(dictionary! {
-                "TransformMethod" => "DocMDP",
-                "TransformParams" => dictionary! { "P" => 2 }
-            })])
+            "Reference" => Object::Array(vec![
+                Object::Dictionary(dictionary! {
+                    "TransformMethod" => "DocMDP",
+                    "TransformParams" => dictionary! { "P" => 2 }
+                }),
+                Object::Dictionary(dictionary! {
+                    "TransformMethod" => "FieldMDP",
+                    "TransformParams" => dictionary! {
+                        "Action" => "Include",
+                        "Fields" => vec![
+                            Object::String(b"sig".to_vec(), StringFormat::Literal),
+                            Object::String(b"name".to_vec(), StringFormat::Literal)
+                        ]
+                    }
+                })
+            ])
         }
     });
     let bytes = finish(
@@ -1850,6 +1862,12 @@ fn reads_acroform_fields_and_signatures() {
     assert!(!info.signatures[0].covers_whole_file);
     assert_eq!(info.signatures[0].contents_bytes, 3);
     assert_eq!(info.signatures[0].doc_mdp_permission, Some(2));
+    let field_mdp = info.signatures[0]
+        .field_mdp
+        .as_ref()
+        .expect("FieldMDP parameters");
+    assert_eq!(field_mdp.action.as_deref(), Some("Include"));
+    assert_eq!(field_mdp.fields, vec!["sig".to_owned(), "name".to_owned()]);
     assert_eq!(info.signatures[0].reason.as_deref(), Some("Approval"));
     assert_eq!(info.signatures[0].location.as_deref(), Some("Office"));
     assert_eq!(

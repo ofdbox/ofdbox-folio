@@ -50,8 +50,8 @@ presence and `/CO` calculation order) and
 field metadata (flags, tooltips, options, default value,
 selected indices, default appearance, quadding, max length and widget
 placement/appearance state/rotation) and signature
-metadata (sub-filter, byte range coverage, reason, location, contact info and DocMDP
-permission), optional content group and
+metadata (sub-filter, byte range coverage, reason, location, contact info and
+DocMDP/FieldMDP permissions), optional content group and
 configuration metadata, membership dictionaries (`/OCGs`, `/P`, `/VE`), default
 visibility and individual group toggles.
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names

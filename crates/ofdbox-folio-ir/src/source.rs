@@ -178,6 +178,17 @@ pub struct SignatureInfo {
     pub covers_whole_file: bool,
     /// DocMDP permission level (`/Reference` TransformMethod `DocMDP`, `/P`).
     pub doc_mdp_permission: Option<i64>,
+    /// FieldMDP transform parameters (`/Reference` TransformMethod `FieldMDP`).
+    pub field_mdp: Option<FieldMdpInfo>,
+}
+
+/// Field-level signature transform parameters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldMdpInfo {
+    /// `/Action` (`All`, `Include` or `Exclude`).
+    pub action: Option<String>,
+    /// Field names from `/Fields`.
+    pub fields: Vec<String>,
 }
 
 /// Size limits for untrusted input.

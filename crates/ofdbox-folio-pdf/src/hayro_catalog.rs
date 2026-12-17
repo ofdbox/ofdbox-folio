@@ -11,9 +11,9 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, Destination, FormFieldInfo,
-    FormFieldWidgetInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo, OutlineItem,
-    Point, Rect, SignatureInfo,
+    AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, Destination, FieldMdpInfo,
+    FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
+    OutlineItem, Point, Rect, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -339,19 +339,48 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
             _ => None,
         })
         .unwrap_or(0);
-    let doc_mdp_permission = signature.get::<Array<'_>>(b"Reference").and_then(|array| {
-        array.iter::<Dict<'_>>().find_map(|reference| {
-            let method = reference.get::<Name<'_>>(b"TransformMethod")?;
-            if method.as_ref() != b"DocMDP" {
-                return None;
+    let mut doc_mdp_permission = None;
+    let mut field_mdp = None;
+    if let Some(references) = signature.get::<Array<'_>>(b"Reference") {
+        for reference in references.iter::<Dict<'_>>() {
+            let Some(method) = reference
+                .get::<Name<'_>>(b"TransformMethod")
+                .map(|name| name.as_ref().to_vec())
+            else {
+                continue;
+            };
+            let Some(params) = reference.get::<Dict<'_>>(b"TransformParams") else {
+                continue;
+            };
+            match method.as_slice() {
+                b"DocMDP" => {
+                    if doc_mdp_permission.is_none() {
+                        doc_mdp_permission = params
+                            .get::<Object<'_>>(b"P")
+                            .and_then(|object| number_of_object(&object))
+                            .map(|value| value as i64);
+                    }
+                }
+                b"FieldMDP" => {
+                    field_mdp = Some(FieldMdpInfo {
+                        action: params
+                            .get::<Object<'_>>(b"Action")
+                            .and_then(|object| pdf_object_text(&object)),
+                        fields: params
+                            .get::<Array<'_>>(b"Fields")
+                            .map(|array| {
+                                array
+                                    .iter::<Object<'_>>()
+                                    .filter_map(|object| pdf_object_text(&object))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    });
+                }
+                _ => {}
             }
-            reference
-                .get::<Dict<'_>>(b"TransformParams")
-                .and_then(|params| params.get::<Object<'_>>(b"P"))
-                .and_then(|object| number_of_object(&object))
-                .map(|value| value as i64)
-        })
-    });
+        }
+    }
     SignatureInfo {
         name: signature
             .get::<Object<'_>>(b"Name")
@@ -379,6 +408,7 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
             .and_then(|object| pdf_object_text(&object)),
         covers_whole_file: false,
         doc_mdp_permission,
+        field_mdp,
     }
 }
 
