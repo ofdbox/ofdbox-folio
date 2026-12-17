@@ -51,8 +51,8 @@ opacity, modified date, border width/dash, additional-action keys and normal app
 presence), annotation
 appearance streams, AcroForm document flags (`/NeedAppearances`, `/SigFlags`, `/XFA`
 presence and `/CO` calculation order), document security store metadata (`/DSS`
-certificate/CRL/OCSP counts, `/VRI` keys and certificate subject/issuer/serial/validity
-summaries) and
+certificate/CRL/OCSP counts, `/VRI` keys with timestamps and certificate/CRL/OCSP byte
+ranges, and certificate subject/issuer/serial/validity summaries) and
 field metadata (flags, tooltips, options with parallel display and export values, default value,
 selected indices, default appearance, quadding, max length, additional-action keys and
 widget placement/appearance state/rotation/background and border colors/flags) and signature

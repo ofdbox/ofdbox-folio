@@ -11,7 +11,7 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime, Destination,
+    AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime, Destination, DssVriInfo,
     FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo,
     OptionalContentGroupInfo, OutlineItem, Point, Rect, Rgba, SignatureInfo,
 };
@@ -329,6 +329,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     let mut dss_crls = 0;
     let mut dss_ocsps = 0;
     let mut vri_keys = Vec::new();
+    let mut dss_vri_entries = Vec::new();
     let mut dss_certificate_ders = Vec::new();
     if let Some(dss) = catalog.get::<Dict<'_>>(b"DSS") {
         if let Some(certs) = dss.get::<Array<'_>>(b"Certs") {
@@ -348,11 +349,39 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             .map(|array| array.iter::<Stream<'_>>().count())
             .unwrap_or(0);
         if let Some(vri) = dss.get::<Dict<'_>>(b"VRI") {
-            vri_keys = vri
-                .keys()
-                .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
-                .collect();
-            vri_keys.sort();
+            let mut entries = Vec::new();
+            for name in vri.keys() {
+                let key = String::from_utf8_lossy(name.as_ref()).into_owned();
+                let entry = vri.get::<Dict<'_>>(name.as_ref());
+                let timestamp = entry.as_ref().and_then(|entry| {
+                    entry
+                        .get::<Object<'_>>(b"TU")
+                        .and_then(|object| match object {
+                            Object::String(string) => Some(decode_pdf_string(string.as_bytes())),
+                            _ => None,
+                        })
+                        .filter(|value| !value.is_empty())
+                });
+                entries.push(DssVriInfo {
+                    key,
+                    timestamp,
+                    certificate_ranges: entry
+                        .as_ref()
+                        .map(|entry| vri_ranges(entry, b"Cert"))
+                        .unwrap_or_default(),
+                    crl_ranges: entry
+                        .as_ref()
+                        .map(|entry| vri_ranges(entry, b"CRL"))
+                        .unwrap_or_default(),
+                    ocsp_ranges: entry
+                        .as_ref()
+                        .map(|entry| vri_ranges(entry, b"OCSP"))
+                        .unwrap_or_default(),
+                });
+            }
+            entries.sort_by(|left, right| left.key.cmp(&right.key));
+            vri_keys = entries.iter().map(|entry| entry.key.clone()).collect();
+            dss_vri_entries = entries;
         }
     }
     data.dss_certificate_ders = dss_certificate_ders;
@@ -372,6 +401,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             dss_crls,
             dss_ocsps,
             vri_keys,
+            dss_vri_entries,
             dss_certificate_details: Vec::new(),
         };
         if let Some(fields) = form.get::<Array<'_>>(b"Fields") {
@@ -724,6 +754,24 @@ fn page_annotations(
         }
     }
     (widgets, annotations_info)
+}
+
+fn vri_ranges(dict: &Dict<'_>, key: &[u8]) -> Vec<(usize, usize)> {
+    let Some(array) = dict.get::<Array<'_>>(key) else {
+        return Vec::new();
+    };
+    let values: Vec<usize> = array
+        .iter::<Object<'_>>()
+        .filter_map(|object| number_of_object(&object))
+        .filter(|value| *value >= 0.0)
+        .map(|value| value as usize)
+        .collect();
+    values
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| (pair[0], pair[1]))
+        .collect()
 }
 
 fn additional_action_keys(dict: &Dict<'_>) -> Vec<String> {

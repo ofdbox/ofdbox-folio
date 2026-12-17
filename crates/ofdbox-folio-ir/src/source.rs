@@ -73,8 +73,25 @@ pub struct AcroFormInfo {
     pub dss_ocsps: usize,
     /// Keys of per-signature VRI entries (`/DSS /VRI`).
     pub vri_keys: Vec<String>,
+    /// Parsed per-signature VRI entries, sorted by key.
+    pub dss_vri_entries: Vec<DssVriInfo>,
     /// Parsed summaries of certificates embedded in `/DSS /Certs`.
     pub dss_certificate_details: Vec<DssCertificateInfo>,
+}
+
+/// Metadata for one signature validation information entry (`/DSS /VRI`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DssVriInfo {
+    /// VRI dictionary key (the uppercase signature digest).
+    pub key: String,
+    /// Validation time string (`/TU`), when present.
+    pub timestamp: Option<String>,
+    /// Byte ranges of the referenced certificate (`/Cert`).
+    pub certificate_ranges: Vec<(usize, usize)>,
+    /// Byte ranges of the referenced CRL (`/CRL`).
+    pub crl_ranges: Vec<(usize, usize)>,
+    /// Byte ranges of the referenced OCSP response (`/OCSP`).
+    pub ocsp_ranges: Vec<(usize, usize)>,
 }
 
 /// Metadata for one certificate in a document security store.

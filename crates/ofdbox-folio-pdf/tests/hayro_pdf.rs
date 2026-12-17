@@ -1900,7 +1900,15 @@ fn reads_acroform_fields_and_signatures() {
                 "CRLs" => vec![Object::Reference(dss_crl)],
                 "OCSPs" => vec![Object::Reference(dss_ocsp)],
                 "VRI" => dictionary! {
-                    "ABCDEF" => dictionary! {}
+                    "ABCDEF" => dictionary! {
+                        "TU" => Object::String(
+                            b"D:20260203040506Z".to_vec(),
+                            StringFormat::Literal
+                        ),
+                        "Cert" => vec![10.into(), 20.into()],
+                        "CRL" => vec![30.into(), 40.into()],
+                        "OCSP" => vec![50.into(), 60.into()]
+                    }
                 }
             }
         },
@@ -1914,6 +1922,13 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.acroform.dss_crls, 1);
     assert_eq!(info.acroform.dss_ocsps, 1);
     assert_eq!(info.acroform.vri_keys, vec!["ABCDEF".to_owned()]);
+    assert_eq!(info.acroform.dss_vri_entries.len(), 1);
+    let vri = &info.acroform.dss_vri_entries[0];
+    assert_eq!(vri.key, "ABCDEF");
+    assert_eq!(vri.timestamp.as_deref(), Some("D:20260203040506Z"));
+    assert_eq!(vri.certificate_ranges, vec![(10, 20)]);
+    assert_eq!(vri.crl_ranges, vec![(30, 40)]);
+    assert_eq!(vri.ocsp_ranges, vec![(50, 60)]);
     assert_eq!(info.acroform.dss_certificate_details.len(), 1);
     let dss_certificate = &info.acroform.dss_certificate_details[0];
     assert_eq!(
