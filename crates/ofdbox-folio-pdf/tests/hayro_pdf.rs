@@ -4709,3 +4709,70 @@ fn inherits_acroform_field_metadata_from_parents() {
     assert_eq!(field.rich_text.as_deref(), Some("Rich Alice"));
     assert_eq!(field.default_style.as_deref(), Some("/Helv 12 Tf 0 g"));
 }
+
+#[test]
+fn renders_type3_glyph_procedures_as_vectors() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let glyph_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()]
+        },
+        b"0 0 1000 1000 re f".to_vec(),
+    ));
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "Name" => "Type3Square",
+        "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+        "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into()],
+        "CharProcs" => dictionary! {
+            "square" => Object::Reference(glyph_id)
+        },
+        "Encoding" => dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![65.into(), Object::Name(b"square".to_vec())]
+        },
+        "FirstChar" => 65,
+        "LastChar" => 65,
+        "Widths" => vec![1000.into()],
+        "Resources" => dictionary! {}
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 20 Tf 1 0 0 rg 10 50 Td (A) Tj ET".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Font" => dictionary! { "F1" => Object::Reference(font_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    assert_eq!(paths, 1, "Type3 glyph should emit its painted vector path");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let offset = ((height - 1 - 55) * width + 15) * 4;
+    let data = target.data();
+    let pixel = [data[offset], data[offset + 1], data[offset + 2]];
+    assert!(
+        pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80,
+        "Type3 glyph should be painted red at the text position: {pixel:?}"
+    );
+}

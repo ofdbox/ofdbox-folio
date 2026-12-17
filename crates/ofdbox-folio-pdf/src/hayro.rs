@@ -873,11 +873,20 @@ enum PatternPaint {
 }
 
 #[derive(Clone)]
+struct Type3Font {
+    char_procs: HashMap<u32, Arc<[u8]>>,
+    widths: Option<Vec<f64>>,
+    first_char: u32,
+    font_matrix: Matrix,
+}
+
+#[derive(Clone)]
 struct State {
     ctm: Matrix,
     /// Page root transform from PDF user space to scene millimetres.
     page_root: Matrix,
     font: Option<Arc<LoadedFont>>,
+    type3_font: Option<Arc<Type3Font>>,
     /// Name of the font the last `Tf` selected, for diagnostics.
     font_name: Option<String>,
     font_size: f64,
@@ -1090,6 +1099,7 @@ impl Default for State {
             ctm: Matrix::IDENTITY,
             page_root: Matrix::IDENTITY,
             font: None,
+            type3_font: None,
             font_name: None,
             font_size: 0.0,
             horizontal_scale: 1.0,
@@ -4733,6 +4743,63 @@ fn wrap_bare_cff_font(
         .map(|bytes| (bytes, code_to_gid))
 }
 
+fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> {
+    let font = fonts.get::<Dict<'_>>(name.as_ref())?;
+    if font
+        .get::<Name<'_>>(b"Subtype")
+        .is_none_or(|subtype| subtype.as_ref() != b"Type3")
+    {
+        return None;
+    }
+    let char_procs = font.get::<Dict<'_>>(b"CharProcs")?;
+    let encoding = font.get::<Dict<'_>>(b"Encoding")?;
+    let differences = encoding.get::<Array<'_>>(b"Differences")?;
+    let mut code = 0_u32;
+    let mut names = Vec::new();
+    for object in differences.iter::<Object<'_>>() {
+        match object {
+            Object::Number(number) => code = number.as_f64() as u32,
+            Object::Name(glyph) => {
+                names.push((code, glyph.as_ref().to_vec()));
+                code = code.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    let mut procs = HashMap::new();
+    for (code, glyph_name) in names {
+        if let Some(stream) = char_procs.get::<Stream<'_>>(glyph_name.as_slice())
+            && let Ok(data) = stream.decoded_data()
+        {
+            procs.insert(code, Arc::<[u8]>::from(data.as_ref()));
+        }
+    }
+    if procs.is_empty() {
+        return None;
+    }
+    let widths = font.get::<Array<'_>>(b"Widths").map(|array| {
+        array
+            .iter::<Object<'_>>()
+            .filter_map(|object| number_of(&object))
+            .collect()
+    });
+    let first_char = font
+        .get::<Object<'_>>(b"FirstChar")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as u32;
+    let font_matrix = if font.get::<Array<'_>>(b"FontMatrix").is_some() {
+        matrix_from_dict(&font, b"FontMatrix")
+    } else {
+        Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0)
+    };
+    Some(Arc::new(Type3Font {
+        char_procs: procs,
+        widths,
+        first_char,
+        font_matrix,
+    }))
+}
+
 fn load_font(
     fonts: &Dict<'_>,
     name: &Name<'_>,
@@ -5161,7 +5228,33 @@ fn hex_token(token: &str) -> Option<Vec<u16>> {
     )
 }
 
-fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
+#[allow(clippy::too_many_arguments)]
+fn show_text(
+    bytes: &[u8],
+    state: &mut State,
+    scene: &mut Scene,
+    resources: &Resources<'_>,
+    fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    next_asset_id: &Cell<u64>,
+    font_cache: &FontCache,
+    font_provider: &mut Option<Box<dyn FontProvider>>,
+    depth: usize,
+) {
+    if let Some(type3) = state.type3_font.clone() {
+        show_type3_text(
+            bytes,
+            &type3,
+            state,
+            scene,
+            resources,
+            fonts,
+            next_asset_id,
+            font_cache,
+            font_provider,
+            depth,
+        );
+        return;
+    }
     let Some(font) = state.font.clone() else {
         let wanted = state.font_name.as_deref().unwrap_or("unnamed");
         diagnose(
@@ -5323,6 +5416,94 @@ fn show_text(bytes: &[u8], state: &mut State, scene: &mut Scene) {
                 rule: FillRule::NonZero,
             }));
         }
+    }
+    state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_type3_text(
+    bytes: &[u8],
+    font: &Type3Font,
+    state: &mut State,
+    scene: &mut Scene,
+    resources: &Resources<'_>,
+    fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    next_asset_id: &Cell<u64>,
+    font_cache: &FontCache,
+    font_provider: &mut Option<Box<dyn FontProvider>>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let mode = state.text_render_mode;
+    let mut x = 0.0;
+    for code in bytes.iter().map(|byte| u32::from(*byte)) {
+        let width = font
+            .widths
+            .as_ref()
+            .and_then(|widths| widths.get(code.saturating_sub(font.first_char) as usize))
+            .copied()
+            .unwrap_or(0.0);
+        let advance = width * font.font_matrix.a * state.font_size
+            + state.char_spacing
+            + if code == 32 { state.word_spacing } else { 0.0 };
+        if mode >= 4 && !state.text_clip_warned {
+            state.text_clip_warned = true;
+            diagnose(
+                scene,
+                DiagnosticCode::Approximation,
+                "Type3 text rendering mode includes glyph clipping; glyphs were not clipped",
+            );
+        }
+        if !matches!(mode, 3..=7)
+            && let Some(data) = font.char_procs.get(&code)
+        {
+            let transform = font
+                .font_matrix
+                .then(Matrix::scale(state.font_size, state.font_size))
+                .then(Matrix::translate(x, state.rise))
+                .then(Matrix::scale(state.horizontal_scale, 1.0))
+                .then(state.text_matrix)
+                .then(state.ctm);
+            let mut glyph_scene = Scene {
+                size: scene.size,
+                root: Group::default(),
+                diagnostics: Vec::new(),
+            };
+            let mut glyph_state = state.clone();
+            glyph_state.ctm = transform;
+            glyph_state.font = None;
+            glyph_state.type3_font = None;
+            glyph_state.text_matrix = Matrix::IDENTITY;
+            glyph_state.line_matrix = Matrix::IDENTITY;
+            glyph_state.blend = BlendMode::Normal;
+            glyph_state.clips.clear();
+            execute(
+                data,
+                resources,
+                &mut glyph_state,
+                &mut glyph_scene,
+                fonts,
+                next_asset_id,
+                font_cache,
+                font_provider,
+                depth + 1,
+            );
+            scene.diagnostics.append(&mut glyph_scene.diagnostics);
+            if !glyph_scene.root.children.is_empty() {
+                push_element(
+                    scene,
+                    state,
+                    Element::Group(Group {
+                        transform: Matrix::IDENTITY,
+                        children: glyph_scene.root.children,
+                        ..Group::default()
+                    }),
+                );
+            }
+        }
+        x += advance;
     }
     state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
 }
@@ -7037,8 +7218,17 @@ fn execute(
                         .get::<Dict<'_>>(name.as_ref())
                         .and_then(|font| font.get::<Name<'_>>(b"BaseFont"))
                         .map(|base| String::from_utf8_lossy(base.as_ref()).into_owned());
-                    if let Some(font) = fonts.get(&key) {
+                    let is_type3 = resources
+                        .fonts
+                        .get::<Dict<'_>>(name.as_ref())
+                        .and_then(|font| font.get::<Name<'_>>(b"Subtype"))
+                        .is_some_and(|subtype| subtype.as_ref() == b"Type3");
+                    if is_type3 {
+                        state.type3_font = load_type3_font(&resources.fonts, name);
+                        state.font = None;
+                    } else if let Some(font) = fonts.get(&key) {
                         state.font = Some(Arc::clone(font));
+                        state.type3_font = None;
                     } else if let Some(font) = load_font(
                         &resources.fonts,
                         name,
@@ -7048,11 +7238,13 @@ fn execute(
                     ) {
                         fonts.insert(key, Arc::clone(&font));
                         state.font = Some(font);
+                        state.type3_font = None;
                     } else {
                         // The program could not be loaded and nothing named a stand-in. Keeping
                         // the previous font here draws the text with another family's glyphs,
                         // which looks like scrambled letters; no font draws nothing.
                         state.font = None;
+                        state.type3_font = None;
                     }
                 }
             }
@@ -7337,14 +7529,34 @@ fn execute(
             }
             b"Tj" => {
                 if let Some(Object::String(string)) = operands.first().copied() {
-                    show_text(string.as_bytes(), state, scene);
+                    show_text(
+                        string.as_bytes(),
+                        state,
+                        scene,
+                        resources,
+                        fonts,
+                        next_asset_id,
+                        font_cache,
+                        font_provider,
+                        depth,
+                    );
                 }
             }
             b"'" => {
                 state.line_matrix = Matrix::translate(0.0, -state.leading).then(state.line_matrix);
                 state.text_matrix = state.line_matrix;
                 if let Some(Object::String(string)) = operands.first().copied() {
-                    show_text(string.as_bytes(), state, scene);
+                    show_text(
+                        string.as_bytes(),
+                        state,
+                        scene,
+                        resources,
+                        fonts,
+                        next_asset_id,
+                        font_cache,
+                        font_provider,
+                        depth,
+                    );
                 }
             }
             b"TJ" => {
@@ -7360,7 +7572,17 @@ fn execute(
                                     Matrix::translate(amount, 0.0).then(state.text_matrix);
                             }
                             Object::String(string) => {
-                                show_text(string.as_bytes(), state, scene);
+                                show_text(
+                                    string.as_bytes(),
+                                    state,
+                                    scene,
+                                    resources,
+                                    fonts,
+                                    next_asset_id,
+                                    font_cache,
+                                    font_provider,
+                                    depth,
+                                );
                             }
                             _ => {}
                         }

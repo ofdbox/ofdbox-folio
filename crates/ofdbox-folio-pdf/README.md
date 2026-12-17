@@ -110,9 +110,12 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - Image color-key `/Mask` arrays are applied to uncompressed or Flate-encoded sample
   streams, 8-bit grayscale/RGB JPEG images and 8-bit JPEG 2000 images; CMYK JPEG and
   other JPEG pixel layouts do not apply them.
-- Type 3 fonts and vertical Type0 writing are not read; text rendering modes 4-7 add glyph
-  outlines to the clipping path when the font program can be outlined, otherwise the clip
-  is skipped and one approximation diagnostic is recorded per page.
+- Type 3 fonts with `/Encoding /Differences` are rendered by executing their glyph
+  procedures as vector paths (without text-layer entries); glyph clipping modes 4-7 skip
+  painting and clip creation with an approximation diagnostic, and vertical Type0 writing
+  is not read. For other fonts, text rendering modes 4-7 add glyph outlines to the
+  clipping path when the font program can be outlined, otherwise the clip is skipped and
+  one approximation diagnostic is recorded per page.
 - URI and internal GoTo link annotations are read into `Page::links` using one area
   per `/QuadPoints` quadrilateral or the `/Rect` fallback, `/AP /N` appearance streams are rendered with `/AS` state
   selection (including Widget appearances, falling back to the inherited field `/V` or
