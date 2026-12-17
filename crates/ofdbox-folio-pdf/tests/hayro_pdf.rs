@@ -4273,3 +4273,62 @@ fn expands_tiling_patterns_only_for_painted_region() {
         "pattern expansion should follow the painted bounds: {paths}"
     );
 }
+
+#[test]
+fn applies_output_intent_to_function_shadings() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let function_id = document.add_object(Stream::new(
+        dictionary! { "FunctionType" => 4 },
+        b"{ pop pop 1 0 0 0 }".to_vec(),
+    ));
+    let shading_id = document.add_object(dictionary! {
+        "ShadingType" => 1,
+        "ColorSpace" => "DeviceCMYK",
+        "Domain" => vec![0.into(), 20.into(), 0.into(), 20.into()],
+        "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+        "Function" => Object::Reference(function_id)
+    });
+    let profile_id = document.add_object(Stream::new(dictionary! {}, build_icc_red_cmyk_profile()));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! { "S1" => Object::Reference(shading_id) }
+        },
+    );
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "OutputIntents" => Object::Array(vec![Object::Dictionary(dictionary! {
+                "Type" => "OutputIntent",
+                "S" => "GTS_PDFA1",
+                "OutputConditionIdentifier" => Object::String(b"test".to_vec(), StringFormat::Literal),
+                "DestOutputProfile" => Object::Reference(profile_id)
+            })])
+        },
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let offset = ((height - 1 - 5) * width + 5) * 4;
+    let data = target.data();
+    let pixel = [data[offset], data[offset + 1], data[offset + 2]];
+    assert!(
+        pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80,
+        "output intent should colour DeviceCMYK function shading red: {pixel:?}"
+    );
+}

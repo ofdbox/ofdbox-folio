@@ -2891,6 +2891,7 @@ fn matrix_from_dict(dict: &Dict<'_>, key: &[u8]) -> Matrix {
 fn shading_type1_dict(
     shading: &Dict<'_>,
     next_asset_id: &Cell<u64>,
+    output_intent: Option<&ColorSpace>,
 ) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
     let kind = shading
         .get::<Object<'_>>(b"ShadingType")
@@ -2913,7 +2914,8 @@ fn shading_type1_dict(
     let function = shading.get::<Object<'_>>(b"Function")?;
     let space = shading
         .get::<Object<'_>>(b"ColorSpace")
-        .map(|object| color_space_from_object(&object));
+        .map(|object| color_space_from_object(&object))
+        .map(|space| profiled_color_space(output_intent, &space));
     let width = 64_u32;
     let height = 64_u32;
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
@@ -2954,6 +2956,7 @@ fn shading_type1_dict(
 fn shading_raster_object(
     object: &Object<'_>,
     next_asset_id: &Cell<u64>,
+    output_intent: Option<&ColorSpace>,
 ) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
     let (dict, stream) = match object {
         Object::Dict(dictionary) => (dictionary, None),
@@ -2964,12 +2967,12 @@ fn shading_raster_object(
         .get::<Object<'_>>(b"ShadingType")
         .and_then(|object| number_of(&object))? as i64;
     if kind == 4 || kind == 5 {
-        return shading_mesh_stream(stream?, kind, next_asset_id);
+        return shading_mesh_stream(stream?, kind, next_asset_id, output_intent);
     }
     if kind == 6 || kind == 7 {
-        return shading_patch_mesh_stream(stream?, kind, next_asset_id);
+        return shading_patch_mesh_stream(stream?, kind, next_asset_id, output_intent);
     }
-    shading_type1_dict(dict, next_asset_id)
+    shading_type1_dict(dict, next_asset_id, output_intent)
 }
 
 #[derive(Clone, Copy)]
@@ -3039,6 +3042,7 @@ fn shading_mesh_stream(
     stream: &Stream<'_>,
     kind: i64,
     next_asset_id: &Cell<u64>,
+    output_intent: Option<&ColorSpace>,
 ) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
     let dict = stream.dict();
     let bits_coordinate = dict
@@ -3065,7 +3069,8 @@ fn shading_mesh_stream(
     let function = dict.get::<Object<'_>>(b"Function");
     let space = dict
         .get::<Object<'_>>(b"ColorSpace")
-        .map(|object| color_space_from_object(&object));
+        .map(|object| color_space_from_object(&object))
+        .map(|space| profiled_color_space(output_intent, &space));
     let components = if function.is_some() {
         1
     } else {
@@ -3682,6 +3687,7 @@ fn shading_patch_mesh_stream(
     stream: &Stream<'_>,
     kind: i64,
     next_asset_id: &Cell<u64>,
+    output_intent: Option<&ColorSpace>,
 ) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
     let dict = stream.dict();
     let bits_coordinate = dict
@@ -3708,7 +3714,8 @@ fn shading_patch_mesh_stream(
     let function = dict.get::<Object<'_>>(b"Function");
     let space = dict
         .get::<Object<'_>>(b"ColorSpace")
-        .map(|object| color_space_from_object(&object));
+        .map(|object| color_space_from_object(&object))
+        .map(|space| profiled_color_space(output_intent, &space));
     let components = if function.is_some() {
         1
     } else {
@@ -3880,9 +3887,10 @@ fn shading_type1(
     shadings: &Dict<'_>,
     name: &[u8],
     next_asset_id: &Cell<u64>,
+    output_intent: Option<&ColorSpace>,
 ) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
     let object = shadings.get::<Object<'_>>(name)?;
-    shading_raster_object(&object, next_asset_id)
+    shading_raster_object(&object, next_asset_id, output_intent)
 }
 
 fn shading_type1_pattern(
@@ -3905,7 +3913,11 @@ fn shading_type1_pattern(
         Object::Stream(stream) => stream.dict(),
         _ => return None,
     };
-    let (image, rect, transform) = shading_raster_object(&shading_object, next_asset_id)?;
+    let (image, rect, transform) = shading_raster_object(
+        &shading_object,
+        next_asset_id,
+        state.output_intent.as_deref(),
+    )?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
     let transform = transform.then(pattern_matrix).then(state.ctm);
     let clip = shading_bbox_dict(shading_dict).map(|bbox| {
@@ -6226,7 +6238,52 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                 };
                 decoded.data_u8()
             };
-            let rgba = jpx_to_rgba(&samples, channels, has_alpha);
+            let color_channels = channels.saturating_sub(usize::from(has_alpha));
+            let profile = state
+                .output_intent
+                .as_deref()
+                .filter(|profile| profile.components() == color_channels)
+                .filter(|_| {
+                    image_color_space(dict).as_ref().is_some_and(|space| {
+                        matches!(
+                            space,
+                            ImageColorSpace::Gray | ImageColorSpace::Rgb | ImageColorSpace::Cmyk
+                        )
+                    })
+                });
+            let rgba = if let Some(profile) = profile {
+                let mut converted =
+                    Vec::with_capacity(jpx_width as usize * jpx_height as usize * 4);
+                let mut converted_ok = true;
+                for index in 0..(jpx_width as usize * jpx_height as usize) {
+                    let base = index * channels;
+                    let Some(slice) = samples.get(base..base + color_channels) else {
+                        converted_ok = false;
+                        break;
+                    };
+                    let values: Vec<f64> = slice
+                        .iter()
+                        .map(|value| f64::from(*value) / 255.0)
+                        .collect();
+                    let Some(color) = rgba_for_space(profile, &values) else {
+                        converted_ok = false;
+                        break;
+                    };
+                    let alpha = if has_alpha {
+                        *samples.get(base + color_channels).unwrap_or(&255)
+                    } else {
+                        255
+                    };
+                    converted.extend_from_slice(&[color.r, color.g, color.b, alpha]);
+                }
+                if converted_ok {
+                    converted
+                } else {
+                    jpx_to_rgba(&samples, channels, has_alpha)
+                }
+            } else {
+                jpx_to_rgba(&samples, channels, has_alpha)
+            };
             if let Some(ranges) = dict.get::<Array<'_>>(b"Mask") {
                 let bits = dict
                     .get::<Object<'_>>(b"BitsPerComponent")
@@ -7498,9 +7555,12 @@ fn execute(
             }
             b"sh" => {
                 if let Some(Object::Name(name)) = operands.first().copied() {
-                    if let Some((image, rect, transform)) =
-                        shading_type1(&resources.shadings, name.as_ref(), next_asset_id)
-                    {
+                    if let Some((image, rect, transform)) = shading_type1(
+                        &resources.shadings,
+                        name.as_ref(),
+                        next_asset_id,
+                        state.output_intent.as_deref(),
+                    ) {
                         let element = Element::Image(ImageElement {
                             image,
                             rect,

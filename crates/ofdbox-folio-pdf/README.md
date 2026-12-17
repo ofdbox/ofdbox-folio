@@ -96,9 +96,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   are converted for up to four input channels; other LUT encodings fall back to
   `/Alternate` or component count.
   Document `/OutputIntents` destination ICC profiles are used to convert device
-  colours in fill/stroke operators, raw or indexed images and gradient shadings;
-  without one, CMYK/spot colours use the simple device model. The OutputIntent is
-  not applied to mesh shadings or JPEG 2000 device images. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
+  colours in fill/stroke operators, raw/indexed/JPEG 2000 images and sampled,
+  gradient and mesh shadings; without one, CMYK/spot colours use the simple
+  device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with Type 0 sampled or Type 4 PostScript tint transforms and
   single-component DeviceN with Type 0/2/3/4 tint transforms are supported;
   separation tints resolve through their alternate space, while DeviceN `/Attributes`
