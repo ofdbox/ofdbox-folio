@@ -243,6 +243,114 @@ fn read_form_field(
     }
 }
 
+/// Resolves a page label from the catalog `/PageLabels` number tree.
+pub(crate) fn page_label(pdf: &Pdf, index: usize) -> Option<String> {
+    let catalog = root_catalog(pdf)?;
+    let labels = catalog.get::<Dict>(b"PageLabels")?;
+    let nums = labels.get::<Array>(b"Nums")?;
+    let values: Vec<Object<'_>> = nums.iter::<Object<'_>>().collect();
+    let mut best: Option<(i64, Dict<'_>)> = None;
+    let mut offset = 0;
+    while offset + 1 < values.len() {
+        let key_object = &values[offset];
+        let dict_object = &values[offset + 1];
+        offset += 2;
+        let Some(key) = number_of_object(key_object).map(|value| value as i64) else {
+            continue;
+        };
+        let Object::Dict(dict) = dict_object else {
+            continue;
+        };
+        if key <= index as i64 && best.as_ref().is_none_or(|(current, _)| key >= *current) {
+            best = Some((key, dict.clone()));
+        }
+    }
+    let (start_key, dict) = best?;
+    let prefix = dict
+        .get::<Object<'_>>(b"P")
+        .and_then(|object| match object {
+            Object::String(string) => Some(decode_pdf_string(string.as_bytes())),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let style = dict
+        .get::<Name<'_>>(b"S")
+        .map(|name| name.as_ref().to_vec());
+    let start = dict
+        .get::<Object<'_>>(b"St")
+        .and_then(|object| number_of_object(&object))
+        .unwrap_or(1.0) as i64;
+    let value = start + (index as i64 - start_key);
+    let number = match style.as_deref() {
+        Some(b"D") => value.to_string(),
+        Some(b"R") => roman(value, true),
+        Some(b"r") => roman(value, false),
+        Some(b"A") => alphabetic(value, true),
+        Some(b"a") => alphabetic(value, false),
+        _ => return (!prefix.is_empty()).then_some(prefix),
+    };
+    Some(format!("{prefix}{number}"))
+}
+
+fn number_of_object(object: &Object<'_>) -> Option<f64> {
+    match object {
+        Object::Number(number) => Some(number.as_f64()),
+        _ => None,
+    }
+}
+
+fn roman(value: i64, uppercase: bool) -> String {
+    if value <= 0 {
+        return value.to_string();
+    }
+    let mut value = value;
+    let mut result = String::new();
+    for (amount, symbol) in [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while value >= amount {
+            result.push_str(symbol);
+            value -= amount;
+        }
+    }
+    if uppercase {
+        result
+    } else {
+        result.to_ascii_lowercase()
+    }
+}
+
+fn alphabetic(value: i64, uppercase: bool) -> String {
+    if value <= 0 {
+        return value.to_string();
+    }
+    let mut value = value;
+    let mut result = String::new();
+    while value > 0 {
+        value -= 1;
+        let byte = b'A' + (value % 26) as u8;
+        result.insert(0, char::from(byte));
+        value /= 26;
+    }
+    if uppercase {
+        result
+    } else {
+        result.to_ascii_lowercase()
+    }
+}
+
 /// Resolves an annotation or action destination to a page and point.
 pub(crate) fn link_destination(pdf: &Pdf, annotation: &Dict<'_>) -> Option<Destination> {
     let catalog = root_catalog(pdf)?;

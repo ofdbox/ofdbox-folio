@@ -392,7 +392,7 @@ impl DocumentSource for HayroPdfDocument {
                 (crop.y1 - crop.y0) * PT_TO_MM,
             ),
             rotation: rotation_of(page.rotation()),
-            label: None,
+            label: crate::hayro_catalog::page_label(&self.pdf, index),
         })
     }
 
@@ -466,7 +466,7 @@ impl DocumentSource for HayroPdfDocument {
                 (crop.y1 - crop.y0) * PT_TO_MM,
             ),
             rotation: rotation_of(page.rotation()),
-            label: None,
+            label: crate::hayro_catalog::page_label(pdf, index),
         };
         let text = crate::text_layer::build_text_layer(&scene, index);
         let links = pdf_links(page, root, pdf);

@@ -35,7 +35,8 @@ matrices, linear and concentric radial `/Extend` bounds and sampled/stitching fu
 tiling patterns and PatternType 2 gradient patterns; Lab, Indexed, Pattern fill and
 PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
-clipping paths; basic alpha transparency; page rotation; outlines and attachments; and
+clipping paths; basic alpha transparency; page rotation; outlines, attachments and page
+labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 appearance streams, AcroForm field and signature metadata, and the default optional content
 group visibility.
@@ -75,6 +76,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   signature validation are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility, but alternate
   configurations, nested membership and viewer toggles are not exposed.
+- Page labels are read from flat `/PageLabels /Nums` arrays; `/Kids` number trees are not
+  traversed.
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.
 - An `/Encrypt` inlined directly in the trailer is first rewritten as an indirect object
