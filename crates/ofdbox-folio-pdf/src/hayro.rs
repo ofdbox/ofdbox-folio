@@ -5613,10 +5613,15 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     // A JPEG soft mask is passed to the renderer as-is: the decoder already produces
     // single-channel pixels for it.
     if stream.filters().last() == Some(&Filter::DctDecode) {
+        let filters = stream.filters();
+        let raw = if filters.len() > 1 {
+            decode_leading_filters(&filters, &stream.raw_data())?
+        } else {
+            stream.raw_data().into_owned()
+        };
         let decode = image_decode(dict);
         if !decode.is_empty()
-            && let Some((mask_width, mask_height, luminance)) =
-                decode_jpeg_mask_luminance(&stream.raw_data())
+            && let Some((mask_width, mask_height, luminance)) = decode_jpeg_mask_luminance(&raw)
             && mask_width == width
             && mask_height == height
         {
@@ -5633,7 +5638,6 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
                 height,
             ));
         }
-        let raw = stream.raw_data().into_owned();
         return Some(ImageAsset::new(
             ImageFormat::Jpeg,
             Arc::from(raw),
@@ -5645,7 +5649,12 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     // it here and keep its luminance. Without this the mask was dropped and a
     // transparent background turned black.
     if stream.filters().last() == Some(&Filter::JpxDecode) {
-        let raw = stream.raw_data();
+        let filters = stream.filters();
+        let raw = if filters.len() > 1 {
+            decode_leading_filters(&filters, &stream.raw_data())?
+        } else {
+            stream.raw_data().into_owned()
+        };
         let image =
             hayro_jpeg2000::Image::new(&raw, &hayro_jpeg2000::DecodeSettings::default()).ok()?;
         let (mask_width, mask_height) = (image.width(), image.height());

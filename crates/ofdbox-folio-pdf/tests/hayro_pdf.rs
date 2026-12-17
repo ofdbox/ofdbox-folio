@@ -3855,3 +3855,76 @@ fn applies_decode_to_jpeg_soft_masks() {
         "inverted JPEG soft mask should darken image: {dark}"
     );
 }
+
+#[test]
+fn decodes_filtered_jpeg_soft_masks() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(include_bytes!("fixtures/stamp.jpg"))
+        .expect("compress mask");
+    let compressed = encoder.finish().expect("finish mask");
+    let mask_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 8,
+            "Height" => 8,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceGray",
+            "Filter" => Object::Array(vec![
+                Object::Name(b"FlateDecode".to_vec()),
+                Object::Name(b"DCTDecode".to_vec())
+            ])
+        },
+        compressed,
+    ));
+    let image_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 8,
+            "Height" => 8,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceRGB",
+            "SMask" => Object::Reference(mask_id)
+        },
+        [0_u8, 0, 255].repeat(64),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q 40 0 0 40 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let blended = target
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 50 && pixel[2] > 200 && pixel[2] > pixel[0])
+        .count();
+    assert!(
+        blended > 50,
+        "Filtered JPEG soft mask should blend blue with white: {blended}"
+    );
+}
