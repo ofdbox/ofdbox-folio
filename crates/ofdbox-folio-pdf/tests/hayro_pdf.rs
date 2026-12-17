@@ -1671,13 +1671,27 @@ fn reads_acroform_fields_and_signatures() {
         .as_dict_mut()
         .expect("text field dict")
         .set("Kids", Object::Array(vec![Object::Reference(widget_id)]));
+    let note_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "FreeText",
+        "Rect" => vec![20.into(), 30.into(), 120.into(), 80.into()],
+        "Contents" => Object::String(b"Note".to_vec(), StringFormat::Literal),
+        "T" => Object::String(b"Bob".to_vec(), StringFormat::Literal),
+        "NM" => Object::String(b"note-1".to_vec(), StringFormat::Literal)
+    });
     document
         .objects
         .get_mut(&pages[0])
         .expect("page")
         .as_dict_mut()
         .expect("page dict")
-        .set("Annots", Object::Array(vec![Object::Reference(widget_id)]));
+        .set(
+            "Annots",
+            Object::Array(vec![
+                Object::Reference(widget_id),
+                Object::Reference(note_id),
+            ]),
+        );
     let signature_field = document.add_object(dictionary! {
         "FT" => "Sig",
         "T" => Object::String(b"sig".to_vec(), StringFormat::Literal),
@@ -1723,6 +1737,19 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(widget.rect, Rect::new(10.0, 20.0, 100.0, 50.0));
     assert_eq!(widget.appearance_state.as_deref(), Some("On"));
     assert!(info.form_fields[1].widgets.is_empty());
+    assert_eq!(info.annotations.len(), 2);
+    let widget_annotation = &info.annotations[0];
+    assert_eq!(widget_annotation.page, Some(0));
+    assert_eq!(widget_annotation.subtype, "Widget");
+    assert_eq!(widget_annotation.rect, Rect::new(10.0, 20.0, 100.0, 50.0));
+    assert_eq!(widget_annotation.appearance_state.as_deref(), Some("On"));
+    let note = &info.annotations[1];
+    assert_eq!(note.page, Some(0));
+    assert_eq!(note.subtype, "FreeText");
+    assert_eq!(note.rect, Rect::new(20.0, 30.0, 100.0, 50.0));
+    assert_eq!(note.contents.as_deref(), Some("Note"));
+    assert_eq!(note.author.as_deref(), Some("Bob"));
+    assert_eq!(note.name.as_deref(), Some("note-1"));
     assert_eq!(info.form_fields[1].name, "sig");
     assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
     assert_eq!(info.signatures.len(), 1);

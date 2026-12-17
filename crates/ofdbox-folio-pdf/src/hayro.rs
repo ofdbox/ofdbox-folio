@@ -219,6 +219,7 @@ impl HayroPdfDocument {
             signatures: catalog.signatures,
             optional_content_groups: catalog.optional_content_groups,
             optional_content_configurations: catalog.optional_content_configurations,
+            annotations: catalog.annotations,
         };
         let default_hidden_ocgs = Arc::new(catalog.hidden_ocgs);
         let ocg_config_hidden = catalog

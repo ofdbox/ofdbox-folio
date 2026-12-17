@@ -47,6 +47,27 @@ pub struct DocumentInfo {
     pub optional_content_groups: Vec<OptionalContentGroupInfo>,
     /// Alternate optional content configurations (`/OCProperties /Configs`).
     pub optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
+    /// Metadata for page annotations.
+    pub annotations: Vec<AnnotationInfo>,
+}
+
+/// Metadata for one page annotation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnnotationInfo {
+    /// Zero-based page index when attached to a page.
+    pub page: Option<usize>,
+    /// Annotation subtype (`/Subtype`).
+    pub subtype: String,
+    /// Annotation rectangle in page coordinates.
+    pub rect: Rect,
+    /// Contents or text (`/Contents`).
+    pub contents: Option<String>,
+    /// Author or title (`/T`).
+    pub author: Option<String>,
+    /// Annotation name (`/NM`).
+    pub name: Option<String>,
+    /// Current appearance state (`/AS`).
+    pub appearance_state: Option<String>,
 }
 
 /// Metadata for one optional content group.
@@ -253,6 +274,7 @@ impl FixedDocumentSource {
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
+            annotations: Vec::new(),
         };
         Self { document, info }
     }

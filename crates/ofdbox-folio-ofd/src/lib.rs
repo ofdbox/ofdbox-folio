@@ -210,6 +210,7 @@ impl OfdDocument {
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
+            annotations: Vec::new(),
         };
         Ok(Self {
             reader,

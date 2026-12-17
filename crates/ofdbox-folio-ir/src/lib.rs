@@ -51,9 +51,9 @@ pub use paint::{
 };
 pub use path::{Path, PathBuilder, PathSegment};
 pub use source::{
-    DocumentError, DocumentInfo, DocumentSource, FixedDocumentSource, FormFieldInfo,
-    FormFieldWidgetInfo, Limits, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
-    PageError, SignatureInfo, SourceFormat,
+    AnnotationInfo, DocumentError, DocumentInfo, DocumentSource, FixedDocumentSource,
+    FormFieldInfo, FormFieldWidgetInfo, Limits, OptionalContentConfigurationInfo,
+    OptionalContentGroupInfo, PageError, SignatureInfo, SourceFormat,
 };
 pub use text::{
     Cluster, Glyph, GlyphRun, SearchHit, SearchQuery, Selection, TextItem, TextLayer, TextLine,

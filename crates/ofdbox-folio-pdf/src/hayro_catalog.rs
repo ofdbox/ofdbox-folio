@@ -11,7 +11,7 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AttachmentId, AttachmentInfo, Destination, FormFieldInfo, FormFieldWidgetInfo,
+    AnnotationInfo, AttachmentId, AttachmentInfo, Destination, FormFieldInfo, FormFieldWidgetInfo,
     OptionalContentConfigurationInfo, OptionalContentGroupInfo, OutlineItem, Point, Rect,
     SignatureInfo,
 };
@@ -41,6 +41,8 @@ pub(crate) struct CatalogData {
     pub(crate) optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
     /// Hidden OCG object ids for each named alternate configuration.
     pub(crate) ocg_config_hidden: HashMap<String, HashSet<ObjectIdentifier>>,
+    /// Metadata for page annotations.
+    pub(crate) annotations: Vec<AnnotationInfo>,
 }
 
 impl CatalogData {
@@ -55,6 +57,7 @@ impl CatalogData {
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
             ocg_config_hidden: HashMap::new(),
+            annotations: Vec::new(),
         }
     }
 }
@@ -239,7 +242,8 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         .get::<Dict>(b"AcroForm")
         .and_then(|form| form.get::<Array>(b"Fields"))
     {
-        let widgets = form_field_widgets(pdf);
+        let (widgets, annotations_info) = page_annotations(pdf);
+        data.annotations = annotations_info;
         let mut seen = HashSet::new();
         let mut count = 0;
         for field in fields.iter::<Dict<'_>>() {
@@ -322,8 +326,14 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
     }
 }
 
-fn form_field_widgets(pdf: &Pdf) -> HashMap<ObjectIdentifier, FormFieldWidgetInfo> {
+fn page_annotations(
+    pdf: &Pdf,
+) -> (
+    HashMap<ObjectIdentifier, FormFieldWidgetInfo>,
+    Vec<AnnotationInfo>,
+) {
     let mut widgets = HashMap::new();
+    let mut annotations_info = Vec::new();
     let pages = pdf.pages();
     for index in 0..pages.len() {
         let Some(page) = pages.get(index) else {
@@ -333,31 +343,46 @@ fn form_field_widgets(pdf: &Pdf) -> HashMap<ObjectIdentifier, FormFieldWidgetInf
             continue;
         };
         for annotation in annotations.iter::<Dict<'_>>() {
-            if annotation
-                .get::<Name<'_>>(b"Subtype")
-                .is_none_or(|subtype| subtype.as_ref() != b"Widget")
-            {
-                continue;
-            }
-            let Some(id) = annotation.obj_id() else {
-                continue;
-            };
             let Some(rect) = annotation_rect(&annotation) else {
                 continue;
             };
-            widgets.insert(
-                id,
-                FormFieldWidgetInfo {
-                    page: Some(index),
-                    rect,
-                    appearance_state: annotation
-                        .get::<Object<'_>>(b"AS")
-                        .and_then(|object| pdf_object_text(&object)),
-                },
-            );
+            let subtype = annotation
+                .get::<Name<'_>>(b"Subtype")
+                .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
+                .unwrap_or_default();
+            let appearance_state = annotation
+                .get::<Object<'_>>(b"AS")
+                .and_then(|object| pdf_object_text(&object));
+            annotations_info.push(AnnotationInfo {
+                page: Some(index),
+                subtype: subtype.clone(),
+                rect,
+                contents: annotation
+                    .get::<Object<'_>>(b"Contents")
+                    .and_then(|object| pdf_object_text(&object)),
+                author: annotation
+                    .get::<Object<'_>>(b"T")
+                    .and_then(|object| pdf_object_text(&object)),
+                name: annotation
+                    .get::<Object<'_>>(b"NM")
+                    .and_then(|object| pdf_object_text(&object)),
+                appearance_state: appearance_state.clone(),
+            });
+            if subtype == "Widget"
+                && let Some(id) = annotation.obj_id()
+            {
+                widgets.insert(
+                    id,
+                    FormFieldWidgetInfo {
+                        page: Some(index),
+                        rect,
+                        appearance_state,
+                    },
+                );
+            }
         }
     }
-    widgets
+    (widgets, annotations_info)
 }
 
 fn annotation_rect(annotation: &Dict<'_>) -> Option<Rect> {
