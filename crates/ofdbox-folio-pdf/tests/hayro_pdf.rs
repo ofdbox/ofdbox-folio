@@ -1532,7 +1532,13 @@ fn reads_acroform_fields_and_signatures() {
     let text_field = document.add_object(dictionary! {
         "FT" => "Tx",
         "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
-        "V" => Object::String(b"Alice".to_vec(), StringFormat::Literal)
+        "V" => Object::String(b"Alice".to_vec(), StringFormat::Literal),
+        "Ff" => 4096,
+        "TU" => Object::String(b"Your name".to_vec(), StringFormat::Literal),
+        "Opt" => Object::Array(vec![
+            Object::String(b"Alice".to_vec(), StringFormat::Literal),
+            Object::String(b"Bob".to_vec(), StringFormat::Literal)
+        ])
     });
     let signature_field = document.add_object(dictionary! {
         "FT" => "Sig",
@@ -1542,7 +1548,9 @@ fn reads_acroform_fields_and_signatures() {
             "Filter" => "Adobe.PPKLite",
             "SubFilter" => "adbe.pkcs7.detached",
             "Name" => Object::String(b"Alice".to_vec(), StringFormat::Literal),
-            "M" => Object::String(b"D:20260101120000Z".to_vec(), StringFormat::Literal)
+            "M" => Object::String(b"D:20260101120000Z".to_vec(), StringFormat::Literal),
+            "ByteRange" => vec![0.into(), 10.into(), 20.into(), 30.into()],
+            "Contents" => Object::String(vec![1, 2, 3], StringFormat::Hexadecimal)
         }
     });
     let bytes = finish(
@@ -1560,6 +1568,12 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.form_fields[0].name, "name");
     assert_eq!(info.form_fields[0].kind.as_deref(), Some("Tx"));
     assert_eq!(info.form_fields[0].value.as_deref(), Some("Alice"));
+    assert_eq!(info.form_fields[0].flags, 4096);
+    assert_eq!(info.form_fields[0].tooltip.as_deref(), Some("Your name"));
+    assert_eq!(
+        info.form_fields[0].options,
+        vec!["Alice".to_owned(), "Bob".to_owned()]
+    );
     assert_eq!(info.form_fields[1].name, "sig");
     assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
     assert_eq!(info.signatures.len(), 1);
@@ -1572,4 +1586,6 @@ fn reads_acroform_fields_and_signatures() {
         info.signatures[0].signed_at.as_deref(),
         Some("D:20260101120000Z")
     );
+    assert_eq!(info.signatures[0].byte_range, Some([0, 10, 20, 30]));
+    assert_eq!(info.signatures[0].contents_bytes, 3);
 }

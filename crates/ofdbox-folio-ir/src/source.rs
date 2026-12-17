@@ -53,6 +53,12 @@ pub struct FormFieldInfo {
     pub kind: Option<String>,
     /// Textual value when the field carries a scalar value.
     pub value: Option<String>,
+    /// Raw field flags (`/Ff`).
+    pub flags: i64,
+    /// Tooltip text (`/TU`).
+    pub tooltip: Option<String>,
+    /// Choice options (`/Opt`).
+    pub options: Vec<String>,
 }
 
 /// Metadata for one digital signature dictionary.
@@ -66,6 +72,10 @@ pub struct SignatureInfo {
     pub sub_filter: Option<String>,
     /// Signing time string (`M`).
     pub signed_at: Option<String>,
+    /// Byte range covered by the signature (`/ByteRange`).
+    pub byte_range: Option<[i64; 4]>,
+    /// Length of the raw signature contents in bytes.
+    pub contents_bytes: usize,
 }
 
 /// Size limits for untrusted input.

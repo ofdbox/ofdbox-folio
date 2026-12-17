@@ -148,7 +148,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         let mut seen = HashSet::new();
         let mut count = 0;
         for field in fields.iter::<Dict<'_>>() {
-            read_form_field(&field, "", None, &mut data, &mut seen, &mut count, 0);
+            read_form_field(&field, "", None, 0, &mut data, &mut seen, &mut count, 0);
         }
     }
     data
@@ -165,6 +165,26 @@ fn pdf_object_text(object: &Object<'_>) -> Option<String> {
 }
 
 fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
+    let byte_range = signature
+        .get::<Array<'_>>(b"ByteRange")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| match object {
+                    Object::Number(number) => Some(number.as_f64() as i64),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|values| values.len() >= 4)
+        .map(|values| [values[0], values[1], values[2], values[3]]);
+    let contents_bytes = signature
+        .get::<Object<'_>>(b"Contents")
+        .and_then(|object| match object {
+            Object::String(string) => Some(string.as_bytes().len()),
+            _ => None,
+        })
+        .unwrap_or(0);
     SignatureInfo {
         name: signature
             .get::<Object<'_>>(b"Name")
@@ -179,6 +199,8 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         signed_at: signature
             .get::<Object<'_>>(b"M")
             .and_then(|object| pdf_object_text(&object)),
+        byte_range,
+        contents_bytes,
     }
 }
 
@@ -187,6 +209,7 @@ fn read_form_field(
     field: &Dict<'_>,
     prefix: &str,
     inherited_kind: Option<&str>,
+    inherited_flags: i64,
     data: &mut CatalogData,
     seen: &mut HashSet<ObjectIdentifier>,
     count: &mut usize,
@@ -205,6 +228,23 @@ fn read_form_field(
         .get::<Name<'_>>(b"FT")
         .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
         .or_else(|| inherited_kind.map(str::to_owned));
+    let flags = field
+        .get::<Object<'_>>(b"Ff")
+        .and_then(|object| number_of_object(&object))
+        .map(|value| value as i64)
+        .unwrap_or(inherited_flags);
+    let tooltip = field
+        .get::<Object<'_>>(b"TU")
+        .and_then(|object| pdf_object_text(&object));
+    let options: Vec<String> = field
+        .get::<Array<'_>>(b"Opt")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| pdf_object_text(&object))
+                .collect()
+        })
+        .unwrap_or_default();
     let partial = field
         .get::<Object<'_>>(b"T")
         .and_then(|object| pdf_object_text(&object))
@@ -226,6 +266,9 @@ fn read_form_field(
             name: name.clone(),
             kind: kind.clone(),
             value,
+            flags,
+            tooltip,
+            options,
         });
     }
     if let Some(Object::Dict(signature)) = value_object.as_ref()
@@ -238,7 +281,16 @@ fn read_form_field(
     }
     if let Some(kids) = field.get::<Array<'_>>(b"Kids") {
         for kid in kids.iter::<Dict<'_>>() {
-            read_form_field(&kid, &name, kind.as_deref(), data, seen, count, depth + 1);
+            read_form_field(
+                &kid,
+                &name,
+                kind.as_deref(),
+                flags,
+                data,
+                seen,
+                count,
+                depth + 1,
+            );
         }
     }
 }
