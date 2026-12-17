@@ -9,11 +9,10 @@
 //!
 //! - a preset geometry this slice does not implement yet falls back to its
 //!   bounding rectangle;
-//! - `a:custGeom` is not read yet;
 //! - theme colours (`a:schemeClr`) need the theme part, which is not read yet;
 //! - line gradients, pattern fills and effect lists are ignored.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
@@ -442,6 +441,72 @@ fn about(centre: Point, operation: Matrix) -> Matrix {
         .then(Matrix::translate(centre.x, centre.y))
 }
 
+/// One path of a custom geometry, in the path's own coordinate space.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CustomPath {
+    width: f64,
+    height: f64,
+    fill: bool,
+    stroke: bool,
+    commands: Vec<CustomCommand>,
+}
+
+/// One DrawingML custom-geometry path command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CustomCommand {
+    MoveTo(f64, f64),
+    LineTo(f64, f64),
+    CubicTo(f64, f64, f64, f64, f64, f64),
+    QuadTo(f64, f64, f64, f64),
+    Close,
+}
+
+impl CustomPath {
+    /// Append this path's commands to `builder`, scaled into `extent`.
+    fn append_to(
+        &self,
+        builder: &mut ofdbox_folio_ir::PathBuilder,
+        extent: Size,
+    ) {
+        let sx = if self.width > 0.0 {
+            extent.width / self.width
+        } else {
+            1.0
+        };
+        let sy = if self.height > 0.0 {
+            extent.height / self.height
+        } else {
+            1.0
+        };
+        for command in &self.commands {
+            match *command {
+                CustomCommand::MoveTo(x, y) => {
+                    builder.move_to(Point::new(x * sx, y * sy));
+                }
+                CustomCommand::LineTo(x, y) => {
+                    builder.line_to(Point::new(x * sx, y * sy));
+                }
+                CustomCommand::CubicTo(x1, y1, x2, y2, x, y) => {
+                    builder.cubic_to(
+                        Point::new(x1 * sx, y1 * sy),
+                        Point::new(x2 * sx, y2 * sy),
+                        Point::new(x * sx, y * sy),
+                    );
+                }
+                CustomCommand::QuadTo(cx, cy, x, y) => {
+                    builder.quad_to(
+                        Point::new(cx * sx, cy * sy),
+                        Point::new(x * sx, y * sy),
+                    );
+                }
+                CustomCommand::Close => {
+                    builder.close();
+                }
+            }
+        }
+    }
+}
+
 /// The geometry of a shape before it is resolved against its extent.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum GeometryKind {
@@ -456,6 +521,9 @@ pub(crate) enum GeometryKind {
     Ellipse,
     /// A straight line from the top-left to the bottom-right of the box.
     Line,
+    /// Custom geometry paths (`a:custGeom`); each path can opt out of the
+    /// shape's fill or outline.
+    Custom(Vec<CustomPath>),
     /// A preset that [`crate::preset`] draws as a path.
     Preset {
         /// The `prst` name.
@@ -490,6 +558,18 @@ impl GeometryKind {
                 (ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)), false)
             }
             Self::Unsupported(_) => (ofdbox_folio_ir::Geometry::Rect(rect), true),
+            Self::Custom(paths) => {
+                let mut builder = ofdbox_folio_ir::PathBuilder::new();
+                for path in paths {
+                    path.append_to(&mut builder, extent);
+                }
+                let path = builder.into_path();
+                if path.is_empty() {
+                    (ofdbox_folio_ir::Geometry::Rect(rect), true)
+                } else {
+                    (ofdbox_folio_ir::Geometry::Path(Arc::new(path)), false)
+                }
+            }
             Self::Preset { name, adjust } => match crate::preset::build(name, width, height, adjust)
             {
                 Some(path) => (ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)), false),
@@ -653,13 +733,24 @@ pub(crate) struct ShapeProperties {
 impl ShapeProperties {
     /// Convert into the three pieces of a composed shape.
     pub fn build(&self) -> (ofdbox_folio_ir::Geometry, Option<Paint>, Option<StrokePaint>, bool) {
-        let (geometry, approximated) = self
-            .geometry
-            .clone()
-            .unwrap_or(GeometryKind::Rect)
-            .build(self.xfrm.extent);
         let fill = self.fill.as_ref().map(|fill| fill.build(self.xfrm.extent));
-        (geometry, fill, self.stroke.clone(), approximated)
+        let stroke = self.stroke.clone();
+        let (geometry, approximated) = match &self.geometry {
+            Some(GeometryKind::Custom(paths)) => {
+                match custom_geometry_path(
+                    paths,
+                    self.xfrm.extent,
+                    fill.is_some(),
+                    stroke.is_some(),
+                ) {
+                    Some(path) => (ofdbox_folio_ir::Geometry::Path(Arc::new(path)), false),
+                    None => GeometryKind::Rect.build(self.xfrm.extent),
+                }
+            }
+            Some(geometry) => geometry.clone().build(self.xfrm.extent),
+            None => GeometryKind::Rect.build(self.xfrm.extent),
+        };
+        (geometry, fill, stroke, approximated)
     }
 }
 
@@ -702,10 +793,7 @@ fn handle_property(
             properties.geometry = Some(parse_prst_geom(reader, ctx, element, has_children)?);
         }
         "custGeom" => {
-            ctx.skipped_custom_geometry += 1;
-            if has_children {
-                skip_element(reader, element)?;
-            }
+            properties.geometry = Some(parse_cust_geom(reader, element, has_children)?);
         }
         "solidFill" | "gradFill" | "noFill" | "grpFill" | "pattFill" | "blipFill" => {
             properties.fill = parse_fill(reader, ctx, element, has_children)?;
@@ -973,6 +1061,13 @@ fn parse_background_picture(
             );
             return Ok(None);
         }
+        Ok(crate::slide::Part::OlePreview(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a picture background's relationship names an OLE preview; it was skipped",
+            );
+            return Ok(None);
+        }
         Err(message) => {
             ctx.warn(DiagnosticCode::Image, message);
             return Ok(None);
@@ -1162,6 +1257,339 @@ pub(crate) fn parse_xfrm(
     }
 }
 
+/// Build the geometry of a custom shape from its paths that take part in the
+/// fill and/or outline.
+fn custom_geometry_path(
+    paths: &[CustomPath],
+    extent: Size,
+    want_fill: bool,
+    want_stroke: bool,
+) -> Option<Path> {
+    let keep = |path: &CustomPath| match (want_fill, want_stroke) {
+        (true, false) => path.fill,
+        (false, true) => path.stroke,
+        (true, true) => path.fill || path.stroke,
+        (false, false) => true,
+    };
+    let mut selected: Vec<&CustomPath> = paths.iter().filter(|path| keep(path)).collect();
+    if selected.is_empty() {
+        selected = paths.iter().collect();
+    }
+    let mut builder = ofdbox_folio_ir::PathBuilder::new();
+    for path in selected {
+        path.append_to(&mut builder, extent);
+    }
+    let path = builder.into_path();
+    (!path.is_empty()).then_some(path)
+}
+
+/// Read an `a:custGeom` subtree into its paths.
+fn parse_cust_geom(
+    reader: &mut XmlReader<'_>,
+    _element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<GeometryKind, PptxError> {
+    let mut guides: HashMap<String, String> = HashMap::new();
+    let mut paths = Vec::new();
+    if has_children {
+        loop {
+            match reader.read_event().map_err(xml_error)? {
+                quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                    "gdLst" => parse_guide_list(reader, &mut guides)?,
+                    "pathLst" => parse_custom_paths(reader, &guides, &mut paths)?,
+                    _ => skip_element(reader, &child)?,
+                },
+                quick_xml::events::Event::End(_) => break,
+                quick_xml::events::Event::Eof => {
+                    return Err(PptxError::Structure("a:custGeom has no end tag".to_owned()));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(GeometryKind::Custom(paths))
+}
+
+fn parse_guide_list(
+    reader: &mut XmlReader<'_>,
+    guides: &mut HashMap<String, String>,
+) -> Result<(), PptxError> {
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => {
+                if child.local_name().as_ref() == "gd" {
+                    record_guide(&child, guides);
+                    skip_element(reader, &child)?;
+                } else {
+                    skip_element(reader, &child)?;
+                }
+            }
+            quick_xml::events::Event::Empty(child) => {
+                if child.local_name().as_ref() == "gd" {
+                    record_guide(&child, guides);
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:gdLst has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_guide(
+    element: &quick_xml::events::BytesStart<'_>,
+    guides: &mut HashMap<String, String>,
+) {
+    if let (Some(name), Some(formula)) = (attr(element, "name"), attr(element, "fmla")) {
+        guides.insert(name, formula);
+    }
+}
+
+fn parse_custom_paths(
+    reader: &mut XmlReader<'_>,
+    guides: &HashMap<String, String>,
+    paths: &mut Vec<CustomPath>,
+) -> Result<(), PptxError> {
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => {
+                if child.local_name().as_ref() == "path" {
+                    let width = attr(&child, "w")
+                        .and_then(|value| value.trim().parse::<f64>().ok())
+                        .filter(|value| *value > 0.0)
+                        .unwrap_or(1.0);
+                    let height = attr(&child, "h")
+                        .and_then(|value| value.trim().parse::<f64>().ok())
+                        .filter(|value| *value > 0.0)
+                        .unwrap_or(1.0);
+                    let fill = attr(&child, "fill").as_deref() != Some("none");
+                    let stroke = !matches!(attr(&child, "stroke").as_deref(), Some("0" | "false"));
+                    let mut commands = Vec::new();
+                    parse_path_commands(reader, guides, width, height, &mut commands)?;
+                    paths.push(CustomPath {
+                        width,
+                        height,
+                        fill,
+                        stroke,
+                        commands,
+                    });
+                } else {
+                    skip_element(reader, &child)?;
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:pathLst has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_path_commands(
+    reader: &mut XmlReader<'_>,
+    guides: &HashMap<String, String>,
+    width: f64,
+    height: f64,
+    commands: &mut Vec<CustomCommand>,
+) -> Result<(), PptxError> {
+    let resolve = |element: &quick_xml::events::BytesStart<'_>, name: &str| -> f64 {
+        attr(element, name)
+            .map(|token| custom_guide_value(&token, guides, width, height, 0))
+            .unwrap_or(0.0)
+    };
+    let mut current = (0.0_f64, 0.0_f64);
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(command) => {
+                let name = command.local_name().as_ref().to_owned();
+                match name.as_str() {
+                    "moveTo" | "lnTo" | "cubicBezTo" | "quadBezTo" | "arcTo" => {
+                        let (wr, hr, st_ang, sw_ang) = if name == "arcTo" {
+                            (
+                                resolve(&command, "wR"),
+                                resolve(&command, "hR"),
+                                resolve(&command, "stAng") / 60_000.0,
+                                resolve(&command, "swAng") / 60_000.0,
+                            )
+                        } else {
+                            (0.0, 0.0, 0.0, 0.0)
+                        };
+                        let mut points: Vec<(f64, f64)> = Vec::new();
+                        loop {
+                            match reader.read_event().map_err(xml_error)? {
+                                quick_xml::events::Event::Start(point) => {
+                                    if point.local_name().as_ref() == "pt" {
+                                        points.push((resolve(&point, "x"), resolve(&point, "y")));
+                                    }
+                                    skip_element(reader, &point)?;
+                                }
+                                quick_xml::events::Event::Empty(point) => {
+                                    if point.local_name().as_ref() == "pt" {
+                                        points.push((resolve(&point, "x"), resolve(&point, "y")));
+                                    }
+                                }
+                                quick_xml::events::Event::End(_) => break,
+                                quick_xml::events::Event::Eof => {
+                                    return Err(PptxError::Structure(
+                                        "a:custGeom command has no end tag".to_owned(),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        match name.as_str() {
+                            "moveTo" => {
+                                if let Some(&(x, y)) = points.first() {
+                                    commands.push(CustomCommand::MoveTo(x, y));
+                                    current = (x, y);
+                                }
+                            }
+                            "lnTo" => {
+                                if let Some(&(x, y)) = points.first() {
+                                    commands.push(CustomCommand::LineTo(x, y));
+                                    current = (x, y);
+                                }
+                            }
+                            "cubicBezTo" => {
+                                if points.len() >= 3 {
+                                    let p0 = points[points.len() - 3];
+                                    let p1 = points[points.len() - 2];
+                                    let p2 = points[points.len() - 1];
+                                    commands.push(CustomCommand::CubicTo(
+                                        p0.0, p0.1, p1.0, p1.1, p2.0, p2.1,
+                                    ));
+                                    current = p2;
+                                }
+                            }
+                            "quadBezTo" => {
+                                if points.len() >= 2 {
+                                    let p0 = points[points.len() - 2];
+                                    let p1 = points[points.len() - 1];
+                                    commands.push(CustomCommand::QuadTo(p0.0, p0.1, p1.0, p1.1));
+                                    current = p1;
+                                }
+                            }
+                            "arcTo" => {
+                                let start = st_ang.to_radians();
+                                let sweep = sw_ang.to_radians();
+                                let centre = (
+                                    current.0 - wr * start.cos(),
+                                    current.1 - hr * start.sin(),
+                                );
+                                let steps = ((sweep.abs() / std::f64::consts::FRAC_PI_2).ceil()
+                                    as usize)
+                                    .clamp(1, 16);
+                                let delta = sweep / steps as f64;
+                                let mut angle = start;
+                                for _ in 0..steps {
+                                    let next = angle + delta;
+                                    let p0 = (
+                                        centre.0 + wr * angle.cos(),
+                                        centre.1 + hr * angle.sin(),
+                                    );
+                                    let p1 = (
+                                        centre.0 + wr * next.cos(),
+                                        centre.1 + hr * next.sin(),
+                                    );
+                                    let alpha = 4.0 / 3.0 * ((next - angle) / 4.0).tan();
+                                    let c1 = (
+                                        p0.0 - alpha * wr * angle.sin(),
+                                        p0.1 + alpha * hr * angle.cos(),
+                                    );
+                                    let c2 = (
+                                        p1.0 + alpha * wr * next.sin(),
+                                        p1.1 - alpha * hr * next.cos(),
+                                    );
+                                    commands.push(CustomCommand::CubicTo(
+                                        c1.0, c1.1, c2.0, c2.1, p1.0, p1.1,
+                                    ));
+                                    current = p1;
+                                    angle = next;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    "close" => {
+                        skip_element(reader, &command)?;
+                        commands.push(CustomCommand::Close);
+                    }
+                    _ => skip_element(reader, &command)?,
+                }
+            }
+            quick_xml::events::Event::Empty(command) => {
+                if command.local_name().as_ref() == "close" {
+                    commands.push(CustomCommand::Close);
+                }
+            }
+            quick_xml::events::Event::End(_) => return Ok(()),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:path has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Evaluate a custom-geometry coordinate: a number, a built-in guide or a
+/// guide from `a:gdLst`.
+fn custom_guide_value(
+    token: &str,
+    guides: &HashMap<String, String>,
+    width: f64,
+    height: f64,
+    depth: u32,
+) -> f64 {
+    if let Ok(value) = token.trim().parse::<f64>() {
+        return value;
+    }
+    if depth > 16 {
+        return 0.0;
+    }
+    match token {
+        "w" => return width,
+        "h" => return height,
+        "l" | "t" => return 0.0,
+        "r" => return width,
+        "b" => return height,
+        "hc" => return width / 2.0,
+        "vc" => return height / 2.0,
+        "ss" => return width.min(height),
+        "ls" => return width.max(height),
+        _ => {}
+    }
+    let Some(formula) = guides.get(token) else {
+        return 0.0;
+    };
+    let mut parts = formula.split_whitespace();
+    let Some(operator) = parts.next() else {
+        return 0.0;
+    };
+    let args: Vec<f64> = parts
+        .map(|part| custom_guide_value(part, guides, width, height, depth + 1))
+        .collect();
+    match operator {
+        "*/" if args.len() >= 3 && args[2] != 0.0 => args[0] * args[1] / args[2],
+        "+-" if args.len() >= 3 => args[0] + args[1] - args[2],
+        "+/" if args.len() >= 3 && args[2] != 0.0 => (args[0] + args[1]) / args[2],
+        "val" => args.first().copied().unwrap_or(0.0),
+        "abs" => args.first().copied().unwrap_or(0.0).abs(),
+        "max" => args.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        "min" => args.iter().copied().fold(f64::INFINITY, f64::min),
+        "pin" if args.len() >= 3 => args[1].clamp(args[0], args[2]),
+        "sqrt" => args.first().copied().unwrap_or(0.0).max(0.0).sqrt(),
+        "mod" => args.iter().map(|value| value * value).sum::<f64>().sqrt(),
+        "sin" => args.first().copied().unwrap_or(0.0).to_radians().sin(),
+        "cos" => args.first().copied().unwrap_or(0.0).to_radians().cos(),
+        "tan" => args.first().copied().unwrap_or(0.0).to_radians().tan(),
+        _ => 0.0,
+    }
+}
+
+/// Read a preset geometry element.
 fn parse_prst_geom(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
@@ -1855,6 +2283,78 @@ mod tests {
         let corner = matrix.transform_point(Point::new(100.0, 50.0));
         assert!((corner.x - 210.0).abs() < 1e-9);
         assert!((corner.y - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn custom_geometry_reads_guides_and_path_roles() {
+        let (properties, mut ctx) = parse(
+            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm>
+               <a:custGeom><a:avLst/><a:gdLst><a:gd name="half" fmla="*/ w 1 2"/></a:gdLst>
+                 <a:pathLst>
+                   <a:path w="100" h="100" fill="none">
+                     <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+                     <a:lnTo><a:pt x="w" y="half"/></a:lnTo>
+                   </a:path>
+                   <a:path w="100" h="100" stroke="0">
+                     <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+                     <a:lnTo><a:pt x="50" y="100"/></a:lnTo>
+                     <a:close/>
+                   </a:path>
+                 </a:pathLst></a:custGeom>
+               <a:noFill/><a:ln w="12700"><a:solidFill><a:srgbClr val="002060"/></a:solidFill></a:ln>
+               </p:spPr>"#,
+        );
+        let (geometry, fill, stroke, approximated) = properties.build();
+        assert!(!approximated);
+        assert!(fill.is_none());
+        assert!(stroke.is_some());
+        let ofdbox_folio_ir::Geometry::Path(path) = geometry else {
+            panic!("expected a path");
+        };
+        // Only the stroke-enabled first path is outlined.
+        let points: Vec<_> = path
+            .segments()
+            .iter()
+            .filter_map(|segment| match segment {
+                ofdbox_folio_ir::PathSegment::LineTo(point) => Some(*point),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(points.len(), 1);
+        assert!((points[0].x - 25.4).abs() < 1e-6, "x = {}", points[0].x);
+        assert!((points[0].y - 12.7).abs() < 1e-6, "y = {}", points[0].y);
+
+        let (properties, _) = parse(
+            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm>
+               <a:custGeom><a:avLst/><a:gdLst/><a:pathLst>
+                 <a:path w="100" h="100" fill="none">
+                   <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+                   <a:lnTo><a:pt x="100" y="0"/></a:lnTo>
+                 </a:path>
+                 <a:path w="100" h="100" stroke="0">
+                   <a:moveTo><a:pt x="0" y="0"/></a:moveTo>
+                   <a:lnTo><a:pt x="0" y="100"/></a:lnTo>
+                 </a:path>
+               </a:pathLst></a:custGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr>"#,
+        );
+        let (geometry, fill, stroke, _) = properties.build();
+        assert!(fill.is_some());
+        assert!(stroke.is_none());
+        let ofdbox_folio_ir::Geometry::Path(path) = geometry else {
+            panic!("expected a path");
+        };
+        let points: Vec<_> = path
+            .segments()
+            .iter()
+            .filter_map(|segment| match segment {
+                ofdbox_folio_ir::PathSegment::LineTo(point) => Some(*point),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(points.len(), 1);
+        assert!((points[0].y - 25.4).abs() < 1e-6, "y = {}", points[0].y);
+        ctx.finish();
+        assert!(ctx.diagnostics.is_empty(), "{:?}", ctx.diagnostics);
     }
 
     #[test]

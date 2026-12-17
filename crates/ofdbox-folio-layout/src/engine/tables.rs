@@ -827,7 +827,11 @@ impl<'a> Engine<'a> {
         self.last_contextual = style.contextual_spacing;
     }
     pub(crate) fn advance_space(&mut self, space: Twips) {
-        let gap = self.pending_space_after.max(space.to_mm().max(0.0));
+        let gap = if self.options.additive_paragraph_spacing {
+            self.pending_space_after + space.to_mm().max(0.0)
+        } else {
+            self.pending_space_after.max(space.to_mm().max(0.0))
+        };
         self.pending_space_after = 0.0;
         if gap <= 0.0 {
             return;
@@ -1044,7 +1048,15 @@ impl<'a> Engine<'a> {
             };
             let first_width = (width - first_indent).max(1.0);
             let (break_first, break_width) = self.break_widths(first_width, width);
-            let lines = linebreak::break_lines(&pieces[from..], break_first, break_width);
+            let font_size = self.max_size(
+                &pieces[from..],
+                &LineSpan {
+                    start: 0,
+                    end: pieces.len().saturating_sub(from),
+                },
+            );
+            let lines =
+                linebreak::break_lines_sized(&pieces[from..], break_first, break_width, font_size);
             let Some(relative) = lines.first() else {
                 break;
             };
@@ -1123,7 +1135,14 @@ impl<'a> Engine<'a> {
         let first_width = (width - style.first_line_indent.to_mm()).max(1.0);
         Self::apply_tab_widths(&mut pieces, &style, indent_left);
         let (break_first, break_width) = self.break_widths(first_width, width);
-        let lines = linebreak::break_lines(&pieces, break_first, break_width);
+        let font_size = self.max_size(
+            &pieces,
+            &LineSpan {
+                start: 0,
+                end: pieces.len(),
+            },
+        );
+        let lines = linebreak::break_lines_sized(&pieces, break_first, break_width, font_size);
         // `w:beforeLines` / `w:afterLines` count lines of the paragraph's own font. One line is
         // its single line height: size times the font's line height, without the paragraph's
         // line spacing multiple (Word reports 12 pt for 11 pt SimSun where the multiple is 1.15).
@@ -1259,7 +1278,15 @@ impl<'a> Engine<'a> {
             };
             let first_width = (width - first_indent).max(1.0);
             let (break_first, break_width) = self.break_widths(first_width, width);
-            let lines = linebreak::break_lines(&pieces[from..], break_first, break_width);
+            let font_size = self.max_size(
+                &pieces[from..],
+                &LineSpan {
+                    start: 0,
+                    end: pieces.len().saturating_sub(from),
+                },
+            );
+            let lines =
+                linebreak::break_lines_sized(&pieces[from..], break_first, break_width, font_size);
             let Some(relative) = lines.first() else {
                 break;
             };

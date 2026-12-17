@@ -185,6 +185,9 @@ pub struct LayoutOptions {
     pub default_image_dpi: f64,
     /// Heading text of the endnotes page.
     pub endnote_title: String,
+    /// Add space after and the next space before (PowerPoint); by default
+    /// they collapse to the larger value (Word).
+    pub additive_paragraph_spacing: bool,
 }
 
 impl Default for LayoutOptions {
@@ -192,6 +195,7 @@ impl Default for LayoutOptions {
         Self {
             default_image_dpi: 96.0,
             endnote_title: "Endnotes".to_owned(),
+            additive_paragraph_spacing: false,
         }
     }
 }

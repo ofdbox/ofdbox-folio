@@ -26,7 +26,7 @@ use crate::PptxError;
 use crate::shape::{ParseCtx, Xfrm, parse_background};
 use crate::slide::PageBackground;
 use crate::text::{BodyOverlay, TemplateText, TxTemplates};
-use crate::xml::{XmlReader, xml_error};
+use crate::xml::{XmlReader, attr, xml_error};
 
 /// How a placeholder maps onto the master's text-style roles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +113,8 @@ pub(crate) struct TemplatePart {
     pub background: Option<PageBackground>,
     /// The master's text styles; `None` for layouts.
     pub text_styles: Option<TxTemplates>,
+    /// The part declares `showMasterSp="0"`: master shapes are hidden.
+    pub hide_master_shapes: bool,
 }
 
 /// What one slide inherits from its layout and master.
@@ -120,6 +122,8 @@ pub(crate) struct TemplatePart {
 pub(crate) struct SlideTemplate {
     /// Master and layout shapes, in paint order.
     pub items: Vec<ComposedItem>,
+    /// How many leading items came from the master.
+    pub master_item_count: usize,
     /// Placeholder table.
     pub placeholders: Vec<PlaceholderTemplate>,
     /// Background from the layout, else the master.
@@ -131,7 +135,12 @@ pub(crate) struct SlideTemplate {
 impl SlideTemplate {
     /// Combine a master and one of its layouts.
     pub fn build(master: &TemplatePart, layout: &TemplatePart) -> Self {
-        let mut items = master.items.clone();
+        let mut items = if layout.hide_master_shapes {
+            Vec::new()
+        } else {
+            master.items.clone()
+        };
+        let master_item_count = items.len();
         items.extend(layout.items.iter().cloned());
         let mut placeholders = Vec::with_capacity(layout.placeholders.len());
         for layout_placeholder in &layout.placeholders {
@@ -176,6 +185,7 @@ impl SlideTemplate {
         }
         Self {
             items,
+            master_item_count,
             placeholders,
             background: layout
                 .background
@@ -231,6 +241,12 @@ pub(crate) fn read_part(
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "sldLayout" | "sldMaster" => {
+                    part.hide_master_shapes = matches!(
+                        attr(&element, "showMasterSp").as_deref(),
+                        Some("0" | "false")
+                    );
+                }
                 "bg" => {
                     part.background =
                         parse_background(&mut reader, ctx, resolve_image, page_size)?;
