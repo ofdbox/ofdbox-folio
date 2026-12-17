@@ -1,4 +1,4 @@
-//! hayro-syntax backend tests for outlines, attachments and passwords.
+﻿//! hayro-syntax backend tests for outlines, attachments and passwords.
 
 #![cfg(feature = "hayro-syntax")]
 
@@ -1316,6 +1316,7 @@ fn samples_type1_shadings_into_images() {
                     "ColorSpace" => "DeviceRGB",
                     "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
                     "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+                    "BBox" => vec![0.25.into(), 0.25.into(), 0.75.into(), 0.75.into()],
                     "Function" => Object::Reference(function_id)
                 }
             }
@@ -1333,6 +1334,17 @@ fn samples_type1_shadings_into_images() {
         .expect("type 1 shading image");
     assert_eq!(image.image.pixel_width, 32);
     assert_eq!(image.image.pixel_height, 32);
+    let bounds = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(first_clip_bounds)
+        .expect("type 1 shading BBox clip");
+    assert!((bounds.x - 0.25).abs() < 0.001, "{bounds:?}");
+    assert!((bounds.y - 0.25).abs() < 0.001, "{bounds:?}");
+    assert!((bounds.width - 0.5).abs() < 0.001, "{bounds:?}");
+    assert!((bounds.height - 0.5).abs() < 0.001, "{bounds:?}");
 }
 
 #[test]

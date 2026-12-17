@@ -2249,6 +2249,18 @@ fn shading_bbox(shadings: &Dict<'_>, name: &[u8]) -> Option<[f64; 4]> {
     shading_bbox_dict(shading)
 }
 
+fn shading_bbox_clip(shadings: &Dict<'_>, name: &[u8], ctm: Matrix) -> Option<Arc<Clip>> {
+    let object = shadings.get::<Object<'_>>(name)?;
+    let shading = match &object {
+        Object::Dict(dictionary) => dictionary,
+        Object::Stream(stream) => stream.dict(),
+        _ => return None,
+    };
+    let bbox = shading_bbox_dict(shading)?;
+    let matrix = matrix_from_dict(shading, b"Matrix");
+    Some(bbox_clip(bbox, matrix.then(ctm)))
+}
+
 fn shading_bbox_dict(shading: &Dict<'_>) -> Option<[f64; 4]> {
     let values: Vec<f64> = shading
         .get::<Array<'_>>(b"BBox")?
@@ -6981,16 +6993,24 @@ fn execute(
                     if let Some((image, rect, transform)) =
                         shading_type1(&resources.shadings, name.as_ref(), next_asset_id)
                     {
-                        push_element(
-                            scene,
-                            state,
-                            Element::Image(ImageElement {
-                                image,
-                                rect,
-                                transform: transform.then(state.ctm),
-                                alpha: state.fill_alpha,
-                            }),
-                        );
+                        let element = Element::Image(ImageElement {
+                            image,
+                            rect,
+                            transform: transform.then(state.ctm),
+                            alpha: state.fill_alpha,
+                        });
+                        let element = if let Some(clip) =
+                            shading_bbox_clip(&resources.shadings, name.as_ref(), state.ctm)
+                        {
+                            Element::Group(Group {
+                                clip: Some(clip),
+                                children: vec![element],
+                                ..Group::default()
+                            })
+                        } else {
+                            element
+                        };
+                        push_element(scene, state, element);
                     } else if let Some((paint, path, matrix)) =
                         shading_paint(&resources.shadings, name.as_ref())
                     {
