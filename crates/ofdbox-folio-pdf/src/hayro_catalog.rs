@@ -751,21 +751,29 @@ fn read_form_field(
         .get::<Object<'_>>(b"DS")
         .and_then(|object| pdf_object_text(&object))
         .or_else(|| inherited_default_style.map(str::to_owned));
-    let options: Vec<String> = field
-        .get::<Array<'_>>(b"Opt")
-        .map(|array| {
-            array
-                .iter::<Object<'_>>()
-                .filter_map(|object| match object {
-                    Object::Array(pair) => pair
+    let mut options = Vec::new();
+    let mut option_exports = Vec::new();
+    if let Some(array) = field.get::<Array<'_>>(b"Opt") {
+        for object in array.iter::<Object<'_>>() {
+            match object {
+                Object::Array(pair) => {
+                    let values: Vec<String> = pair
                         .iter::<Object<'_>>()
                         .filter_map(|item| pdf_object_text(&item))
-                        .last(),
-                    other => pdf_object_text(&other),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                        .collect();
+                    let export = values.first().cloned().unwrap_or_default();
+                    let display = values.last().cloned().unwrap_or_else(|| export.clone());
+                    options.push(display);
+                    option_exports.push(export);
+                }
+                other => {
+                    let value = pdf_object_text(&other).unwrap_or_default();
+                    options.push(value.clone());
+                    option_exports.push(value);
+                }
+            }
+        }
+    }
     let partial = field
         .get::<Object<'_>>(b"T")
         .and_then(|object| pdf_object_text(&object))
@@ -851,6 +859,7 @@ fn read_form_field(
             rich_text: rich_text.clone(),
             default_style: default_style.clone(),
             options,
+            option_exports,
             default_value: default_value.clone(),
             selected_indices,
             default_appearance: default_appearance.clone(),

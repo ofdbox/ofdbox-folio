@@ -139,8 +139,10 @@ pub struct FormFieldInfo {
     pub rich_text: Option<String>,
     /// Rich text default style (`/DS`).
     pub default_style: Option<String>,
-    /// Choice options (`/Opt`).
+    /// Choice options (`/Opt`), using the display value for export/display pairs.
     pub options: Vec<String>,
+    /// Choice option export values, parallel to `options`.
+    pub option_exports: Vec<String>,
     /// Default field value (`/DV`).
     pub default_value: Option<String>,
     /// Selected choice indices (`/I`).

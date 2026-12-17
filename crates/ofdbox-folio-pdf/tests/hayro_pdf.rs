@@ -1770,7 +1770,10 @@ fn reads_acroform_fields_and_signatures() {
         "DS" => Object::String(b"/Helv 12 Tf 0 g".to_vec(), StringFormat::Literal),
         "Opt" => Object::Array(vec![
             Object::String(b"Alice".to_vec(), StringFormat::Literal),
-            Object::String(b"Bob".to_vec(), StringFormat::Literal)
+            Object::Array(vec![
+                Object::String(b"bob_export".to_vec(), StringFormat::Literal),
+                Object::String(b"Bob".to_vec(), StringFormat::Literal)
+            ])
         ]),
         "DV" => Object::String(b"Bob".to_vec(), StringFormat::Literal),
         "I" => Object::Array(vec![1.into()]),
@@ -1901,6 +1904,10 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(
         info.form_fields[0].options,
         vec!["Alice".to_owned(), "Bob".to_owned()]
+    );
+    assert_eq!(
+        info.form_fields[0].option_exports,
+        vec!["Alice".to_owned(), "bob_export".to_owned()]
     );
     assert_eq!(info.form_fields[0].default_value.as_deref(), Some("Bob"));
     assert_eq!(info.form_fields[0].selected_indices, vec![1]);
