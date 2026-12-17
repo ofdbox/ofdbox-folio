@@ -2,16 +2,18 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: 'ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}'
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,6 +23,7 @@ env:
 jobs:
   fmt:
     name: fmt
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -32,6 +35,7 @@ jobs:
 
   clippy:
     name: clippy
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -44,6 +48,7 @@ jobs:
 
   wgpu:
     name: wgpu (27/30)
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -63,6 +68,7 @@ jobs:
 
   tiny-skia:
     name: tiny-skia
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -80,6 +86,7 @@ jobs:
 
   doc:
     name: doc
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -92,6 +99,7 @@ jobs:
 
   test-linux:
     name: test (ubuntu)
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -104,6 +112,7 @@ jobs:
 
   test-windows:
     name: test (windows)
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -114,6 +123,7 @@ jobs:
 
   wasm:
     name: wasm
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -128,6 +138,7 @@ jobs:
   # requires Rust 1.92.
   msrv:
     name: msrv (1.92)
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -140,6 +151,7 @@ jobs:
   # compiling both on its own and together with the hayro reader.
   lopdf:
     name: lopdf backend
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -153,6 +165,7 @@ jobs:
 
   package:
     name: package
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -171,3 +184,30 @@ jobs:
           else
             echo "::notice::workspace version $version is not published yet; skipping the package check"
           fi
+
+  ci_required:
+    name: CI required
+    needs: [fmt, clippy, wgpu, tiny-skia, doc, test-linux, test-windows, wasm, msrv, lopdf, package]
+    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful dependencies
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          needs = json.loads(os.environ["NEEDS"])
+          failed = {
+              name: value["result"]
+              for name, value in needs.items()
+              if value["result"] != "success"
+          }
+          if failed:
+              print("Required jobs did not succeed:", failed)
+              raise SystemExit(1)
+          print("All required jobs succeeded.")
+          PY
