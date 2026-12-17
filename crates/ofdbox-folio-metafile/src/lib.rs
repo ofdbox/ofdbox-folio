@@ -23,6 +23,7 @@
 
 mod dib;
 mod emf;
+mod emfplus;
 mod wmf;
 
 use std::fmt;
@@ -315,6 +316,8 @@ pub(crate) struct Canvas<'a> {
     pub items: Vec<ComposedItem>,
     /// Drawing records that were not reproduced.
     pub skipped: usize,
+    /// While set, playback state is updated without emitting drawing items.
+    pub(crate) suppress: bool,
     register: &'a mut dyn FnMut(ImageAsset) -> AssetId,
 }
 
@@ -324,13 +327,16 @@ impl<'a> Canvas<'a> {
         Self {
             items: Vec::new(),
             skipped: 0,
+            suppress: false,
             register,
         }
     }
 
     /// Count one drawing record that was not reproduced.
     pub fn skip(&mut self) {
-        self.skipped += 1;
+        if !self.suppress {
+            self.skipped += 1;
+        }
     }
 
     /// A filled and/or stroked path; `transform` maps the path's own space to
@@ -343,7 +349,7 @@ impl<'a> Canvas<'a> {
         stroke: Option<StrokePaint>,
         rule: FillRule,
     ) {
-        if path.is_empty() || (fill.is_none() && stroke.is_none()) {
+        if self.suppress || path.is_empty() || (fill.is_none() && stroke.is_none()) {
             return;
         }
         self.items.push(ComposedItem::Shape(Box::new(ComposedShape {
@@ -362,6 +368,9 @@ impl<'a> Canvas<'a> {
     /// A bitmap drawn into `rect` (in the metafile's logical units) under
     /// `transform`.
     pub fn image(&mut self, asset: ImageAsset, rect: Rect, transform: Matrix) {
+        if self.suppress {
+            return;
+        }
         let id = (self.register)(asset);
         self.items.push(ComposedItem::Image(ComposedImage {
             asset: id,
@@ -376,6 +385,9 @@ impl<'a> Canvas<'a> {
     /// A single line of text. `mapping` carries the metafile's logical space to
     /// millimetres, so the reference point and the rotation come from it.
     pub fn text(&mut self, line: &TextLine, mapping: Matrix) {
+        if self.suppress {
+            return;
+        }
         let text = line.text.trim_end_matches('\0');
         if text.is_empty() {
             return;
