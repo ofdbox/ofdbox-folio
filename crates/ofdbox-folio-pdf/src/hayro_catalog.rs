@@ -49,6 +49,8 @@ pub(crate) struct CatalogData {
     pub(crate) ocg_ids: HashMap<String, ObjectIdentifier>,
     /// Document language (`/Lang`).
     pub(crate) language: Option<String>,
+    /// Field names keyed by object id, used to resolve `/CO`.
+    field_names: HashMap<ObjectIdentifier, String>,
 }
 
 impl CatalogData {
@@ -67,6 +69,7 @@ impl CatalogData {
             acroform: AcroFormInfo::default(),
             ocg_ids: HashMap::new(),
             language: None,
+            field_names: HashMap::new(),
         }
     }
 }
@@ -267,6 +270,8 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 .and_then(|object| number_of_object(&object))
                 .map(|value| value as i64)
                 .unwrap_or(0),
+            has_xfa: form.get::<Object<'_>>(b"XFA").is_some(),
+            calculation_order: Vec::new(),
         };
         if let Some(fields) = form.get::<Array<'_>>(b"Fields") {
             let mut seen = HashSet::new();
@@ -275,6 +280,17 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 read_form_field(
                     &field, "", None, 0, None, None, &widgets, &mut data, &mut seen, &mut count, 0,
                 );
+            }
+        }
+        if let Some(order) = form.get::<Array<'_>>(b"CO") {
+            for field in order.iter::<Dict<'_>>() {
+                if let Some(name) = field
+                    .obj_id()
+                    .and_then(|id| data.field_names.get(&id))
+                    .cloned()
+                {
+                    data.acroform.calculation_order.push(name);
+                }
             }
         }
     }
@@ -573,6 +589,9 @@ fn read_form_field(
         }
     }
     if !partial.is_empty() {
+        if let Some(id) = field.obj_id() {
+            data.field_names.insert(id, name.clone());
+        }
         data.form_fields.push(FormFieldInfo {
             name: name.clone(),
             kind: kind.clone(),

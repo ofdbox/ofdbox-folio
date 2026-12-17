@@ -1774,7 +1774,12 @@ fn reads_acroform_fields_and_signatures() {
             "AcroForm" => dictionary! {
                 "Fields" => vec![Object::Reference(text_field), Object::Reference(signature_field)],
                 "NeedAppearances" => true,
-                "SigFlags" => 3
+                "SigFlags" => 3,
+                "XFA" => Object::Dictionary(dictionary! {}),
+                "CO" => vec![
+                    Object::Reference(signature_field),
+                    Object::Reference(text_field)
+                ]
             }
         },
     );
@@ -1782,6 +1787,11 @@ fn reads_acroform_fields_and_signatures() {
     let info = reader.info();
     assert!(info.acroform.need_appearances);
     assert_eq!(info.acroform.signature_flags, 3);
+    assert!(info.acroform.has_xfa);
+    assert_eq!(
+        info.acroform.calculation_order,
+        vec!["sig".to_owned(), "name".to_owned()]
+    );
     assert_eq!(info.form_fields.len(), 2);
     assert_eq!(info.form_fields[0].name, "name");
     assert_eq!(info.form_fields[0].kind.as_deref(), Some("Tx"));

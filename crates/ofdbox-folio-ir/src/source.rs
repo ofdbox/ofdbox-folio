@@ -60,6 +60,10 @@ pub struct AcroFormInfo {
     pub need_appearances: bool,
     /// Digital signature flags (`/SigFlags`).
     pub signature_flags: i64,
+    /// Whether an XFA form packet is present (`/XFA`).
+    pub has_xfa: bool,
+    /// Field names in calculation order (`/CO`).
+    pub calculation_order: Vec<String>,
 }
 
 /// Metadata for one page annotation.
