@@ -30,10 +30,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Align, AssetId, Autofit, Block, BoxWrap, ComposedImage, ComposedItem, ComposedShape, FillRule,
-    FlowBox, FontFamily, Geometry, ImageAsset, Inline, Insets, LineCap, LineJoin, Matrix, Paint,
-    ParaStyle, Paragraph, Path, Point, Rect, Rgba, Size, StrokePaint, StrokeStyle, TextRun,
-    TextStyle, Twips, VerticalAlign, WritingMode,
+    Align, AssetId, Autofit, Block, BoxWrap, Clip, ComposedGroup, ComposedImage, ComposedItem,
+    ComposedShape, FillRule, FlowBox, FontFamily, Geometry, ImageAsset, Inline, Insets, LineCap,
+    LineJoin, Matrix, Paint, ParaStyle, Paragraph, Path, Point, Rect, Rgba, Size, StrokePaint,
+    StrokeStyle, TextRun, TextStyle, Twips, VerticalAlign, WritingMode,
 };
 
 /// A metafile picture: its natural size and its drawing, in paint order.
@@ -318,6 +318,8 @@ pub(crate) struct Canvas<'a> {
     pub skipped: usize,
     /// While set, playback state is updated without emitting drawing items.
     pub(crate) suppress: bool,
+    /// Open clipping groups collecting the items that follow.
+    clips: Vec<ComposedGroup>,
     register: &'a mut dyn FnMut(ImageAsset) -> AssetId,
 }
 
@@ -328,7 +330,51 @@ impl<'a> Canvas<'a> {
             items: Vec::new(),
             skipped: 0,
             suppress: false,
+            clips: Vec::new(),
             register,
+        }
+    }
+
+    fn push_item(&mut self, item: ComposedItem) {
+        if self.suppress {
+            return;
+        }
+        if let Some(group) = self.clips.last_mut() {
+            group.children.push(item);
+        } else {
+            self.items.push(item);
+        }
+    }
+
+    /// Start a clipping group for the items emitted from now on.
+    pub(crate) fn begin_clip(&mut self, clip: Arc<Clip>) {
+        if self.suppress {
+            return;
+        }
+        self.clips.push(ComposedGroup {
+            transform: Matrix::IDENTITY,
+            clip: Some(clip),
+            opacity: 1.0,
+            children: Vec::new(),
+        });
+    }
+
+    /// Close the innermost clipping group.
+    pub(crate) fn end_clip(&mut self) {
+        if let Some(group) = self.clips.pop() {
+            let item = ComposedItem::Group(group);
+            if let Some(parent) = self.clips.last_mut() {
+                parent.children.push(item);
+            } else {
+                self.items.push(item);
+            }
+        }
+    }
+
+    /// Close every open clipping group.
+    pub(crate) fn reset_clip(&mut self) {
+        while !self.clips.is_empty() {
+            self.end_clip();
         }
     }
 
@@ -352,7 +398,7 @@ impl<'a> Canvas<'a> {
         if self.suppress || path.is_empty() || (fill.is_none() && stroke.is_none()) {
             return;
         }
-        self.items.push(ComposedItem::Shape(Box::new(ComposedShape {
+        self.push_item(ComposedItem::Shape(Box::new(ComposedShape {
             geometry: Geometry::Path(Arc::new(path)),
             transform,
             fill: fill.map(Paint::Color),
@@ -372,7 +418,7 @@ impl<'a> Canvas<'a> {
             return;
         }
         let id = (self.register)(asset);
-        self.items.push(ComposedItem::Image(ComposedImage {
+        self.push_item(ComposedItem::Image(ComposedImage {
             asset: id,
             rect,
             transform,
@@ -468,7 +514,7 @@ impl<'a> Canvas<'a> {
         let transform = Matrix::translate(left, top)
             .then(Matrix::rotate(rotation))
             .then(Matrix::translate(reference.x, reference.y));
-        self.items.push(ComposedItem::Shape(Box::new(ComposedShape {
+        self.push_item(ComposedItem::Shape(Box::new(ComposedShape {
             geometry: Geometry::Rect(Rect::new(0.0, 0.0, width, height)),
             transform,
             fill: None,

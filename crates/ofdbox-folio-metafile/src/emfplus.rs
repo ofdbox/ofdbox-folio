@@ -6,8 +6,11 @@
 //! stream directly into the same composed IR the GDI fallback uses.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use ofdbox_folio_ir::{FillRule, Matrix, Path, PathBuilder, Point, Rgba, StrokePaint};
+use ofdbox_folio_ir::{
+    Clip, FillRule, Matrix, Path, PathBuilder, Point, Rect, Rgba, StrokePaint,
+};
 
 use crate::{Canvas, Pen, f32_at, i16_at, stroke_of, u32_at};
 
@@ -31,15 +34,30 @@ pub(crate) struct EmfPlus {
     mm_per_px: (f64, f64),
     frame: (f64, f64),
     world: Matrix,
-    saved: Vec<Matrix>,
+    saved: Vec<Saved>,
+    clips: Vec<Arc<Clip>>,
     objects: HashMap<u8, Object>,
+    pending: HashMap<u8, PendingObject>,
+}
+
+struct Saved {
+    world: Matrix,
+    clips: Vec<Arc<Clip>>,
+}
+
+struct PendingObject {
+    kind: u8,
+    total: usize,
+    data: Vec<u8>,
 }
 
 enum Object {
     Brush(Option<Rgba>),
     Pen(Pen),
     Path(Path),
-    Region,
+    /// `None` is an infinite region (no clipping); `Some` is its rectangle
+    /// in the coordinates the object was created in.
+    Region(Option<Rect>),
 }
 
 #[derive(Default)]
@@ -55,14 +73,15 @@ impl EmfPlus {
             frame,
             world: Matrix::IDENTITY,
             saved: Vec::new(),
+            clips: Vec::new(),
             objects: HashMap::new(),
+            pending: HashMap::new(),
         }
     }
 
     /// Whether the EMF+ stream only uses records this renderer reproduces.
     pub(crate) fn supported(data: &[u8]) -> bool {
         let mut found = false;
-        let mut has_brush = false;
         let mut position = (u32_at(data, 4) as usize).clamp(88, data.len());
         while position + 8 <= data.len() {
             let kind = u32_at(data, position);
@@ -77,20 +96,17 @@ impl EmfPlus {
                 let record = &data[position..position + size];
                 if let Some(payload) = comment_payload(record) {
                     found = true;
-                    if !Self::comment_supported(payload, &mut has_brush) {
+                    if !Self::comment_supported(payload) {
                         return false;
                     }
                 }
             }
             position += size;
         }
-        // The vector-only EMF+ playback is still gated until its clipping and
-        // pen fidelity match the GDI fallback on every sample. Pattern brush
-        // files already benefit because the GDI path drops those brushes.
-        found && has_brush
+        found
     }
 
-    fn comment_supported(payload: &[u8], has_brush: &mut bool) -> bool {
+    fn comment_supported(payload: &[u8]) -> bool {
         let mut position = 0;
         while position + 12 <= payload.len() {
             let kind = u16::from_le_bytes([payload[position], payload[position + 1]]);
@@ -106,7 +122,7 @@ impl EmfPlus {
                 | 0x4026 | 0x402A..=0x4035 | 0x400A..=0x400F | 0x4014 | 0x4015 => {}
                 0x4008 => {
                     let object_type = (flags >> 8) & 0x7F;
-                    if flags & 0x8000 != 0 || !matches!(object_type, 1..=4) {
+                    if !matches!(object_type, 1..=4) {
                         return false;
                     }
                     if object_type == 1 {
@@ -115,7 +131,6 @@ impl EmfPlus {
                         if brush_type > 1 {
                             return false;
                         }
-                        *has_brush = true;
                     }
                 }
                 // Images, text and other complex primitives fall back to the
@@ -149,9 +164,55 @@ impl EmfPlus {
     }
 
     fn transform(&self) -> Matrix {
+        // EMF+ integer page coordinates land on pixel centres; the GDI stream
+        // and the reference renderer put the same points half a unit lower.
         self.world
+            .then(Matrix::translate(-0.5, -0.5))
             .then(Matrix::scale(self.mm_per_px.0, self.mm_per_px.1))
             .then(Matrix::translate(-self.frame.0, -self.frame.1))
+    }
+
+    fn clip_for_rect(&self, rect: Rect) -> Arc<Clip> {
+        let transform = self.transform();
+        let corners = [
+            Point::new(rect.x, rect.y),
+            Point::new(rect.right(), rect.y),
+            Point::new(rect.right(), rect.bottom()),
+            Point::new(rect.x, rect.bottom()),
+        ];
+        let mut builder = PathBuilder::new();
+        builder.move_to(transform.transform_point(corners[0]));
+        for corner in &corners[1..] {
+            builder.line_to(transform.transform_point(*corner));
+        }
+        builder.close();
+        Arc::new(Clip {
+            path: Arc::new(builder.into_path()),
+            rule: FillRule::NonZero,
+        })
+    }
+
+    fn apply_clip(&mut self, clip: Option<Arc<Clip>>, mode: u16, canvas: &mut Canvas) {
+        match mode {
+            1 => {
+                // Intersect: nesting the group inside the current one keeps
+                // the intersection without computing a boolean path.
+                if let Some(clip) = clip {
+                    self.clips.push(Arc::clone(&clip));
+                    canvas.begin_clip(clip);
+                }
+            }
+            _ => {
+                // Replace (and the unsupported combine modes) reset the clip
+                // to the new region.
+                self.clips.clear();
+                canvas.reset_clip();
+                if let Some(clip) = clip {
+                    self.clips.push(Arc::clone(&clip));
+                    canvas.begin_clip(clip);
+                }
+            }
+        }
     }
 
     fn brush(&self, value: u32) -> Option<Rgba> {
@@ -178,17 +239,53 @@ impl EmfPlus {
     fn record(&mut self, kind: u16, flags: u16, data: &[u8], canvas: &mut Canvas, state: &mut State) {
         let color = |value: u32| Some(argb(value));
         match kind {
-            0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4031
-            | 0x4032..=0x4035 => {}
+            0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4030 | 0x4033
+            | 0x4035 => {}
             0x4004 => state.gdi = true,
             0x4025 => {
                 // Save: the record payload names the stack slot; save points
                 // are nested in the samples, so a stack reproduces it.
-                self.saved.push(self.world);
+                self.saved.push(Saved {
+                    world: self.world,
+                    clips: self.clips.clone(),
+                });
             }
             0x4026 => {
-                if let Some(world) = self.saved.pop() {
-                    self.world = world;
+                if let Some(saved) = self.saved.pop() {
+                    self.world = saved.world;
+                    self.clips = saved.clips;
+                    canvas.reset_clip();
+                    for clip in &self.clips {
+                        canvas.begin_clip(Arc::clone(clip));
+                    }
+                }
+            }
+            0x4031 => {
+                self.clips.clear();
+                canvas.reset_clip();
+            }
+            0x4032 => {
+                // SetClipRect: rectangle in the current world coordinates.
+                if let Some((rect, _)) = rect_at(data, 0, false) {
+                    let clip = self.clip_for_rect(rect);
+                    self.apply_clip(Some(clip), (flags >> 8) & 0x0F, canvas);
+                }
+            }
+            0x4034 => {
+                // SetClipRegion: regions are page-space rectangles or the
+                // infinite region that resets clipping.
+                let object = flags & 0xFF;
+                let rect = match self.objects.get(&(object as u8)) {
+                    Some(Object::Region(Some(rect))) => Some(*rect),
+                    _ => None,
+                };
+                let clip = rect.map(|rect| self.clip_for_rect(rect));
+                let mode = (flags >> 8) & 0x0F;
+                if clip.is_none() && mode == 0 {
+                    self.clips.clear();
+                    canvas.reset_clip();
+                } else {
+                    self.apply_clip(clip, mode, canvas);
                 }
             }
             0x402A => {
@@ -362,7 +459,36 @@ impl EmfPlus {
 
     fn object(&mut self, flags: u16, data: &[u8]) {
         let id = (flags & 0xFF) as u8;
-        let kind = (flags >> 8) & 0x7F;
+        let kind = ((flags >> 8) & 0x7F) as u8;
+        if flags & 0x8000 != 0 {
+            // Continued object chunks each carry the total object size before
+            // their piece of the object data.
+            if data.len() < 4 {
+                return;
+            }
+            let total = u32_at(data, 0) as usize;
+            let pending = self
+                .pending
+                .entry(id)
+                .or_insert_with(|| PendingObject {
+                    kind,
+                    total,
+                    data: Vec::with_capacity(total),
+                });
+            pending.total = total;
+            pending.data.extend_from_slice(&data[4..]);
+            if pending.data.len() < pending.total {
+                return;
+            }
+            if let Some(done) = self.pending.remove(&id) {
+                self.store_object(done.kind, id, &done.data);
+            }
+            return;
+        }
+        self.store_object(kind, id, data);
+    }
+
+    fn store_object(&mut self, kind: u8, id: u8, data: &[u8]) {
         let object = match kind {
             1 => {
                 // Brush
@@ -392,12 +518,29 @@ impl EmfPlus {
             }
             3 => match parse_path(data) {
                 Some(path) => Object::Path(path),
-                None => Object::Region,
+                None => Object::Region(None),
             },
-            4 => Object::Region,
-            _ => Object::Region,
+            4 => Object::Region(parse_region(data)),
+            _ => Object::Region(None),
         };
         self.objects.insert(id, object);
+    }
+}
+
+fn parse_region(data: &[u8]) -> Option<Rect> {
+    if data.len() < 12 || u32_at(data, 4) != 0 {
+        return None;
+    }
+    match u32_at(data, 8) {
+        // RegionNodeDataTypeRect followed by EmfPlusRectF.
+        0x1000_0000 if data.len() >= 28 => Some(Rect::new(
+            f64::from(f32_at(data, 12)),
+            f64::from(f32_at(data, 16)),
+            f64::from(f32_at(data, 20)),
+            f64::from(f32_at(data, 24)),
+        )),
+        // Infinite and any non-rectangular tree are left unclipped.
+        _ => None,
     }
 }
 

@@ -459,4 +459,78 @@ fn emf_plus_hatch_brush_fills_its_rectangles() {
         (bounds.x, bounds.y, bounds.width, bounds.height),
         (10.0, 20.0, 30.0, 40.0)
     );
+    assert_eq!((shape.transform.e, shape.transform.f), (-0.5, -0.5));
+}
+
+#[test]
+fn emf_plus_clip_rect_nests_following_draws_and_reset_ends_it() {
+    let mut red = Vec::new();
+    red.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    red.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 20.0, 20.0] {
+        red.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut green = Vec::new();
+    green.extend_from_slice(&0xFF00_FF00_u32.to_le_bytes());
+    green.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 5.0, 5.0] {
+        green.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut clip = Vec::new();
+    for value in [0.0_f32, 0.0, 10.0, 10.0] {
+        clip.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(0x4001, 1, &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0]),
+        plus_record(0x4032, 0x0000, &clip),
+        plus_record(0x400A, 0x8000, &red),
+        plus_record(0x4031, 0, &[]),
+        plus_record(0x400A, 0x8000, &green),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 2);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the clipped draw in a group");
+    };
+    assert!(group.clip.is_some(), "the group carries the clip path");
+    assert_eq!(group.children.len(), 1);
+    let clipped = shape(&group.children[0]);
+    assert_eq!(clipped.fill, Some(Paint::Color(Rgba::new(255, 0, 0, 255))));
+    let unclipped = shape(&picture.items[1]);
+    assert_eq!(unclipped.fill, Some(Paint::Color(Rgba::new(0, 255, 0, 255))));
+}
+
+#[test]
+fn emf_plus_continued_path_objects_are_reassembled() {
+    let mut object = Vec::new();
+    object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    object.extend_from_slice(&4_u32.to_le_bytes());
+    object.extend_from_slice(&0_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0] {
+        object.extend_from_slice(&value.to_le_bytes());
+    }
+    object.extend_from_slice(&[0, 1, 1, 1]);
+    let total = (object.len() as u32).to_le_bytes();
+    let split = 20;
+    let mut first = total.to_vec();
+    first.extend_from_slice(&object[..split]);
+    let mut second = total.to_vec();
+    second.extend_from_slice(&object[split..]);
+    let fill = 0xFF00_00FF_u32.to_le_bytes();
+    let stream = plus_comment(&[
+        plus_record(0x4001, 1, &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0]),
+        plus_record(0x4008, 0x8303, &first),
+        plus_record(0x4008, 0x8303, &second),
+        plus_record(0x4014, 0x8003, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let shape = shape(&picture.items[0]);
+    assert_eq!(shape.fill, Some(Paint::Color(Rgba::new(0, 0, 255, 255))));
+    let bounds = path(shape).bounds().expect("the filled path has bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, 0.0, 10.0, 10.0)
+    );
+    assert_eq!((shape.transform.e, shape.transform.f), (-0.5, -0.5));
 }
