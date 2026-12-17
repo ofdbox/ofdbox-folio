@@ -1241,6 +1241,40 @@ fn honors_linear_shading_extend_bounds() {
 }
 
 #[test]
+fn clips_concentric_radial_shading_to_extend_bounds() {
+    let resources = dictionary! {
+        "Shading" => dictionary! {
+            "S1" => dictionary! {
+                "ShadingType" => 3,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![0.into(), 0.into(), 0.into(), 0.into(), 0.into(), 10.into()],
+                "Extend" => vec![Object::Boolean(false), Object::Boolean(false)],
+                "Function" => dictionary! {
+                    "FunctionType" => 2,
+                    "Domain" => vec![0.into(), 1.into()],
+                    "C0" => vec![1.into(), 0.into(), 0.into()],
+                    "C1" => vec![0.into(), 1.into(), 0.into()]
+                }
+            }
+        }
+    };
+    let mut reader =
+        HayroPdfDocument::open_bytes(single_page_with_content("/S1 sh", Some(resources)))
+            .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("shading path");
+    let bounds = path.path.bounds().expect("bounds");
+    assert!((bounds.width - 20.0).abs() < 0.05, "{bounds:?}");
+    assert!((bounds.height - 20.0).abs() < 0.05, "{bounds:?}");
+}
+
+#[test]
 fn reads_acroform_fields_and_signatures() {
     let (mut document, pages_id, _pages) = blank_document(1);
     let text_field = document.add_object(dictionary! {

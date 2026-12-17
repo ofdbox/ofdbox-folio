@@ -1256,6 +1256,79 @@ fn shading_extend(shading: &Dict<'_>) -> (bool, bool) {
     )
 }
 
+fn circle_subpath(path: &mut Path, center: Point, radius: f64, clockwise: bool) {
+    let kappa = 0.552_284_749_830_793_6 * radius;
+    if clockwise {
+        path.move_to(Point::new(center.x + radius, center.y));
+        path.cubic_to(
+            Point::new(center.x + radius, center.y - kappa),
+            Point::new(center.x + kappa, center.y - radius),
+            Point::new(center.x, center.y - radius),
+        );
+        path.cubic_to(
+            Point::new(center.x - kappa, center.y - radius),
+            Point::new(center.x - radius, center.y - kappa),
+            Point::new(center.x - radius, center.y),
+        );
+        path.cubic_to(
+            Point::new(center.x - radius, center.y + kappa),
+            Point::new(center.x - kappa, center.y + radius),
+            Point::new(center.x, center.y + radius),
+        );
+        path.cubic_to(
+            Point::new(center.x + kappa, center.y + radius),
+            Point::new(center.x + radius, center.y + kappa),
+            Point::new(center.x + radius, center.y),
+        );
+    } else {
+        path.move_to(Point::new(center.x + radius, center.y));
+        path.cubic_to(
+            Point::new(center.x + radius, center.y + kappa),
+            Point::new(center.x + kappa, center.y + radius),
+            Point::new(center.x, center.y + radius),
+        );
+        path.cubic_to(
+            Point::new(center.x - kappa, center.y + radius),
+            Point::new(center.x - radius, center.y + kappa),
+            Point::new(center.x - radius, center.y),
+        );
+        path.cubic_to(
+            Point::new(center.x - radius, center.y - kappa),
+            Point::new(center.x - kappa, center.y - radius),
+            Point::new(center.x, center.y - radius),
+        );
+        path.cubic_to(
+            Point::new(center.x + kappa, center.y - radius),
+            Point::new(center.x + radius, center.y - kappa),
+            Point::new(center.x + radius, center.y),
+        );
+    }
+    path.close();
+}
+
+fn radial_shading_path(
+    center: Point,
+    start_radius: f64,
+    end_radius: f64,
+    start_extend: bool,
+    end_extend: bool,
+) -> Arc<Path> {
+    if end_extend || end_radius <= 0.0 || end_radius < start_radius {
+        return rect_shading_path(
+            center.x - start_radius.max(end_radius),
+            center.y - start_radius.max(end_radius),
+            center.x + start_radius.max(end_radius),
+            center.y + start_radius.max(end_radius),
+        );
+    }
+    let mut path = Path::new();
+    circle_subpath(&mut path, center, end_radius, true);
+    if !start_extend && start_radius > 0.0 {
+        circle_subpath(&mut path, center, start_radius, false);
+    }
+    Arc::new(path)
+}
+
 fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Arc<Path>, Matrix)> {
     let kind = shading
         .get::<Object<'_>>(b"ShadingType")
@@ -1286,24 +1359,42 @@ fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Arc<Path>, Matrix)> 
                 linear_shading_path(start, end, start_extend, end_extend),
             )
         }
-        3 if coords.len() >= 6 => (
-            Paint::RadialGradient(RadialGradient {
-                start_center: Point::new(coords[0], coords[1]),
-                start_radius: coords[2].max(0.0),
-                end_center: Point::new(coords[3], coords[4]),
-                end_radius: coords[5].max(0.0),
-                stops,
-                extend: GradientExtend::Pad,
-                eccentricity: 0.0,
-                angle: 0.0,
-            }),
-            rect_shading_path(
-                coords[0].min(coords[3]) - coords[2].max(coords[5]),
-                coords[1].min(coords[4]) - coords[2].max(coords[5]),
-                coords[0].max(coords[3]) + coords[2].max(coords[5]),
-                coords[1].max(coords[4]) + coords[2].max(coords[5]),
-            ),
-        ),
+        3 if coords.len() >= 6 => {
+            let start_radius = coords[2].max(0.0);
+            let end_radius = coords[5].max(0.0);
+            let (start_extend, end_extend) = shading_extend(shading);
+            let concentric =
+                (coords[0] - coords[3]).abs() <= 1.0e-9 && (coords[1] - coords[4]).abs() <= 1.0e-9;
+            let path = if concentric && !end_extend && end_radius >= start_radius {
+                radial_shading_path(
+                    Point::new(coords[0], coords[1]),
+                    start_radius,
+                    end_radius,
+                    start_extend,
+                    end_extend,
+                )
+            } else {
+                rect_shading_path(
+                    coords[0].min(coords[3]) - start_radius.max(end_radius),
+                    coords[1].min(coords[4]) - start_radius.max(end_radius),
+                    coords[0].max(coords[3]) + start_radius.max(end_radius),
+                    coords[1].max(coords[4]) + start_radius.max(end_radius),
+                )
+            };
+            (
+                Paint::RadialGradient(RadialGradient {
+                    start_center: Point::new(coords[0], coords[1]),
+                    start_radius,
+                    end_center: Point::new(coords[3], coords[4]),
+                    end_radius,
+                    stops,
+                    extend: GradientExtend::Pad,
+                    eccentricity: 0.0,
+                    angle: 0.0,
+                }),
+                path,
+            )
+        }
         _ => return None,
     };
     Some((paint, path, matrix))
