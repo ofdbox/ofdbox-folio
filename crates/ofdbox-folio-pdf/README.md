@@ -53,11 +53,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   expansion is capped at 4096 tiles (falling back to one tile). ShadingType 1 is sampled at
   32x32 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
   per sample); other two-input shading functions and mesh shadings (types 4-7) are not
-  read. Linear shadings
-  honor `/Extend` start and end bounds; concentric radial shadings with a non-extended end
-  clip to their circle (with an inner hole when the start is not extended), while other
-  radial cases still pad. Pattern fills are clipped to the fill path, but patterned
-  strokes are not implemented.
+  read. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
+  honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
+  large radius), while non-concentric radial cases still pad. Pattern fills are clipped to
+  the fill path, but patterned strokes are not implemented.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
   renderers; the wgpu renderer does not apply blend modes. Form XObjects with
   `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft

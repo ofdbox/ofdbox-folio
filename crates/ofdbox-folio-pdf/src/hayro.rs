@@ -1215,7 +1215,7 @@ fn rect_shading_path(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Arc<Path
     // A vertical or horizontal gradient is degenerate along one axis, so pad by the
     // larger extent: the clip, not this rectangle, decides where the paint lands.
     let extent = (max_x - min_x).abs().max((max_y - min_y).abs());
-    let pad = extent * 2.0 + 1.0;
+    let pad = extent * 16.0 + 100_000.0;
     polygon_shading_path([
         Point::new(min_x - pad, min_y - pad),
         Point::new(max_x + pad, min_y - pad),
@@ -1330,18 +1330,27 @@ fn radial_shading_path(
     start_extend: bool,
     end_extend: bool,
 ) -> Arc<Path> {
-    if end_extend || end_radius <= 0.0 || end_radius < start_radius {
-        return rect_shading_path(
-            center.x - start_radius.max(end_radius),
-            center.y - start_radius.max(end_radius),
-            center.x + start_radius.max(end_radius),
-            center.y + start_radius.max(end_radius),
-        );
+    let increasing = end_radius >= start_radius;
+    let outer = if increasing {
+        (!end_extend).then_some(end_radius)
+    } else {
+        (!start_extend).then_some(start_radius)
+    };
+    let inner = if increasing {
+        if start_extend { 0.0 } else { start_radius }
+    } else if end_extend {
+        0.0
+    } else {
+        end_radius
+    };
+    let outer_radius = outer.unwrap_or(100_000.0);
+    if outer_radius <= 0.0 || inner > outer_radius {
+        return Arc::new(Path::new());
     }
     let mut path = Path::new();
-    circle_subpath(&mut path, center, end_radius, true);
-    if !start_extend && start_radius > 0.0 {
-        circle_subpath(&mut path, center, start_radius, false);
+    circle_subpath(&mut path, center, outer_radius, true);
+    if inner > 0.0 {
+        circle_subpath(&mut path, center, inner, false);
     }
     Arc::new(path)
 }
@@ -1382,7 +1391,7 @@ fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Arc<Path>, Matrix)> 
             let (start_extend, end_extend) = shading_extend(shading);
             let concentric =
                 (coords[0] - coords[3]).abs() <= 1.0e-9 && (coords[1] - coords[4]).abs() <= 1.0e-9;
-            let path = if concentric && !end_extend && end_radius >= start_radius {
+            let path = if concentric {
                 radial_shading_path(
                     Point::new(coords[0], coords[1]),
                     start_radius,
