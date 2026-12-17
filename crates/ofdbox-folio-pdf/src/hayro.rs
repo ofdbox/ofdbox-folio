@@ -2536,6 +2536,9 @@ fn shading_paint(
     shadings: &Dict<'_>,
     name: &[u8],
     output_intent: Option<&ColorSpace>,
+    page_root: Matrix,
+    scene_size: Size,
+    outer_transform: Matrix,
 ) -> Option<(Paint, Arc<Path>, Matrix)> {
     let object = shadings.get::<Object<'_>>(name)?;
     let shading = match &object {
@@ -2543,7 +2546,13 @@ fn shading_paint(
         Object::Stream(stream) => stream.dict(),
         _ => return None,
     };
-    shading_paint_dict(shading, output_intent)
+    shading_paint_dict(
+        shading,
+        output_intent,
+        page_root,
+        scene_size,
+        outer_transform,
+    )
 }
 
 fn polygon_shading_path(points: [Point; 4]) -> Arc<Path> {
@@ -2792,6 +2801,9 @@ fn radial_shading_path(
 fn shading_paint_dict(
     shading: &Dict<'_>,
     output_intent: Option<&ColorSpace>,
+    page_root: Matrix,
+    scene_size: Size,
+    outer_transform: Matrix,
 ) -> Option<(Paint, Arc<Path>, Matrix)> {
     let kind = shading
         .get::<Object<'_>>(b"ShadingType")
@@ -2843,6 +2855,33 @@ fn shading_paint_dict(
                     Point::new(coords[3], coords[4]),
                     end_radius,
                 )
+            } else if start_extend && end_extend {
+                let visible = page_root.invert().and_then(|page_inverse| {
+                    let page = page_inverse.transform_rect(Rect::new(
+                        0.0,
+                        0.0,
+                        scene_size.width,
+                        scene_size.height,
+                    ));
+                    matrix
+                        .then(outer_transform)
+                        .invert()
+                        .map(|inverse| inverse.transform_rect(page))
+                });
+                match visible.filter(|area| area.width > 0.0 && area.height > 0.0) {
+                    Some(area) => rect_shading_path(
+                        area.x - 1.0,
+                        area.y - 1.0,
+                        area.x + area.width + 1.0,
+                        area.y + area.height + 1.0,
+                    ),
+                    None => rect_shading_path(
+                        coords[0].min(coords[3]) - start_radius.max(end_radius),
+                        coords[1].min(coords[4]) - start_radius.max(end_radius),
+                        coords[0].max(coords[3]) + start_radius.max(end_radius),
+                        coords[1].max(coords[4]) + start_radius.max(end_radius),
+                    ),
+                }
             } else {
                 rect_shading_path(
                     coords[0].min(coords[3]) - start_radius.max(end_radius),
@@ -4087,7 +4126,12 @@ fn read_bits(data: &[u8], offset: usize, count: usize) -> Option<u64> {
 /// Resolves a PatternType 2 gradient pattern into its paint, extent and transform.
 type ShadingPattern = (Paint, Arc<Path>, Matrix, Option<Arc<Clip>>);
 
-fn shading_pattern(patterns: &Dict<'_>, name: &[u8], state: &State) -> Option<ShadingPattern> {
+fn shading_pattern(
+    patterns: &Dict<'_>,
+    name: &[u8],
+    state: &State,
+    scene_size: Size,
+) -> Option<ShadingPattern> {
     let pattern = patterns.get::<Stream<'_>>(name)?;
     let dict = pattern.dict();
     let kind = dict
@@ -4102,9 +4146,14 @@ fn shading_pattern(patterns: &Dict<'_>, name: &[u8], state: &State) -> Option<Sh
         Object::Stream(stream) => stream.dict(),
         _ => return None,
     };
-    let (paint, path, shading_matrix) =
-        shading_paint_dict(shading, state.output_intent.as_deref())?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
+    let (paint, path, shading_matrix) = shading_paint_dict(
+        shading,
+        state.output_intent.as_deref(),
+        state.page_root,
+        scene_size,
+        pattern_matrix.then(state.ctm),
+    )?;
     let transform = shading_matrix.then(pattern_matrix).then(state.ctm);
     let clip = shading_bbox_dict(shading).map(|bbox| bbox_clip(bbox, transform));
     Some((paint, path, transform, clip))
@@ -7124,7 +7173,7 @@ fn execute(
                         state.fill_pattern = Some(pattern);
                         pattern_selected = true;
                     } else if let Some((paint, path, transform, clip)) =
-                        shading_pattern(&resources.patterns, name.as_slice(), state)
+                        shading_pattern(&resources.patterns, name.as_slice(), state, scene.size)
                     {
                         state.fill_pattern = Some(PatternPaint::Shading {
                             paint,
@@ -7195,7 +7244,7 @@ fn execute(
                         state.stroke_pattern = Some(pattern);
                         pattern_selected = true;
                     } else if let Some((paint, path, transform, clip)) =
-                        shading_pattern(&resources.patterns, name.as_slice(), state)
+                        shading_pattern(&resources.patterns, name.as_slice(), state, scene.size)
                     {
                         state.stroke_pattern = Some(PatternPaint::Shading {
                             paint,
@@ -7583,6 +7632,9 @@ fn execute(
                         &resources.shadings,
                         name.as_ref(),
                         state.output_intent.as_deref(),
+                        state.page_root,
+                        scene.size,
+                        state.ctm,
                     ) {
                         let transform = matrix.then(state.ctm);
                         let mut shading_state = state.clone();

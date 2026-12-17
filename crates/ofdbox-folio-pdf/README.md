@@ -80,7 +80,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   per sample); mesh shadings (types 4-7) are sampled into a 128x128 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
   large radius); non-extended non-concentric radial shadings use the convex hull of the two
-  circles, while extended non-concentric cases still pad. Pattern fills and strokes are
+  circles, both-extend non-concentric shadings cover the visible page region mapped into
+  shading space, while one-sided-extend non-concentric cases still pad. Pattern fills and strokes are
   clipped to their painted paths, honor fill/stroke alpha and expand strokes using the
   current width, cap, join and dash settings.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia

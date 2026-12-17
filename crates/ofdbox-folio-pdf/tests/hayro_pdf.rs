@@ -4510,3 +4510,52 @@ fn applies_output_intent_to_jpeg2000_device_images() {
         "output intent should colour grayscale JPEG 2000 image red: {pixel:?}"
     );
 }
+
+#[test]
+fn extends_non_concentric_radial_shadings_across_the_page() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let shading_id = document.add_object(dictionary! {
+        "ShadingType" => 3,
+        "ColorSpace" => "DeviceRGB",
+        "Coords" => vec![10.into(), 5.into(), 1.into(), 11.into(), 5.into(), 2.into()],
+        "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        "Function" => dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1
+        }
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! { "S1" => Object::Reference(shading_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let offset = ((height - 1 - 300) * width + 150) * 4;
+    let data = target.data();
+    let pixel = [data[offset], data[offset + 1], data[offset + 2]];
+    assert!(
+        pixel[1] < 80,
+        "both-extend non-concentric radial shading should paint the page: {pixel:?}"
+    );
+}
