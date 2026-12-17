@@ -215,6 +215,7 @@ impl HayroPdfDocument {
         let mut signatures = catalog.signatures;
         for signature in &mut signatures {
             signature.digest_matches = verify_signature_digest(pdf.data().as_ref(), signature);
+            signature.signer_common_name = cms_signer_common_name(&signature.contents);
         }
         let output_intent = catalog
             .output_intent_profile
@@ -7834,6 +7835,102 @@ fn cms_message_digest(contents: &[u8]) -> Option<(SignatureDigestAlgorithm, Vec<
     None
 }
 
+fn der_common_name(name: &[u8]) -> Option<String> {
+    const COMMON_NAME_OID: [u8; 3] = [0x55, 0x04, 0x03];
+    for (set_tag, set) in der_children(name)? {
+        if set_tag != 0x31 {
+            continue;
+        }
+        for (attribute_tag, attribute) in der_children(set)? {
+            if attribute_tag != 0x30 {
+                continue;
+            }
+            let parts = der_children(attribute)?;
+            let Some((type_tag, type_oid)) = parts.first() else {
+                continue;
+            };
+            if *type_tag != 0x06 || *type_oid != COMMON_NAME_OID {
+                continue;
+            }
+            let Some((value_tag, value)) = parts.get(1) else {
+                continue;
+            };
+            let decoded = match value_tag {
+                0x0c | 0x13 | 0x14 | 0x16 => String::from_utf8(value.to_vec()).ok(),
+                0x1e if value.len().is_multiple_of(2) => {
+                    let units: Vec<u16> = value
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|bytes| u16::from_be_bytes(*bytes))
+                        .collect();
+                    String::from_utf16(&units).ok()
+                }
+                _ => None,
+            };
+            if let Some(name) = decoded {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn cms_signer_common_name(contents: &[u8]) -> Option<String> {
+    let mut position = 0usize;
+    let (tag, content) = der_tlv(contents, &mut position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let content_info = der_children(content)?;
+    let content_type = content_info.first()?;
+    if content_type.0 != 0x06
+        || content_type.1 != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]
+    {
+        return None;
+    }
+    let explicit = content_info.iter().find(|(tag, _)| *tag == 0xa0)?.1;
+    let mut signed_position = 0usize;
+    let (tag, signed_data) = der_tlv(explicit, &mut signed_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let certificates = der_children(signed_data)?
+        .into_iter()
+        .find(|(tag, _)| *tag == 0xa0)?
+        .1;
+    let mut certificate_position = 0usize;
+    while certificate_position < certificates.len() {
+        let (tag, certificate) = der_tlv(certificates, &mut certificate_position)?;
+        if tag != 0x30 {
+            continue;
+        }
+        let certificate_fields = der_children(certificate)?;
+        let Some((tbs_tag, tbs_certificate)) = certificate_fields.first() else {
+            continue;
+        };
+        if *tbs_tag != 0x30 {
+            continue;
+        }
+        let tbs_fields = der_children(tbs_certificate)?;
+        let base = if tbs_fields.first().is_some_and(|(tag, _)| *tag == 0xa0) {
+            1
+        } else {
+            0
+        };
+        let Some((subject_tag, subject)) = tbs_fields.get(base + 4) else {
+            continue;
+        };
+        if *subject_tag != 0x30 {
+            continue;
+        }
+        if let Some(name) = der_common_name(subject) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn digest_byte_ranges<D: sha2::Digest>(
     raw: &[u8],
     first: (usize, usize),
@@ -7946,12 +8043,40 @@ mod signature_digest_tests {
             ]
             .concat(),
         );
+        let cn_oid = [0x55_u8, 0x04, 0x03];
+        let subject = der_value(
+            0x30,
+            &der_value(
+                0x31,
+                &der_value(
+                    0x30,
+                    &[der_value(0x06, &cn_oid), der_value(0x0c, b"Test Signer")].concat(),
+                ),
+            ),
+        );
+        let tbs_certificate = der_value(
+            0x30,
+            &[
+                der_value(0x02, &[1]),
+                der_value(0x30, &[]),
+                der_value(0x30, &[]),
+                der_value(0x30, &[]),
+                subject,
+                der_value(0x30, &[]),
+            ]
+            .concat(),
+        );
+        let certificate = der_value(
+            0x30,
+            &[tbs_certificate, der_value(0x30, &[]), der_value(0x04, &[])].concat(),
+        );
         let signed_data = der_value(
             0x30,
             &[
                 der_value(0x02, &[1]),
                 der_value(0x31, &[]),
                 der_value(0x30, &[]),
+                der_value(0xa0, &certificate),
                 der_value(0x31, &signer_info),
             ]
             .concat(),
@@ -7983,6 +8108,10 @@ mod signature_digest_tests {
             ..SignatureInfo::default()
         };
         assert_eq!(verify_signature_digest(raw, &signature), Some(true));
+        assert_eq!(
+            cms_signer_common_name(&signature.contents).as_deref(),
+            Some("Test Signer")
+        );
         let mut tampered = signature.clone();
         tampered.contents = test_cms(&[0; 32]);
         assert_eq!(verify_signature_digest(raw, &tampered), Some(false));

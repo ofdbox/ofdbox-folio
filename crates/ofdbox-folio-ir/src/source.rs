@@ -184,6 +184,8 @@ pub struct SignatureInfo {
     /// Whether the CMS detached `messageDigest` matches the `/ByteRange` bytes.
     /// `None` means the signature uses an unsupported or malformed CMS encoding.
     pub digest_matches: Option<bool>,
+    /// Common name from the first signer certificate, when present.
+    pub signer_common_name: Option<String>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).
