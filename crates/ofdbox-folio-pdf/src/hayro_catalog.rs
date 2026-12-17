@@ -74,6 +74,37 @@ impl CatalogData {
     }
 }
 
+fn flatten_ocg_order(
+    array: &Array<'_>,
+    names: &HashMap<ObjectIdentifier, String>,
+    out: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    for entry in array.iter::<Object<'_>>() {
+        match entry {
+            Object::Array(nested) => flatten_ocg_order(&nested, names, out, depth + 1),
+            Object::Dict(group) => {
+                let name = group
+                    .obj_id()
+                    .and_then(|id| names.get(&id))
+                    .cloned()
+                    .or_else(|| {
+                        group
+                            .get::<Object<'_>>(b"Name")
+                            .and_then(|object| pdf_object_text(&object))
+                    });
+                if let Some(name) = name {
+                    out.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     let Some(catalog) = root_catalog(pdf) else {
         return CatalogData::empty();
@@ -137,11 +168,21 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             .collect();
         let names: HashMap<ObjectIdentifier, String> =
             all.iter().map(|(id, name)| (*id, name.clone())).collect();
+        let locked_ids: HashSet<ObjectIdentifier> = properties
+            .get::<Array<'_>>(b"Locked")
+            .map(|array| {
+                array
+                    .iter::<Dict<'_>>()
+                    .filter_map(|group| group.obj_id())
+                    .collect()
+            })
+            .unwrap_or_default();
         data.optional_content_groups = all
             .into_iter()
             .map(|(id, name)| OptionalContentGroupInfo {
                 name,
                 visible: !hidden.contains(&id),
+                locked: locked_ids.contains(&id),
             })
             .collect();
         if let Some(configurations) = properties.get::<Array>(b"Configs") {
@@ -199,6 +240,10 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                     data.ocg_config_hidden
                         .insert(name.clone(), configuration_hidden);
                 }
+                let mut order = Vec::new();
+                if let Some(order_array) = configuration.get::<Array<'_>>(b"Order") {
+                    flatten_ocg_order(&order_array, &names, &mut order, 0);
+                }
                 data.optional_content_configurations
                     .push(OptionalContentConfigurationInfo {
                         name,
@@ -207,6 +252,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                             .map(|state| String::from_utf8_lossy(state.as_ref()).into_owned()),
                         on: group_names(b"ON"),
                         off: group_names(b"OFF"),
+                        order,
                     });
             }
         }

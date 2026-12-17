@@ -96,6 +96,8 @@ pub struct OptionalContentGroupInfo {
     pub name: String,
     /// Visibility under the default configuration.
     pub visible: bool,
+    /// Whether the group is locked (`/OCProperties /Locked`).
+    pub locked: bool,
 }
 
 /// Metadata for one named optional content configuration.
@@ -109,6 +111,8 @@ pub struct OptionalContentConfigurationInfo {
     pub on: Vec<String>,
     /// Groups explicitly turned off, by name.
     pub off: Vec<String>,
+    /// Flattened `/Order` display order, by group name.
+    pub order: Vec<String>,
 }
 
 /// Metadata for one AcroForm field.

@@ -1029,8 +1029,13 @@ fn honors_ocg_base_state_off_and_on_list() {
                     "Name" => Object::String(b"MyConfig".to_vec(), StringFormat::Literal),
                     "BaseState" => "ON",
                     "ON" => vec![Object::Reference(first)],
-                    "OFF" => vec![Object::Reference(second)]
-                })])
+                    "OFF" => vec![Object::Reference(second)],
+                    "Order" => Object::Array(vec![
+                        Object::Reference(second),
+                        Object::Array(vec![Object::Reference(first)])
+                    ])
+                })]),
+                "Locked" => vec![Object::Reference(first)]
             }
         },
     );
@@ -1042,12 +1047,18 @@ fn honors_ocg_base_state_off_and_on_list() {
     assert_eq!(info.optional_content_groups.len(), 2);
     assert!(!info.optional_content_groups[0].visible);
     assert!(info.optional_content_groups[1].visible);
+    assert!(info.optional_content_groups[0].locked);
+    assert!(!info.optional_content_groups[1].locked);
     assert_eq!(info.optional_content_configurations.len(), 1);
     let configuration = &info.optional_content_configurations[0];
     assert_eq!(configuration.name.as_deref(), Some("MyConfig"));
     assert_eq!(configuration.base_state.as_deref(), Some("ON"));
     assert_eq!(configuration.on, vec!["One".to_owned()]);
     assert_eq!(configuration.off, vec!["Two".to_owned()]);
+    assert_eq!(
+        configuration.order,
+        vec!["Two".to_owned(), "One".to_owned()]
+    );
     let default_bounds = page
         .content
         .root
