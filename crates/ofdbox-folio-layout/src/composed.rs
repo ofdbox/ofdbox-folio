@@ -486,9 +486,11 @@ impl Builder<'_, '_> {
             section.blocks = blocks.to_vec();
         }
         // Composed documents come from PresentationML, where paragraph
-        // spacing before and after are added rather than collapsed.
+        // spacing before and after are added rather than collapsed and
+        // default tab stops are one inch apart.
         let mut options = self.options.clone();
         options.additive_paragraph_spacing = true;
+        options.default_tab_step = 25.4;
         crate::engine::layout_with_wrap(
             &document,
             &mut *self.fonts,

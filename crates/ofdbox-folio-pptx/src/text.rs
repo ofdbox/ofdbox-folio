@@ -954,10 +954,10 @@ fn reduce_line_spacing(blocks: &mut [Block], reduction: f64) {
                 let next = match paragraph.style.line_spacing {
                     LineSpacing::Single => LineSpacing::MultipleEm(1.0 - reduction),
                     LineSpacing::Multiple(value) => {
-                        LineSpacing::Multiple((value * (1.0 - reduction)).max(0.1))
+                        LineSpacing::Multiple((value - reduction).max(0.1))
                     }
                     LineSpacing::MultipleEm(value) => {
-                        LineSpacing::MultipleEm((value * (1.0 - reduction)).max(0.1))
+                        LineSpacing::MultipleEm((value - reduction).max(0.1))
                     }
                     LineSpacing::Exact(value) => {
                         LineSpacing::Exact(scale_twips(value, 1.0 - reduction))
@@ -1374,6 +1374,10 @@ fn record_text_shadow(ctx: &mut ParseCtx, shadow: Option<Shadow>) {
 }
 
 /// Build the marker text (including its tab) for a bulleted paragraph.
+/// Internal marker-tab character that a generated list marker carries; the
+/// layout turns it into a tab that keeps the list marker's fixed step.
+pub(crate) const MARKER_TAB: char = '\u{001F}';
+
 fn bullet_marker(
     bullet: Option<&Bullet>,
     level: u8,
@@ -1383,11 +1387,11 @@ fn bullet_marker(
     match bullet? {
         Bullet::None => None,
         Bullet::Char(character) if character.is_empty() => None,
-        Bullet::Char(character) => Some(format!("{character}\t")),
+        Bullet::Char(character) => Some(format!("{character}{MARKER_TAB}")),
         Bullet::AutoNum { scheme, start } => {
             let count = counters.next(level);
             let number = start.saturating_sub(1) + count;
-            Some(format!("{}\t", auto_number(scheme, number, ctx)))
+            Some(format!("{}{MARKER_TAB}", auto_number(scheme, number, ctx)))
         }
     }
 }
@@ -2305,8 +2309,8 @@ mod tests {
                  <a:p><a:pPr marL="342900" indent="-342900"><a:buChar char="•"/></a:pPr>
                    <a:r><a:t>two</a:t></a:r></a:p></p:txBody>"#,
         );
-        assert_eq!(paragraph_text(&body, 0), "•\tone");
-        assert_eq!(paragraph_text(&body, 1), "•\ttwo");
+        assert_eq!(paragraph_text(&body, 0), format!("•{}one", super::MARKER_TAB));
+        assert_eq!(paragraph_text(&body, 1), format!("•{}two", super::MARKER_TAB));
         let Block::Paragraph(paragraph) = &body.blocks[0] else {
             panic!("expected a paragraph");
         };
@@ -2453,12 +2457,12 @@ mod tests {
                  <a:p><a:pPr marL="342900" indent="-342900"><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:t>d</a:t></a:r></a:p>
                  </p:txBody>"#,
         );
-        assert_eq!(paragraph_text(&body, 0), "1.\ta");
-        assert_eq!(paragraph_text(&body, 1), "2.\tb");
-        assert_eq!(paragraph_text(&body, 2), "a.\tc");
+        assert_eq!(paragraph_text(&body, 0), format!("1.{}a", super::MARKER_TAB));
+        assert_eq!(paragraph_text(&body, 1), format!("2.{}b", super::MARKER_TAB));
+        assert_eq!(paragraph_text(&body, 2), format!("a.{}c", super::MARKER_TAB));
         // Returning to level 0 continues its sequence, so the nested level does
         // not reset it.
-        assert_eq!(paragraph_text(&body, 3), "3.\td");
+        assert_eq!(paragraph_text(&body, 3), format!("3.{}d", super::MARKER_TAB));
     }
 
     #[test]

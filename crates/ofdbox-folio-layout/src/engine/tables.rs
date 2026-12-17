@@ -1133,7 +1133,12 @@ impl<'a> Engine<'a> {
         let indent_right = style.right_indent.to_mm().max(0.0);
         let width = (content - indent_left - indent_right).max(1.0);
         let first_width = (width - style.first_line_indent.to_mm()).max(1.0);
-        Self::apply_tab_widths(&mut pieces, &style, indent_left);
+        Self::apply_tab_widths(
+            &mut pieces,
+            &style,
+            indent_left,
+            self.options.default_tab_step,
+        );
         let (break_first, break_width) = self.break_widths(first_width, width);
         let font_size = self.max_size(
             &pieces,
@@ -1416,8 +1421,16 @@ impl<'a> Engine<'a> {
             .line_height(style, pieces, line)
             .max(image_height + 0.2 * size);
         // Baseline: text is shifted down by the font ascent, and sits on the image
-        // bottom when the line contains an image.
-        let ascent = (size * ascent_em).max(image_height);
+        // bottom when the line contains an image. Multiple line spacing scales
+        // the baseline offset together with the line height, so percentage
+        // spacing adds leading above the glyphs as PowerPoint does.
+        let spacing = match style.line_spacing {
+            LineSpacing::Multiple(factor) | LineSpacing::MultipleEm(factor) if factor > 1.0 => {
+                factor
+            }
+            _ => 1.0,
+        };
+        let ascent = (size * ascent_em * spacing).max(image_height);
         let ascent = ascent.min((height - 0.1).max(0.0));
         LineBox { height, ascent }
     }
@@ -1577,10 +1590,13 @@ impl<'a> Engine<'a> {
                 pieces.push(Piece::text('\n', 0.0, index));
                 continue;
             }
-            if ch == '\t' {
+            if ch == '\t' || ch == '\u{001F}' {
                 // A tab's width can only be determined once the current x is
-                // known, so it is recorded as 0 during measurement.
-                pieces.push(Piece::text('\t', 0.0, index));
+                // known, so it is recorded as 0 during measurement. U+001F
+                // marks the tab that follows a generated list marker.
+                let mut piece = Piece::text('\t', 0.0, index);
+                piece.marker_tab = ch == '\u{001F}';
+                pieces.push(piece);
                 continue;
             }
             // Take the width from the face that will draw the character: the
@@ -1861,7 +1877,13 @@ impl<'a> Engine<'a> {
         // Body right edge: neither the tab stop nor the following content may
         // cross it.
         let right = left + self.content_width();
-        let default_step = DEFAULT_TAB_STEP;
+        // A list marker's tab keeps its fixed half-inch step; author tabs use
+        // the document's default tab step (one inch in PowerPoint).
+        let default_step = if pieces[index].marker_tab {
+            12.5
+        } else {
+            self.options.default_tab_step
+        };
         let stop = style
             .tabs
             .iter()
@@ -1931,7 +1953,12 @@ impl<'a> Engine<'a> {
 /// and justification see the same left tab stops the emission uses. Tabs
 /// aligned right, centre or on a decimal keep zero width: their content is
 /// placed against the stop rather than after it.
-fn apply_tab_widths(pieces: &mut [Piece], style: &ParaStyle, indent_left: f64) {
+fn apply_tab_widths(
+    pieces: &mut [Piece],
+    style: &ParaStyle,
+    indent_left: f64,
+    default_step: f64,
+) {
     let mut x = indent_left + style.first_line_indent.to_mm();
     for piece in pieces {
         if piece.ch == '\n' {
@@ -1942,6 +1969,11 @@ fn apply_tab_widths(pieces: &mut [Piece], style: &ParaStyle, indent_left: f64) {
             x += piece.width;
             continue;
         }
+        let default_step = if piece.marker_tab {
+            12.5
+        } else {
+            default_step
+        };
         let stop = style
             .tabs
             .iter()
@@ -1950,7 +1982,7 @@ fn apply_tab_widths(pieces: &mut [Piece], style: &ParaStyle, indent_left: f64) {
         let (target, align) = match stop {
             Some(stop) => (stop.position.to_mm(), stop.align),
             None => {
-                let next = ((x / DEFAULT_TAB_STEP).floor() + 1.0) * DEFAULT_TAB_STEP;
+                let next = ((x / default_step).floor() + 1.0) * default_step;
                 (next, TabAlign::Left)
             }
         };

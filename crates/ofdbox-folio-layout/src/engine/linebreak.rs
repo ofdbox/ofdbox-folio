@@ -19,6 +19,10 @@ pub(crate) struct Piece {
     pub style: usize,
     /// Inline object index (image).
     pub object: Option<usize>,
+    /// Whether this tab belongs to a list marker rather than the author text;
+    /// list markers keep their fixed indent while author tabs use the
+    /// document's default tab stop.
+    pub marker_tab: bool,
     /// The footnote / endnote reference this piece belongs to (marked only on
     /// the first character of the marker).
     pub note: Option<NoteRef>,
@@ -32,6 +36,7 @@ impl Piece {
             width,
             style,
             object: None,
+            marker_tab: false,
             note: None,
         }
     }
@@ -43,6 +48,7 @@ impl Piece {
             width,
             style,
             object: Some(object),
+            marker_tab: false,
             note: None,
         }
     }
