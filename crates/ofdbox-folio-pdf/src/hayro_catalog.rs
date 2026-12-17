@@ -25,6 +25,8 @@ pub(crate) struct CatalogData {
     pub(crate) outline: Vec<OutlineItem>,
     pub(crate) attachments: Vec<AttachmentInfo>,
     pub(crate) attachment_streams: Vec<(AttachmentId, ObjectIdentifier)>,
+    /// Optional content groups hidden by the default configuration (`/OFF`).
+    pub(crate) hidden_ocgs: HashSet<ObjectIdentifier>,
 }
 
 impl CatalogData {
@@ -33,6 +35,7 @@ impl CatalogData {
             outline: Vec::new(),
             attachments: Vec::new(),
             attachment_streams: Vec::new(),
+            hidden_ocgs: HashSet::new(),
         }
     }
 }
@@ -42,6 +45,17 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         return CatalogData::empty();
     };
     let mut data = CatalogData::empty();
+    if let Some(off) = catalog
+        .get::<Dict>(b"OCProperties")
+        .and_then(|properties| properties.get::<Dict>(b"D"))
+        .and_then(|default| default.get::<Array>(b"OFF"))
+    {
+        for group in off.iter::<Dict<'_>>() {
+            if let Some(id) = group.obj_id() {
+                data.hidden_ocgs.insert(id);
+            }
+        }
+    }
     if let Some(outlines) = catalog.get::<Dict>(b"Outlines")
         && let Some(first) = outlines.get::<Dict>(b"First")
     {

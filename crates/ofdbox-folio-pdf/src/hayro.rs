@@ -7,7 +7,7 @@
 //! annotations/forms are not implemented here yet.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hayro_syntax::Filter;
@@ -55,6 +55,7 @@ pub struct HayroPdfDocument {
     pdf: Pdf,
     info: DocumentInfo,
     attachment_streams: Vec<(AttachmentId, ObjectIdentifier)>,
+    hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
     next_asset_id: Cell<u64>,
     font_cache: FontCache,
     font_provider: Option<Box<dyn FontProvider>>,
@@ -170,6 +171,7 @@ impl HayroPdfDocument {
             pdf,
             info,
             attachment_streams: catalog.attachment_streams,
+            hidden_ocgs: Arc::new(catalog.hidden_ocgs),
             next_asset_id: Cell::new(0),
             font_cache: RefCell::new(HashMap::new()),
             font_provider: None,
@@ -264,6 +266,7 @@ impl DocumentSource for HayroPdfDocument {
             next_asset_id,
             font_cache,
             font_provider,
+            hidden_ocgs,
             ..
         } = self;
         let page = pdf.pages().get(index).ok_or(PdfError::InvalidPage(index))?;
@@ -285,7 +288,10 @@ impl DocumentSource for HayroPdfDocument {
             root: Group::new(root),
             diagnostics: Vec::new(),
         };
-        let mut state = State::default();
+        let mut state = State {
+            hidden_ocgs: Arc::clone(hidden_ocgs),
+            ..State::default()
+        };
         let mut fonts = HashMap::new();
         if let Some(data) = page.page_stream() {
             execute(
@@ -451,6 +457,10 @@ struct State {
     rise: f64,
     /// One diagnostic per page when a text rendering mode also requests a glyph clip.
     text_clip_warned: bool,
+    /// Optional content groups hidden by the catalog default configuration.
+    hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
+    /// Marked-content stack; `true` entries skip drawing until their `EMC`.
+    ocg_stack: Vec<bool>,
     /// Current fill colour space (0 = device gray, 1 = RGB, 3 = RGB blend, 4 = CMYK,
     /// plus the tint transform of a Separation space).
     fill_space: ColorSpace,
@@ -534,6 +544,8 @@ impl Default for State {
             text_render_mode: 0,
             rise: 0.0,
             text_clip_warned: false,
+            hidden_ocgs: Arc::new(HashSet::new()),
+            ocg_stack: Vec::new(),
             fill_space: ColorSpace::default(),
             stroke_space: ColorSpace::default(),
         }
@@ -3385,6 +3397,39 @@ fn execute(
     while let Some(instruction) = operations.next() {
         let operator = &**instruction.operator;
         let operands: Vec<&Object<'_>> = instruction.operands().collect();
+        if state.ocg_stack.iter().any(|hidden| *hidden) {
+            match operator {
+                b"BDC" | b"BMC" => state.ocg_stack.push(true),
+                b"EMC" => {
+                    state.ocg_stack.pop();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(operator, b"BDC" | b"BMC") {
+            let hidden = operator == b"BDC"
+                && operands.first().is_some_and(
+                    |object| matches!(object, Object::Name(tag) if tag.as_ref() == b"OC"),
+                )
+                && match operands.get(1) {
+                    Some(Object::Name(name)) => resources
+                        .properties
+                        .get::<Dict<'_>>(name.as_ref())
+                        .and_then(|group| group.obj_id())
+                        .is_some_and(|id| state.hidden_ocgs.contains(&id)),
+                    Some(Object::Dict(group)) => group
+                        .obj_id()
+                        .is_some_and(|id| state.hidden_ocgs.contains(&id)),
+                    _ => false,
+                };
+            state.ocg_stack.push(hidden);
+            continue;
+        }
+        if operator == b"EMC" {
+            state.ocg_stack.pop();
+            continue;
+        }
         match operator {
             b"q" => stack.push(state.clone()),
             b"Q" => {

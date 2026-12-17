@@ -910,3 +910,43 @@ fn reads_uri_link_annotations() {
     assert!((rect.width - 90.0 * PT_TO_MM).abs() < 0.01);
     assert!((rect.height - 40.0 * PT_TO_MM).abs() < 0.01);
 }
+
+#[test]
+fn hides_optional_content_groups_from_default_configuration() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let ocg_id = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::String(b"Layer".to_vec(), StringFormat::Literal)
+    });
+    let properties_id = document.add_object(dictionary! {
+        "D" => dictionary! {
+            "OFF" => vec![Object::Reference(ocg_id)]
+        }
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q /OC /MC1 BDC 0 0 10 10 re f EMC 20 0 10 10 re f Q".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Properties" => dictionary! { "MC1" => Object::Reference(ocg_id) }
+        },
+    );
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! { "OCProperties" => Object::Reference(properties_id) },
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    assert_eq!(paths, 1, "hidden OCG content must not be drawn");
+}
