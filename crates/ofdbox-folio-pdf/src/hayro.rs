@@ -186,6 +186,119 @@ impl HayroPdfDocument {
     }
 }
 
+fn render_annotations(
+    page: &Page<'_>,
+    scene: &mut Scene,
+    fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    next_asset_id: &Cell<u64>,
+    font_cache: &FontCache,
+    font_provider: &mut Option<Box<dyn FontProvider>>,
+    hidden_ocgs: &Arc<HashSet<ObjectIdentifier>>,
+) {
+    let Some(annotations) = page.raw().get::<Array<'_>>(b"Annots") else {
+        return;
+    };
+    for annotation in annotations.iter::<Dict<'_>>() {
+        let subtype = annotation.get::<Name<'_>>(b"Subtype");
+        if subtype.is_some_and(|subtype| subtype.as_ref() == b"Popup") {
+            continue;
+        }
+        let Some(appearance) = annotation.get::<Dict<'_>>(b"AP") else {
+            continue;
+        };
+        let Some(stream) = appearance.get::<Stream<'_>>(b"N") else {
+            continue;
+        };
+        let rect: Vec<f64> = annotation
+            .get::<Array<'_>>(b"Rect")
+            .map(|array| {
+                array
+                    .iter::<Object<'_>>()
+                    .filter_map(|object| number_of(&object))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bbox: Vec<f64> = stream
+            .dict()
+            .get::<Array<'_>>(b"BBox")
+            .map(|array| {
+                array
+                    .iter::<Object<'_>>()
+                    .filter_map(|object| number_of(&object))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if rect.len() < 4 || bbox.len() < 4 {
+            continue;
+        }
+        let (rx0, rx1) = (rect[0].min(rect[2]), rect[0].max(rect[2]));
+        let (ry0, ry1) = (rect[1].min(rect[3]), rect[1].max(rect[3]));
+        let matrix = matrix_from_dict(stream.dict(), b"Matrix");
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in [
+            (bbox[0], bbox[1]),
+            (bbox[2], bbox[1]),
+            (bbox[2], bbox[3]),
+            (bbox[0], bbox[3]),
+        ] {
+            let point = matrix.transform_point(Point::new(x, y));
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+        let width = max_x - min_x;
+        let height = max_y - min_y;
+        let sx = if width > 1.0e-9 {
+            (rx1 - rx0) / width
+        } else {
+            1.0
+        };
+        let sy = if height > 1.0e-9 {
+            (ry1 - ry0) / height
+        } else {
+            1.0
+        };
+        let placement = Matrix::new(sx, 0.0, 0.0, sy, rx0 - min_x * sx, ry0 - min_y * sy);
+        let form_resources = stream
+            .dict()
+            .get::<Dict<'_>>(b"Resources")
+            .map(Resources::new)
+            .unwrap_or_else(|| page.resources().clone());
+        let mut state = State {
+            hidden_ocgs: Arc::clone(hidden_ocgs),
+            ctm: matrix.then(placement),
+            ..State::default()
+        };
+        let mut clip = Path::new();
+        clip.move_to(Point::new(rx0, ry0));
+        clip.line_to(Point::new(rx1, ry0));
+        clip.line_to(Point::new(rx1, ry1));
+        clip.line_to(Point::new(rx0, ry1));
+        clip.close();
+        state.clips.push(Arc::new(Clip {
+            path: Arc::new(clip),
+            rule: FillRule::NonZero,
+        }));
+        if let Ok(data) = stream.decoded_data() {
+            execute(
+                &data,
+                &form_resources,
+                &mut state,
+                scene,
+                fonts,
+                next_asset_id,
+                font_cache,
+                font_provider,
+                1,
+            );
+        }
+    }
+}
+
 fn pdf_links(page: &Page<'_>, transform: Matrix, pdf: &Pdf) -> Vec<LinkArea> {
     let Some(annotations) = page.raw().get::<Array<'_>>(b"Annots") else {
         return Vec::new();
@@ -310,6 +423,15 @@ impl DocumentSource for HayroPdfDocument {
                 0,
             );
         }
+        render_annotations(
+            page,
+            &mut scene,
+            &mut fonts,
+            next_asset_id,
+            font_cache,
+            font_provider,
+            hidden_ocgs,
+        );
         let media = page.media_box();
         let info = PageInfo {
             media_box: Rect::new(

@@ -45,15 +45,46 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         return CatalogData::empty();
     };
     let mut data = CatalogData::empty();
-    if let Some(off) = catalog
-        .get::<Dict>(b"OCProperties")
-        .and_then(|properties| properties.get::<Dict>(b"D"))
-        .and_then(|default| default.get::<Array>(b"OFF"))
-    {
-        for group in off.iter::<Dict<'_>>() {
-            if let Some(id) = group.obj_id() {
-                data.hidden_ocgs.insert(id);
+    if let Some(properties) = catalog.get::<Dict>(b"OCProperties") {
+        let mut all = HashSet::new();
+        if let Some(groups) = properties.get::<Array>(b"OCGs") {
+            for group in groups.iter::<Dict<'_>>() {
+                if let Some(id) = group.obj_id() {
+                    all.insert(id);
+                }
             }
+        }
+        if let Some(default) = properties.get::<Dict>(b"D") {
+            let ids = |key: &[u8]| -> HashSet<ObjectIdentifier> {
+                default
+                    .get::<Array>(key)
+                    .map(|array| {
+                        array
+                            .iter::<Dict<'_>>()
+                            .filter_map(|group| group.obj_id())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut hidden = HashSet::new();
+            let visible = ids(b"ON");
+            let off = ids(b"OFF");
+            let base_off = default
+                .get::<Name<'_>>(b"BaseState")
+                .is_some_and(|state| state.as_ref() == b"OFF");
+            if all.is_empty() {
+                hidden.extend(off);
+            } else {
+                for id in all {
+                    if visible.contains(&id) {
+                        continue;
+                    }
+                    if off.contains(&id) || base_off {
+                        hidden.insert(id);
+                    }
+                }
+            }
+            data.hidden_ocgs = hidden;
         }
     }
     if let Some(outlines) = catalog.get::<Dict>(b"Outlines")
