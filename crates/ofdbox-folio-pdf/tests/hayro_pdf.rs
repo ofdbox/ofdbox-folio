@@ -4888,6 +4888,7 @@ fn reads_xmp_metadata_when_info_fields_are_absent() {
       <dc:creator><rdf:Seq><rdf:li>Alice</rdf:li><rdf:li>Bob</rdf:li></rdf:Seq></dc:creator>
       <dc:description><rdf:Alt><rdf:li xml:lang="x-default">Summary</rdf:li></rdf:Alt></dc:description>
       <dc:subject><rdf:Bag><rdf:li>pdf</rdf:li><rdf:li>metadata</rdf:li></rdf:Bag></dc:subject>
+      <dc:language>zh-CN</dc:language>
       <xmp:CreatorTool>Test Tool</xmp:CreatorTool>
       <xmp:CreateDate>2026-02-03T04:05:06+08:00</xmp:CreateDate>
       <xmp:ModifyDate>2026-02-04T00:00:00Z</xmp:ModifyDate>
@@ -4917,6 +4918,7 @@ fn reads_xmp_metadata_when_info_fields_are_absent() {
         vec!["pdf".to_owned(), "metadata".to_owned()]
     );
     assert_eq!(metadata.creator.as_deref(), Some("Test Tool"));
+    assert_eq!(metadata.language.as_deref(), Some("zh-CN"));
     assert_eq!(
         metadata.created,
         Some(DateTime {

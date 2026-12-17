@@ -255,6 +255,9 @@ fn apply_xmp_metadata(metadata: &mut Metadata, xmp: &[u8]) {
             .as_deref()
             .and_then(parse_xmp_date);
     }
+    if metadata.language.is_none() {
+        metadata.language = xmp_first(xmp, "dc:language");
+    }
 }
 
 fn pdf_metadata(pdf: &Pdf) -> Metadata {
@@ -387,7 +390,9 @@ impl HayroPdfDocument {
         if let Some(xmp) = catalog.xmp_metadata.as_deref() {
             apply_xmp_metadata(&mut metadata, xmp);
         }
-        metadata.language = catalog.language.clone();
+        if let Some(language) = catalog.language.clone() {
+            metadata.language = Some(language);
+        }
         let dss_chain_certificates = parse_certificate_streams(&catalog.dss_certificate_ders);
         let mut signatures = catalog.signatures;
         for signature in &mut signatures {

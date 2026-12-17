@@ -43,7 +43,7 @@ isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation and `/UserUnit` scaling;
 info-dictionary and XMP metadata (title,
 author, subject, keywords, creator, creation/modification dates with UTC offsets and
-catalog language; missing Info fields fall back to `/Metadata` XMP);
+catalog or XMP language; missing Info fields fall back to `/Metadata` XMP);
 outlines, attachments (including file-spec creation dates) and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 metadata (subtype, rect, contents, author, name, appearance state, flags, color,
