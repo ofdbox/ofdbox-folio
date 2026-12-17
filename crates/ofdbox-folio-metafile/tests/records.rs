@@ -534,3 +534,56 @@ fn emf_plus_continued_path_objects_are_reassembled() {
     );
     assert_eq!((shape.transform.e, shape.transform.f), (-0.5, -0.5));
 }
+
+#[test]
+fn emf_plus_draw_driver_string_emits_positioned_text_runs() {
+    let mut font = Vec::new();
+    font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    font.extend_from_slice(&4.0_f32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&1_i32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&5_u32.to_le_bytes());
+    for unit in "ARIAL".encode_utf16() {
+        font.extend_from_slice(&unit.to_le_bytes());
+    }
+    font.extend_from_slice(&[0, 0]);
+
+    let mut driver = Vec::new();
+    driver.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    driver.extend_from_slice(&1_u32.to_le_bytes());
+    driver.extend_from_slice(&0_u32.to_le_bytes());
+    driver.extend_from_slice(&2_u32.to_le_bytes());
+    for unit in "Hi".encode_utf16() {
+        driver.extend_from_slice(&unit.to_le_bytes());
+    }
+    for (x, y) in [(10.0_f32, 20.0_f32), (15.0, 20.0)] {
+        driver.extend_from_slice(&x.to_le_bytes());
+        driver.extend_from_slice(&y.to_le_bytes());
+    }
+
+    let stream = plus_comment(&[
+        plus_record(0x4001, 1, &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0]),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4036, 0x8004, &driver),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 2);
+    let texts: Vec<String> = picture
+        .items
+        .iter()
+        .map(|item| {
+            let shape = shape(item);
+            let paragraph = paragraph(shape);
+            let Inline::Text(run) = &paragraph.runs[0] else {
+                panic!("expected a text run");
+            };
+            assert_eq!(run.style.family.name, "ARIAL");
+            assert!(run.style.bold);
+            assert_eq!(run.style.color, Rgba::new(255, 0, 0, 255));
+            assert_eq!(run.style.size, Twips::from_mm(4.0));
+            run.text.clone()
+        })
+        .collect();
+    assert_eq!(texts, ["H", "i"]);
+}

@@ -12,7 +12,9 @@ use ofdbox_folio_ir::{
     Clip, FillRule, Matrix, Path, PathBuilder, Point, Rect, Rgba, StrokePaint,
 };
 
-use crate::{Canvas, Pen, f32_at, i16_at, stroke_of, u32_at};
+use crate::{
+    Canvas, Pen, TextAlignX, TextAlignY, TextLine, f32_at, i16_at, stroke_of, u32_at,
+};
 
 const MAGIC: [u8; 4] = [0x02, 0x10, 0xC0, 0xDB];
 
@@ -55,9 +57,16 @@ enum Object {
     Brush(Option<Rgba>),
     Pen(Pen),
     Path(Path),
+    Font(PlusFont),
     /// `None` is an infinite region (no clipping); `Some` is its rectangle
     /// in the coordinates the object was created in.
     Region(Option<Rect>),
+}
+
+struct PlusFont {
+    face: String,
+    em: f64,
+    style: i32,
 }
 
 #[derive(Default)]
@@ -119,10 +128,11 @@ impl EmfPlus {
             let data = &payload[position + 12..position + size];
             match kind {
                 0x4001 | 0x4002 | 0x4003 | 0x4004 | 0x4009 | 0x401D..=0x4024 | 0x4025
-                | 0x4026 | 0x402A..=0x4035 | 0x400A..=0x400F | 0x4014 | 0x4015 => {}
+                | 0x4026 | 0x402A..=0x4036 | 0x400A..=0x400F | 0x4014 | 0x4015 => {}
+                0x401A..=0x401C | 0x4037 => {}
                 0x4008 => {
                     let object_type = (flags >> 8) & 0x7F;
-                    if !matches!(object_type, 1..=4) {
+                    if !matches!(object_type, 1..=8) {
                         return false;
                     }
                     if object_type == 1 {
@@ -133,8 +143,8 @@ impl EmfPlus {
                         }
                     }
                 }
-                // Images, text and other complex primitives fall back to the
-                // GDI stream for this file until their EMF+ forms are built.
+                // Images, font objects and complex primitives are ignored
+                // for this trial; GDI fallback covers text segments.
                 _ => return false,
             }
             position += size;
@@ -147,6 +157,12 @@ impl EmfPlus {
     pub(crate) fn playback(&mut self, payload: &[u8], canvas: &mut Canvas) -> bool {
         let mut state = State::default();
         canvas.suppress = false;
+        if !self.clips.is_empty() {
+            canvas.reset_clip();
+            for clip in &self.clips {
+                canvas.begin_clip(Arc::clone(clip));
+            }
+        }
         let mut position = 0;
         while position + 12 <= payload.len() {
             let kind = u16::from_le_bytes([payload[position], payload[position + 1]]);
@@ -241,7 +257,13 @@ impl EmfPlus {
         match kind {
             0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4030 | 0x4033
             | 0x4035 => {}
-            0x4004 => state.gdi = true,
+            0x4004 => {
+                // GDI fallback records draw text and other content that does
+                // not use the EMF+ clip state; close the clip groups so their
+                // output is not dropped by a stale chart clip.
+                state.gdi = true;
+                canvas.reset_clip();
+            }
             0x4025 => {
                 // Save: the record payload names the stack slot; save points
                 // are nested in the samples, so a stack reproduces it.
@@ -300,6 +322,7 @@ impl EmfPlus {
                 }
             }
             0x4008 => self.object(flags, data),
+            0x4036 => self.driver_string(flags, data, canvas),
             0x400A => {
                 // FillRects
                 let brush = if flags & 0x8000 != 0 {
@@ -457,6 +480,99 @@ impl EmfPlus {
         }
     }
 
+    fn driver_string(&mut self, flags: u16, data: &[u8], canvas: &mut Canvas) {
+        if data.len() < 16 {
+            return;
+        }
+        let brush_id = u32_at(data, 0);
+        let options = u32_at(data, 4);
+        let matrix_present = u32_at(data, 8);
+        let count = u32_at(data, 12) as usize;
+        // Only Unicode strings are mapped directly to text; glyph indices
+        // would need the font's cmap.
+        if options & 1 == 0 {
+            return;
+        }
+        let Some(position_bytes) = count.checked_mul(2) else {
+            return;
+        };
+        let Some(positions_at) = 16usize.checked_add(position_bytes) else {
+            return;
+        };
+        let Some(position_len) = count.checked_mul(8) else {
+            return;
+        };
+        let Some(matrix_offset) = positions_at.checked_add(position_len) else {
+            return;
+        };
+        if matrix_offset > data.len() {
+            return;
+        }
+        let font = match self.objects.get(&(flags as u8)) {
+            Some(Object::Font(font)) => font,
+            _ => return,
+        };
+        let color = if flags & 0x8000 != 0 {
+            Some(argb(brush_id))
+        } else {
+            self.brush(brush_id)
+        };
+        let Some(color) = color else {
+            return;
+        };
+        let matrix = if matrix_present == 1 && matrix_offset + 24 <= data.len() {
+            Some(matrix_at(&data[matrix_offset..matrix_offset + 24]))
+        } else {
+            None
+        };
+        let matrix_scale = matrix
+            .map(|matrix| (matrix.a * matrix.d - matrix.b * matrix.c).abs().sqrt())
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0);
+        let em = font.em * matrix_scale;
+        if !(em.is_finite() && em > 0.0) {
+            return;
+        }
+        let mapping = self.transform();
+        for index in 0..count.min(100_000) {
+            let Some(code) = data
+                .get(16 + index * 2..18 + index * 2)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            else {
+                break;
+            };
+            let Some(character) = char::from_u32(u32::from(code)) else {
+                continue;
+            };
+            if character.is_whitespace() || character.is_control() {
+                continue;
+            }
+            let at = positions_at + index * 8;
+            if at + 8 > data.len() {
+                break;
+            }
+            let mut reference = Point::new(f64::from(f32_at(data, at)), f64::from(f32_at(data, at + 4)));
+            if let Some(matrix) = matrix {
+                reference = matrix.transform_point(reference);
+            }
+            let line = TextLine {
+                text: character.to_string(),
+                face: font.face.clone(),
+                em,
+                color,
+                bold: font.style & 1 != 0,
+                italic: font.style & 2 != 0,
+                underline: font.style & 4 != 0,
+                strike: font.style & 8 != 0,
+                align_x: TextAlignX::Left,
+                align_y: TextAlignY::Baseline,
+                rotation: 0.0,
+                reference,
+            };
+            canvas.text(&line, mapping);
+        }
+    }
+
     fn object(&mut self, flags: u16, data: &[u8]) {
         let id = (flags & 0xFF) as u8;
         let kind = ((flags >> 8) & 0x7F) as u8;
@@ -521,6 +637,29 @@ impl EmfPlus {
                 None => Object::Region(None),
             },
             4 => Object::Region(parse_region(data)),
+            6 => {
+                let count = u32_at(data, 20) as usize;
+                let bytes = count
+                    .checked_mul(2)
+                    .and_then(|length| data.get(24..24 + length))
+                    .unwrap_or(&[]);
+                let units: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes(*pair))
+                    .collect();
+                Object::Font(PlusFont {
+                    face: String::from_utf16_lossy(&units),
+                    em: f64::from(f32_at(data, 4)),
+                    style: i32::from_le_bytes([
+                        data.get(12).copied().unwrap_or(0),
+                        data.get(13).copied().unwrap_or(0),
+                        data.get(14).copied().unwrap_or(0),
+                        data.get(15).copied().unwrap_or(0),
+                    ]),
+                })
+            }
             _ => Object::Region(None),
         };
         self.objects.insert(id, object);
