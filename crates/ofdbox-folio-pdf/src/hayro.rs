@@ -1067,6 +1067,7 @@ struct Type3Font {
     name: Vec<u8>,
     char_procs: HashMap<u32, Arc<[u8]>>,
     widths: Option<Vec<f64>>,
+    fallback_widths: HashMap<u32, f64>,
     first_char: u32,
     font_matrix: Matrix,
 }
@@ -4934,6 +4935,16 @@ fn wrap_bare_cff_font(
         .map(|bytes| (bytes, code_to_gid))
 }
 
+fn type3_proc_width(data: &[u8]) -> Option<f64> {
+    let mut operations = UntypedIter::new(data);
+    let instruction = operations.next()?;
+    let operator = &**instruction.operator;
+    if operator != b"d0" && operator != b"d1" {
+        return None;
+    }
+    instruction.operands().find_map(number_of)
+}
+
 fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> {
     let font = fonts.get::<Dict<'_>>(name.as_ref())?;
     if font
@@ -4958,10 +4969,14 @@ fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> 
         }
     }
     let mut procs = HashMap::new();
+    let mut fallback_widths = HashMap::new();
     for (code, glyph_name) in names {
         if let Some(stream) = char_procs.get::<Stream<'_>>(glyph_name.as_slice())
             && let Ok(data) = stream.decoded_data()
         {
+            if let Some(width) = type3_proc_width(&data) {
+                fallback_widths.insert(code, width);
+            }
             procs.insert(code, Arc::<[u8]>::from(data.as_ref()));
         }
     }
@@ -4987,6 +5002,7 @@ fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> 
         name: name.as_ref().to_vec(),
         char_procs: procs,
         widths,
+        fallback_widths,
         first_char,
         font_matrix,
     }))
@@ -5666,6 +5682,7 @@ fn show_type3_text(
             .as_ref()
             .and_then(|widths| widths.get(code.saturating_sub(font.first_char) as usize))
             .copied()
+            .or_else(|| font.fallback_widths.get(&code).copied())
             .unwrap_or(0.0);
         let advance = width * font.font_matrix.a * state.font_size
             + state.char_spacing
