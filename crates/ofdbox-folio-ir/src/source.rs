@@ -206,6 +206,10 @@ pub struct SignatureInfo {
     pub signer_signature_algorithm: Option<String>,
     /// Subject public-key algorithm OID of the first signer certificate, when present.
     pub signer_public_key_algorithm: Option<String>,
+    /// Signing time from the CMS signed `signingTime` attribute, when present.
+    pub cms_signing_time: Option<DateTime>,
+    /// Signature algorithm OID from the CMS SignerInfo, when present.
+    pub cms_signature_algorithm: Option<String>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).

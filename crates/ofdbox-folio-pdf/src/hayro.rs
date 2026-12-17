@@ -224,6 +224,12 @@ impl HayroPdfDocument {
                 signature.signer_signature_algorithm = certificate.signature_algorithm;
                 signature.signer_public_key_algorithm = certificate.public_key_algorithm;
             }
+            if let Some((signing_time, signature_algorithm)) =
+                cms_signer_info_details(&signature.contents)
+            {
+                signature.cms_signing_time = signing_time;
+                signature.cms_signature_algorithm = signature_algorithm;
+            }
         }
         let output_intent = catalog
             .output_intent_profile
@@ -8084,6 +8090,73 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
     None
 }
 
+fn cms_signer_info_details(contents: &[u8]) -> Option<(Option<DateTime>, Option<String>)> {
+    const SIGNING_TIME_OID: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05];
+    let mut position = 0usize;
+    let (tag, content) = der_tlv(contents, &mut position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let content_info = der_children(content)?;
+    let content_type = content_info.first()?;
+    if content_type.0 != 0x06
+        || content_type.1 != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]
+    {
+        return None;
+    }
+    let explicit = content_info.iter().find(|(tag, _)| *tag == 0xa0)?.1;
+    let mut signed_position = 0usize;
+    let (tag, signed_data) = der_tlv(explicit, &mut signed_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let signer_infos = der_children(signed_data)?
+        .into_iter()
+        .rev()
+        .find(|(tag, _)| *tag == 0x31)?
+        .1;
+    let mut signer_position = 0usize;
+    let (tag, signer_info) = der_tlv(signer_infos, &mut signer_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let signer_fields = der_children(signer_info)?;
+    let signature_algorithm = signer_fields
+        .iter()
+        .skip(3)
+        .find(|(tag, _)| *tag == 0x30)
+        .and_then(|(_, algorithm)| der_algorithm_oid(algorithm));
+    let mut signing_time = None;
+    if let Some((_, signed_attributes)) = signer_fields.iter().skip(3).find(|(tag, _)| *tag == 0xa0)
+        && let Some(attributes) = der_children(signed_attributes)
+    {
+        for (attribute_tag, attribute) in attributes {
+            if attribute_tag != 0x30 {
+                continue;
+            }
+            let Some(parts) = der_children(attribute) else {
+                continue;
+            };
+            let Some((type_tag, type_oid)) = parts.first() else {
+                continue;
+            };
+            if *type_tag != 0x06 || *type_oid != SIGNING_TIME_OID {
+                continue;
+            }
+            let Some((_, values)) = parts.iter().find(|(tag, _)| *tag == 0x31) else {
+                continue;
+            };
+            let mut value_position = 0usize;
+            if let Some((value_tag, value)) = der_tlv(values, &mut value_position)
+                && matches!(value_tag, 0x17 | 0x18)
+            {
+                signing_time = certificate_time(value_tag, value);
+            }
+        }
+    }
+    Some((signing_time, signature_algorithm))
+}
+
 fn digest_byte_ranges<D: sha2::Digest>(
     raw: &[u8],
     first: (usize, usize),
@@ -8176,11 +8249,22 @@ mod signature_digest_tests {
         let sha256_oid = [0x60_u8, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
         let message_digest_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
         let digest_algorithm = der_value(0x30, &der_value(0x06, &sha256_oid));
+        let rsa_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+        let rsa_algorithm = der_value(0x30, &der_value(0x06, &rsa_oid));
         let attribute = der_value(
             0x30,
             &[
                 der_value(0x06, &message_digest_oid),
                 der_value(0x31, &der_value(0x04, message_digest)),
+            ]
+            .concat(),
+        );
+        let signing_time_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x05];
+        let signing_time_attribute = der_value(
+            0x30,
+            &[
+                der_value(0x06, &signing_time_oid),
+                der_value(0x31, &der_value(0x17, b"250602030405Z")),
             ]
             .concat(),
         );
@@ -8190,8 +8274,8 @@ mod signature_digest_tests {
                 der_value(0x02, &[1]),
                 der_value(0x30, &[]),
                 digest_algorithm,
-                der_value(0xa0, &attribute),
-                der_value(0x30, &[]),
+                der_value(0xa0, &[attribute, signing_time_attribute].concat()),
+                rsa_algorithm.clone(),
                 der_value(0x04, &[]),
             ]
             .concat(),
@@ -8209,8 +8293,6 @@ mod signature_digest_tests {
                 ),
             )
         };
-        let rsa_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
-        let rsa_algorithm = der_value(0x30, &der_value(0x06, &rsa_oid));
         let issuer = name(b"Test CA");
         let subject = name(b"Test Signer");
         let tbs_certificate = der_value(
@@ -8310,6 +8392,21 @@ mod signature_digest_tests {
             certificate.public_key_algorithm.as_deref(),
             Some("1.2.840.113549.1.1.1")
         );
+        let (signing_time, signature_algorithm) =
+            cms_signer_info_details(&signature.contents).expect("signer info");
+        assert_eq!(
+            signing_time,
+            Some(DateTime {
+                year: 2025,
+                month: 6,
+                day: 2,
+                hour: 3,
+                minute: 4,
+                second: 5,
+                utc_offset_minutes: 0,
+            })
+        );
+        assert_eq!(signature_algorithm.as_deref(), Some("1.2.840.113549.1.1.1"));
         let mut tampered = signature.clone();
         tampered.contents = test_cms(&[0; 32]);
         assert_eq!(verify_signature_digest(raw, &tampered), Some(false));

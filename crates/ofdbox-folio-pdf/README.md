@@ -127,7 +127,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   `notBefore`/`notAfter` validity dates are exposed as `signer_common_name`,
   `signer_issuer_common_name`, `signer_serial_number`, `signer_not_before`,
   `signer_not_after`, `signer_signature_algorithm` and `signer_public_key_algorithm`
-  (algorithm OIDs), but certificate chains,
+  (algorithm OIDs); signed `signingTime` and the SignerInfo signature algorithm are
+  exposed as `cms_signing_time` and `cms_signature_algorithm`, but certificate chains,
   public-key signature verification, revocation checks, interactive form editing and
   filling are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
