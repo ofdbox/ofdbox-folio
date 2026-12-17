@@ -131,6 +131,14 @@ pub(crate) fn read(bytes: &[u8], options: &PptxReadOptions) -> Result<ComposedDo
                                 resolve_chart(&mut package, slide_relations.get(rel_id), &mut chart_cache)
                                     .map(crate::slide::Part::Chart)
                             }
+                            crate::slide::PartRequest::ChartUserShapes { rel_id } => {
+                                resolve_chart_user_shapes(
+                                    &mut package,
+                                    slide_relations.get(rel_id),
+                                    &mut chart_cache,
+                                )
+                                .map(crate::slide::Part::ChartUserShapes)
+                            }
                             crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
                                 resolve_diagram(
                                     &mut package,
@@ -310,6 +318,14 @@ fn load_layouts(
                     resolve_chart(package, master_relations.get(rel_id), chart_cache)
                         .map(crate::slide::Part::Chart)
                 }
+                crate::slide::PartRequest::ChartUserShapes { rel_id } => {
+                    resolve_chart_user_shapes(
+                        package,
+                        master_relations.get(rel_id),
+                        chart_cache,
+                    )
+                    .map(crate::slide::Part::ChartUserShapes)
+                }
                 crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
                     resolve_diagram(package, &master_relations, data_rel_id, chart_cache)
                         .map(crate::slide::Part::DiagramDrawing)
@@ -356,6 +372,14 @@ fn load_layouts(
                     crate::slide::PartRequest::Chart { rel_id } => {
                         resolve_chart(package, layout_relations.get(rel_id), chart_cache)
                             .map(crate::slide::Part::Chart)
+                    }
+                    crate::slide::PartRequest::ChartUserShapes { rel_id } => {
+                        resolve_chart_user_shapes(
+                            package,
+                            layout_relations.get(rel_id),
+                            chart_cache,
+                        )
+                        .map(crate::slide::Part::ChartUserShapes)
                     }
                     crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
                         resolve_diagram(package, &layout_relations, data_rel_id, chart_cache)
@@ -488,6 +512,40 @@ fn resolve_chart(
         .ok_or_else(|| format!("the chart part {} is missing", relation.target))?;
     let xml: Arc<str> = Arc::from(text);
     cache.insert(relation.target.clone(), Arc::clone(&xml));
+    Ok(xml)
+}
+
+/// Resolve a chart's user-shape drawing: charts relate their `c:userShapes`
+/// annotations through a separate relationship, so the chart part's own
+/// relationship table is read. A chart without annotations resolves to an
+/// empty string.
+fn resolve_chart_user_shapes(
+    package: &mut Package<'_>,
+    relation: Option<&Relation>,
+    cache: &mut HashMap<String, Arc<str>>,
+) -> Result<Arc<str>, String> {
+    let chart = relation
+        .filter(|relation| !relation.external)
+        .ok_or_else(|| "the chart is external; its user shapes were skipped".to_owned())?;
+    let relations = package
+        .relations(&chart.target)
+        .map_err(|error| error.to_string())?;
+    let shapes = relations
+        .values()
+        .find(|relation| relation.kind.ends_with("/chartUserShapes") && !relation.external)
+        .cloned();
+    let Some(shapes) = shapes else {
+        return Ok(Arc::from(""));
+    };
+    if let Some(xml) = cache.get(&shapes.target) {
+        return Ok(Arc::clone(xml));
+    }
+    let text = package
+        .read_text(&shapes.target)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("the chart user shapes part {} is missing", shapes.target))?;
+    let xml: Arc<str> = Arc::from(text);
+    cache.insert(shapes.target, Arc::clone(&xml));
     Ok(xml)
 }
 

@@ -943,7 +943,7 @@ fn reduce_line_spacing(blocks: &mut [Block], reduction: f64) {
     for block in blocks {
         match block {
             Block::Paragraph(paragraph) => {
-                paragraph.style.line_spacing = match paragraph.style.line_spacing {
+                let next = match paragraph.style.line_spacing {
                     LineSpacing::Single => LineSpacing::MultipleEm(1.0 - reduction),
                     LineSpacing::Multiple(value) => {
                         LineSpacing::Multiple((value * (1.0 - reduction)).max(0.1))
@@ -959,6 +959,21 @@ fn reduce_line_spacing(blocks: &mut [Block], reduction: f64) {
                     }
                     other => other,
                 };
+                // Auto-fit line reduction shrinks the text area; it is not a
+                // paragraph spacing choice, so the layout must not scale
+                // percentage spacing by the reduced multiple.
+                if let LineSpacing::MultipleEm(factor) = next
+                    && factor.is_finite()
+                    && factor > 0.0
+                {
+                    if let Some(lines) = paragraph.style.space_before_lines {
+                        paragraph.style.space_before_lines = Some(lines / factor);
+                    }
+                    if let Some(lines) = paragraph.style.space_after_lines {
+                        paragraph.style.space_after_lines = Some(lines / factor);
+                    }
+                }
+                paragraph.style.line_spacing = next;
             }
             Block::Table(table) => {
                 for row in &mut table.rows {
