@@ -5420,12 +5420,51 @@ fn color_key_mask_asset(
     if width == 0 || height == 0 {
         return None;
     }
+    if stream.filters().last() == Some(&Filter::DctDecode) {
+        let filters = stream.filters();
+        let data = if filters.len() > 1 {
+            decode_leading_filters(&filters, &stream.raw_data())?
+        } else {
+            stream.raw_data().into_owned()
+        };
+        let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+        decoder.read_info().ok()?;
+        let info = decoder.info()?;
+        if usize::from(info.width) != width || usize::from(info.height) != height {
+            return None;
+        }
+        let pixels = decoder.decode().ok()?;
+        let (components, samples) = match info.pixel_format {
+            jpeg_decoder::PixelFormat::L8 => (
+                1usize,
+                pixels.into_iter().map(u16::from).collect::<Vec<_>>(),
+            ),
+            jpeg_decoder::PixelFormat::RGB24 => (
+                3usize,
+                pixels.into_iter().map(u16::from).collect::<Vec<_>>(),
+            ),
+            _ => return None,
+        };
+        return color_key_mask_from_samples(&samples, width, height, components, ranges);
+    }
     let bits = dict
         .get::<Object<'_>>(b"BitsPerComponent")
         .and_then(|object| number_of(&object))
         .unwrap_or(8.0) as u32;
     let space = image_color_space(dict)?;
     let components = space.components() as usize;
+    let data = stream.decoded_data().ok()?;
+    let samples = unpack_samples(&data, width, height, bits, components)?;
+    color_key_mask_from_samples(&samples, width, height, components, ranges)
+}
+
+fn color_key_mask_from_samples(
+    samples: &[u16],
+    width: usize,
+    height: usize,
+    components: usize,
+    ranges: &Array<'_>,
+) -> Option<ImageAsset> {
     let values: Vec<f64> = ranges
         .iter::<Object<'_>>()
         .filter_map(|object| number_of(&object))
@@ -5433,8 +5472,6 @@ fn color_key_mask_asset(
     if values.len() < components * 2 {
         return None;
     }
-    let data = stream.decoded_data().ok()?;
-    let samples = unpack_samples(&data, width, height, bits, components)?;
     let mut rgba = Vec::with_capacity(width * height * 4);
     for pixel in samples.chunks_exact(components) {
         let masked = (0..components).all(|index| {
