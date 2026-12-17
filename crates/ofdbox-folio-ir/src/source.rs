@@ -186,6 +186,10 @@ pub struct SignatureInfo {
     pub digest_matches: Option<bool>,
     /// Common name from the first signer certificate, when present.
     pub signer_common_name: Option<String>,
+    /// Common name from the first signer certificate's issuer, when present.
+    pub signer_issuer_common_name: Option<String>,
+    /// Serial number of the first signer certificate as uppercase hex, when present.
+    pub signer_serial_number: Option<String>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).

@@ -215,7 +215,11 @@ impl HayroPdfDocument {
         let mut signatures = catalog.signatures;
         for signature in &mut signatures {
             signature.digest_matches = verify_signature_digest(pdf.data().as_ref(), signature);
-            signature.signer_common_name = cms_signer_common_name(&signature.contents);
+            if let Some(certificate) = cms_signer_certificate(&signature.contents) {
+                signature.signer_common_name = certificate.common_name;
+                signature.signer_issuer_common_name = certificate.issuer_common_name;
+                signature.signer_serial_number = certificate.serial_number;
+            }
         }
         let output_intent = catalog
             .output_intent_profile
@@ -7876,7 +7880,29 @@ fn der_common_name(name: &[u8]) -> Option<String> {
     None
 }
 
-fn cms_signer_common_name(contents: &[u8]) -> Option<String> {
+struct CmsSignerCertificate {
+    common_name: Option<String>,
+    issuer_common_name: Option<String>,
+    serial_number: Option<String>,
+}
+
+fn certificate_serial_number(serial: &[u8]) -> Option<String> {
+    let start = serial
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(serial.len());
+    if start == serial.len() {
+        return Some("00".to_owned());
+    }
+    let mut text = String::with_capacity((serial.len() - start) * 2);
+    for byte in &serial[start..] {
+        use std::fmt::Write as _;
+        write!(&mut text, "{byte:02X}").ok()?;
+    }
+    Some(text)
+}
+
+fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
     let mut position = 0usize;
     let (tag, content) = der_tlv(contents, &mut position)?;
     if tag != 0x30 {
@@ -7918,15 +7944,26 @@ fn cms_signer_common_name(contents: &[u8]) -> Option<String> {
         } else {
             0
         };
+        let Some((serial_tag, serial)) = tbs_fields.get(base) else {
+            continue;
+        };
+        if *serial_tag != 0x02 {
+            continue;
+        }
+        let Some((issuer_tag, issuer)) = tbs_fields.get(base + 2) else {
+            continue;
+        };
         let Some((subject_tag, subject)) = tbs_fields.get(base + 4) else {
             continue;
         };
-        if *subject_tag != 0x30 {
+        if *issuer_tag != 0x30 || *subject_tag != 0x30 {
             continue;
         }
-        if let Some(name) = der_common_name(subject) {
-            return Some(name);
-        }
+        return Some(CmsSignerCertificate {
+            common_name: der_common_name(subject),
+            issuer_common_name: der_common_name(issuer),
+            serial_number: certificate_serial_number(serial),
+        });
     }
     None
 }
@@ -8044,22 +8081,26 @@ mod signature_digest_tests {
             .concat(),
         );
         let cn_oid = [0x55_u8, 0x04, 0x03];
-        let subject = der_value(
-            0x30,
-            &der_value(
-                0x31,
+        let name = |text: &[u8]| {
+            der_value(
+                0x30,
                 &der_value(
-                    0x30,
-                    &[der_value(0x06, &cn_oid), der_value(0x0c, b"Test Signer")].concat(),
+                    0x31,
+                    &der_value(
+                        0x30,
+                        &[der_value(0x06, &cn_oid), der_value(0x0c, text)].concat(),
+                    ),
                 ),
-            ),
-        );
+            )
+        };
+        let issuer = name(b"Test CA");
+        let subject = name(b"Test Signer");
         let tbs_certificate = der_value(
             0x30,
             &[
-                der_value(0x02, &[1]),
+                der_value(0x02, &[0x01, 0x02, 0xab]),
                 der_value(0x30, &[]),
-                der_value(0x30, &[]),
+                issuer,
                 der_value(0x30, &[]),
                 subject,
                 der_value(0x30, &[]),
@@ -8108,10 +8149,10 @@ mod signature_digest_tests {
             ..SignatureInfo::default()
         };
         assert_eq!(verify_signature_digest(raw, &signature), Some(true));
-        assert_eq!(
-            cms_signer_common_name(&signature.contents).as_deref(),
-            Some("Test Signer")
-        );
+        let certificate = cms_signer_certificate(&signature.contents).expect("certificate");
+        assert_eq!(certificate.common_name.as_deref(), Some("Test Signer"));
+        assert_eq!(certificate.issuer_common_name.as_deref(), Some("Test CA"));
+        assert_eq!(certificate.serial_number.as_deref(), Some("0102AB"));
         let mut tampered = signature.clone();
         tampered.contents = test_cms(&[0; 32]);
         assert_eq!(verify_signature_digest(raw, &tampered), Some(false));

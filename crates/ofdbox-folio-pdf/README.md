@@ -121,8 +121,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   appearance `/BBox` clipping, while Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata and signature
   dictionaries are exposed on `DocumentInfo` (including byte-range coverage and
   `contents` bytes); detached CMS `messageDigest` values are checked against `/ByteRange`
-  bytes with SHA-1/224/256/384/512 and exposed as `digest_matches`, and the first signer
-  certificate's common name is exposed as `signer_common_name`, but certificate chains,
+  bytes with SHA-1/224/256/384/512 and exposed as `digest_matches`; the first signer
+  certificate's common name, issuer common name and hex serial number are exposed as
+  `signer_common_name`, `signer_issuer_common_name` and `signer_serial_number`, but certificate chains,
   public-key signature verification, revocation checks, interactive form editing and
   filling are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
