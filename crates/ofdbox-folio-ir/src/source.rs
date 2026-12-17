@@ -10,6 +10,7 @@ use crate::asset::AttachmentId;
 use crate::fixed::{FixedDocument, OutlineItem, Page, PageInfo};
 use crate::geometry::Rect;
 use crate::meta::{AttachmentInfo, DateTime, Metadata};
+use crate::paint::Rgba;
 
 /// Source document format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -87,6 +88,10 @@ pub struct AnnotationInfo {
     pub flags: i64,
     /// Whether the annotation has a normal appearance stream (`/AP /N`).
     pub has_appearance: bool,
+    /// Annotation colour (`/C`) converted to RGB.
+    pub color: Option<Rgba>,
+    /// Constant annotation opacity (`/CA`), clamped to 0..=1.
+    pub opacity: Option<f32>,
 }
 
 /// Metadata for one optional content group.

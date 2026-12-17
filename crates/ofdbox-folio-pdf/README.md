@@ -45,7 +45,8 @@ author, subject, keywords, creator, creation/modification dates with UTC offsets
 catalog language);
 outlines, attachments (including file-spec creation dates) and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
-metadata (subtype, rect, contents, author, name, appearance state, flags and normal
+metadata (subtype, rect, contents, author, name, appearance state, flags, color,
+opacity and normal
 appearance presence), annotation
 appearance streams, AcroForm document flags (`/NeedAppearances`, `/SigFlags`, `/XFA`
 presence and `/CO` calculation order) and

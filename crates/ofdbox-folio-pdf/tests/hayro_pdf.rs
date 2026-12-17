@@ -1,4 +1,4 @@
-﻿//! hayro-syntax backend tests for outlines, attachments and passwords.
+//! hayro-syntax backend tests for outlines, attachments and passwords.
 
 #![cfg(feature = "hayro-syntax")]
 
@@ -7,7 +7,7 @@ use std::io::Write as _;
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
     BlendMode, DateTime, DiagnosticCode, DocumentSource, Element, ImageElement, LineCap, LineJoin,
-    LinkTarget, Paint, PathElement, Rect, TextElement,
+    LinkTarget, Paint, PathElement, Rect, Rgba, TextElement,
 };
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
@@ -1788,6 +1788,8 @@ fn reads_acroform_fields_and_signatures() {
         "Subtype" => "Widget",
         "Rect" => vec![10.into(), 20.into(), 110.into(), 70.into()],
         "F" => 4,
+        "C" => vec![1.into(), 0.into(), 0.into()],
+        "CA" => 0.5,
         "AS" => "On",
         "MK" => dictionary! { "R" => 90 },
         "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
@@ -1911,6 +1913,8 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(widget_annotation.appearance_state.as_deref(), Some("On"));
     assert_eq!(widget_annotation.flags, 4);
     assert!(widget_annotation.has_appearance);
+    assert_eq!(widget_annotation.color, Some(Rgba::new(255, 0, 0, 255)));
+    assert_eq!(widget_annotation.opacity, Some(0.5));
     let note = &info.annotations[1];
     assert_eq!(note.page, Some(0));
     assert_eq!(note.subtype, "FreeText");
@@ -1920,6 +1924,8 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(note.name.as_deref(), Some("note-1"));
     assert_eq!(note.flags, 0);
     assert!(!note.has_appearance);
+    assert_eq!(note.color, None);
+    assert_eq!(note.opacity, None);
     assert_eq!(info.form_fields[1].name, "sig");
     assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
     assert_eq!(info.signatures.len(), 1);

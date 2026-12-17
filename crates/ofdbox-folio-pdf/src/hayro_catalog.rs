@@ -13,7 +13,7 @@ use hayro_syntax::object::{
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime, Destination,
     FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo,
-    OptionalContentGroupInfo, OutlineItem, Point, Rect, SignatureInfo,
+    OptionalContentGroupInfo, OutlineItem, Point, Rect, Rgba, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -558,6 +558,13 @@ fn page_annotations(
             let appearance_state = annotation
                 .get::<Object<'_>>(b"AS")
                 .and_then(|object| pdf_object_text(&object));
+            let color = annotation
+                .get::<Array<'_>>(b"C")
+                .and_then(|array| annotation_color(&array));
+            let opacity = annotation
+                .get::<Object<'_>>(b"CA")
+                .and_then(|object| number_of_object(&object))
+                .map(|value| value.clamp(0.0, 1.0) as f32);
             annotations_info.push(AnnotationInfo {
                 page: Some(index),
                 subtype: subtype.clone(),
@@ -580,6 +587,8 @@ fn page_annotations(
                 has_appearance: annotation
                     .get::<Dict<'_>>(b"AP")
                     .is_some_and(|appearance| appearance.get::<Object<'_>>(b"N").is_some()),
+                color,
+                opacity,
             });
             if subtype == "Widget"
                 && let Some(id) = annotation.obj_id()
@@ -624,6 +633,41 @@ fn annotation_rect(annotation: &Dict<'_>) -> Option<Rect> {
         (x2 - x1).abs(),
         (y2 - y1).abs(),
     ))
+}
+
+fn annotation_color(array: &Array<'_>) -> Option<Rgba> {
+    let values: Vec<f64> = array
+        .iter::<Object<'_>>()
+        .filter_map(|object| number_of_object(&object))
+        .collect();
+    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match values.len() {
+        1 => {
+            let gray = channel(values[0]);
+            Some(Rgba::new(gray, gray, gray, 255))
+        }
+        3 => Some(Rgba::new(
+            channel(values[0]),
+            channel(values[1]),
+            channel(values[2]),
+            255,
+        )),
+        4 => {
+            let (c, m, y, k) = (
+                u32::from(channel(values[0])),
+                u32::from(channel(values[1])),
+                u32::from(channel(values[2])),
+                u32::from(channel(values[3])),
+            );
+            Some(Rgba::new(
+                ((255 - c) * (255 - k) / 255) as u8,
+                ((255 - m) * (255 - k) / 255) as u8,
+                ((255 - y) * (255 - k) / 255) as u8,
+                255,
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
