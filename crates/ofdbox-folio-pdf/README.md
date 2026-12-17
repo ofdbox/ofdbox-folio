@@ -131,9 +131,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   exposed as `cms_signing_time` and `cms_signature_algorithm`, and RSA PKCS#1 v1.5
   signatures over `signedAttrs` are verified against the matched certificate public key
   and exposed as `cms_signature_valid`; embedded RSA certificate chains are verified to a
-  self-signed root and exposed as `signer_chain_valid`, but trust anchors, validity-time
-  chain checks, non-RSA public-key algorithms, revocation checks, interactive form editing
-  and filling are not implemented. Optional content groups honor the default
+  self-signed root and checked against the CMS `signingTime` or PDF `/M` when available,
+  exposed as `signer_chain_valid`, but external trust anchors, current-time checks without
+  a signing time, non-RSA public-key algorithms, revocation checks, interactive form
+  editing and filling are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
   metadata on `DocumentInfo` and selectable through the hayro document API; optional-content

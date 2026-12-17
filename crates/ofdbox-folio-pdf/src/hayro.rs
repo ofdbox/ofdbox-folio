@@ -231,13 +231,15 @@ impl HayroPdfDocument {
                         cms_signature_valid(&signature.contents, modulus, exponent);
                 }
             }
-            signature.signer_chain_valid = cms_certificate_chain_valid(&signature.contents);
             if let Some((signing_time, signature_algorithm)) =
                 cms_signer_info_details(&signature.contents)
             {
                 signature.cms_signing_time = signing_time;
                 signature.cms_signature_algorithm = signature_algorithm;
             }
+            let signing_time = signature.cms_signing_time.or(signature.signed_at_datetime);
+            signature.signer_chain_valid =
+                cms_certificate_chain_valid(&signature.contents, signing_time);
         }
         let output_intent = catalog
             .output_intent_profile
@@ -8647,6 +8649,8 @@ struct ParsedCertificate {
     tbs_der: Vec<u8>,
     signature_algorithm: Option<String>,
     signature: Option<Vec<u8>>,
+    not_before: Option<DateTime>,
+    not_after: Option<DateTime>,
 }
 
 fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
@@ -8712,6 +8716,19 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
             Some((modulus, exponent)) => (Some(modulus), Some(exponent)),
             None => (None, None),
         };
+        let mut not_before = None;
+        let mut not_after = None;
+        if let Some((validity_tag, validity)) = tbs_fields.get(base + 3)
+            && *validity_tag == 0x30
+            && let Some(validity_fields) = der_children(validity)
+        {
+            if let Some((tag, value)) = validity_fields.first() {
+                not_before = certificate_time(*tag, value);
+            }
+            if let Some((tag, value)) = validity_fields.get(1) {
+                not_after = certificate_time(*tag, value);
+            }
+        }
         let signature_algorithm = certificate_fields
             .get(1)
             .filter(|(tag, _)| *tag == 0x30)
@@ -8730,6 +8747,8 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
             tbs_der: der_encode(0x30, tbs_certificate),
             signature_algorithm,
             signature,
+            not_before,
+            not_after,
         });
     }
     Some(parsed)
@@ -8761,7 +8780,30 @@ fn verify_certificate_signature(
     )
 }
 
-fn cms_certificate_chain_valid(contents: &[u8]) -> Option<bool> {
+fn datetime_to_utc_seconds(time: DateTime) -> i64 {
+    let year = if time.month <= 2 {
+        i64::from(time.year) - 1
+    } else {
+        i64::from(time.year)
+    };
+    let month = if time.month <= 2 {
+        i64::from(time.month) + 12
+    } else {
+        i64::from(time.month)
+    };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month - 3) + 2) / 5 + i64::from(time.day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    days * 86_400
+        + i64::from(time.hour) * 3_600
+        + i64::from(time.minute) * 60
+        + i64::from(time.second)
+        - i64::from(time.utc_offset_minutes) * 60
+}
+
+fn cms_certificate_chain_valid(contents: &[u8], at: Option<DateTime>) -> Option<bool> {
     let certificates = cms_certificates(contents)?;
     let sid = cms_signer_identifier(contents);
     let signer_index = match &sid {
@@ -8785,6 +8827,18 @@ fn cms_certificate_chain_valid(contents: &[u8]) -> Option<bool> {
             return Some(false);
         }
         let certificate = &certificates[current];
+        if let Some(time) = at {
+            let stamp = datetime_to_utc_seconds(time);
+            if certificate
+                .not_before
+                .is_some_and(|start| stamp < datetime_to_utc_seconds(start))
+                || certificate
+                    .not_after
+                    .is_some_and(|end| stamp > datetime_to_utc_seconds(end))
+            {
+                return Some(false);
+            }
+        }
         let issuer_index = if certificate.issuer == certificate.subject {
             current
         } else {
@@ -8909,7 +8963,7 @@ mod signature_digest_tests {
             0x30,
             &[
                 der_value(0x06, &signing_time_oid),
-                der_value(0x31, &der_value(0x17, b"250602030405Z")),
+                der_value(0x31, &der_value(0x17, b"260602030405Z")),
             ]
             .concat(),
         );
@@ -9153,7 +9207,36 @@ mod signature_digest_tests {
             ..SignatureInfo::default()
         };
         assert_eq!(verify_signature_digest(raw, &signature), Some(true));
-        assert_eq!(cms_certificate_chain_valid(&signature.contents), Some(true));
+        assert_eq!(
+            cms_certificate_chain_valid(
+                &signature.contents,
+                Some(DateTime {
+                    year: 2026,
+                    month: 6,
+                    day: 2,
+                    hour: 3,
+                    minute: 4,
+                    second: 5,
+                    utc_offset_minutes: 0,
+                })
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            cms_certificate_chain_valid(
+                &signature.contents,
+                Some(DateTime {
+                    year: 2025,
+                    month: 6,
+                    day: 2,
+                    hour: 3,
+                    minute: 4,
+                    second: 5,
+                    utc_offset_minutes: 0,
+                })
+            ),
+            Some(false)
+        );
         let modulus = hex_bytes(
             "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
         );
@@ -9203,7 +9286,7 @@ mod signature_digest_tests {
         assert_eq!(
             signing_time,
             Some(DateTime {
-                year: 2025,
+                year: 2026,
                 month: 6,
                 day: 2,
                 hour: 3,
