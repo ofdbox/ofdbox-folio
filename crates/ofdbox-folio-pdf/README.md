@@ -39,10 +39,12 @@ tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, 
 matrix/TRC ICCBased, Indexed, Pattern fill and PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation; info-dictionary metadata (title,
-author, subject, keywords, creator and creation/modification dates with UTC offsets);
+author, subject, keywords, creator, creation/modification dates with UTC offsets and
+catalog language);
 outlines, attachments and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
-metadata (subtype, rect, contents, author, name and appearance state), annotation
+metadata (subtype, rect, contents, author, name, appearance state, flags and normal
+appearance presence), annotation
 appearance streams, AcroForm document flags (`/NeedAppearances`, `/SigFlags`) and
 field metadata (flags, tooltips, options, default value,
 selected indices, default appearance, quadding, max length and widget

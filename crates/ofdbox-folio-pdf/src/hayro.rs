@@ -209,9 +209,11 @@ impl HayroPdfDocument {
                 },
             )?;
         let catalog = crate::hayro_catalog::read(&pdf);
+        let mut metadata = pdf_metadata(&pdf);
+        metadata.language = catalog.language.clone();
         let info = DocumentInfo {
             format: SourceFormat::Pdf,
-            metadata: pdf_metadata(&pdf),
+            metadata,
             page_count: pdf.pages().len(),
             outline: catalog.outline,
             attachments: catalog.attachments,

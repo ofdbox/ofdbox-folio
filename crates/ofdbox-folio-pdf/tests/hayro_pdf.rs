@@ -1701,12 +1701,22 @@ fn reads_acroform_fields_and_signatures() {
         "Q" => 1,
         "MaxLen" => 20
     });
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 100.into(), 50.into()]
+        },
+        Vec::new(),
+    ));
     let widget_id = document.add_object(dictionary! {
         "Type" => "Annot",
         "Subtype" => "Widget",
         "Rect" => vec![10.into(), 20.into(), 110.into(), 70.into()],
+        "F" => 4,
         "AS" => "On",
         "MK" => dictionary! { "R" => 90 },
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) },
         "Parent" => Object::Reference(text_field)
     });
     document
@@ -1799,6 +1809,8 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(widget_annotation.subtype, "Widget");
     assert_eq!(widget_annotation.rect, Rect::new(10.0, 20.0, 100.0, 50.0));
     assert_eq!(widget_annotation.appearance_state.as_deref(), Some("On"));
+    assert_eq!(widget_annotation.flags, 4);
+    assert!(widget_annotation.has_appearance);
     let note = &info.annotations[1];
     assert_eq!(note.page, Some(0));
     assert_eq!(note.subtype, "FreeText");
@@ -1806,6 +1818,8 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(note.contents.as_deref(), Some("Note"));
     assert_eq!(note.author.as_deref(), Some("Bob"));
     assert_eq!(note.name.as_deref(), Some("note-1"));
+    assert_eq!(note.flags, 0);
+    assert!(!note.has_appearance);
     assert_eq!(info.form_fields[1].name, "sig");
     assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
     assert_eq!(info.signatures.len(), 1);
@@ -1931,10 +1945,17 @@ fn reads_document_info_metadata() {
         "ModDate" => Object::String(b"D:20260103111213Z".to_vec(), StringFormat::Literal)
     });
     document.trailer.set("Info", Object::Reference(info_id));
-    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "Lang" => Object::String(b"zh-CN".to_vec(), StringFormat::Literal)
+        },
+    );
     let reader = HayroPdfDocument::open_bytes(bytes).expect("open");
     let metadata = &reader.info().metadata;
     assert_eq!(metadata.title.as_deref(), Some("标题"));
+    assert_eq!(metadata.language.as_deref(), Some("zh-CN"));
     assert_eq!(metadata.author.as_deref(), Some("Alice"));
     assert_eq!(metadata.subject.as_deref(), Some("Subject"));
     assert_eq!(metadata.keywords, vec!["alpha", "beta", "gamma"]);

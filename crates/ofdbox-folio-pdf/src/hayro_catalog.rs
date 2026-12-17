@@ -47,6 +47,8 @@ pub(crate) struct CatalogData {
     pub(crate) acroform: AcroFormInfo,
     /// Optional content group object ids keyed by display name.
     pub(crate) ocg_ids: HashMap<String, ObjectIdentifier>,
+    /// Document language (`/Lang`).
+    pub(crate) language: Option<String>,
 }
 
 impl CatalogData {
@@ -64,6 +66,7 @@ impl CatalogData {
             annotations: Vec::new(),
             acroform: AcroFormInfo::default(),
             ocg_ids: HashMap::new(),
+            language: None,
         }
     }
 }
@@ -73,6 +76,9 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         return CatalogData::empty();
     };
     let mut data = CatalogData::empty();
+    data.language = catalog
+        .get::<Object<'_>>(b"Lang")
+        .and_then(|object| pdf_object_text(&object));
     if let Some(properties) = catalog.get::<Dict>(b"OCProperties") {
         let mut all: Vec<(ObjectIdentifier, String)> = Vec::new();
         let mut all_ids = HashSet::new();
@@ -387,6 +393,14 @@ fn page_annotations(
                     .get::<Object<'_>>(b"NM")
                     .and_then(|object| pdf_object_text(&object)),
                 appearance_state: appearance_state.clone(),
+                flags: annotation
+                    .get::<Object<'_>>(b"F")
+                    .and_then(|object| number_of_object(&object))
+                    .map(|value| value as i64)
+                    .unwrap_or(0),
+                has_appearance: annotation
+                    .get::<Dict<'_>>(b"AP")
+                    .is_some_and(|appearance| appearance.get::<Object<'_>>(b"N").is_some()),
             });
             if subtype == "Widget"
                 && let Some(id) = annotation.obj_id()

@@ -79,6 +79,10 @@ pub struct AnnotationInfo {
     pub name: Option<String>,
     /// Current appearance state (`/AS`).
     pub appearance_state: Option<String>,
+    /// Annotation flags (`/F`).
+    pub flags: i64,
+    /// Whether the annotation has a normal appearance stream (`/AP /N`).
+    pub has_appearance: bool,
 }
 
 /// Metadata for one optional content group.
