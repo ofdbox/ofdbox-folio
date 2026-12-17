@@ -3615,3 +3615,46 @@ fn isolates_transparency_tiling_pattern_groups() {
         "pattern with Group /I true should emit an isolated group"
     );
 }
+
+#[test]
+fn uses_each_link_quad_point_as_separate_link_area() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let action_id = document.add_object(dictionary! {
+        "S" => "URI",
+        "URI" => Object::String(b"https://example.com/quads".to_vec(), StringFormat::Literal)
+    });
+    let annotation_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![10.into(), 10.into(), 30.into(), 40.into()],
+        "QuadPoints" => vec![
+            10.into(), 20.into(), 30.into(), 20.into(),
+            10.into(), 10.into(), 30.into(), 10.into(),
+            10.into(), 40.into(), 30.into(), 40.into(),
+            10.into(), 30.into(), 30.into(), 30.into()
+        ],
+        "A" => Object::Reference(action_id)
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set(
+        "Annots",
+        Object::Array(vec![Object::Reference(annotation_id)]),
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert_eq!(page.links.len(), 2, "links: {:?}", page.links);
+    for link in &page.links {
+        assert_eq!(
+            link.target,
+            LinkTarget::Uri("https://example.com/quads".to_owned())
+        );
+        assert!((link.rect.width - 20.0 * PT_TO_MM).abs() < 0.01);
+        assert!((link.rect.height - 10.0 * PT_TO_MM).abs() < 0.01);
+    }
+}

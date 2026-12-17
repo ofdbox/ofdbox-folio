@@ -102,8 +102,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes 4-7 add glyph
   outlines to the clipping path when the font program can be outlined, otherwise the clip
   is skipped and one approximation diagnostic is recorded per page.
-- URI and internal GoTo link annotations are read into `Page::links` using `/Rect`
-  bounds or the union of `/QuadPoints`, `/AP /N` appearance streams are rendered with `/AS` state
+- URI and internal GoTo link annotations are read into `Page::links` using one area
+  per `/QuadPoints` quadrilateral or the `/Rect` fallback, `/AP /N` appearance streams are rendered with `/AS` state
   selection (including Widget appearances, falling back to the inherited field `/V` or
   `Off`), annotation `/CA` constant opacity and appearance `/BBox` clipping, while
   Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata and signature
