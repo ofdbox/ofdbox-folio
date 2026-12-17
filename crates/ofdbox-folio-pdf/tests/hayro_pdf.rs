@@ -1,4 +1,4 @@
-//! hayro-syntax backend tests for outlines, attachments and passwords.
+﻿//! hayro-syntax backend tests for outlines, attachments and passwords.
 
 #![cfg(feature = "hayro-syntax")]
 
@@ -964,6 +964,10 @@ fn reads_uri_link_annotations() {
         "Type" => "Annot",
         "Subtype" => "Link",
         "Rect" => vec![10.into(), 10.into(), 100.into(), 50.into()],
+        "QuadPoints" => vec![
+            20.into(), 20.into(), 40.into(), 20.into(),
+            20.into(), 40.into(), 40.into(), 40.into()
+        ],
         "A" => Object::Reference(action_id)
     });
     let page = document
@@ -982,8 +986,8 @@ fn reads_uri_link_annotations() {
         LinkTarget::Uri("https://example.com/".to_owned())
     );
     let rect = page.links[0].rect;
-    assert!((rect.width - 90.0 * PT_TO_MM).abs() < 0.01);
-    assert!((rect.height - 40.0 * PT_TO_MM).abs() < 0.01);
+    assert!((rect.width - 20.0 * PT_TO_MM).abs() < 0.01);
+    assert!((rect.height - 20.0 * PT_TO_MM).abs() < 0.01);
 }
 
 #[test]

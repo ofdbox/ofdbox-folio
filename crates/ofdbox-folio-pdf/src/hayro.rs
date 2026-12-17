@@ -444,10 +444,53 @@ fn pdf_links(page: &Page<'_>, transform: Matrix, pdf: &Pdf) -> Vec<LinkArea> {
         if values.len() < 4 {
             continue;
         }
-        let x0 = values[0].min(values[2]);
-        let y0 = values[1].min(values[3]);
-        let x1 = values[0].max(values[2]);
-        let y1 = values[1].max(values[3]);
+        let mut x0 = values[0].min(values[2]);
+        let mut y0 = values[1].min(values[3]);
+        let mut x1 = values[0].max(values[2]);
+        let mut y1 = values[1].max(values[3]);
+        let quad_points: Vec<f64> = annotation
+            .get::<Array<'_>>(b"QuadPoints")
+            .map(|array| {
+                array
+                    .iter::<Object<'_>>()
+                    .filter_map(|object| number_of(&object))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if quad_points.len() >= 8 {
+            let quad_x0 = quad_points
+                .iter()
+                .step_by(2)
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let quad_x1 = quad_points
+                .iter()
+                .step_by(2)
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let quad_y0 = quad_points
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let quad_y1 = quad_points
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            if quad_x0.is_finite()
+                && quad_x1.is_finite()
+                && quad_y0.is_finite()
+                && quad_y1.is_finite()
+            {
+                x0 = quad_x0;
+                y0 = quad_y0;
+                x1 = quad_x1;
+                y1 = quad_y1;
+            }
+        }
         let rect = transform.transform_rect(Rect::new(x0, y0, x1 - x0, y1 - y0));
         let target = annotation
             .get::<Dict<'_>>(b"A")
