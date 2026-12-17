@@ -2978,3 +2978,45 @@ fn applies_color_key_mask_to_jpeg_images() {
         .count();
     assert_eq!(red, 0, "fully color-keyed JPEG should be transparent");
 }
+
+#[test]
+fn clips_shadings_to_bbox() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let function_id = document.add_object(dictionary! {
+        "FunctionType" => 2,
+        "C0" => vec![1.into(), 0.into(), 0.into()],
+        "C1" => vec![0.into(), 0.into(), 1.into()],
+        "N" => 1
+    });
+    let shading_id = document.add_object(dictionary! {
+        "ShadingType" => 2,
+        "ColorSpace" => "DeviceRGB",
+        "Coords" => vec![0.into(), 0.into(), 100.into(), 0.into()],
+        "Function" => Object::Reference(function_id),
+        "Extend" => vec![true.into(), true.into()],
+        "BBox" => vec![10.into(), 10.into(), 30.into(), 50.into()]
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! { "S1" => Object::Reference(shading_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let bounds =
+        first_clip_bounds(&Element::Group(page.content.root.clone())).expect("shading BBox clip");
+    assert!((bounds.x - 10.0).abs() < 0.01, "{bounds:?}");
+    assert!((bounds.y - 10.0).abs() < 0.01, "{bounds:?}");
+    assert!((bounds.width - 20.0).abs() < 0.01, "{bounds:?}");
+    assert!((bounds.height - 40.0).abs() < 0.01, "{bounds:?}");
+}

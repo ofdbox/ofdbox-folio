@@ -2238,6 +2238,24 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
 }
 
 /// Builds the paint for a `/Shading` resource (ShadingType 2 or 3).
+fn shading_bbox(shadings: &Dict<'_>, name: &[u8]) -> Option<[f64; 4]> {
+    let object = shadings.get::<Object<'_>>(name)?;
+    let shading = match &object {
+        Object::Dict(dictionary) => dictionary,
+        Object::Stream(stream) => stream.dict(),
+        _ => return None,
+    };
+    let values: Vec<f64> = shading
+        .get::<Array<'_>>(b"BBox")?
+        .iter::<Object<'_>>()
+        .filter_map(|object| number_of(&object))
+        .collect();
+    if values.len() < 4 {
+        return None;
+    }
+    Some([values[0], values[1], values[2], values[3]])
+}
+
 fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Arc<Path>, Matrix)> {
     let object = shadings.get::<Object<'_>>(name)?;
     let shading = match &object {
@@ -6921,12 +6939,43 @@ fn execute(
                     } else if let Some((paint, path, matrix)) =
                         shading_paint(&resources.shadings, name.as_ref())
                     {
+                        let transform = matrix.then(state.ctm);
+                        let mut shading_state = state.clone();
+                        if let Some([x0, y0, x1, y1]) =
+                            shading_bbox(&resources.shadings, name.as_ref())
+                        {
+                            let (min_x, max_x) = (x0.min(x1), x0.max(x1));
+                            let (min_y, max_y) = (y0.min(y1), y0.max(y1));
+                            let mut clip = Path::new();
+                            for (index, (x, y)) in [
+                                (min_x, min_y),
+                                (max_x, min_y),
+                                (max_x, max_y),
+                                (min_x, max_y),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let point = transform.transform_point(Point::new(x, y));
+                                let point = Point::new(point.x, point.y);
+                                if index == 0 {
+                                    clip.move_to(point);
+                                } else {
+                                    clip.line_to(point);
+                                }
+                            }
+                            clip.close();
+                            shading_state.clips.push(Arc::new(Clip {
+                                path: Arc::new(clip),
+                                rule: FillRule::NonZero,
+                            }));
+                        }
                         push_element(
                             scene,
-                            state,
+                            &shading_state,
                             Element::Path(PathElement {
                                 path,
-                                transform: matrix.then(state.ctm),
+                                transform,
                                 fill: Some(paint),
                                 stroke: None,
                                 rule: FillRule::NonZero,
