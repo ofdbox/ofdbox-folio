@@ -680,6 +680,7 @@ fn page_annotations(
                         _ => Vec::new(),
                     })
                     .unwrap_or_default(),
+                additional_actions: additional_action_keys(&annotation),
             });
             if subtype == "Widget"
                 && let Some(id) = annotation.obj_id()
@@ -708,6 +709,18 @@ fn page_annotations(
         }
     }
     (widgets, annotations_info)
+}
+
+fn additional_action_keys(dict: &Dict<'_>) -> Vec<String> {
+    let Some(actions) = dict.get::<Dict<'_>>(b"AA") else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = actions
+        .keys()
+        .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
+        .collect();
+    keys.sort();
+    keys
 }
 
 fn annotation_rect(annotation: &Dict<'_>) -> Option<Rect> {
@@ -934,6 +947,7 @@ fn read_form_field(
             default_appearance: default_appearance.clone(),
             quadding,
             max_length,
+            additional_actions: additional_action_keys(field),
             widgets: field_widgets,
         });
     }

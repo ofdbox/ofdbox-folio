@@ -47,14 +47,15 @@ catalog or XMP language; missing Info fields fall back to `/Metadata` XMP);
 outlines, attachments (including file-spec creation dates) and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 metadata (subtype, rect, contents, author, name, appearance state, flags, color,
-opacity, modified date, border width/dash and normal appearance presence), annotation
+opacity, modified date, border width/dash, additional-action keys and normal appearance
+presence), annotation
 appearance streams, AcroForm document flags (`/NeedAppearances`, `/SigFlags`, `/XFA`
 presence and `/CO` calculation order), document security store metadata (`/DSS`
 certificate/CRL/OCSP counts, `/VRI` keys and certificate subject/issuer/serial/validity
 summaries) and
 field metadata (flags, tooltips, options with parallel display and export values, default value,
-selected indices, default appearance, quadding, max length and widget
-placement/appearance state/rotation/flags) and signature
+selected indices, default appearance, quadding, max length, additional-action keys and
+widget placement/appearance state/rotation/flags) and signature
 metadata (sub-filter, signed time, byte range coverage, reason, location, contact info
 and DocMDP/FieldMDP permissions), optional content group and
 configuration metadata, membership dictionaries (`/OCGs`, `/P`, `/VE`), group lock
@@ -123,7 +124,7 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   selection (including Widget appearances, falling back to the inherited field `/V` or
   `Off`, and rotating widgets by `/MK /R`), annotation `/CA` constant opacity and
   appearance `/BBox` clipping, while Hidden/NoView/Invisible and optional-content-hidden annotations are skipped. AcroForm field metadata (including inherited values, default values, tooltips, mapping names, rich-text values,
-  default styles and widget annotation flags) and signature
+  default styles, additional-action keys and widget annotation flags) and signature
   dictionaries are exposed on `DocumentInfo` (including byte-range coverage and
   `contents` bytes); detached CMS `messageDigest` values are checked against `/ByteRange`
   bytes with SHA-1/224/256/384/512 and exposed as `digest_matches`; the signer

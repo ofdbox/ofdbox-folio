@@ -1779,7 +1779,11 @@ fn reads_acroform_fields_and_signatures() {
         "I" => Object::Array(vec![1.into()]),
         "DA" => Object::String(b"/Helv 12 Tf 0 g".to_vec(), StringFormat::Literal),
         "Q" => 1,
-        "MaxLen" => 20
+        "MaxLen" => 20,
+        "AA" => dictionary! {
+            "K" => dictionary! {},
+            "F" => dictionary! {}
+        }
     });
     let appearance_id = document.add_object(Stream::new(
         dictionary! {
@@ -1819,7 +1823,11 @@ fn reads_acroform_fields_and_signatures() {
         "Border" => Object::Array(vec![
             2.into(),
             Object::Array(vec![4.into(), 2.into()])
-        ])
+        ]),
+        "AA" => dictionary! {
+            "E" => dictionary! {},
+            "C" => dictionary! {}
+        }
     });
     document
         .objects
@@ -1957,6 +1965,10 @@ fn reads_acroform_fields_and_signatures() {
     );
     assert_eq!(info.form_fields[0].quadding, Some(1));
     assert_eq!(info.form_fields[0].max_length, Some(20));
+    assert_eq!(
+        info.form_fields[0].additional_actions,
+        vec!["F".to_owned(), "K".to_owned()]
+    );
     assert_eq!(info.form_fields[0].widgets.len(), 1);
     let widget = &info.form_fields[0].widgets[0];
     assert_eq!(widget.page, Some(0));
@@ -2000,6 +2012,10 @@ fn reads_acroform_fields_and_signatures() {
     );
     assert_eq!(note.border_width, Some(2.0));
     assert_eq!(note.border_dash, vec![4.0, 2.0]);
+    assert_eq!(
+        note.additional_actions,
+        vec!["C".to_owned(), "E".to_owned()]
+    );
     assert_eq!(info.form_fields[1].name, "sig");
     assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
     assert_eq!(info.signatures.len(), 1);

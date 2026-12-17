@@ -123,6 +123,8 @@ pub struct AnnotationInfo {
     pub border_width: Option<f64>,
     /// Border dash array from `/Border`, when present.
     pub border_dash: Vec<f64>,
+    /// Additional-actions dictionary keys (`/AA`), sorted.
+    pub additional_actions: Vec<String>,
 }
 
 /// Metadata for one optional content group.
@@ -184,6 +186,8 @@ pub struct FormFieldInfo {
     pub quadding: Option<i64>,
     /// Maximum text field length (`/MaxLen`).
     pub max_length: Option<i64>,
+    /// Additional-actions dictionary keys (`/AA`), sorted.
+    pub additional_actions: Vec<String>,
     /// Widget annotations attached to the field.
     pub widgets: Vec<FormFieldWidgetInfo>,
 }
