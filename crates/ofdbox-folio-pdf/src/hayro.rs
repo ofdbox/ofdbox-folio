@@ -353,6 +353,11 @@ fn render_annotations(
         if flags & (1 | 2 | 32) != 0 {
             continue;
         }
+        if let Some(optional_content) = annotation.get::<Dict<'_>>(b"OC")
+            && ocg_dict_hidden(&optional_content, hidden_ocgs, 0)
+        {
+            continue;
+        }
         let Some(appearance) = annotation.get::<Dict<'_>>(b"AP") else {
             continue;
         };

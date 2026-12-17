@@ -4575,3 +4575,61 @@ fn extends_non_concentric_radial_shadings_across_the_page() {
         "both-extend non-concentric radial shading should paint the page: {pixel:?}"
     );
 }
+
+#[test]
+fn hides_annotations_from_hidden_optional_content_groups() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let ocg_id = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::String(b"Annotations".to_vec(), StringFormat::Literal)
+    });
+    let properties_id = document.add_object(dictionary! {
+        "OCGs" => vec![Object::Reference(ocg_id)],
+        "D" => dictionary! {
+            "OFF" => vec![Object::Reference(ocg_id)]
+        }
+    });
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()]
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let annotation_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Stamp",
+        "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        "F" => 4,
+        "OC" => Object::Reference(ocg_id),
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) }
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set(
+        "Annots",
+        Object::Array(vec![Object::Reference(annotation_id)]),
+    );
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! { "OCProperties" => Object::Reference(properties_id) },
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    assert_eq!(paths, 0, "hidden OCG annotation must not be drawn");
+    assert!(reader.set_optional_content_group_visibility("Annotations", true));
+    let page = reader.load_page(0).expect("page with visible annotation");
+    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    assert_eq!(paths, 1, "visible OCG annotation must be drawn");
+    assert!(reader.set_optional_content_group_visibility("Annotations", false));
+    let page = reader.load_page(0).expect("page with hidden annotation");
+    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    assert_eq!(paths, 0, "toggled-off OCG annotation must be hidden");
+}
