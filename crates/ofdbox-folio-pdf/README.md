@@ -85,7 +85,7 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
   masks and knockout transparency group semantics are not implemented; pages using them
   paint without those effects and record an `Unsupported` diagnostic.
-- Colour support is approximate: DeviceN with other tint-transform types is not handled;
+- Colour support is approximate:
   ICC matrix/TRC RGB and gray profiles are converted through XYZ with Bradford
   adaptation for fills, strokes, shadings and images, and A2B0/A2B1/A2B2 Clut8/Clut16
   or lutAtoBType (`mAB `, including curve-only stages) LUT profiles with Lab or XYZ PCS
@@ -95,8 +95,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   colours in fill/stroke operators, raw or indexed images and gradient shadings;
   without one, CMYK/spot colours use the simple device model. The OutputIntent is
   not applied to mesh shadings or JPEG 2000 device images. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
-  multi-component DeviceN with PostScript calculator or Type 0 sampled tint transforms
-  are supported, and separation tints resolve through their alternate space. PostScript
+  multi-component DeviceN with Type 0 sampled or Type 4 PostScript tint transforms and
+  single-component DeviceN with Type 0/2/3/4 tint transforms are supported;
+  separation tints resolve through their alternate space, while DeviceN `/Attributes`
+  are ignored and malformed or unsupported tint transforms fall back to gray. PostScript
   calculator functions support arithmetic (including `idiv` and `mod`), stack,
   exponential/logarithmic, trigonometric, rounding, `cvi`/`cvr` conversions,
   min/max, bitwise and comparison operators, plus braced procedures and

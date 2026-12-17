@@ -4102,3 +4102,73 @@ fn uses_output_intent_profile_for_device_colors() {
         );
     }
 }
+
+#[test]
+fn converts_single_component_device_n_tint_functions() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let exponential_id = document.add_object(dictionary! {
+        "FunctionType" => 2,
+        "Domain" => vec![0.into(), 1.into()],
+        "C0" => vec![1.into(), 0.into(), 0.into()],
+        "C1" => vec![0.into(), 0.into(), 1.into()],
+        "N" => 1
+    });
+    let stitching_id = document.add_object(dictionary! {
+        "FunctionType" => 3,
+        "Domain" => vec![0.into(), 1.into()],
+        "Functions" => vec![Object::Reference(exponential_id), Object::Reference(exponential_id)],
+        "Bounds" => vec![0.5.into()],
+        "Encode" => vec![0.into(), 1.into(), 0.into(), 1.into()]
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/CS1 cs 0.25 scn 0 0 10 10 re f /CS2 cs 0.25 scn 20 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! {
+                "CS1" => Object::Array(vec![
+                    Object::Name(b"DeviceN".to_vec()),
+                    Object::Array(vec![Object::Name(b"Spot".to_vec())]),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    Object::Reference(exponential_id)
+                ]),
+                "CS2" => Object::Array(vec![
+                    Object::Name(b"DeviceN".to_vec()),
+                    Object::Array(vec![Object::Name(b"Spot".to_vec())]),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    Object::Reference(stitching_id)
+                ])
+            }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let fills: Vec<(u8, u8, u8)> = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(find_path)
+        .filter_map(|path| match &path.fill {
+            Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 2, "fills: {fills:?}");
+    for color in fills {
+        assert!(
+            color.0 > 100 && color.1 < 80 && color.2 > 50,
+            "single-component DeviceN exponential/stitching tint should blend red to blue: {color:?}"
+        );
+    }
+}

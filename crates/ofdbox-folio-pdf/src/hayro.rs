@@ -1262,9 +1262,12 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
                     alternate,
                     sampled: Arc::new(sampled),
                 }
-            } else if let Some(function) = function
+            } else if components == 1
+                && let Some(function) = function
                 && let Some(samples) = sample_function(&function)
             {
+                // A one-component DeviceN colour space has the same one-input tint
+                // transform shape as Separation and can reuse its sampled form.
                 ColorSpace::Separation { samples, alternate }
             } else {
                 ColorSpace::Gray
