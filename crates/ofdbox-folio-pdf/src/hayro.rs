@@ -5612,6 +5612,30 @@ fn show_text(
     state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
 }
 
+fn collect_glyph_clips(element: &Element, transform: Matrix, clips: &mut Vec<Arc<Clip>>) {
+    match element {
+        Element::Path(path) => {
+            if path.fill.is_some() || path.stroke.is_some() {
+                let combined = path.transform.then(transform);
+                let clip_path = transformed_path(&path.path, combined);
+                if !clip_path.is_empty() {
+                    clips.push(Arc::new(Clip {
+                        path: Arc::new(clip_path),
+                        rule: path.rule,
+                    }));
+                }
+            }
+        }
+        Element::Group(group) => {
+            let combined = group.transform.then(transform);
+            for child in &group.children {
+                collect_glyph_clips(child, combined, clips);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_type3_text(
     bytes: &[u8],
@@ -5646,17 +5670,11 @@ fn show_type3_text(
         let advance = width * font.font_matrix.a * state.font_size
             + state.char_spacing
             + if code == 32 { state.word_spacing } else { 0.0 };
-        if mode >= 4 && !state.text_clip_warned {
-            state.text_clip_warned = true;
-            diagnose(
-                scene,
-                DiagnosticCode::Approximation,
-                "Type3 text rendering mode includes glyph clipping; glyphs were not clipped",
-            );
+        if mode == 3 {
+            x += advance;
+            continue;
         }
-        if !matches!(mode, 3..=7)
-            && let Some(data) = font.char_procs.get(&code)
-        {
+        if let Some(data) = font.char_procs.get(&code) {
             let transform = font
                 .font_matrix
                 .then(Matrix::scale(state.font_size, state.font_size))
@@ -5689,7 +5707,13 @@ fn show_type3_text(
                 depth + 1,
             );
             scene.diagnostics.append(&mut glyph_scene.diagnostics);
-            if !glyph_scene.root.children.is_empty() {
+            let mut glyph_clips = Vec::new();
+            if mode >= 4 {
+                for child in &glyph_scene.root.children {
+                    collect_glyph_clips(child, Matrix::IDENTITY, &mut glyph_clips);
+                }
+            }
+            if matches!(mode, 0 | 1 | 2 | 5 | 6) && !glyph_scene.root.children.is_empty() {
                 push_element(
                     scene,
                     state,
@@ -5699,6 +5723,9 @@ fn show_type3_text(
                         ..Group::default()
                     }),
                 );
+            }
+            if mode >= 4 {
+                state.clips.extend(glyph_clips);
             }
         }
         x += advance;

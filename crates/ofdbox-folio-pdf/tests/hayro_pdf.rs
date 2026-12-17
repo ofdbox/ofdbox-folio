@@ -4942,3 +4942,69 @@ fn reads_xmp_metadata_when_info_fields_are_absent() {
         })
     );
 }
+
+#[test]
+fn clips_content_to_type3_glyph_outlines() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let glyph_id = document.add_object(Stream::new(dictionary! {}, b"0 0 1000 1000 re f".to_vec()));
+    let font_id = document.add_object(dictionary! {
+    "Type" => "Font",
+    "Subtype" => "Type3",
+    "Name" => "Type3Clip",
+    "FontBBox" => vec![0.into(), 0.0.into(), 1000.into(), 1000.into()],
+    "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into()],
+    "CharProcs" => dictionary! {
+        "square" => Object::Reference(glyph_id)
+    },
+    "Encoding" => dictionary! {
+        "Type" => "Encoding",
+        "Differences" => vec![65.into(), Object::Name(b"square".to_vec())]
+    },
+    "FirstChar" => 65,
+    "LastChar" => 65,
+    "Widths" => vec![1000.into()],
+    "Resources" => dictionary! {}
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 20 Tf 4 Tr 10 50 Td (A) Tj ET 1 0 0 rg 0 0 100 100 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Font" => dictionary! { "F1" => Object::Reference(font_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let pixel_at = |x: usize, y: usize| {
+        let offset = ((height - 1 - y) * width + x) * 4;
+        let data = target.data();
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let inside = pixel_at(15, 55);
+    assert!(
+        inside[0] > 200 && inside[1] < 80 && inside[2] < 80,
+        "content inside the Type3 glyph clip should be painted: {inside:?}"
+    );
+    let outside = pixel_at(80, 80);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "content outside the Type3 glyph clip should stay white: {outside:?}"
+    );
+}
