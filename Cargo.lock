@@ -1636,6 +1636,7 @@ version = "0.2.0"
 dependencies = [
  "bmp",
  "flate2",
+ "gif",
  "hayro-ccitt 0.3.0",
  "hayro-jpeg2000",
  "hayro-syntax",

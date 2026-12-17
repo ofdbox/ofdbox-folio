@@ -30,7 +30,7 @@ let bytes = write_fixed(&fixed, &PdfOptions::default())?;
 
 ### Writing Coverage
 
-路径、裁剪、图片、渐变、透明组、文字（嵌入 TrueType 字体并子集化，失败时退化为字形轮廓）、元数据与书签。JPEG 以 `DCTDecode` 原样嵌入，PNG/JBIG2/BMP 解码后以 `FlateDecode` 嵌入。
+路径、裁剪、图片、渐变、透明组、文字（嵌入 TrueType 字体并子集化，失败时退化为字形轮廓）、元数据与书签。JPEG 以 `DCTDecode` 原样嵌入，PNG/JBIG2/BMP/GIF 解码后以 `FlateDecode` 嵌入。
 
 ## Known Limitations
 
