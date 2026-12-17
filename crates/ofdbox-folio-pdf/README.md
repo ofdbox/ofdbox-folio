@@ -76,8 +76,7 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   signature validation are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility, but alternate
   configurations, nested membership and viewer toggles are not exposed.
-- Page labels are read from flat `/PageLabels /Nums` arrays; `/Kids` number trees are not
-  traversed.
+- Page labels follow `/PageLabels` number trees (`/Nums` and `/Kids`).
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.
 - An `/Encrypt` inlined directly in the trailer is first rewritten as an indirect object

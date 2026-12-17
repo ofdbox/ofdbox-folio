@@ -1299,6 +1299,50 @@ fn resolves_page_labels() {
 }
 
 #[test]
+fn resolves_page_label_number_tree_kids() {
+    let (mut document, pages_id, _pages) = blank_document(3);
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "PageLabels" => dictionary! {
+                "Kids" => Object::Array(vec![
+                    Object::Dictionary(dictionary! {
+                        "Limits" => vec![0.into(), 1.into()],
+                        "Nums" => Object::Array(vec![
+                            Object::Integer(0),
+                            Object::Dictionary(dictionary! { "S" => "r" }),
+                            Object::Integer(1),
+                            Object::Dictionary(dictionary! { "S" => "D", "St" => 5 })
+                        ])
+                    }),
+                    Object::Dictionary(dictionary! {
+                        "Limits" => vec![2.into(), 2.into()],
+                        "Nums" => Object::Array(vec![
+                            Object::Integer(2),
+                            Object::Dictionary(dictionary! { "S" => "A", "St" => 1 })
+                        ])
+                    })
+                ])
+            }
+        },
+    );
+    let reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    assert_eq!(
+        reader.page_info(0).expect("page 0").label.as_deref(),
+        Some("i")
+    );
+    assert_eq!(
+        reader.page_info(1).expect("page 1").label.as_deref(),
+        Some("5")
+    );
+    assert_eq!(
+        reader.page_info(2).expect("page 2").label.as_deref(),
+        Some("A")
+    );
+}
+
+#[test]
 fn honors_linear_shading_extend_bounds() {
     let resources = dictionary! {
         "Shading" => dictionary! {

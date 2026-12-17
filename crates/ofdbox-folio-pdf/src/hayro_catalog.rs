@@ -247,22 +247,13 @@ fn read_form_field(
 pub(crate) fn page_label(pdf: &Pdf, index: usize) -> Option<String> {
     let catalog = root_catalog(pdf)?;
     let labels = catalog.get::<Dict>(b"PageLabels")?;
-    let nums = labels.get::<Array>(b"Nums")?;
-    let values: Vec<Object<'_>> = nums.iter::<Object<'_>>().collect();
+    let mut entries = Vec::new();
+    let mut count = 0;
+    collect_page_labels(&labels, &mut entries, &mut count, 0);
     let mut best: Option<(i64, Dict<'_>)> = None;
-    let mut offset = 0;
-    while offset + 1 < values.len() {
-        let key_object = &values[offset];
-        let dict_object = &values[offset + 1];
-        offset += 2;
-        let Some(key) = number_of_object(key_object).map(|value| value as i64) else {
-            continue;
-        };
-        let Object::Dict(dict) = dict_object else {
-            continue;
-        };
+    for (key, dict) in entries {
         if key <= index as i64 && best.as_ref().is_none_or(|(current, _)| key >= *current) {
-            best = Some((key, dict.clone()));
+            best = Some((key, dict));
         }
     }
     let (start_key, dict) = best?;
@@ -290,6 +281,42 @@ pub(crate) fn page_label(pdf: &Pdf, index: usize) -> Option<String> {
         _ => return (!prefix.is_empty()).then_some(prefix),
     };
     Some(format!("{prefix}{number}"))
+}
+
+fn collect_page_labels<'a>(
+    tree: &Dict<'a>,
+    out: &mut Vec<(i64, Dict<'a>)>,
+    count: &mut usize,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH || *count >= MAX_ENTRIES {
+        return;
+    }
+    if let Some(nums) = tree.get::<Array<'a>>(b"Nums") {
+        let values: Vec<Object<'a>> = nums.iter::<Object<'a>>().collect();
+        let mut offset = 0;
+        while offset + 1 < values.len() {
+            let key_object = &values[offset];
+            let dict_object = &values[offset + 1];
+            offset += 2;
+            let Some(key) = number_of_object(key_object).map(|value| value as i64) else {
+                continue;
+            };
+            let Object::Dict(dict) = dict_object else {
+                continue;
+            };
+            out.push((key, dict.clone()));
+            *count += 1;
+            if *count >= MAX_ENTRIES {
+                return;
+            }
+        }
+    }
+    if let Some(kids) = tree.get::<Array<'a>>(b"Kids") {
+        for kid in kids.iter::<Dict<'a>>() {
+            collect_page_labels(&kid, out, count, depth + 1);
+        }
+    }
 }
 
 fn number_of_object(object: &Object<'_>) -> Option<f64> {
