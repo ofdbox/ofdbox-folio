@@ -4001,3 +4001,104 @@ fn applies_decode_to_jpeg2000_soft_masks() {
         "inverted mask should darken more pixels: normal={normal} inverted={inverted}"
     );
 }
+
+fn build_icc_red_cmyk_profile() -> Vec<u8> {
+    let mut tag = vec![0_u8; 32];
+    tag[0..4].copy_from_slice(b"mAB ");
+    tag[8] = 4;
+    tag[9] = 3;
+    let a_offset = tag.len() as u32;
+    for _ in 0..4 {
+        push_icc_gamma_one_curve(&mut tag);
+    }
+    let clut_offset = tag.len() as u32;
+    tag.push(2);
+    tag.push(2);
+    let lightness = (53.24_f64 / 100.0 * 65535.0).round() as u16;
+    let a = ((80.09_f64 + 128.0) / 255.0 * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as u16;
+    let b = ((67.2_f64 + 128.0) / 255.0 * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as u16;
+    for _ in 0..16 {
+        tag.extend_from_slice(&lightness.to_be_bytes());
+        tag.extend_from_slice(&a.to_be_bytes());
+        tag.extend_from_slice(&b.to_be_bytes());
+    }
+    let m_offset = tag.len() as u32;
+    for _ in 0..3 {
+        push_icc_gamma_one_curve(&mut tag);
+    }
+    let b_offset = tag.len() as u32;
+    for _ in 0..3 {
+        push_icc_gamma_one_curve(&mut tag);
+    }
+    tag[12..16].copy_from_slice(&b_offset.to_be_bytes());
+    tag[16..20].copy_from_slice(&0_u32.to_be_bytes());
+    tag[20..24].copy_from_slice(&m_offset.to_be_bytes());
+    tag[24..28].copy_from_slice(&clut_offset.to_be_bytes());
+    tag[28..32].copy_from_slice(&a_offset.to_be_bytes());
+    let mut profile = vec![0_u8; 132 + 12];
+    profile[16..20].copy_from_slice(b"CMYK");
+    profile[20..24].copy_from_slice(b"Lab ");
+    profile[128..132].copy_from_slice(&1_u32.to_be_bytes());
+    while !profile.len().is_multiple_of(4) {
+        profile.push(0);
+    }
+    let offset = profile.len();
+    profile.extend_from_slice(&tag);
+    profile[132..136].copy_from_slice(b"A2B0");
+    profile[136..140].copy_from_slice(&(offset as u32).to_be_bytes());
+    profile[140..144].copy_from_slice(&(tag.len() as u32).to_be_bytes());
+    profile
+}
+
+#[test]
+fn uses_output_intent_profile_for_device_colors() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let profile_id = document.add_object(Stream::new(dictionary! {}, build_icc_red_cmyk_profile()));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"0 0 0 0 k 0 0 10 10 re f /DeviceCMYK cs 0 0 0 0 scn 20 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "OutputIntents" => Object::Array(vec![Object::Dictionary(dictionary! {
+                "Type" => "OutputIntent",
+                "S" => "GTS_PDFA1",
+                "OutputConditionIdentifier" => Object::String(b"test".to_vec(), StringFormat::Literal),
+                "DestOutputProfile" => Object::Reference(profile_id)
+            })])
+        },
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let fills: Vec<(u8, u8, u8)> = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(find_path)
+        .filter_map(|path| match &path.fill {
+            Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 2, "fills: {fills:?}");
+    for color in fills {
+        assert!(
+            color.0 > 200 && color.1 < 80 && color.2 < 80,
+            "output intent profile should colour DeviceCMYK red: {color:?}"
+        );
+    }
+}

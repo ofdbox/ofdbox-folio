@@ -91,8 +91,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   or lutAtoBType (`mAB `, including curve-only stages) LUT profiles with Lab or XYZ PCS
   are converted for up to four input channels; other LUT encodings fall back to
   `/Alternate` or component count.
-  CMYK/spot colours use the simple
-  device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
+  Document `/OutputIntents` destination ICC profiles are used to convert device
+  colours in fill/stroke operators, raw or indexed images and gradient shadings;
+  without one, CMYK/spot colours use the simple device model. The OutputIntent is
+  not applied to mesh shadings or JPEG 2000 device images. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with PostScript calculator or Type 0 sampled tint transforms
   are supported, and separation tints resolve through their alternate space. PostScript
   calculator functions support arithmetic (including `idiv` and `mod`), stack,

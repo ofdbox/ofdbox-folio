@@ -55,6 +55,7 @@ pub struct HayroPdfDocument {
     info: DocumentInfo,
     attachment_streams: Vec<(AttachmentId, ObjectIdentifier)>,
     hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
+    output_intent: Option<Arc<ColorSpace>>,
     default_hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
     ocg_config_hidden: HashMap<String, Arc<HashSet<ObjectIdentifier>>>,
     ocg_ids: HashMap<String, ObjectIdentifier>,
@@ -211,6 +212,11 @@ impl HayroPdfDocument {
         let catalog = crate::hayro_catalog::read(&pdf);
         let mut metadata = pdf_metadata(&pdf);
         metadata.language = catalog.language.clone();
+        let output_intent = catalog
+            .output_intent_profile
+            .as_deref()
+            .and_then(icc_color_space_bytes)
+            .map(Arc::new);
         let info = DocumentInfo {
             format: SourceFormat::Pdf,
             metadata,
@@ -235,6 +241,7 @@ impl HayroPdfDocument {
             info,
             attachment_streams: catalog.attachment_streams,
             hidden_ocgs: Arc::clone(&default_hidden_ocgs),
+            output_intent,
             default_hidden_ocgs,
             ocg_config_hidden,
             ocg_ids: catalog.ocg_ids,
@@ -314,6 +321,7 @@ fn field_value_state(annotation: &Dict<'_>) -> Option<Vec<u8>> {
 fn render_annotations(
     page: &Page<'_>,
     page_root: Matrix,
+    output_intent: Option<Arc<ColorSpace>>,
     scene: &mut Scene,
     fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
     next_asset_id: &Cell<u64>,
@@ -437,6 +445,7 @@ fn render_annotations(
         let mut state = State {
             page_root,
             hidden_ocgs: Arc::clone(hidden_ocgs),
+            output_intent: output_intent.clone(),
             ctm: form_transform,
             ..State::default()
         };
@@ -641,6 +650,7 @@ impl DocumentSource for HayroPdfDocument {
             font_cache,
             font_provider,
             hidden_ocgs,
+            output_intent,
             ..
         } = self;
         let page = pdf.pages().get(index).ok_or(PdfError::InvalidPage(index))?;
@@ -667,6 +677,7 @@ impl DocumentSource for HayroPdfDocument {
         let mut state = State {
             page_root: root,
             hidden_ocgs: Arc::clone(hidden_ocgs),
+            output_intent: output_intent.clone(),
             ..State::default()
         };
         let mut fonts = HashMap::new();
@@ -686,6 +697,7 @@ impl DocumentSource for HayroPdfDocument {
         render_annotations(
             page,
             root,
+            output_intent.clone(),
             &mut scene,
             &mut fonts,
             next_asset_id,
@@ -855,6 +867,8 @@ struct State {
     knockout_warned: bool,
     /// Optional content groups hidden by the catalog default configuration.
     hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
+    /// Document output intent profile for device colour conversion.
+    output_intent: Option<Arc<ColorSpace>>,
     /// Marked-content stack; `true` entries skip drawing until their `EMC`.
     ocg_stack: Vec<bool>,
     /// Current fill colour space (0 = device gray, 1 = RGB, 3 = RGB blend, 4 = CMYK,
@@ -1053,6 +1067,7 @@ impl Default for State {
             smask_warned: false,
             knockout_warned: false,
             hidden_ocgs: Arc::new(HashSet::new()),
+            output_intent: None,
             ocg_stack: Vec::new(),
             fill_space: ColorSpace::default(),
             stroke_space: ColorSpace::default(),
@@ -1408,10 +1423,14 @@ fn icc_curve(tag: &[u8]) -> Option<ToneCurve> {
 
 fn icc_color_space(stream: &Stream<'_>) -> Option<ColorSpace> {
     let data = stream.decoded_data().ok()?;
+    icc_color_space_bytes(&data)
+}
+
+fn icc_color_space_bytes(data: &[u8]) -> Option<ColorSpace> {
     if data.len() < 132 {
         return None;
     }
-    icc_matrix_color_space(&data).or_else(|| icc_lut_color_space(&data))
+    icc_matrix_color_space(data).or_else(|| icc_lut_color_space(data))
 }
 
 fn icc_matrix_color_space(data: &[u8]) -> Option<ColorSpace> {
@@ -1765,8 +1784,58 @@ fn icc_lut_ab_space(data: &[u8], tag: &[u8]) -> Option<ColorSpace> {
     })
 }
 
+fn profiled_color_space(profile: Option<&ColorSpace>, space: &ColorSpace) -> ColorSpace {
+    let device_components = match space {
+        ColorSpace::Gray => 1usize,
+        ColorSpace::Rgb => 3,
+        ColorSpace::Cmyk => 4,
+        _ => 0,
+    };
+    if device_components != 0
+        && let Some(profile) = profile
+        && profile.components() == device_components
+    {
+        return profile.clone();
+    }
+    space.clone()
+}
+
+fn profiled_space(state: &State, space: &ColorSpace) -> ColorSpace {
+    profiled_color_space(state.output_intent.as_deref(), space)
+}
+
+fn device_color(state: &State, space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
+    rgba_for_space(&profiled_space(state, space), values)
+}
+
+fn profiled_image_space(state: &State, space: ImageColorSpace) -> ImageColorSpace {
+    if let Some(profile) = &state.output_intent {
+        let matches = match &space {
+            ImageColorSpace::Gray => profile.components() == 1,
+            ImageColorSpace::Rgb => profile.components() == 3,
+            ImageColorSpace::Cmyk => profile.components() == 4,
+            _ => false,
+        };
+        if matches {
+            return ImageColorSpace::Color(Box::new((**profile).clone()));
+        }
+    }
+    match space {
+        ImageColorSpace::Indexed {
+            base,
+            hival,
+            lookup,
+        } => ImageColorSpace::Indexed {
+            base: Box::new(profiled_image_space(state, *base)),
+            hival,
+            lookup,
+        },
+        other => other,
+    }
+}
+
 /// Converts operands of `sc`/`scn` through the current colour space.
-fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>]) -> Option<Rgba> {
+fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>], state: &State) -> Option<Rgba> {
     let values: Vec<f64> = operands
         .iter()
         .filter_map(|object| number_of(object))
@@ -1775,8 +1844,7 @@ fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>]) -> Option<Rgba> 
         // A pattern name is not a colour.
         return None;
     }
-    let space = space.clone();
-    rgba_for_space(&space, &values)
+    rgba_for_space(&profiled_space(state, space), &values)
 }
 
 fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
@@ -2445,14 +2513,18 @@ fn bbox_clip(bbox: [f64; 4], transform: Matrix) -> Arc<Clip> {
     })
 }
 
-fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Arc<Path>, Matrix)> {
+fn shading_paint(
+    shadings: &Dict<'_>,
+    name: &[u8],
+    output_intent: Option<&ColorSpace>,
+) -> Option<(Paint, Arc<Path>, Matrix)> {
     let object = shadings.get::<Object<'_>>(name)?;
     let shading = match &object {
         Object::Dict(dictionary) => dictionary,
         Object::Stream(stream) => stream.dict(),
         _ => return None,
     };
-    shading_paint_dict(shading)
+    shading_paint_dict(shading, output_intent)
 }
 
 fn polygon_shading_path(points: [Point; 4]) -> Arc<Path> {
@@ -2609,7 +2681,10 @@ fn radial_shading_path(
     Arc::new(path)
 }
 
-fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Arc<Path>, Matrix)> {
+fn shading_paint_dict(
+    shading: &Dict<'_>,
+    output_intent: Option<&ColorSpace>,
+) -> Option<(Paint, Arc<Path>, Matrix)> {
     let kind = shading
         .get::<Object<'_>>(b"ShadingType")
         .and_then(|object| number_of(&object))? as i64;
@@ -2622,7 +2697,7 @@ fn shading_paint_dict(shading: &Dict<'_>) -> Option<(Paint, Arc<Path>, Matrix)> 
                 .collect()
         })
         .unwrap_or_default();
-    let stops = shading_stops(shading)?;
+    let stops = shading_stops(shading, output_intent)?;
     let matrix = matrix_from_dict(shading, b"Matrix");
     let (paint, path) = match kind {
         2 if coords.len() >= 4 => {
@@ -3900,23 +3975,35 @@ fn shading_pattern(patterns: &Dict<'_>, name: &[u8], state: &State) -> Option<Sh
         Object::Stream(stream) => stream.dict(),
         _ => return None,
     };
-    let (paint, path, shading_matrix) = shading_paint_dict(shading)?;
+    let (paint, path, shading_matrix) =
+        shading_paint_dict(shading, state.output_intent.as_deref())?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
     let transform = shading_matrix.then(pattern_matrix).then(state.ctm);
     let clip = shading_bbox_dict(shading).map(|bbox| bbox_clip(bbox, transform));
     Some((paint, path, transform, clip))
 }
 
-fn shading_stops(shading: &Dict<'_>) -> Option<Vec<GradientStop>> {
+fn shading_stops(
+    shading: &Dict<'_>,
+    output_intent: Option<&ColorSpace>,
+) -> Option<Vec<GradientStop>> {
     const SAMPLES: usize = 32;
     let mut stops = Vec::with_capacity(SAMPLES + 1);
     let function = shading.get::<Object<'_>>(b"Function")?;
+    let space = shading
+        .get::<Object<'_>>(b"ColorSpace")
+        .map(|object| color_space_from_object(&object))
+        .map(|space| profiled_color_space(output_intent, &space));
     for index in 0..=SAMPLES {
         let position = index as f64 / SAMPLES as f64;
         let values = sample_function_at(&function, position)?;
+        let color = match &space {
+            Some(space) => rgba_for_space(space, &values)?,
+            None => rgba_from_components(&values)?,
+        };
         stops.push(GradientStop {
             offset: position,
-            color: rgba_from_components(&values)?,
+            color,
         });
     }
     Some(stops)
@@ -4019,6 +4106,7 @@ fn tiling_pattern(
         fill: state.fill,
         stroke: state.stroke,
         hidden_ocgs: Arc::clone(&state.hidden_ocgs),
+        output_intent: state.output_intent.clone(),
         ..State::default()
     };
     execute(
@@ -6043,7 +6131,9 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                 let encoded = encode_png_rgba(width, height, &rgba);
                 ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
             } else {
-                let Some(space) = image_color_space(dict) else {
+                let Some(space) =
+                    image_color_space(dict).map(|space| profiled_image_space(state, space))
+                else {
                     diagnose(
                         scene,
                         DiagnosticCode::Image,
@@ -6320,33 +6410,6 @@ fn decode_ccitt(
         }
     }
     Some((rgba, columns, rows))
-}
-
-fn color_from_operands(operands: &[&Object<'_>]) -> Option<Rgba> {
-    let values: Vec<f64> = operands
-        .iter()
-        .filter_map(|object| number_of(object))
-        .collect();
-    let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-    match values.as_slice() {
-        [gray] => {
-            let value = channel(*gray);
-            Some(Rgba::new(value, value, value, 255))
-        }
-        [red, green, blue] => Some(Rgba::new(
-            channel(*red),
-            channel(*green),
-            channel(*blue),
-            255,
-        )),
-        [cyan, magenta, yellow, black] => Some(Rgba::new(
-            channel((1.0 - cyan) * (1.0 - black)),
-            channel((1.0 - magenta) * (1.0 - black)),
-            channel((1.0 - yellow) * (1.0 - black)),
-            255,
-        )),
-        _ => None,
-    }
 }
 
 fn push_path(
@@ -6746,20 +6809,17 @@ fn execute(
                     operands.first().and_then(|object| number_of(object)),
                     operands.get(1).and_then(|object| number_of(object)),
                     operands.get(2).and_then(|object| number_of(object)),
-                ) {
-                    state.fill = Rgba::new(
-                        (r * 255.0).round().clamp(0.0, 255.0) as u8,
-                        (g * 255.0).round().clamp(0.0, 255.0) as u8,
-                        (b * 255.0).round().clamp(0.0, 255.0) as u8,
-                        255,
-                    );
+                ) && let Some(color) = device_color(state, &ColorSpace::Rgb, &[r, g, b])
+                {
+                    state.fill = color;
                     state.fill_pattern = None;
                 }
             }
             b"g" => {
-                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
-                    let value = (value * 255.0).round().clamp(0.0, 255.0) as u8;
-                    state.fill = Rgba::new(value, value, value, 255);
+                if let Some(value) = operands.first().and_then(|object| number_of(object))
+                    && let Some(color) = device_color(state, &ColorSpace::Gray, &[value])
+                {
+                    state.fill = color;
                     state.fill_pattern = None;
                 }
             }
@@ -6768,20 +6828,17 @@ fn execute(
                     operands.first().and_then(|object| number_of(object)),
                     operands.get(1).and_then(|object| number_of(object)),
                     operands.get(2).and_then(|object| number_of(object)),
-                ) {
-                    state.stroke = Rgba::new(
-                        (r * 255.0).round().clamp(0.0, 255.0) as u8,
-                        (g * 255.0).round().clamp(0.0, 255.0) as u8,
-                        (b * 255.0).round().clamp(0.0, 255.0) as u8,
-                        255,
-                    );
+                ) && let Some(color) = device_color(state, &ColorSpace::Rgb, &[r, g, b])
+                {
+                    state.stroke = color;
                     state.stroke_pattern = None;
                 }
             }
             b"G" => {
-                if let Some(value) = operands.first().and_then(|object| number_of(object)) {
-                    let value = (value * 255.0).round().clamp(0.0, 255.0) as u8;
-                    state.stroke = Rgba::new(value, value, value, 255);
+                if let Some(value) = operands.first().and_then(|object| number_of(object))
+                    && let Some(color) = device_color(state, &ColorSpace::Gray, &[value])
+                {
+                    state.stroke = color;
                     state.stroke_pattern = None;
                 }
             }
@@ -6849,7 +6906,7 @@ fn execute(
                     }
                 }
                 if !pattern_selected
-                    && let Some(color) = color_in_space(&state.fill_space, &operands)
+                    && let Some(color) = color_in_space(&state.fill_space, &operands, state)
                 {
                     state.fill = color;
                     state.fill_pattern = None;
@@ -6920,7 +6977,7 @@ fn execute(
                     }
                 }
                 if !pattern_selected
-                    && let Some(color) = color_in_space(&state.stroke_space, &operands)
+                    && let Some(color) = color_in_space(&state.stroke_space, &operands, state)
                 {
                     state.stroke = color;
                     state.stroke_pattern = None;
@@ -6928,24 +6985,38 @@ fn execute(
             }
             b"cs" => {
                 if let Some(Object::Name(name)) = operands.first().copied() {
-                    state.fill_space = color_space(&resources.color_spaces, name.as_ref());
+                    let space = color_space(&resources.color_spaces, name.as_ref());
+                    state.fill_space = profiled_space(state, &space);
                     state.fill_pattern = None;
                 }
             }
             b"CS" => {
                 if let Some(Object::Name(name)) = operands.first().copied() {
-                    state.stroke_space = color_space(&resources.color_spaces, name.as_ref());
+                    let space = color_space(&resources.color_spaces, name.as_ref());
+                    state.stroke_space = profiled_space(state, &space);
                     state.stroke_pattern = None;
                 }
             }
             b"k" => {
-                if let Some(color) = color_from_operands(&operands) {
+                let values: Vec<f64> = operands
+                    .iter()
+                    .filter_map(|object| number_of(object))
+                    .collect();
+                if values.len() >= 4
+                    && let Some(color) = device_color(state, &ColorSpace::Cmyk, &values[..4])
+                {
                     state.fill = color;
                     state.fill_pattern = None;
                 }
             }
             b"K" => {
-                if let Some(color) = color_from_operands(&operands) {
+                let values: Vec<f64> = operands
+                    .iter()
+                    .filter_map(|object| number_of(object))
+                    .collect();
+                if values.len() >= 4
+                    && let Some(color) = device_color(state, &ColorSpace::Cmyk, &values[..4])
+                {
                     state.stroke = color;
                     state.stroke_pattern = None;
                 }
@@ -7275,9 +7346,11 @@ fn execute(
                             element
                         };
                         push_element(scene, state, element);
-                    } else if let Some((paint, path, matrix)) =
-                        shading_paint(&resources.shadings, name.as_ref())
-                    {
+                    } else if let Some((paint, path, matrix)) = shading_paint(
+                        &resources.shadings,
+                        name.as_ref(),
+                        state.output_intent.as_deref(),
+                    ) {
                         let transform = matrix.then(state.ctm);
                         let mut shading_state = state.clone();
                         if let Some([x0, y0, x1, y1]) =

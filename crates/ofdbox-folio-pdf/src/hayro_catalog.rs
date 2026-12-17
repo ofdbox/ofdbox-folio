@@ -49,6 +49,8 @@ pub(crate) struct CatalogData {
     pub(crate) ocg_ids: HashMap<String, ObjectIdentifier>,
     /// Document language (`/Lang`).
     pub(crate) language: Option<String>,
+    /// First output intent destination ICC profile bytes.
+    pub(crate) output_intent_profile: Option<Vec<u8>>,
     /// Field names keyed by object id, used to resolve `/CO`.
     field_names: HashMap<ObjectIdentifier, String>,
 }
@@ -69,6 +71,7 @@ impl CatalogData {
             acroform: AcroFormInfo::default(),
             ocg_ids: HashMap::new(),
             language: None,
+            output_intent_profile: None,
             field_names: HashMap::new(),
         }
     }
@@ -113,6 +116,12 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     data.language = catalog
         .get::<Object<'_>>(b"Lang")
         .and_then(|object| pdf_object_text(&object));
+    data.output_intent_profile = catalog
+        .get::<Array<'_>>(b"OutputIntents")
+        .and_then(|intents| intents.iter::<Dict<'_>>().next())
+        .and_then(|intent| intent.get::<Stream<'_>>(b"DestOutputProfile"))
+        .and_then(|stream| stream.decoded_data().ok())
+        .map(|data| data.into_owned());
     if let Some(properties) = catalog.get::<Dict>(b"OCProperties") {
         let mut all: Vec<(ObjectIdentifier, String)> = Vec::new();
         let mut all_ids = HashSet::new();
