@@ -934,6 +934,7 @@ fn hides_optional_content_groups_from_default_configuration() {
         "Name" => Object::String(b"Layer".to_vec(), StringFormat::Literal)
     });
     let properties_id = document.add_object(dictionary! {
+        "OCGs" => vec![Object::Reference(ocg_id)],
         "D" => dictionary! {
             "OFF" => vec![Object::Reference(ocg_id)]
         }
@@ -964,6 +965,10 @@ fn hides_optional_content_groups_from_default_configuration() {
     let page = reader.load_page(0).expect("page");
     let paths: usize = page.content.root.children.iter().map(count_paths).sum();
     assert_eq!(paths, 1, "hidden OCG content must not be drawn");
+    let info = reader.info();
+    assert_eq!(info.optional_content_groups.len(), 1);
+    assert_eq!(info.optional_content_groups[0].name, "Layer");
+    assert!(!info.optional_content_groups[0].visible);
 }
 
 #[test]

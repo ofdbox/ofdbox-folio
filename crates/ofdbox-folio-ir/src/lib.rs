@@ -52,7 +52,7 @@ pub use paint::{
 pub use path::{Path, PathBuilder, PathSegment};
 pub use source::{
     DocumentError, DocumentInfo, DocumentSource, FixedDocumentSource, FormFieldInfo, Limits,
-    PageError, SignatureInfo, SourceFormat,
+    OptionalContentGroupInfo, PageError, SignatureInfo, SourceFormat,
 };
 pub use text::{
     Cluster, Glyph, GlyphRun, SearchHit, SearchQuery, Selection, TextItem, TextLayer, TextLine,

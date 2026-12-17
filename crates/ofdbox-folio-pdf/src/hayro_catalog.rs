@@ -11,7 +11,8 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AttachmentId, AttachmentInfo, Destination, FormFieldInfo, OutlineItem, Point, SignatureInfo,
+    AttachmentId, AttachmentInfo, Destination, FormFieldInfo, OptionalContentGroupInfo,
+    OutlineItem, Point, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -33,6 +34,8 @@ pub(crate) struct CatalogData {
     pub(crate) form_fields: Vec<FormFieldInfo>,
     /// Digital signature metadata.
     pub(crate) signatures: Vec<SignatureInfo>,
+    /// Optional content group metadata.
+    pub(crate) optional_content_groups: Vec<OptionalContentGroupInfo>,
 }
 
 impl CatalogData {
@@ -44,6 +47,7 @@ impl CatalogData {
             hidden_ocgs: HashSet::new(),
             form_fields: Vec::new(),
             signatures: Vec::new(),
+            optional_content_groups: Vec::new(),
         }
     }
 }
@@ -54,14 +58,22 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     };
     let mut data = CatalogData::empty();
     if let Some(properties) = catalog.get::<Dict>(b"OCProperties") {
-        let mut all = HashSet::new();
+        let mut all: Vec<(ObjectIdentifier, String)> = Vec::new();
+        let mut all_ids = HashSet::new();
         if let Some(groups) = properties.get::<Array>(b"OCGs") {
             for group in groups.iter::<Dict<'_>>() {
-                if let Some(id) = group.obj_id() {
-                    all.insert(id);
+                if let Some(id) = group.obj_id()
+                    && all_ids.insert(id)
+                {
+                    let name = group
+                        .get::<Object<'_>>(b"Name")
+                        .and_then(|object| pdf_object_text(&object))
+                        .unwrap_or_default();
+                    all.push((id, name));
                 }
             }
         }
+        let mut hidden = HashSet::new();
         if let Some(default) = properties.get::<Dict>(b"D") {
             let ids = |key: &[u8]| -> HashSet<ObjectIdentifier> {
                 default
@@ -74,16 +86,15 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                     })
                     .unwrap_or_default()
             };
-            let mut hidden = HashSet::new();
             let visible = ids(b"ON");
             let off = ids(b"OFF");
             let base_off = default
                 .get::<Name<'_>>(b"BaseState")
                 .is_some_and(|state| state.as_ref() == b"OFF");
-            if all.is_empty() {
+            if all_ids.is_empty() {
                 hidden.extend(off);
             } else {
-                for id in all {
+                for id in all_ids {
                     if visible.contains(&id) {
                         continue;
                     }
@@ -92,8 +103,15 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                     }
                 }
             }
-            data.hidden_ocgs = hidden;
         }
+        data.optional_content_groups = all
+            .into_iter()
+            .map(|(id, name)| OptionalContentGroupInfo {
+                name,
+                visible: !hidden.contains(&id),
+            })
+            .collect();
+        data.hidden_ocgs = hidden;
     }
     if let Some(outlines) = catalog.get::<Dict>(b"Outlines")
         && let Some(first) = outlines.get::<Dict>(b"First")

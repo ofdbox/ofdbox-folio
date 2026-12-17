@@ -42,6 +42,17 @@ pub struct DocumentInfo {
     pub form_fields: Vec<FormFieldInfo>,
     /// Digital signature metadata.
     pub signatures: Vec<SignatureInfo>,
+    /// Optional content group metadata with default visibility.
+    pub optional_content_groups: Vec<OptionalContentGroupInfo>,
+}
+
+/// Metadata for one optional content group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OptionalContentGroupInfo {
+    /// Display name (`/Name`).
+    pub name: String,
+    /// Visibility under the default configuration.
+    pub visible: bool,
 }
 
 /// Metadata for one AcroForm field.
@@ -199,6 +210,7 @@ impl FixedDocumentSource {
                 .collect(),
             form_fields: Vec::new(),
             signatures: Vec::new(),
+            optional_content_groups: Vec::new(),
         };
         Self { document, info }
     }

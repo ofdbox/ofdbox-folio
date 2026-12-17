@@ -168,6 +168,7 @@ impl HayroPdfDocument {
             attachments: catalog.attachments,
             form_fields: catalog.form_fields,
             signatures: catalog.signatures,
+            optional_content_groups: catalog.optional_content_groups,
         };
         Ok(Self {
             pdf,

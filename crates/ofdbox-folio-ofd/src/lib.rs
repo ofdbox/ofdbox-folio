@@ -208,6 +208,7 @@ impl OfdDocument {
             attachments: attachments.info.clone(),
             form_fields: Vec::new(),
             signatures: Vec::new(),
+            optional_content_groups: Vec::new(),
         };
         Ok(Self {
             reader,
