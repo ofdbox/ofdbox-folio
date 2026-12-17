@@ -1048,6 +1048,42 @@ fn honors_ocg_base_state_off_and_on_list() {
     assert_eq!(configuration.base_state.as_deref(), Some("ON"));
     assert_eq!(configuration.on, vec!["One".to_owned()]);
     assert_eq!(configuration.off, vec!["Two".to_owned()]);
+    let default_bounds = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .and_then(|path| path.path.bounds())
+        .expect("default visible rect");
+    assert!(default_bounds.x > 15.0, "{default_bounds:?}");
+    assert!(reader.select_optional_content_configuration(Some("MyConfig")));
+    let page = reader
+        .load_page(0)
+        .expect("page with alternate configuration");
+    let alternate_bounds = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .and_then(|path| path.path.bounds())
+        .expect("alternate visible rect");
+    assert!(alternate_bounds.x < 5.0, "{alternate_bounds:?}");
+    assert!(reader.select_optional_content_configuration(None));
+    let page = reader
+        .load_page(0)
+        .expect("page with default configuration");
+    let reset_bounds = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .and_then(|path| path.path.bounds())
+        .expect("reset visible rect");
+    assert!(reset_bounds.x > 15.0, "{reset_bounds:?}");
+    assert!(!reader.select_optional_content_configuration(Some("Missing")));
 }
 
 #[test]

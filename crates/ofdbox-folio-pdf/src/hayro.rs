@@ -56,6 +56,8 @@ pub struct HayroPdfDocument {
     info: DocumentInfo,
     attachment_streams: Vec<(AttachmentId, ObjectIdentifier)>,
     hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
+    default_hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
+    ocg_config_hidden: HashMap<String, Arc<HashSet<ObjectIdentifier>>>,
     next_asset_id: Cell<u64>,
     font_cache: FontCache,
     font_provider: Option<Box<dyn FontProvider>>,
@@ -171,15 +173,41 @@ impl HayroPdfDocument {
             optional_content_groups: catalog.optional_content_groups,
             optional_content_configurations: catalog.optional_content_configurations,
         };
+        let default_hidden_ocgs = Arc::new(catalog.hidden_ocgs);
+        let ocg_config_hidden = catalog
+            .ocg_config_hidden
+            .into_iter()
+            .map(|(name, hidden)| (name, Arc::new(hidden)))
+            .collect();
         Ok(Self {
             pdf,
             info,
             attachment_streams: catalog.attachment_streams,
-            hidden_ocgs: Arc::new(catalog.hidden_ocgs),
+            hidden_ocgs: Arc::clone(&default_hidden_ocgs),
+            default_hidden_ocgs,
+            ocg_config_hidden,
             next_asset_id: Cell::new(0),
             font_cache: RefCell::new(HashMap::new()),
             font_provider: None,
         })
+    }
+
+    /// Selects the default OCG configuration (`None`) or one named `/Configs`
+    /// configuration, returning `false` when the requested name is unknown.
+    pub fn select_optional_content_configuration(&mut self, name: Option<&str>) -> bool {
+        match name {
+            None => {
+                self.hidden_ocgs = Arc::clone(&self.default_hidden_ocgs);
+                true
+            }
+            Some(name) => match self.ocg_config_hidden.get(name) {
+                Some(hidden) => {
+                    self.hidden_ocgs = Arc::clone(hidden);
+                    true
+                }
+                None => false,
+            },
+        }
     }
 
     fn page(&self, index: usize) -> Result<&Page<'_>, PdfError> {

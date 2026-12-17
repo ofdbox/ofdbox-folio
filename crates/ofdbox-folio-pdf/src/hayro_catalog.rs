@@ -38,6 +38,8 @@ pub(crate) struct CatalogData {
     pub(crate) optional_content_groups: Vec<OptionalContentGroupInfo>,
     /// Alternate optional content configurations.
     pub(crate) optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
+    /// Hidden OCG object ids for each named alternate configuration.
+    pub(crate) ocg_config_hidden: HashMap<String, HashSet<ObjectIdentifier>>,
 }
 
 impl CatalogData {
@@ -51,6 +53,7 @@ impl CatalogData {
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
+            ocg_config_hidden: HashMap::new(),
         }
     }
 }
@@ -76,6 +79,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 }
             }
         }
+        let all_id_list: Vec<ObjectIdentifier> = all.iter().map(|(id, _)| *id).collect();
         let mut hidden = HashSet::new();
         if let Some(default) = properties.get::<Dict>(b"D") {
             let ids = |key: &[u8]| -> HashSet<ObjectIdentifier> {
@@ -94,15 +98,15 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             let base_off = default
                 .get::<Name<'_>>(b"BaseState")
                 .is_some_and(|state| state.as_ref() == b"OFF");
-            if all_ids.is_empty() {
+            if all_id_list.is_empty() {
                 hidden.extend(off);
             } else {
-                for id in all_ids {
-                    if visible.contains(&id) {
+                for id in &all_id_list {
+                    if visible.contains(id) {
                         continue;
                     }
-                    if off.contains(&id) || base_off {
-                        hidden.insert(id);
+                    if off.contains(id) || base_off {
+                        hidden.insert(*id);
                     }
                 }
             }
@@ -130,11 +134,50 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                         })
                         .unwrap_or_default()
                 };
+                let on = configuration
+                    .get::<Array>(b"ON")
+                    .map(|array| {
+                        array
+                            .iter::<Dict<'_>>()
+                            .filter_map(|group| group.obj_id())
+                            .collect::<HashSet<_>>()
+                    })
+                    .unwrap_or_default();
+                let off = configuration
+                    .get::<Array>(b"OFF")
+                    .map(|array| {
+                        array
+                            .iter::<Dict<'_>>()
+                            .filter_map(|group| group.obj_id())
+                            .collect::<HashSet<_>>()
+                    })
+                    .unwrap_or_default();
+                let base_off = configuration
+                    .get::<Name<'_>>(b"BaseState")
+                    .is_some_and(|state| state.as_ref() == b"OFF");
+                let mut configuration_hidden = HashSet::new();
+                if all_id_list.is_empty() {
+                    configuration_hidden.extend(off);
+                } else {
+                    for id in &all_id_list {
+                        if on.contains(id) {
+                            continue;
+                        }
+                        if off.contains(id) || base_off {
+                            configuration_hidden.insert(*id);
+                        }
+                    }
+                }
+                let name = configuration
+                    .get::<Object<'_>>(b"Name")
+                    .and_then(|object| pdf_object_text(&object));
+                if let Some(name) = &name {
+                    data.ocg_config_hidden
+                        .insert(name.clone(), configuration_hidden);
+                }
                 data.optional_content_configurations
                     .push(OptionalContentConfigurationInfo {
-                        name: configuration
-                            .get::<Object<'_>>(b"Name")
-                            .and_then(|object| pdf_object_text(&object)),
+                        name,
                         base_state: configuration
                             .get::<Name<'_>>(b"BaseState")
                             .map(|state| String::from_utf8_lossy(state.as_ref()).into_owned()),
