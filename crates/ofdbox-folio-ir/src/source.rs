@@ -172,6 +172,8 @@ pub struct SignatureInfo {
     pub contact_info: Option<String>,
     /// Whether the `/ByteRange` covers the whole file except the signature gap.
     pub covers_whole_file: bool,
+    /// DocMDP permission level (`/Reference` TransformMethod `DocMDP`, `/P`).
+    pub doc_mdp_permission: Option<i64>,
 }
 
 /// Size limits for untrusted input.

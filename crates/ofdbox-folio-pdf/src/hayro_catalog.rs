@@ -323,6 +323,19 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
             _ => None,
         })
         .unwrap_or(0);
+    let doc_mdp_permission = signature.get::<Array<'_>>(b"Reference").and_then(|array| {
+        array.iter::<Dict<'_>>().find_map(|reference| {
+            let method = reference.get::<Name<'_>>(b"TransformMethod")?;
+            if method.as_ref() != b"DocMDP" {
+                return None;
+            }
+            reference
+                .get::<Dict<'_>>(b"TransformParams")
+                .and_then(|params| params.get::<Object<'_>>(b"P"))
+                .and_then(|object| number_of_object(&object))
+                .map(|value| value as i64)
+        })
+    });
     SignatureInfo {
         name: signature
             .get::<Object<'_>>(b"Name")
@@ -349,6 +362,7 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
             .get::<Object<'_>>(b"ContactInfo")
             .and_then(|object| pdf_object_text(&object)),
         covers_whole_file: false,
+        doc_mdp_permission,
     }
 }
 

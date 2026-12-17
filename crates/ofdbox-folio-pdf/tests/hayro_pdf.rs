@@ -1760,7 +1760,11 @@ fn reads_acroform_fields_and_signatures() {
             "Contents" => Object::String(vec![1, 2, 3], StringFormat::Hexadecimal),
             "Reason" => Object::String(b"Approval".to_vec(), StringFormat::Literal),
             "Location" => Object::String(b"Office".to_vec(), StringFormat::Literal),
-            "ContactInfo" => Object::String(b"alice@example.com".to_vec(), StringFormat::Literal)
+            "ContactInfo" => Object::String(b"alice@example.com".to_vec(), StringFormat::Literal),
+            "Reference" => Object::Array(vec![Object::Dictionary(dictionary! {
+                "TransformMethod" => "DocMDP",
+                "TransformParams" => dictionary! { "P" => 2 }
+            })])
         }
     });
     let bytes = finish(
@@ -1835,6 +1839,7 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.signatures[0].byte_range, Some([0, 10, 20, 30]));
     assert!(!info.signatures[0].covers_whole_file);
     assert_eq!(info.signatures[0].contents_bytes, 3);
+    assert_eq!(info.signatures[0].doc_mdp_permission, Some(2));
     assert_eq!(info.signatures[0].reason.as_deref(), Some("Approval"));
     assert_eq!(info.signatures[0].location.as_deref(), Some("Office"));
     assert_eq!(
