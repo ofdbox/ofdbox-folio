@@ -1224,6 +1224,72 @@ fn samples_type4_triangle_mesh_shadings() {
 }
 
 #[test]
+fn samples_type6_coons_patch_mesh_shadings() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let points: [(f64, f64); 12] = [
+        (0.0, 10.0),
+        (3.333, 10.0),
+        (6.667, 10.0),
+        (10.0, 10.0),
+        (10.0, 6.667),
+        (10.0, 3.333),
+        (10.0, 0.0),
+        (6.667, 0.0),
+        (3.333, 0.0),
+        (0.0, 0.0),
+        (0.0, 3.333),
+        (0.0, 6.667),
+    ];
+    let mut samples = vec![0_u8];
+    for (x, y) in points {
+        samples.push((x / 10.0 * 255.0).round() as u8);
+        samples.push((y / 10.0 * 255.0).round() as u8);
+    }
+    samples.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+    let shading_id = document.add_object(Stream::new(
+        dictionary! {
+            "ShadingType" => 6,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerCoordinate" => 8,
+            "BitsPerComponent" => 8,
+            "BitsPerFlag" => 8,
+            "Decode" => vec![
+                0.into(), 10.into(), 0.into(), 10.into(), 0.into(), 1.into(), 0.into(), 1.into(),
+                0.into(), 1.into()
+            ],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()]
+        },
+        samples,
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! { "S1" => Object::Reference(shading_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let image = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_image)
+        .expect("patch mesh shading image");
+    assert_eq!(image.image.pixel_width, 64);
+    assert_eq!(image.image.pixel_height, 64);
+}
+
+#[test]
 fn renders_annotation_appearance_streams() {
     let (mut document, pages_id, pages) = blank_document(1);
     let appearance_id = document.add_object(Stream::new(

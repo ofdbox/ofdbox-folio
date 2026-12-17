@@ -1522,6 +1522,9 @@ fn shading_raster_object(
     if kind == 4 || kind == 5 {
         return shading_mesh_stream(stream?, kind, next_asset_id);
     }
+    if kind == 6 || kind == 7 {
+        return shading_patch_mesh_stream(stream?, kind, next_asset_id);
+    }
     shading_type1_dict(dict, next_asset_id)
 }
 
@@ -1761,6 +1764,583 @@ fn shading_mesh_stream(
             }
         }
     }
+    if triangles.is_empty() {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for triangle in &triangles {
+        for vertex in triangle {
+            min_x = min_x.min(vertex.point.x);
+            min_y = min_y.min(vertex.point.y);
+            max_x = max_x.max(vertex.point.x);
+            max_y = max_y.max(vertex.point.y);
+        }
+    }
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if !(width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let (image_width, image_height) = if width >= height {
+        (
+            64_u32,
+            ((64.0 * height / width).round() as u32).clamp(1, 64),
+        )
+    } else {
+        (
+            ((64.0 * width / height).round() as u32).clamp(1, 64),
+            64_u32,
+        )
+    };
+    let mut rgba = vec![0_u8; (image_width * image_height * 4) as usize];
+    for py in 0..image_height {
+        for px in 0..image_width {
+            let x = min_x + (f64::from(px) + 0.5) / f64::from(image_width) * width;
+            let y = max_y - (f64::from(py) + 0.5) / f64::from(image_height) * height;
+            for triangle in &triangles {
+                let [a, b, c] = triangle;
+                let denominator = (b.point.y - c.point.y) * (a.point.x - c.point.x)
+                    + (c.point.x - b.point.x) * (a.point.y - c.point.y);
+                if denominator.abs() < 1.0e-12 {
+                    continue;
+                }
+                let wa = ((b.point.y - c.point.y) * (x - c.point.x)
+                    + (c.point.x - b.point.x) * (y - c.point.y))
+                    / denominator;
+                let wb = ((c.point.y - a.point.y) * (x - c.point.x)
+                    + (a.point.x - c.point.x) * (y - c.point.y))
+                    / denominator;
+                let wc = 1.0 - wa - wb;
+                if wa < -1.0e-6 || wb < -1.0e-6 || wc < -1.0e-6 {
+                    continue;
+                }
+                let interpolate = |channel: fn(Rgba) -> u8| {
+                    let value = wa * f64::from(channel(a.color))
+                        + wb * f64::from(channel(b.color))
+                        + wc * f64::from(channel(c.color));
+                    value.round().clamp(0.0, 255.0) as u8
+                };
+                let start = ((py * image_width + px) * 4) as usize;
+                rgba[start] = interpolate(|color| color.r);
+                rgba[start + 1] = interpolate(|color| color.g);
+                rgba[start + 2] = interpolate(|color| color.b);
+                rgba[start + 3] = 255;
+                break;
+            }
+        }
+    }
+    let png = encode_png_rgba(image_width, image_height, &rgba);
+    let id = next_asset_id.get() + 1;
+    next_asset_id.set(id);
+    let image = Arc::new(
+        ImageAsset::new(ImageFormat::Png, Arc::from(png), image_width, image_height)
+            .with_id(AssetId::new(id)),
+    );
+    let matrix = matrix_from_dict(dict, b"Matrix");
+    let local = Matrix::new(
+        width / f64::from(image_width),
+        0.0,
+        0.0,
+        -height / f64::from(image_height),
+        min_x,
+        max_y,
+    );
+    Some((
+        image,
+        Rect::new(0.0, 0.0, f64::from(image_width), f64::from(image_height)),
+        local.then(matrix),
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct MeshPatch {
+    points: [[Point; 4]; 4],
+    colors: [[Rgba; 2]; 2],
+}
+
+impl MeshPatch {
+    fn zero() -> Self {
+        Self {
+            points: [[Point::default(); 4]; 4],
+            colors: [[Rgba::BLACK; 2]; 2],
+        }
+    }
+
+    fn fill_coons_interior(&mut self) {
+        for (u_row, v_col) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            let (fa, fb, fc, fd, fe, ff, fg, fh) = match (u_row, v_col) {
+                (1, 1) => (
+                    (0, 0),
+                    (0, 1),
+                    (1, 0),
+                    (0, 3),
+                    (3, 0),
+                    (3, 1),
+                    (1, 3),
+                    (3, 3),
+                ),
+                (1, 2) => (
+                    (0, 3),
+                    (0, 2),
+                    (1, 3),
+                    (0, 0),
+                    (3, 3),
+                    (3, 2),
+                    (1, 0),
+                    (3, 0),
+                ),
+                (2, 1) => (
+                    (3, 0),
+                    (3, 1),
+                    (2, 0),
+                    (3, 3),
+                    (0, 0),
+                    (0, 1),
+                    (2, 3),
+                    (0, 3),
+                ),
+                _ => (
+                    (3, 3),
+                    (3, 2),
+                    (2, 3),
+                    (3, 0),
+                    (0, 3),
+                    (0, 2),
+                    (2, 0),
+                    (0, 0),
+                ),
+            };
+            let a = self.points[fa.0][fa.1];
+            let b = self.points[fb.0][fb.1];
+            let c = self.points[fc.0][fc.1];
+            let d = self.points[fd.0][fd.1];
+            let e = self.points[fe.0][fe.1];
+            let f = self.points[ff.0][ff.1];
+            let g = self.points[fg.0][fg.1];
+            let h = self.points[fh.0][fh.1];
+            self.points[u_row][v_col] = Point::new(
+                (-4.0 * a.x + 6.0 * (b.x + c.x) - 2.0 * (d.x + e.x) + 3.0 * (f.x + g.x) - h.x)
+                    / 9.0,
+                (-4.0 * a.y + 6.0 * (b.y + c.y) - 2.0 * (d.y + e.y) + 3.0 * (f.y + g.y) - h.y)
+                    / 9.0,
+            );
+        }
+    }
+}
+
+fn read_mesh_color(
+    reader: &mut MeshBitReader<'_>,
+    bits_component: usize,
+    components: usize,
+    decode: &[f64],
+    space: Option<&ColorSpace>,
+    function: Option<&Object<'_>>,
+) -> Option<Rgba> {
+    let max = ((1_u64 << bits_component) - 1) as f64;
+    let mut values = Vec::with_capacity(components);
+    for index in 0..components {
+        let raw = reader.read(bits_component)? as f64 / max;
+        let lower = decode.get(4 + 2 * index).copied().unwrap_or(0.0);
+        let upper = decode.get(5 + 2 * index).copied().unwrap_or(1.0);
+        values.push(lower + raw * (upper - lower));
+    }
+    if let Some(function) = function {
+        let mapped = sample_function_at(function, values.first().copied().unwrap_or(0.0))?;
+        match space {
+            Some(space) => rgba_for_space(space, &mapped).or_else(|| rgba_from_components(&mapped)),
+            None => rgba_from_components(&mapped),
+        }
+    } else {
+        match space {
+            Some(space) => rgba_for_space(space, &values).or_else(|| rgba_from_components(&values)),
+            None => rgba_from_components(&values),
+        }
+    }
+}
+
+fn read_patch_points(
+    reader: &mut MeshBitReader<'_>,
+    count: usize,
+    bits_coordinate: usize,
+    decode: &[f64],
+) -> Option<Vec<Point>> {
+    let max = ((1_u64 << bits_coordinate) - 1) as f64;
+    let mut points = Vec::with_capacity(count);
+    for _ in 0..count {
+        let x = decode[0] + reader.read(bits_coordinate)? as f64 / max * (decode[1] - decode[0]);
+        let y = decode[2] + reader.read(bits_coordinate)? as f64 / max * (decode[3] - decode[2]);
+        points.push(Point::new(x, y));
+    }
+    Some(points)
+}
+
+fn patch_from_points(
+    kind: i64,
+    flag: u64,
+    previous: Option<&MeshPatch>,
+    points: &[Point],
+    colors: &[Rgba],
+) -> Option<MeshPatch> {
+    let mut patch = MeshPatch::zero();
+    if kind == 6 {
+        match flag {
+            0 if points.len() >= 12 && colors.len() >= 4 => {
+                patch.points[0][0] = points[0];
+                patch.points[0][1] = points[1];
+                patch.points[0][2] = points[2];
+                patch.points[0][3] = points[3];
+                patch.points[1][3] = points[4];
+                patch.points[2][3] = points[5];
+                patch.points[3][3] = points[6];
+                patch.points[3][2] = points[7];
+                patch.points[3][1] = points[8];
+                patch.points[3][0] = points[9];
+                patch.points[2][0] = points[10];
+                patch.points[1][0] = points[11];
+                patch.colors[0][0] = colors[0];
+                patch.colors[0][1] = colors[1];
+                patch.colors[1][1] = colors[2];
+                patch.colors[1][0] = colors[3];
+                patch.fill_coons_interior();
+            }
+            1..=3 if points.len() >= 8 && colors.len() >= 2 => {
+                let previous = previous?;
+                match flag {
+                    1 => {
+                        for row in 0..4 {
+                            patch.points[row][0] = previous.points[row][3];
+                        }
+                        patch.colors[0][0] = previous.colors[0][1];
+                        patch.colors[1][0] = previous.colors[1][1];
+                        patch.points[0][1] = points[0];
+                        patch.points[0][2] = points[1];
+                        patch.points[0][3] = points[2];
+                        patch.points[1][3] = points[3];
+                        patch.points[2][3] = points[4];
+                        patch.points[3][3] = points[5];
+                        patch.points[3][2] = points[6];
+                        patch.points[3][1] = points[7];
+                        patch.colors[0][1] = colors[0];
+                        patch.colors[1][1] = colors[1];
+                    }
+                    2 => {
+                        for column in 0..4 {
+                            patch.points[0][column] = previous.points[3][column];
+                        }
+                        patch.colors[0][0] = previous.colors[1][0];
+                        patch.colors[0][1] = previous.colors[1][1];
+                        patch.points[1][3] = points[0];
+                        patch.points[2][3] = points[1];
+                        patch.points[3][3] = points[2];
+                        patch.points[3][2] = points[3];
+                        patch.points[3][1] = points[4];
+                        patch.points[3][0] = points[5];
+                        patch.points[2][0] = points[6];
+                        patch.points[1][0] = points[7];
+                        patch.colors[1][1] = colors[0];
+                        patch.colors[1][0] = colors[1];
+                    }
+                    _ => {
+                        for row in 0..4 {
+                            patch.points[row][3] = previous.points[row][0];
+                        }
+                        patch.colors[0][1] = previous.colors[0][0];
+                        patch.colors[1][1] = previous.colors[1][0];
+                        patch.points[3][2] = points[0];
+                        patch.points[3][1] = points[1];
+                        patch.points[3][0] = points[2];
+                        patch.points[2][0] = points[3];
+                        patch.points[1][0] = points[4];
+                        patch.points[0][0] = points[5];
+                        patch.points[0][1] = points[6];
+                        patch.points[0][2] = points[7];
+                        patch.colors[0][0] = colors[0];
+                        patch.colors[1][0] = colors[1];
+                    }
+                }
+                patch.fill_coons_interior();
+            }
+            _ => return None,
+        }
+    } else {
+        match flag {
+            0 if points.len() >= 16 && colors.len() >= 4 => {
+                patch.points[0][0] = points[0];
+                patch.points[0][1] = points[1];
+                patch.points[0][2] = points[2];
+                patch.points[0][3] = points[3];
+                patch.points[1][3] = points[4];
+                patch.points[2][3] = points[5];
+                patch.points[3][3] = points[6];
+                patch.points[3][2] = points[7];
+                patch.points[3][1] = points[8];
+                patch.points[3][0] = points[9];
+                patch.points[2][0] = points[10];
+                patch.points[1][0] = points[11];
+                patch.points[1][1] = points[12];
+                patch.points[1][2] = points[13];
+                patch.points[2][2] = points[14];
+                patch.points[2][1] = points[15];
+                patch.colors[0][0] = colors[0];
+                patch.colors[0][1] = colors[1];
+                patch.colors[1][1] = colors[2];
+                patch.colors[1][0] = colors[3];
+            }
+            1..=3 if points.len() >= 12 && colors.len() >= 2 => {
+                let previous = previous?;
+                match flag {
+                    1 => {
+                        for row in 0..4 {
+                            patch.points[row][0] = previous.points[row][3];
+                        }
+                        patch.colors[0][0] = previous.colors[0][1];
+                        patch.colors[1][0] = previous.colors[1][1];
+                        patch.points[0][1] = points[0];
+                        patch.points[0][2] = points[1];
+                        patch.points[0][3] = points[2];
+                        patch.points[1][3] = points[3];
+                        patch.points[2][3] = points[4];
+                        patch.points[3][3] = points[5];
+                        patch.points[3][2] = points[6];
+                        patch.points[3][1] = points[7];
+                        patch.points[1][1] = points[8];
+                        patch.points[1][2] = points[9];
+                        patch.points[2][2] = points[10];
+                        patch.points[2][1] = points[11];
+                        patch.colors[0][1] = colors[0];
+                        patch.colors[1][1] = colors[1];
+                    }
+                    2 => {
+                        for column in 0..4 {
+                            patch.points[0][column] = previous.points[3][column];
+                        }
+                        patch.colors[0][0] = previous.colors[1][0];
+                        patch.colors[0][1] = previous.colors[1][1];
+                        patch.points[1][3] = points[0];
+                        patch.points[2][3] = points[1];
+                        patch.points[3][3] = points[2];
+                        patch.points[3][2] = points[3];
+                        patch.points[3][1] = points[4];
+                        patch.points[3][0] = points[5];
+                        patch.points[2][0] = points[6];
+                        patch.points[1][0] = points[7];
+                        patch.points[1][1] = points[8];
+                        patch.points[1][2] = points[9];
+                        patch.points[2][2] = points[10];
+                        patch.points[2][1] = points[11];
+                        patch.colors[1][1] = colors[0];
+                        patch.colors[1][0] = colors[1];
+                    }
+                    _ => {
+                        for row in 0..4 {
+                            patch.points[row][3] = previous.points[row][0];
+                        }
+                        patch.colors[0][1] = previous.colors[0][0];
+                        patch.colors[1][1] = previous.colors[1][0];
+                        patch.points[3][2] = points[0];
+                        patch.points[3][1] = points[1];
+                        patch.points[3][0] = points[2];
+                        patch.points[2][0] = points[3];
+                        patch.points[1][0] = points[4];
+                        patch.points[0][0] = points[5];
+                        patch.points[0][1] = points[6];
+                        patch.points[0][2] = points[7];
+                        patch.points[1][1] = points[8];
+                        patch.points[1][2] = points[9];
+                        patch.points[2][2] = points[10];
+                        patch.points[2][1] = points[11];
+                        patch.colors[0][0] = colors[0];
+                        patch.colors[1][0] = colors[1];
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(patch)
+}
+
+fn patch_surface_point(patch: &MeshPatch, u: f64, v: f64) -> Point {
+    let bu = [
+        (1.0 - u) * (1.0 - u) * (1.0 - u),
+        3.0 * (1.0 - u) * (1.0 - u) * u,
+        3.0 * (1.0 - u) * u * u,
+        u * u * u,
+    ];
+    let bv = [
+        (1.0 - v) * (1.0 - v) * (1.0 - v),
+        3.0 * (1.0 - v) * (1.0 - v) * v,
+        3.0 * (1.0 - v) * v * v,
+        v * v * v,
+    ];
+    let mut x = 0.0;
+    let mut y = 0.0;
+    for row in 0..4 {
+        for column in 0..4 {
+            let weight = bu[row] * bv[column];
+            x += weight * patch.points[row][column].x;
+            y += weight * patch.points[row][column].y;
+        }
+    }
+    Point::new(x, y)
+}
+
+fn patch_surface_color(patch: &MeshPatch, u: f64, v: f64) -> Rgba {
+    let weights = [(1.0 - u) * (1.0 - v), (1.0 - u) * v, u * (1.0 - v), u * v];
+    let colors = [
+        patch.colors[0][0],
+        patch.colors[0][1],
+        patch.colors[1][0],
+        patch.colors[1][1],
+    ];
+    let channel = |selector: fn(Rgba) -> u8| {
+        let value = weights
+            .iter()
+            .zip(colors)
+            .map(|(weight, color)| weight * f64::from(selector(color)))
+            .sum::<f64>();
+        value.round().clamp(0.0, 255.0) as u8
+    };
+    Rgba::new(
+        channel(|color| color.r),
+        channel(|color| color.g),
+        channel(|color| color.b),
+        255,
+    )
+}
+
+fn tessellate_patch(patch: &MeshPatch, triangles: &mut Vec<[MeshVertex; 3]>) {
+    const STEPS: usize = 6;
+    for row in 0..STEPS {
+        for column in 0..STEPS {
+            let u0 = row as f64 / STEPS as f64;
+            let u1 = (row + 1) as f64 / STEPS as f64;
+            let v0 = column as f64 / STEPS as f64;
+            let v1 = (column + 1) as f64 / STEPS as f64;
+            let vertex = |u: f64, v: f64| MeshVertex {
+                point: patch_surface_point(patch, u, v),
+                color: patch_surface_color(patch, u, v),
+            };
+            let a = vertex(u0, v0);
+            let b = vertex(u0, v1);
+            let c = vertex(u1, v0);
+            let d = vertex(u1, v1);
+            triangles.push([a, b, c]);
+            triangles.push([b, d, c]);
+        }
+    }
+}
+
+fn shading_patch_mesh_stream(
+    stream: &Stream<'_>,
+    kind: i64,
+    next_asset_id: &Cell<u64>,
+) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    let dict = stream.dict();
+    let bits_coordinate = dict
+        .get::<Object<'_>>(b"BitsPerCoordinate")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(16.0) as usize;
+    let bits_component = dict
+        .get::<Object<'_>>(b"BitsPerComponent")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(8.0) as usize;
+    let bits_flag = dict
+        .get::<Object<'_>>(b"BitsPerFlag")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(2.0) as usize;
+    if bits_coordinate == 0
+        || bits_coordinate > 32
+        || bits_component == 0
+        || bits_component > 32
+        || bits_flag == 0
+        || bits_flag > 8
+    {
+        return None;
+    }
+    let function = dict.get::<Object<'_>>(b"Function");
+    let space = dict
+        .get::<Object<'_>>(b"ColorSpace")
+        .map(|object| color_space_from_object(&object));
+    let components = if function.is_some() {
+        1
+    } else {
+        space.as_ref().map(ColorSpace::components).unwrap_or(1)
+    };
+    let mut decode: Vec<f64> = dict
+        .get::<Array<'_>>(b"Decode")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_default();
+    while decode.len() < 4 + 2 * components {
+        decode.push(if decode.len().is_multiple_of(2) {
+            0.0
+        } else {
+            1.0
+        });
+    }
+    let data = stream.decoded_data().ok()?;
+    let mut reader = MeshBitReader {
+        data: &data,
+        position: 0,
+    };
+    let mut triangles: Vec<[MeshVertex; 3]> = Vec::new();
+    let mut previous: Option<MeshPatch> = None;
+    while reader.position + bits_flag <= data.len() * 8 && triangles.len() < 65_536 {
+        let Some(flag) = reader.read(bits_flag) else {
+            break;
+        };
+        let (point_count, color_count) = match (kind, flag) {
+            (6, 0) => (12, 4),
+            (6, 1..=3) => (8, 2),
+            (7, 0) => (16, 4),
+            (7, 1..=3) => (12, 2),
+            _ => break,
+        };
+        let Some(points) = read_patch_points(&mut reader, point_count, bits_coordinate, &decode)
+        else {
+            break;
+        };
+        let mut colors = Vec::with_capacity(color_count);
+        let mut failed = false;
+        for _ in 0..color_count {
+            let Some(color) = read_mesh_color(
+                &mut reader,
+                bits_component,
+                components,
+                &decode,
+                space.as_ref(),
+                function.as_ref(),
+            ) else {
+                failed = true;
+                break;
+            };
+            colors.push(color);
+        }
+        if failed {
+            break;
+        }
+        let Some(patch) = patch_from_points(kind, flag, previous.as_ref(), &points, &colors) else {
+            break;
+        };
+        tessellate_patch(&patch, &mut triangles);
+        previous = Some(patch);
+    }
+    mesh_image(triangles, dict, next_asset_id)
+}
+
+fn mesh_image(
+    triangles: Vec<[MeshVertex; 3]>,
+    dict: &Dict<'_>,
+    next_asset_id: &Cell<u64>,
+) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
     if triangles.is_empty() {
         return None;
     }
