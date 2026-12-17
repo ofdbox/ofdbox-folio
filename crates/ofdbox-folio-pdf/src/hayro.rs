@@ -7993,6 +7993,11 @@ fn certificate_serial_number(serial: &[u8]) -> Option<String> {
     Some(text)
 }
 
+enum SignerIdentifier {
+    IssuerSerial(Vec<u8>, Vec<u8>),
+    SubjectKey(Vec<u8>),
+}
+
 fn trim_integer(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
@@ -8005,7 +8010,7 @@ fn trim_integer(bytes: &[u8]) -> &[u8] {
     }
 }
 
-fn cms_signer_issuer_serial(contents: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+fn cms_signer_identifier(contents: &[u8]) -> Option<SignerIdentifier> {
     let mut position = 0usize;
     let (tag, content) = der_tlv(contents, &mut position)?;
     if tag != 0x30 {
@@ -8036,6 +8041,9 @@ fn cms_signer_issuer_serial(contents: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     }
     let signer_fields = der_children(signer_info)?;
     let (sid_tag, sid) = signer_fields.get(1)?;
+    if *sid_tag == 0x80 {
+        return Some(SignerIdentifier::SubjectKey(sid.to_vec()));
+    }
     if *sid_tag != 0x30 {
         return None;
     }
@@ -8045,11 +8053,45 @@ fn cms_signer_issuer_serial(contents: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     if *issuer_tag != 0x30 || *serial_tag != 0x02 {
         return None;
     }
-    Some((issuer.to_vec(), trim_integer(serial).to_vec()))
+    Some(SignerIdentifier::IssuerSerial(
+        issuer.to_vec(),
+        trim_integer(serial).to_vec(),
+    ))
+}
+
+fn certificate_subject_key_identifier(tbs_fields: &[(u8, &[u8])]) -> Option<Vec<u8>> {
+    const SUBJECT_KEY_IDENTIFIER_OID: [u8; 3] = [0x55, 0x1d, 0x0e];
+    let (_, extensions) = tbs_fields.iter().find(|(tag, _)| *tag == 0xa3)?;
+    let mut position = 0usize;
+    let (tag, extensions) = der_tlv(extensions, &mut position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    for (extension_tag, extension) in der_children(extensions)? {
+        if extension_tag != 0x30 {
+            continue;
+        }
+        let parts = der_children(extension)?;
+        let Some((type_tag, type_oid)) = parts.first() else {
+            continue;
+        };
+        if *type_tag != 0x06 || *type_oid != SUBJECT_KEY_IDENTIFIER_OID {
+            continue;
+        }
+        let Some((_, value)) = parts.iter().find(|(tag, _)| *tag == 0x04) else {
+            continue;
+        };
+        let mut value_position = 0usize;
+        let (value_tag, key) = der_tlv(value, &mut value_position)?;
+        if value_tag == 0x04 {
+            return Some(key.to_vec());
+        }
+    }
+    None
 }
 
 fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
-    let sid = cms_signer_issuer_serial(contents);
+    let sid = cms_signer_identifier(contents);
     let mut position = 0usize;
     let (tag, content) = der_tlv(contents, &mut position)?;
     if tag != 0x30 {
@@ -8144,10 +8186,17 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
             signature_algorithm,
             public_key_algorithm,
         };
-        if let Some((sid_issuer, sid_serial)) = &sid
-            && sid_issuer.as_slice() == *issuer
-            && sid_serial.as_slice() == trim_integer(serial)
-        {
+        let matches = match &sid {
+            Some(SignerIdentifier::IssuerSerial(sid_issuer, sid_serial)) => {
+                sid_issuer.as_slice() == *issuer && sid_serial.as_slice() == trim_integer(serial)
+            }
+            Some(SignerIdentifier::SubjectKey(key)) => {
+                certificate_subject_key_identifier(&tbs_fields)
+                    .is_some_and(|candidate| candidate == *key)
+            }
+            None => false,
+        };
+        if matches {
             return Some(details);
         }
         if fallback.is_none() {
@@ -8312,7 +8361,7 @@ mod signature_digest_tests {
         out
     }
 
-    fn test_cms(message_digest: &[u8]) -> Vec<u8> {
+    fn test_cms(message_digest: &[u8], use_subject_key: bool) -> Vec<u8> {
         let sha256_oid = [0x60_u8, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
         let message_digest_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
         let digest_algorithm = der_value(0x30, &der_value(0x06, &sha256_oid));
@@ -8349,14 +8398,19 @@ mod signature_digest_tests {
                 ),
             ),
         );
+        let signer_identifier = if use_subject_key {
+            der_value(0x80, b"key-1")
+        } else {
+            der_value(
+                0x30,
+                &[sid_issuer.clone(), der_value(0x02, &[0x01, 0x02, 0xab])].concat(),
+            )
+        };
         let signer_info = der_value(
             0x30,
             &[
                 der_value(0x02, &[1]),
-                der_value(
-                    0x30,
-                    &[sid_issuer.clone(), der_value(0x02, &[0x01, 0x02, 0xab])].concat(),
-                ),
+                signer_identifier,
                 digest_algorithm,
                 der_value(0xa0, &[attribute, signing_time_attribute].concat()),
                 rsa_algorithm.clone(),
@@ -8379,6 +8433,15 @@ mod signature_digest_tests {
         };
         let issuer = sid_issuer;
         let subject = name(b"Test Signer");
+        let ski_extension = der_value(
+            0x30,
+            &[
+                der_value(0x06, &[0x55, 0x1d, 0x0e]),
+                der_value(0x04, &der_value(0x04, b"key-1")),
+            ]
+            .concat(),
+        );
+        let extensions = der_value(0xa3, &der_value(0x30, &ski_extension));
         let tbs_certificate = der_value(
             0x30,
             &[
@@ -8395,6 +8458,7 @@ mod signature_digest_tests {
                 ),
                 subject,
                 der_value(0x30, &rsa_algorithm.clone()),
+                extensions,
             ]
             .concat(),
         );
@@ -8447,7 +8511,7 @@ mod signature_digest_tests {
         hasher.update(b"abc");
         hasher.update(b"defg");
         let digest = hasher.finalize().to_vec();
-        let mut contents = test_cms(&digest);
+        let mut contents = test_cms(&digest, false);
         contents.extend_from_slice(&[0, 0, 0, 0]);
         let signature = SignatureInfo {
             sub_filter: Some("adbe.pkcs7.detached".to_owned()),
@@ -8508,8 +8572,11 @@ mod signature_digest_tests {
         );
         assert_eq!(signature_algorithm.as_deref(), Some("1.2.840.113549.1.1.1"));
         let mut tampered = signature.clone();
-        tampered.contents = test_cms(&[0; 32]);
+        tampered.contents = test_cms(&[0; 32], false);
         assert_eq!(verify_signature_digest(raw, &tampered), Some(false));
+        let ski_contents = test_cms(&digest, true);
+        let ski_certificate = cms_signer_certificate(&ski_contents).expect("ski certificate");
+        assert_eq!(ski_certificate.common_name.as_deref(), Some("Test Signer"));
         let mut unsupported = signature;
         unsupported.sub_filter = Some("adbe.x509.rsa_sha1".to_owned());
         assert_eq!(verify_signature_digest(raw, &unsupported), None);

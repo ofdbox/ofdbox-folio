@@ -123,8 +123,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   dictionaries are exposed on `DocumentInfo` (including byte-range coverage and
   `contents` bytes); detached CMS `messageDigest` values are checked against `/ByteRange`
   bytes with SHA-1/224/256/384/512 and exposed as `digest_matches`; the signer
-  certificate matching the CMS issuer/serial identifier (or the first certificate as a
-  fallback) has its common name, issuer common name, hex serial number and
+  certificate matching the CMS issuer/serial or subjectKeyIdentifier identifier (or
+  the first certificate as a fallback) has its common name, issuer common name, hex serial number and
   `notBefore`/`notAfter` validity dates exposed as `signer_common_name`,
   `signer_issuer_common_name`, `signer_serial_number`, `signer_not_before`,
   `signer_not_after`, `signer_signature_algorithm` and `signer_public_key_algorithm`
