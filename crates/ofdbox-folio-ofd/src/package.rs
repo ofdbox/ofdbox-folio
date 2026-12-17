@@ -92,20 +92,24 @@ impl PackageReader {
         parse: impl Fn(&[u8]) -> Result<T, model_xml::XmlError>,
     ) -> Result<T, OfdError> {
         let bytes = self.read_entry(entry)?;
+        // The typed OFD model trims XML text nodes; keep significant
+        // whitespace at the ends of TextCode content before parsing.
+        let protected = lenient::protect_text_code_whitespace(&bytes);
+        let bytes = protected.as_ref();
         if self.lenient == LenientMode::Always {
-            let (repaired, rules) = lenient::sanitize(entry, &bytes)?;
+            let (repaired, rules) = lenient::sanitize(entry, bytes)?;
             let value = parse(&repaired)
                 .map_err(|error| OfdError::InvalidStructure(format!("{entry}: {error}")))?;
             self.diagnostics.borrow_mut().extend(rules);
             return Ok(value);
         }
-        match parse(&bytes) {
+        match parse(bytes) {
             Ok(value) => Ok(value),
             Err(strict) => {
                 if self.lenient == LenientMode::Off {
                     return Err(OfdError::InvalidStructure(format!("{entry}: {strict}")));
                 }
-                let (repaired, rules) = lenient::sanitize(entry, &bytes)?;
+                let (repaired, rules) = lenient::sanitize(entry, bytes)?;
                 match parse(&repaired) {
                     Ok(value) => {
                         self.diagnostics.borrow_mut().extend(rules);
