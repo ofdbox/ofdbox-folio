@@ -680,6 +680,7 @@ enum PatternPaint {
         paint: Paint,
         path: Arc<Path>,
         transform: Matrix,
+        clip: Option<Arc<Clip>>,
     },
 }
 
@@ -2245,6 +2246,10 @@ fn shading_bbox(shadings: &Dict<'_>, name: &[u8]) -> Option<[f64; 4]> {
         Object::Stream(stream) => stream.dict(),
         _ => return None,
     };
+    shading_bbox_dict(shading)
+}
+
+fn shading_bbox_dict(shading: &Dict<'_>) -> Option<[f64; 4]> {
     let values: Vec<f64> = shading
         .get::<Array<'_>>(b"BBox")?
         .iter::<Object<'_>>()
@@ -2254,6 +2259,34 @@ fn shading_bbox(shadings: &Dict<'_>, name: &[u8]) -> Option<[f64; 4]> {
         return None;
     }
     Some([values[0], values[1], values[2], values[3]])
+}
+
+fn bbox_clip(bbox: [f64; 4], transform: Matrix) -> Arc<Clip> {
+    let (min_x, max_x) = (bbox[0].min(bbox[2]), bbox[0].max(bbox[2]));
+    let (min_y, max_y) = (bbox[1].min(bbox[3]), bbox[1].max(bbox[3]));
+    let mut path = Path::new();
+    for (index, (x, y)) in [
+        (min_x, min_y),
+        (max_x, min_y),
+        (max_x, max_y),
+        (min_x, max_y),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let point = transform.transform_point(Point::new(x, y));
+        let point = Point::new(point.x, point.y);
+        if index == 0 {
+            path.move_to(point);
+        } else {
+            path.line_to(point);
+        }
+    }
+    path.close();
+    Arc::new(Clip {
+        path: Arc::new(path),
+        rule: FillRule::NonZero,
+    })
 }
 
 fn shading_paint(shadings: &Dict<'_>, name: &[u8]) -> Option<(Paint, Arc<Path>, Matrix)> {
@@ -3684,11 +3717,9 @@ fn read_bits(data: &[u8], offset: usize, count: usize) -> Option<u64> {
 }
 
 /// Resolves a PatternType 2 gradient pattern into its paint, extent and transform.
-fn shading_pattern(
-    patterns: &Dict<'_>,
-    name: &[u8],
-    state: &State,
-) -> Option<(Paint, Arc<Path>, Matrix)> {
+type ShadingPattern = (Paint, Arc<Path>, Matrix, Option<Arc<Clip>>);
+
+fn shading_pattern(patterns: &Dict<'_>, name: &[u8], state: &State) -> Option<ShadingPattern> {
     let pattern = patterns.get::<Stream<'_>>(name)?;
     let dict = pattern.dict();
     let kind = dict
@@ -3705,11 +3736,9 @@ fn shading_pattern(
     };
     let (paint, path, shading_matrix) = shading_paint_dict(shading)?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
-    Some((
-        paint,
-        path,
-        shading_matrix.then(pattern_matrix).then(state.ctm),
-    ))
+    let transform = shading_matrix.then(pattern_matrix).then(state.ctm);
+    let clip = shading_bbox_dict(shading).map(|bbox| bbox_clip(bbox, transform));
+    Some((paint, path, transform, clip))
 }
 
 fn shading_stops(shading: &Dict<'_>) -> Option<Vec<GradientStop>> {
@@ -6092,13 +6121,25 @@ fn flush_path(
                     paint,
                     path,
                     transform,
-                } => Element::Path(PathElement {
-                    path: Arc::clone(path),
-                    transform: *transform,
-                    fill: Some(paint.clone()),
-                    stroke: None,
-                    rule: FillRule::NonZero,
-                }),
+                    clip,
+                } => {
+                    let element = Element::Path(PathElement {
+                        path: Arc::clone(path),
+                        transform: *transform,
+                        fill: Some(paint.clone()),
+                        stroke: None,
+                        rule: FillRule::NonZero,
+                    });
+                    if let Some(clip) = clip {
+                        Element::Group(Group {
+                            clip: Some(Arc::clone(clip)),
+                            children: vec![element],
+                            ..Group::default()
+                        })
+                    } else {
+                        element
+                    }
+                }
             };
             push_element(
                 scene,
@@ -6142,13 +6183,25 @@ fn flush_path(
                     paint,
                     path,
                     transform,
-                } => Element::Path(PathElement {
-                    path: Arc::clone(path),
-                    transform: *transform,
-                    fill: Some(paint.clone()),
-                    stroke: None,
-                    rule: FillRule::NonZero,
-                }),
+                    clip,
+                } => {
+                    let element = Element::Path(PathElement {
+                        path: Arc::clone(path),
+                        transform: *transform,
+                        fill: Some(paint.clone()),
+                        stroke: None,
+                        rule: FillRule::NonZero,
+                    });
+                    if let Some(clip) = clip {
+                        Element::Group(Group {
+                            clip: Some(Arc::clone(clip)),
+                            children: vec![element],
+                            ..Group::default()
+                        })
+                    } else {
+                        element
+                    }
+                }
             };
             push_element(
                 scene,
@@ -6508,13 +6561,14 @@ fn execute(
                     ) {
                         state.fill_pattern = Some(pattern);
                         pattern_selected = true;
-                    } else if let Some((paint, path, transform)) =
+                    } else if let Some((paint, path, transform, clip)) =
                         shading_pattern(&resources.patterns, name.as_slice(), state)
                     {
                         state.fill_pattern = Some(PatternPaint::Shading {
                             paint,
                             path,
                             transform,
+                            clip,
                         });
                         pattern_selected = true;
                     }
@@ -6577,13 +6631,14 @@ fn execute(
                     ) {
                         state.stroke_pattern = Some(pattern);
                         pattern_selected = true;
-                    } else if let Some((paint, path, transform)) =
+                    } else if let Some((paint, path, transform, clip)) =
                         shading_pattern(&resources.patterns, name.as_slice(), state)
                     {
                         state.stroke_pattern = Some(PatternPaint::Shading {
                             paint,
                             path,
                             transform,
+                            clip,
                         });
                         pattern_selected = true;
                     }

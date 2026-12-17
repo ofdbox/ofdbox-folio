@@ -678,7 +678,8 @@ fn reads_gradient_patterns_and_shading_matrix() {
             "C0" => vec![1.into(), 0.into(), 0.into()],
             "C1" => vec![0.into(), 0.into(), 1.into()]
         },
-        "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 5.into(), 5.into()]
+        "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 5.into(), 5.into()],
+        "BBox" => vec![0.into(), 0.into(), 5.into(), 5.into()]
     };
     let pattern_id = document.add_object(Stream::new(
         dictionary! {
@@ -737,9 +738,39 @@ fn reads_gradient_patterns_and_shading_matrix() {
             .children
             .iter()
             .find_map(|child| path_clip_depth(child, 0)),
-        Some(1),
-        "pattern fill must be clipped to the fill path"
+        Some(2),
+        "pattern fill must be clipped to the fill path and shading BBox"
     );
+    fn find_gradient_clip_bounds(element: &Element) -> Option<Rect> {
+        match element {
+            Element::Group(group) => {
+                if let Some(clip) = &group.clip
+                    && group.children.iter().any(|child| {
+                        matches!(
+                            child,
+                            Element::Path(path)
+                                if matches!(path.fill, Some(Paint::LinearGradient(_)))
+                        )
+                    })
+                {
+                    return clip.path.bounds();
+                }
+                group.children.iter().find_map(find_gradient_clip_bounds)
+            }
+            _ => None,
+        }
+    }
+    let bbox_bounds = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_gradient_clip_bounds)
+        .expect("shading BBox clip");
+    assert!((bbox_bounds.x - 5.0).abs() < 0.01, "{bbox_bounds:?}");
+    assert!((bbox_bounds.y - 5.0).abs() < 0.01, "{bbox_bounds:?}");
+    assert!((bbox_bounds.width - 10.0).abs() < 0.01, "{bbox_bounds:?}");
+    assert!((bbox_bounds.height - 10.0).abs() < 0.01, "{bbox_bounds:?}");
 }
 
 #[test]
