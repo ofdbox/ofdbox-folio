@@ -3221,3 +3221,56 @@ fn applies_color_key_mask_to_jpeg2000_images() {
         "fully color-keyed JPX image should be transparent"
     );
 }
+
+#[test]
+fn applies_annotation_constant_opacity() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()]
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let annotation_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "FreeText",
+        "Rect" => vec![10.into(), 10.into(), 30.into(), 30.into()],
+        "CA" => 0.5,
+        "AP" => dictionary! { "N" => Object::Reference(appearance_id) }
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set(
+        "Annots",
+        Object::Array(vec![Object::Reference(annotation_id)]),
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let pixels = target.data();
+    let chunks = pixels.as_chunks::<4>().0;
+    let blended = chunks
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && (80..=180).contains(&pixel[1]))
+        .count();
+    let opaque = chunks
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 20 && pixel[2] < 20)
+        .count();
+    assert!(
+        blended > 0,
+        "half-opacity appearance should blend with white"
+    );
+    assert_eq!(opaque, 0, "appearance should not paint fully opaque");
+}

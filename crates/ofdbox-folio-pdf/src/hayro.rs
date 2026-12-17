@@ -409,17 +409,49 @@ fn render_annotations(
             rule: FillRule::NonZero,
         }));
         if let Ok(data) = stream.decoded_data() {
-            execute(
-                &data,
-                &form_resources,
-                &mut state,
-                scene,
-                fonts,
-                next_asset_id,
-                font_cache,
-                font_provider,
-                1,
-            );
+            let opacity = annotation
+                .get::<Object<'_>>(b"CA")
+                .and_then(|object| number_of(&object))
+                .map(|value| value.clamp(0.0, 1.0) as f32)
+                .unwrap_or(1.0);
+            if opacity < 1.0 {
+                let mut appearance_scene = Scene {
+                    size: scene.size,
+                    root: Group::default(),
+                    diagnostics: Vec::new(),
+                };
+                execute(
+                    &data,
+                    &form_resources,
+                    &mut state,
+                    &mut appearance_scene,
+                    fonts,
+                    next_asset_id,
+                    font_cache,
+                    font_provider,
+                    1,
+                );
+                scene.diagnostics.append(&mut appearance_scene.diagnostics);
+                if !appearance_scene.root.children.is_empty() {
+                    scene.root.children.push(Element::Group(Group {
+                        opacity,
+                        children: appearance_scene.root.children,
+                        ..Group::default()
+                    }));
+                }
+            } else {
+                execute(
+                    &data,
+                    &form_resources,
+                    &mut state,
+                    scene,
+                    fonts,
+                    next_asset_id,
+                    font_cache,
+                    font_provider,
+                    1,
+                );
+            }
         }
     }
 }
