@@ -1655,13 +1655,17 @@ fn reads_acroform_fields_and_signatures() {
             Object::String(b"Bob".to_vec(), StringFormat::Literal)
         ]),
         "DV" => Object::String(b"Bob".to_vec(), StringFormat::Literal),
-        "I" => Object::Array(vec![1.into()])
+        "I" => Object::Array(vec![1.into()]),
+        "DA" => Object::String(b"/Helv 12 Tf 0 g".to_vec(), StringFormat::Literal),
+        "Q" => 1,
+        "MaxLen" => 20
     });
     let widget_id = document.add_object(dictionary! {
         "Type" => "Annot",
         "Subtype" => "Widget",
         "Rect" => vec![10.into(), 20.into(), 110.into(), 70.into()],
         "AS" => "On",
+        "MK" => dictionary! { "R" => 90 },
         "Parent" => Object::Reference(text_field)
     });
     document
@@ -1731,11 +1735,18 @@ fn reads_acroform_fields_and_signatures() {
     );
     assert_eq!(info.form_fields[0].default_value.as_deref(), Some("Bob"));
     assert_eq!(info.form_fields[0].selected_indices, vec![1]);
+    assert_eq!(
+        info.form_fields[0].default_appearance.as_deref(),
+        Some("/Helv 12 Tf 0 g")
+    );
+    assert_eq!(info.form_fields[0].quadding, Some(1));
+    assert_eq!(info.form_fields[0].max_length, Some(20));
     assert_eq!(info.form_fields[0].widgets.len(), 1);
     let widget = &info.form_fields[0].widgets[0];
     assert_eq!(widget.page, Some(0));
     assert_eq!(widget.rect, Rect::new(10.0, 20.0, 100.0, 50.0));
     assert_eq!(widget.appearance_state.as_deref(), Some("On"));
+    assert_eq!(widget.rotation, 90);
     assert!(info.form_fields[1].widgets.is_empty());
     assert_eq!(info.annotations.len(), 2);
     let widget_annotation = &info.annotations[0];

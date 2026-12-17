@@ -248,7 +248,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         let mut count = 0;
         for field in fields.iter::<Dict<'_>>() {
             read_form_field(
-                &field, "", None, 0, &widgets, &mut data, &mut seen, &mut count, 0,
+                &field, "", None, 0, None, None, &widgets, &mut data, &mut seen, &mut count, 0,
             );
         }
     }
@@ -371,12 +371,19 @@ fn page_annotations(
             if subtype == "Widget"
                 && let Some(id) = annotation.obj_id()
             {
+                let rotation = annotation
+                    .get::<Dict<'_>>(b"MK")
+                    .and_then(|appearance| appearance.get::<Object<'_>>(b"R"))
+                    .and_then(|object| number_of_object(&object))
+                    .map(|value| value as i64)
+                    .unwrap_or(0);
                 widgets.insert(
                     id,
                     FormFieldWidgetInfo {
                         page: Some(index),
                         rect,
                         appearance_state,
+                        rotation,
                     },
                 );
             }
@@ -412,6 +419,8 @@ fn read_form_field(
     prefix: &str,
     inherited_kind: Option<&str>,
     inherited_flags: i64,
+    inherited_da: Option<&str>,
+    inherited_quadding: Option<i64>,
     widgets: &HashMap<ObjectIdentifier, FormFieldWidgetInfo>,
     data: &mut CatalogData,
     seen: &mut HashSet<ObjectIdentifier>,
@@ -480,6 +489,19 @@ fn read_form_field(
                 .collect()
         })
         .unwrap_or_default();
+    let default_appearance = field
+        .get::<Object<'_>>(b"DA")
+        .and_then(|object| pdf_object_text(&object))
+        .or_else(|| inherited_da.map(str::to_owned));
+    let quadding = field
+        .get::<Object<'_>>(b"Q")
+        .and_then(|object| number_of_object(&object))
+        .map(|value| value as i64)
+        .or(inherited_quadding);
+    let max_length = field
+        .get::<Object<'_>>(b"MaxLen")
+        .and_then(|object| number_of_object(&object))
+        .map(|value| value as i64);
     let mut field_widgets = Vec::new();
     if field
         .get::<Name<'_>>(b"Subtype")
@@ -512,6 +534,9 @@ fn read_form_field(
             options,
             default_value,
             selected_indices,
+            default_appearance: default_appearance.clone(),
+            quadding,
+            max_length,
             widgets: field_widgets,
         });
     }
@@ -530,6 +555,8 @@ fn read_form_field(
                 &name,
                 kind.as_deref(),
                 flags,
+                default_appearance.as_deref(),
+                quadding,
                 widgets,
                 data,
                 seen,

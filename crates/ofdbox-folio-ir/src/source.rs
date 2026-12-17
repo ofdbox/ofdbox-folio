@@ -111,6 +111,12 @@ pub struct FormFieldInfo {
     pub default_value: Option<String>,
     /// Selected choice indices (`/I`).
     pub selected_indices: Vec<i64>,
+    /// Default appearance string (`/DA`).
+    pub default_appearance: Option<String>,
+    /// Quadding/alignment (`/Q`).
+    pub quadding: Option<i64>,
+    /// Maximum text field length (`/MaxLen`).
+    pub max_length: Option<i64>,
     /// Widget annotations attached to the field.
     pub widgets: Vec<FormFieldWidgetInfo>,
 }
@@ -124,6 +130,8 @@ pub struct FormFieldWidgetInfo {
     pub rect: Rect,
     /// Current appearance state (`/AS`).
     pub appearance_state: Option<String>,
+    /// Widget rotation in degrees (`/MK /R`).
+    pub rotation: i64,
 }
 
 /// Metadata for one digital signature dictionary.
