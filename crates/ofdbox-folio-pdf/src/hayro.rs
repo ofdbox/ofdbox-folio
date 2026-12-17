@@ -1400,7 +1400,17 @@ fn lookup_curve(table: &[f64], value: f64) -> f64 {
 }
 
 fn icc_lut_color_space(data: &[u8]) -> Option<ColorSpace> {
-    let tag = icc_tag(data, b"A2B0")?;
+    for tag_name in [b"A2B0", b"A2B1", b"A2B2"] {
+        if let Some(tag) = icc_tag(data, tag_name)
+            && let Some(space) = icc_lut_tag_space(data, tag)
+        {
+            return Some(space);
+        }
+    }
+    None
+}
+
+fn icc_lut_tag_space(data: &[u8], tag: &[u8]) -> Option<ColorSpace> {
     let kind = tag.get(0..4)?;
     if kind == b"mAB " {
         return icc_lut_ab_space(data, tag);
@@ -1533,7 +1543,8 @@ fn icc_lut_ab_space(data: &[u8], tag: &[u8]) -> Option<ColorSpace> {
     let m_offset = be_u32(tag, 20)? as usize;
     let clut_offset = be_u32(tag, 24)? as usize;
     let a_offset = be_u32(tag, 28)? as usize;
-    if clut_offset == 0 {
+    let has_clut = clut_offset != 0;
+    if !has_clut && inputs != outputs {
         return None;
     }
     let matrix = if matrix_offset == 0 {
@@ -1550,33 +1561,51 @@ fn icc_lut_ab_space(data: &[u8], tag: &[u8]) -> Option<ColorSpace> {
             .any(|(left, right)| (*left - right).abs() > 1.0e-6)
             .then_some(values)
     };
-    let input_tables = icc_curve_array(tag, a_offset, inputs)?;
-    let middle_tables = icc_curve_array(tag, m_offset, outputs)?;
-    let output_tables = icc_curve_array(tag, b_offset, outputs)?;
-    let grid = usize::from(*tag.get(clut_offset)?);
-    if grid < 2 {
-        return None;
-    }
-    let precision = usize::from(*tag.get(clut_offset + 1)?);
-    let (bits, max) = match precision {
-        1 => (8u32, 255.0),
-        2 => (16u32, 65535.0),
-        _ => return None,
+    let input_tables = if a_offset == 0 {
+        vec![Vec::new(); inputs]
+    } else {
+        icc_curve_array(tag, a_offset, inputs)?
     };
-    let count = grid
-        .checked_pow(u32::try_from(inputs).ok()?)?
-        .checked_mul(outputs)?;
-    let data_offset = clut_offset + 2;
-    let clut: Vec<f64> = (0..count)
-        .map(|index| {
-            let raw = if bits == 8 {
-                f64::from(*tag.get(data_offset + index)?)
-            } else {
-                f64::from(be_u16(tag, data_offset + index * 2)?)
-            };
-            Some(raw / max)
-        })
-        .collect::<Option<_>>()?;
+    let middle_count = if has_clut { outputs } else { inputs };
+    let middle_tables = if m_offset == 0 {
+        None
+    } else {
+        Some(icc_curve_array(tag, m_offset, middle_count)?)
+    };
+    let output_tables = if b_offset == 0 {
+        vec![Vec::new(); outputs]
+    } else {
+        icc_curve_array(tag, b_offset, outputs)?
+    };
+    let (grid, clut) = if has_clut {
+        let grid = usize::from(*tag.get(clut_offset)?);
+        if grid < 2 {
+            return None;
+        }
+        let precision = usize::from(*tag.get(clut_offset + 1)?);
+        let (bits, max) = match precision {
+            1 => (8u32, 255.0),
+            2 => (16u32, 65535.0),
+            _ => return None,
+        };
+        let count = grid
+            .checked_pow(u32::try_from(inputs).ok()?)?
+            .checked_mul(outputs)?;
+        let data_offset = clut_offset + 2;
+        let clut: Vec<f64> = (0..count)
+            .map(|index| {
+                let raw = if bits == 8 {
+                    f64::from(*tag.get(data_offset + index)?)
+                } else {
+                    f64::from(be_u16(tag, data_offset + index * 2)?)
+                };
+                Some(raw / max)
+            })
+            .collect::<Option<_>>()?;
+        (grid, Some(clut))
+    } else {
+        (2, None)
+    };
     let pcs_lab = data.get(20..24) == Some(b"Lab ");
     Some(ColorSpace::IccLut {
         components: inputs,
@@ -1587,8 +1616,8 @@ fn icc_lut_ab_space(data: &[u8], tag: &[u8]) -> Option<ColorSpace> {
             matrix,
             matrix_after_clut: true,
             input_tables,
-            middle_tables: Some(middle_tables),
-            clut: Some(clut),
+            middle_tables,
+            clut,
             output_tables,
             xyz_scale: 1.0,
             pcs_lab,

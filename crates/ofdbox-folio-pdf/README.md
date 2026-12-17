@@ -36,7 +36,7 @@ shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x
 image, with shading
 matrices, linear and concentric radial `/Extend` bounds and sampled/stitching functions;
 tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, CalGray/CalRGB,
-matrix/TRC and Clut8/Clut16/lutAtoB A2B0 ICCBased, Indexed, Pattern fill and PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
+matrix/TRC and A2B0/A2B1/A2B2 Clut8/Clut16/lutAtoB ICCBased, Indexed, Pattern fill and PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation; info-dictionary metadata (title,
 author, subject, keywords, creator, creation/modification dates with UTC offsets and
@@ -79,9 +79,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   paint without those effects and record an `Unsupported` diagnostic.
 - Colour support is approximate: DeviceN with other tint-transform types is not handled;
   ICC matrix/TRC RGB and gray profiles are converted through XYZ with Bradford
-  adaptation for fills, strokes, shadings and images, and Clut8/Clut16 A2B0 or
-  lutAtoBType (`mAB `) LUT profiles with Lab or XYZ PCS are converted for up to four
-  input channels; other LUT encodings fall back to `/Alternate` or component count.
+  adaptation for fills, strokes, shadings and images, and A2B0/A2B1/A2B2 Clut8/Clut16
+  or lutAtoBType (`mAB `, including curve-only stages) LUT profiles with Lab or XYZ PCS
+  are converted for up to four input channels; other LUT encodings fall back to
+  `/Alternate` or component count.
   CMYK/spot colours use the simple
   device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with PostScript calculator or Type 0 sampled tint transforms
