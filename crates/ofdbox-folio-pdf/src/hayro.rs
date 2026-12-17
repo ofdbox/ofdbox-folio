@@ -1507,18 +1507,358 @@ fn shading_type1_dict(
     ))
 }
 
+fn shading_raster_object(
+    object: &Object<'_>,
+    next_asset_id: &Cell<u64>,
+) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    let (dict, stream) = match object {
+        Object::Dict(dictionary) => (dictionary, None),
+        Object::Stream(stream) => (stream.dict(), Some(stream)),
+        _ => return None,
+    };
+    let kind = dict
+        .get::<Object<'_>>(b"ShadingType")
+        .and_then(|object| number_of(&object))? as i64;
+    if kind == 4 || kind == 5 {
+        return shading_mesh_stream(stream?, kind, next_asset_id);
+    }
+    shading_type1_dict(dict, next_asset_id)
+}
+
+#[derive(Clone, Copy)]
+struct MeshVertex {
+    point: Point,
+    color: Rgba,
+}
+
+struct MeshBitReader<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl MeshBitReader<'_> {
+    fn read(&mut self, bits: usize) -> Option<u64> {
+        let value = read_bits(self.data, self.position, bits)?;
+        self.position = self.position.checked_add(bits)?;
+        Some(value)
+    }
+}
+
+fn read_mesh_vertex(
+    reader: &mut MeshBitReader<'_>,
+    bits_coordinate: usize,
+    bits_component: usize,
+    components: usize,
+    decode: &[f64],
+    space: Option<&ColorSpace>,
+    function: Option<&Object<'_>>,
+) -> Option<MeshVertex> {
+    let max_coordinate = ((1_u64 << bits_coordinate) - 1) as f64;
+    let x =
+        decode[0] + reader.read(bits_coordinate)? as f64 / max_coordinate * (decode[1] - decode[0]);
+    let y =
+        decode[2] + reader.read(bits_coordinate)? as f64 / max_coordinate * (decode[3] - decode[2]);
+    let max_component = ((1_u64 << bits_component) - 1) as f64;
+    let mut values = Vec::with_capacity(components);
+    for index in 0..components {
+        let raw = reader.read(bits_component)? as f64 / max_component;
+        let lower = decode.get(4 + 2 * index).copied().unwrap_or(0.0);
+        let upper = decode.get(5 + 2 * index).copied().unwrap_or(1.0);
+        values.push(lower + raw * (upper - lower));
+    }
+    let color = if let Some(function) = function {
+        let mapped = sample_function_at(function, values.first().copied().unwrap_or(0.0))?;
+        match space {
+            Some(space) => {
+                rgba_for_space(space, &mapped).or_else(|| rgba_from_components(&mapped))?
+            }
+            None => rgba_from_components(&mapped)?,
+        }
+    } else {
+        match space {
+            Some(space) => {
+                rgba_for_space(space, &values).or_else(|| rgba_from_components(&values))?
+            }
+            None => rgba_from_components(&values)?,
+        }
+    };
+    Some(MeshVertex {
+        point: Point::new(x, y),
+        color,
+    })
+}
+
+fn shading_mesh_stream(
+    stream: &Stream<'_>,
+    kind: i64,
+    next_asset_id: &Cell<u64>,
+) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    let dict = stream.dict();
+    let bits_coordinate = dict
+        .get::<Object<'_>>(b"BitsPerCoordinate")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(16.0) as usize;
+    let bits_component = dict
+        .get::<Object<'_>>(b"BitsPerComponent")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(8.0) as usize;
+    let bits_flag = dict
+        .get::<Object<'_>>(b"BitsPerFlag")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(2.0) as usize;
+    if bits_coordinate == 0
+        || bits_coordinate > 32
+        || bits_component == 0
+        || bits_component > 32
+        || bits_flag == 0
+        || bits_flag > 8
+    {
+        return None;
+    }
+    let function = dict.get::<Object<'_>>(b"Function");
+    let space = dict
+        .get::<Object<'_>>(b"ColorSpace")
+        .map(|object| color_space_from_object(&object));
+    let components = if function.is_some() {
+        1
+    } else {
+        space.as_ref().map(ColorSpace::components).unwrap_or(1)
+    };
+    let mut decode: Vec<f64> = dict
+        .get::<Array<'_>>(b"Decode")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of(&object))
+                .collect()
+        })
+        .unwrap_or_default();
+    while decode.len() < 4 + 2 * components {
+        decode.push(if decode.len().is_multiple_of(2) {
+            0.0
+        } else {
+            1.0
+        });
+    }
+    if decode.len() < 4 + 2 * components {
+        return None;
+    }
+    let data = stream.decoded_data().ok()?;
+    let mut reader = MeshBitReader {
+        data: &data,
+        position: 0,
+    };
+    let mut triangles: Vec<[MeshVertex; 3]> = Vec::new();
+    if kind == 4 {
+        let mut previous: Option<[MeshVertex; 3]> = None;
+        while reader.position + bits_flag <= data.len() * 8 {
+            let Some(flag) = reader.read(bits_flag) else {
+                break;
+            };
+            if flag == 0 {
+                let Some(first) = read_mesh_vertex(
+                    &mut reader,
+                    bits_coordinate,
+                    bits_component,
+                    components,
+                    &decode,
+                    space.as_ref(),
+                    function.as_ref(),
+                ) else {
+                    break;
+                };
+                if reader.read(bits_flag).is_none() {
+                    break;
+                }
+                let Some(second) = read_mesh_vertex(
+                    &mut reader,
+                    bits_coordinate,
+                    bits_component,
+                    components,
+                    &decode,
+                    space.as_ref(),
+                    function.as_ref(),
+                ) else {
+                    break;
+                };
+                if reader.read(bits_flag).is_none() {
+                    break;
+                }
+                let Some(third) = read_mesh_vertex(
+                    &mut reader,
+                    bits_coordinate,
+                    bits_component,
+                    components,
+                    &decode,
+                    space.as_ref(),
+                    function.as_ref(),
+                ) else {
+                    break;
+                };
+                let triangle = [first, second, third];
+                triangles.push(triangle);
+                previous = Some(triangle);
+            } else if flag == 1 || flag == 2 {
+                let Some(previous_triangle) = previous else {
+                    break;
+                };
+                let Some(vertex) = read_mesh_vertex(
+                    &mut reader,
+                    bits_coordinate,
+                    bits_component,
+                    components,
+                    &decode,
+                    space.as_ref(),
+                    function.as_ref(),
+                ) else {
+                    break;
+                };
+                let triangle = if flag == 1 {
+                    [previous_triangle[1], previous_triangle[2], vertex]
+                } else {
+                    [previous_triangle[0], previous_triangle[2], vertex]
+                };
+                triangles.push(triangle);
+                previous = Some(triangle);
+            } else {
+                break;
+            }
+            if triangles.len() >= 65_536 {
+                break;
+            }
+        }
+    } else {
+        let vertices_per_row = dict
+            .get::<Object<'_>>(b"VerticesPerRow")
+            .and_then(|object| number_of(&object))?
+            .max(2.0) as usize;
+        let mut vertices = Vec::new();
+        while vertices.len() < 65_536 {
+            let Some(vertex) = read_mesh_vertex(
+                &mut reader,
+                bits_coordinate,
+                bits_component,
+                components,
+                &decode,
+                space.as_ref(),
+                function.as_ref(),
+            ) else {
+                break;
+            };
+            vertices.push(vertex);
+        }
+        let rows = vertices.len() / vertices_per_row;
+        if rows >= 2 {
+            for row in 0..rows - 1 {
+                for column in 0..vertices_per_row - 1 {
+                    let a = vertices[row * vertices_per_row + column];
+                    let b = vertices[row * vertices_per_row + column + 1];
+                    let c = vertices[(row + 1) * vertices_per_row + column];
+                    let d = vertices[(row + 1) * vertices_per_row + column + 1];
+                    triangles.push([a, b, c]);
+                    triangles.push([b, d, c]);
+                }
+            }
+        }
+    }
+    if triangles.is_empty() {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for triangle in &triangles {
+        for vertex in triangle {
+            min_x = min_x.min(vertex.point.x);
+            min_y = min_y.min(vertex.point.y);
+            max_x = max_x.max(vertex.point.x);
+            max_y = max_y.max(vertex.point.y);
+        }
+    }
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if !(width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let (image_width, image_height) = if width >= height {
+        (
+            64_u32,
+            ((64.0 * height / width).round() as u32).clamp(1, 64),
+        )
+    } else {
+        (
+            ((64.0 * width / height).round() as u32).clamp(1, 64),
+            64_u32,
+        )
+    };
+    let mut rgba = vec![0_u8; (image_width * image_height * 4) as usize];
+    for py in 0..image_height {
+        for px in 0..image_width {
+            let x = min_x + (f64::from(px) + 0.5) / f64::from(image_width) * width;
+            let y = max_y - (f64::from(py) + 0.5) / f64::from(image_height) * height;
+            for triangle in &triangles {
+                let [a, b, c] = triangle;
+                let denominator = (b.point.y - c.point.y) * (a.point.x - c.point.x)
+                    + (c.point.x - b.point.x) * (a.point.y - c.point.y);
+                if denominator.abs() < 1.0e-12 {
+                    continue;
+                }
+                let wa = ((b.point.y - c.point.y) * (x - c.point.x)
+                    + (c.point.x - b.point.x) * (y - c.point.y))
+                    / denominator;
+                let wb = ((c.point.y - a.point.y) * (x - c.point.x)
+                    + (a.point.x - c.point.x) * (y - c.point.y))
+                    / denominator;
+                let wc = 1.0 - wa - wb;
+                if wa < -1.0e-6 || wb < -1.0e-6 || wc < -1.0e-6 {
+                    continue;
+                }
+                let interpolate = |channel: fn(Rgba) -> u8| {
+                    let value = wa * f64::from(channel(a.color))
+                        + wb * f64::from(channel(b.color))
+                        + wc * f64::from(channel(c.color));
+                    value.round().clamp(0.0, 255.0) as u8
+                };
+                let start = ((py * image_width + px) * 4) as usize;
+                rgba[start] = interpolate(|color| color.r);
+                rgba[start + 1] = interpolate(|color| color.g);
+                rgba[start + 2] = interpolate(|color| color.b);
+                rgba[start + 3] = 255;
+                break;
+            }
+        }
+    }
+    let png = encode_png_rgba(image_width, image_height, &rgba);
+    let id = next_asset_id.get() + 1;
+    next_asset_id.set(id);
+    let image = Arc::new(
+        ImageAsset::new(ImageFormat::Png, Arc::from(png), image_width, image_height)
+            .with_id(AssetId::new(id)),
+    );
+    let matrix = matrix_from_dict(dict, b"Matrix");
+    let local = Matrix::new(
+        width / f64::from(image_width),
+        0.0,
+        0.0,
+        -height / f64::from(image_height),
+        min_x,
+        max_y,
+    );
+    Some((
+        image,
+        Rect::new(0.0, 0.0, f64::from(image_width), f64::from(image_height)),
+        local.then(matrix),
+    ))
+}
+
 fn shading_type1(
     shadings: &Dict<'_>,
     name: &[u8],
     next_asset_id: &Cell<u64>,
 ) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
     let object = shadings.get::<Object<'_>>(name)?;
-    let shading = match &object {
-        Object::Dict(dictionary) => dictionary,
-        Object::Stream(stream) => stream.dict(),
-        _ => return None,
-    };
-    shading_type1_dict(shading, next_asset_id)
+    shading_raster_object(&object, next_asset_id)
 }
 
 fn shading_type1_pattern(
@@ -1536,12 +1876,7 @@ fn shading_type1_pattern(
         return None;
     }
     let shading_object = dict.get::<Object<'_>>(b"Shading")?;
-    let shading = match &shading_object {
-        Object::Dict(dictionary) => dictionary,
-        Object::Stream(stream) => stream.dict(),
-        _ => return None,
-    };
-    let (image, rect, transform) = shading_type1_dict(shading, next_asset_id)?;
+    let (image, rect, transform) = shading_raster_object(&shading_object, next_asset_id)?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
     let transform = transform.then(pattern_matrix).then(state.ctm);
     let group = Group {

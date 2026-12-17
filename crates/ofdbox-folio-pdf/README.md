@@ -29,8 +29,9 @@ let bytes = write_fixed(&fixed, &PdfOptions::default())?;
 Paths with line width, cap, join, miter limit and dashes (including `ExtGState` line state);
 text (Identity-H and simple fonts, `ToUnicode`, text render modes, character spacing,
 horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
-`sh` and PatternType 2 shadings: axial/radial gradients and type-1 function shadings
-sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), with shading
+`sh` and PatternType 2 shadings: axial/radial gradients, type-1 function shadings
+sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and free-form
+Gouraud triangle meshes (types 4-5) sampled into a 64x64 image, with shading
 matrices, linear and concentric radial `/Extend` bounds and sampled/stitching functions;
 tiling patterns and PatternType 2 gradient patterns; Lab, Indexed, Pattern fill and
 PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
@@ -52,8 +53,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - PatternType 1 tiling patterns use `XStep`/`YStep`, `BBox` and the pattern matrix, but the
   expansion is capped at 4096 tiles (falling back to one tile). ShadingType 1 is sampled at
   32x32 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
-  per sample); other two-input shading functions and mesh shadings (types 4-7) are not
-  read. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
+  per sample); other two-input shading functions and mesh shadings (types 6-7) are not
+  read, while free-form Gouraud triangle meshes (types 4-5) are sampled into a 64x64
+  image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
   large radius), while non-concentric radial cases still pad. Pattern fills are clipped to
   the fill path, but patterned strokes are not implemented.
