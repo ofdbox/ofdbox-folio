@@ -28,7 +28,8 @@ let bytes = write_fixed(&fixed, &PdfOptions::default())?;
 
 Paths with line width, cap, join, miter limit and dashes (including `ExtGState` line state);
 text (Identity-H and simple fonts, `ToUnicode`, text render modes including glyph clipping,
-character spacing, horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
+character spacing, horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000,
+calibrated/ICC matrix colour and `/SMask`/`/Mask`);
 `sh` and PatternType 2 shadings: axial/radial gradients, type-1 function shadings
 sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and mesh
 shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x64
@@ -74,8 +75,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   paint without those effects and record an `Unsupported` diagnostic.
 - Colour support is approximate: DeviceN with other tint-transform types is not handled;
   ICC matrix/TRC RGB and gray profiles are converted through XYZ with Bradford
-  adaptation, while LUT/CMYK ICC profiles fall back to `/Alternate` or component count
-  and ICCBased images still use their component count. CMYK/spot colours use the simple
+  adaptation for fills, strokes, shadings and images, while LUT/CMYK ICC profiles fall
+  back to `/Alternate` or component count. CMYK/spot colours use the simple
   device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with PostScript calculator or Type 0 sampled tint transforms
   are supported, and separation tints resolve through their alternate space.

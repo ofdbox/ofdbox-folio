@@ -942,6 +942,73 @@ fn color_space_from_object(object: &Object<'_>) -> ColorSpace {
     }
 }
 
+fn calibrated_color_space(array: &Array<'_>, first: &Name<'_>) -> ColorSpace {
+    let dict = match array.iter::<Object<'_>>().nth(1) {
+        Some(Object::Dict(dict)) => Some(dict),
+        _ => None,
+    };
+    let numbers = |key: &[u8]| -> Vec<f64> {
+        dict.as_ref()
+            .and_then(|dict| dict.get::<Array<'_>>(key))
+            .map(|array| {
+                array
+                    .iter::<Object<'_>>()
+                    .filter_map(|object| number_of(&object))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let white_values = numbers(b"WhitePoint");
+    let white = if white_values.len() >= 3 {
+        [white_values[0], white_values[1], white_values[2]]
+    } else {
+        [0.9505, 1.0, 1.089]
+    };
+    if first.as_ref() == b"CalGray" {
+        let gamma = dict
+            .as_ref()
+            .and_then(|dict| dict.get::<Object<'_>>(b"Gamma"))
+            .and_then(|object| number_of(&object))
+            .unwrap_or(1.0);
+        ColorSpace::CalGray {
+            white,
+            curve: ToneCurve::Gamma(gamma),
+        }
+    } else {
+        let gamma_values = numbers(b"Gamma");
+        let gamma = if gamma_values.len() >= 3 {
+            [gamma_values[0], gamma_values[1], gamma_values[2]]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let matrix_values = numbers(b"Matrix");
+        let matrix = if matrix_values.len() >= 9 {
+            [
+                matrix_values[0],
+                matrix_values[1],
+                matrix_values[2],
+                matrix_values[3],
+                matrix_values[4],
+                matrix_values[5],
+                matrix_values[6],
+                matrix_values[7],
+                matrix_values[8],
+            ]
+        } else {
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        };
+        ColorSpace::CalRgb {
+            white,
+            curves: [
+                ToneCurve::Gamma(gamma[0]),
+                ToneCurve::Gamma(gamma[1]),
+                ToneCurve::Gamma(gamma[2]),
+            ],
+            matrix,
+        }
+    }
+}
+
 fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
     let Some(first) = array.iter::<Name<'_>>().next() else {
         return ColorSpace::Rgb;
@@ -1026,72 +1093,7 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
                 ColorSpace::Gray
             }
         }
-        b"CalGray" | b"CalRGB" => {
-            let dict = match array.iter::<Object<'_>>().nth(1) {
-                Some(Object::Dict(dict)) => Some(dict),
-                _ => None,
-            };
-            let numbers = |key: &[u8]| -> Vec<f64> {
-                dict.as_ref()
-                    .and_then(|dict| dict.get::<Array<'_>>(key))
-                    .map(|array| {
-                        array
-                            .iter::<Object<'_>>()
-                            .filter_map(|object| number_of(&object))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let white_values = numbers(b"WhitePoint");
-            let white = if white_values.len() >= 3 {
-                [white_values[0], white_values[1], white_values[2]]
-            } else {
-                [0.9505, 1.0, 1.089]
-            };
-            if first.as_ref() == b"CalGray" {
-                let gamma = dict
-                    .as_ref()
-                    .and_then(|dict| dict.get::<Object<'_>>(b"Gamma"))
-                    .and_then(|object| number_of(&object))
-                    .unwrap_or(1.0);
-                ColorSpace::CalGray {
-                    white,
-                    curve: ToneCurve::Gamma(gamma),
-                }
-            } else {
-                let gamma_values = numbers(b"Gamma");
-                let gamma = if gamma_values.len() >= 3 {
-                    [gamma_values[0], gamma_values[1], gamma_values[2]]
-                } else {
-                    [1.0, 1.0, 1.0]
-                };
-                let matrix_values = numbers(b"Matrix");
-                let matrix = if matrix_values.len() >= 9 {
-                    [
-                        matrix_values[0],
-                        matrix_values[1],
-                        matrix_values[2],
-                        matrix_values[3],
-                        matrix_values[4],
-                        matrix_values[5],
-                        matrix_values[6],
-                        matrix_values[7],
-                        matrix_values[8],
-                    ]
-                } else {
-                    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-                };
-                ColorSpace::CalRgb {
-                    white,
-                    curves: [
-                        ToneCurve::Gamma(gamma[0]),
-                        ToneCurve::Gamma(gamma[1]),
-                        ToneCurve::Gamma(gamma[2]),
-                    ],
-                    matrix,
-                }
-            }
-        }
+        b"CalGray" | b"CalRGB" => calibrated_color_space(array, &first),
         b"ICCBased" => array
             .iter::<Object<'_>>()
             .nth(1)
@@ -4384,6 +4386,7 @@ enum ImageColorSpace {
     Icc {
         components: u32,
     },
+    Color(Box<ColorSpace>),
 }
 
 impl ImageColorSpace {
@@ -4393,6 +4396,7 @@ impl ImageColorSpace {
             Self::Rgb => 3,
             Self::Cmyk => 4,
             Self::Icc { components } => *components,
+            Self::Color(space) => space.components() as u32,
         }
     }
 }
@@ -4407,6 +4411,9 @@ fn image_color_space_from_object(object: &Object<'_>) -> Option<ImageColorSpace>
         Object::Name(name) => image_color_space_from_name(name.as_ref()),
         Object::Array(array) => image_color_space_from_array(array),
         Object::Stream(stream) => {
+            if let Some(space) = icc_color_space(stream) {
+                return Some(ImageColorSpace::Color(Box::new(space)));
+            }
             let components = stream
                 .dict()
                 .get::<Object<'_>>(b"N")
@@ -4474,10 +4481,14 @@ fn image_color_space_from_array(array: &Array<'_>) -> Option<ImageColorSpace> {
                 .get::<Object<'_>>(b"N")
                 .and_then(|object| number_of(&object))
                 .unwrap_or(3.0) as u32;
+            if let Some(space) = icc_color_space(&stream) {
+                return Some(ImageColorSpace::Color(Box::new(space)));
+            }
             Some(ImageColorSpace::Icc { components })
         }
-        b"CalGray" => Some(ImageColorSpace::Gray),
-        b"CalRGB" => Some(ImageColorSpace::Rgb),
+        b"CalGray" | b"CalRGB" => Some(ImageColorSpace::Color(Box::new(calibrated_color_space(
+            array, &first,
+        )))),
         _ => image_color_space_from_name(first.as_ref()),
     }
 }
@@ -4608,6 +4619,16 @@ fn index_to_rgb(space: &ImageColorSpace, lookup: &[u8], index: usize) -> [u8; 4]
                 ]
             }
         },
+        ImageColorSpace::Color(space) => {
+            let components = space.components();
+            let base = index * components;
+            let values: Vec<f64> = (0..components)
+                .map(|offset| f64::from(lookup.get(base + offset).copied().unwrap_or(0)) / 255.0)
+                .collect();
+            rgba_for_space(space, &values)
+                .map(|color| [color.r, color.g, color.b, color.a])
+                .unwrap_or([0, 0, 0, 255])
+        }
         ImageColorSpace::Indexed { .. } => [0, 0, 0, 255],
     }
 }
@@ -4683,6 +4704,15 @@ fn image_to_rgba(
                     rgba.extend_from_slice(&[r, g, b, 255]);
                 }
             },
+            ImageColorSpace::Color(space) => {
+                let values: Vec<f64> = (0..space.components())
+                    .map(|index| {
+                        f64::from(decode_component(sample[index], max, decode, index)) / 255.0
+                    })
+                    .collect();
+                let color = rgba_for_space(space, &values).unwrap_or(Rgba::new(0, 0, 0, 255));
+                rgba.extend_from_slice(&[color.r, color.g, color.b, color.a]);
+            }
         }
         let _ = pixel;
     }

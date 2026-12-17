@@ -2272,3 +2272,60 @@ fn converts_icc_matrix_profile_colors() {
         "{color:?}"
     );
 }
+
+#[test]
+fn converts_icc_profile_images() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let profile_id = document.add_object(Stream::new(
+        dictionary! { "N" => 3 },
+        build_icc_matrix_profile(),
+    ));
+    let image_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec()),
+                Object::Reference(profile_id)
+            ])
+        },
+        vec![246, 255, 210],
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q 10 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let pixels = target.data();
+    let width = usize::from(target.width());
+    let height = usize::from(target.height());
+    let index = ((height / 2) * width + width / 2) * 4;
+    assert!(
+        pixels[index] >= 245 && pixels[index + 1] >= 245 && pixels[index + 2] >= 245,
+        "ICC image pixel: {:?}",
+        &pixels[index..index + 4]
+    );
+}
