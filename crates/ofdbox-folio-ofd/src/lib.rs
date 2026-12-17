@@ -206,6 +206,8 @@ impl OfdDocument {
             page_count: pages.len(),
             outline: outline::build_outline(&document.data, &pages),
             attachments: attachments.info.clone(),
+            form_fields: Vec::new(),
+            signatures: Vec::new(),
         };
         Ok(Self {
             reader,

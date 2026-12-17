@@ -38,6 +38,34 @@ pub struct DocumentInfo {
     pub outline: Vec<OutlineItem>,
     /// Attachment metadata.
     pub attachments: Vec<AttachmentInfo>,
+    /// AcroForm field metadata.
+    pub form_fields: Vec<FormFieldInfo>,
+    /// Digital signature metadata.
+    pub signatures: Vec<SignatureInfo>,
+}
+
+/// Metadata for one AcroForm field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormFieldInfo {
+    /// Fully qualified field name.
+    pub name: String,
+    /// PDF field type (`Tx`, `Btn`, `Ch` or `Sig`).
+    pub kind: Option<String>,
+    /// Textual value when the field carries a scalar value.
+    pub value: Option<String>,
+}
+
+/// Metadata for one digital signature dictionary.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignatureInfo {
+    /// Signer or signature field name, when present.
+    pub name: Option<String>,
+    /// Signature handler filter.
+    pub filter: Option<String>,
+    /// Signature sub-filter.
+    pub sub_filter: Option<String>,
+    /// Signing time string (`M`).
+    pub signed_at: Option<String>,
 }
 
 /// Size limits for untrusted input.
@@ -159,6 +187,8 @@ impl FixedDocumentSource {
                 .iter()
                 .map(|attachment| attachment.info.clone())
                 .collect(),
+            form_fields: Vec::new(),
+            signatures: Vec::new(),
         };
         Self { document, info }
     }

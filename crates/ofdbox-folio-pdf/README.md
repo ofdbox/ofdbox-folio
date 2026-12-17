@@ -37,7 +37,8 @@ PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clippin
 isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation; outlines and attachments; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
-appearance streams and the default optional content group visibility.
+appearance streams, AcroForm field and signature metadata, and the default optional content
+group visibility.
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
 and resource tables.
 
@@ -66,10 +67,11 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   clip glyphs are rendered without the text clip and record one approximation diagnostic
   per page.
 - URI and internal GoTo link annotations are read into `Page::links`; `/AP /N` appearance
-  streams are rendered (including Widget appearances), but other annotation semantics,
-  interactive AcroForm fields and signatures are not read. Optional content groups honor
-  the default configuration's flat `/ON`, `/OFF` and `/BaseState` visibility, but
-  alternate configurations, nested membership and viewer toggles are not exposed.
+  streams are rendered (including Widget appearances). AcroForm field metadata and
+  signature dictionaries are exposed on `DocumentInfo`, but interactive form editing,
+  filling and signature validation are not implemented. Optional content groups honor the
+  default configuration's flat `/ON`, `/OFF` and `/BaseState` visibility, but alternate
+  configurations, nested membership and viewer toggles are not exposed.
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.
 - An `/Encrypt` inlined directly in the trailer is first rewritten as an indirect object

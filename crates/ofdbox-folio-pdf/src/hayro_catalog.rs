@@ -10,7 +10,9 @@ use hayro_syntax::Pdf;
 use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
-use ofdbox_folio_ir::{AttachmentId, AttachmentInfo, Destination, OutlineItem, Point};
+use ofdbox_folio_ir::{
+    AttachmentId, AttachmentInfo, Destination, FormFieldInfo, OutlineItem, Point, SignatureInfo,
+};
 
 use crate::decode_pdf_string;
 
@@ -27,6 +29,10 @@ pub(crate) struct CatalogData {
     pub(crate) attachment_streams: Vec<(AttachmentId, ObjectIdentifier)>,
     /// Optional content groups hidden by the default configuration (`/OFF`).
     pub(crate) hidden_ocgs: HashSet<ObjectIdentifier>,
+    /// AcroForm field metadata.
+    pub(crate) form_fields: Vec<FormFieldInfo>,
+    /// Digital signature metadata.
+    pub(crate) signatures: Vec<SignatureInfo>,
 }
 
 impl CatalogData {
@@ -36,6 +42,8 @@ impl CatalogData {
             attachments: Vec::new(),
             attachment_streams: Vec::new(),
             hidden_ocgs: HashSet::new(),
+            form_fields: Vec::new(),
+            signatures: Vec::new(),
         }
     }
 }
@@ -133,7 +141,106 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             data.attachment_streams.push((id, file.stream));
         }
     }
+    if let Some(fields) = catalog
+        .get::<Dict>(b"AcroForm")
+        .and_then(|form| form.get::<Array>(b"Fields"))
+    {
+        let mut seen = HashSet::new();
+        let mut count = 0;
+        for field in fields.iter::<Dict<'_>>() {
+            read_form_field(&field, "", None, &mut data, &mut seen, &mut count, 0);
+        }
+    }
     data
+}
+
+fn pdf_object_text(object: &Object<'_>) -> Option<String> {
+    match object {
+        Object::String(string) => Some(decode_pdf_string(string.as_bytes())),
+        Object::Name(name) => Some(String::from_utf8_lossy(name.as_ref()).into_owned()),
+        Object::Boolean(value) => Some(if *value { "true" } else { "false" }.to_owned()),
+        Object::Number(number) => Some(number.as_f64().to_string()),
+        _ => None,
+    }
+}
+
+fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
+    SignatureInfo {
+        name: signature
+            .get::<Object<'_>>(b"Name")
+            .and_then(|object| pdf_object_text(&object))
+            .or_else(|| (!field_name.is_empty()).then(|| field_name.to_owned())),
+        filter: signature
+            .get::<Object<'_>>(b"Filter")
+            .and_then(|object| pdf_object_text(&object)),
+        sub_filter: signature
+            .get::<Object<'_>>(b"SubFilter")
+            .and_then(|object| pdf_object_text(&object)),
+        signed_at: signature
+            .get::<Object<'_>>(b"M")
+            .and_then(|object| pdf_object_text(&object)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_form_field(
+    field: &Dict<'_>,
+    prefix: &str,
+    inherited_kind: Option<&str>,
+    data: &mut CatalogData,
+    seen: &mut HashSet<ObjectIdentifier>,
+    count: &mut usize,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH || *count >= MAX_ENTRIES {
+        return;
+    }
+    if let Some(id) = field.obj_id()
+        && !seen.insert(id)
+    {
+        return;
+    }
+    *count += 1;
+    let kind = field
+        .get::<Name<'_>>(b"FT")
+        .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
+        .or_else(|| inherited_kind.map(str::to_owned));
+    let partial = field
+        .get::<Object<'_>>(b"T")
+        .and_then(|object| pdf_object_text(&object))
+        .unwrap_or_default();
+    let name = if prefix.is_empty() {
+        partial.clone()
+    } else if partial.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}.{partial}")
+    };
+    let value_object = field.get::<Object<'_>>(b"V");
+    let value = value_object.as_ref().and_then(|object| match object {
+        Object::Dict(_) => None,
+        other => pdf_object_text(other),
+    });
+    if !partial.is_empty() {
+        data.form_fields.push(FormFieldInfo {
+            name: name.clone(),
+            kind: kind.clone(),
+            value,
+        });
+    }
+    if let Some(Object::Dict(signature)) = value_object.as_ref()
+        && (kind.as_deref() == Some("Sig")
+            || signature
+                .get::<Name<'_>>(b"Type")
+                .is_some_and(|name| name.as_ref() == b"Sig"))
+    {
+        data.signatures.push(signature_info(signature, &name));
+    }
+    if let Some(kids) = field.get::<Array<'_>>(b"Kids") {
+        for kid in kids.iter::<Dict<'_>>() {
+            read_form_field(&kid, &name, kind.as_deref(), data, seen, count, depth + 1);
+        }
+    }
 }
 
 /// Resolves an annotation or action destination to a page and point.

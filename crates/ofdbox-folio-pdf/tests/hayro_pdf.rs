@@ -1187,3 +1187,51 @@ fn honors_linear_shading_extend_bounds() {
     assert!((bounds.width - 10.0).abs() < 0.01, "{bounds:?}");
     assert!(bounds.height > 1000.0, "{bounds:?}");
 }
+
+#[test]
+fn reads_acroform_fields_and_signatures() {
+    let (mut document, pages_id, _pages) = blank_document(1);
+    let text_field = document.add_object(dictionary! {
+        "FT" => "Tx",
+        "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
+        "V" => Object::String(b"Alice".to_vec(), StringFormat::Literal)
+    });
+    let signature_field = document.add_object(dictionary! {
+        "FT" => "Sig",
+        "T" => Object::String(b"sig".to_vec(), StringFormat::Literal),
+        "V" => dictionary! {
+            "Type" => "Sig",
+            "Filter" => "Adobe.PPKLite",
+            "SubFilter" => "adbe.pkcs7.detached",
+            "Name" => Object::String(b"Alice".to_vec(), StringFormat::Literal),
+            "M" => Object::String(b"D:20260101120000Z".to_vec(), StringFormat::Literal)
+        }
+    });
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "AcroForm" => dictionary! {
+                "Fields" => vec![Object::Reference(text_field), Object::Reference(signature_field)]
+            }
+        },
+    );
+    let reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let info = reader.info();
+    assert_eq!(info.form_fields.len(), 2);
+    assert_eq!(info.form_fields[0].name, "name");
+    assert_eq!(info.form_fields[0].kind.as_deref(), Some("Tx"));
+    assert_eq!(info.form_fields[0].value.as_deref(), Some("Alice"));
+    assert_eq!(info.form_fields[1].name, "sig");
+    assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
+    assert_eq!(info.signatures.len(), 1);
+    assert_eq!(info.signatures[0].name.as_deref(), Some("Alice"));
+    assert_eq!(
+        info.signatures[0].sub_filter.as_deref(),
+        Some("adbe.pkcs7.detached")
+    );
+    assert_eq!(
+        info.signatures[0].signed_at.as_deref(),
+        Some("D:20260101120000Z")
+    );
+}

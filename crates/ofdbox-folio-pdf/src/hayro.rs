@@ -166,6 +166,8 @@ impl HayroPdfDocument {
             page_count: pdf.pages().len(),
             outline: catalog.outline,
             attachments: catalog.attachments,
+            form_fields: catalog.form_fields,
+            signatures: catalog.signatures,
         };
         Ok(Self {
             pdf,

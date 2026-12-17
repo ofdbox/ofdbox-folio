@@ -95,6 +95,8 @@ impl PdfDocument {
             page_count: pages.len(),
             outline,
             attachments,
+            form_fields: Vec::new(),
+            signatures: Vec::new(),
         };
         Ok(Self {
             document,
