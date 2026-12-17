@@ -19,12 +19,12 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
-    AssetId, AttachmentId, Clip, Cluster, Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource,
-    Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend,
-    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient,
-    Matrix, Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point,
-    RadialGradient, Rect, Rgba, Rotation, Scene, Severity, Size, SourceFormat, StrokePaint,
-    StrokeStyle, TextElement,
+    AssetId, AttachmentId, BlendMode, Clip, Cluster, Diagnostic, DiagnosticCode, DocumentInfo,
+    DocumentSource, Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun,
+    GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
+    LinearGradient, Matrix, Metadata, Page as FixedPage, PageError, PageInfo, Paint, Path,
+    PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene, Severity, Size, SourceFormat,
+    StrokePaint, StrokeStyle, TextElement,
 };
 
 use ttf_parser::Face;
@@ -394,6 +394,8 @@ struct State {
     clips: Vec<Arc<Clip>>,
     /// Selected fill pattern paint, applied to the next fill path.
     fill_pattern: Option<PatternPaint>,
+    /// ExtGState blend mode for subsequently painted elements.
+    blend: BlendMode,
     /// PDF text render mode (`Tr`).
     text_render_mode: u8,
     /// PDF text rise (`Ts`), kept in text-space units.
@@ -479,6 +481,7 @@ impl Default for State {
             stroke_alpha: 1.0,
             clips: Vec::new(),
             fill_pattern: None,
+            blend: BlendMode::Normal,
             text_render_mode: 0,
             rise: 0.0,
             text_clip_warned: false,
@@ -1280,6 +1283,7 @@ fn tiling_pattern(
         clip: None,
         opacity: 1.0,
         children: inner.root.children.clone(),
+        ..Group::default()
     };
     let bbox = dict
         .get::<Array<'_>>(b"BBox")
@@ -1334,6 +1338,7 @@ fn tiling_pattern(
                 clip: None,
                 opacity: 1.0,
                 children: inner.root.children.clone(),
+                ..Group::default()
             }));
         }
     }
@@ -1342,6 +1347,7 @@ fn tiling_pattern(
         clip: None,
         opacity: 1.0,
         children,
+        ..Group::default()
     })
 }
 
@@ -1429,6 +1435,43 @@ fn apply_graphics_state(ext: &Dict<'_>, state: &mut State) {
     }
     if let Some(value) = number(b"CA") {
         state.stroke_alpha = value.clamp(0.0, 1.0) as f32;
+    }
+    if let Some(blend) = ext
+        .get::<Object<'_>>(b"BM")
+        .and_then(|object| blend_mode_from_operand(&object))
+    {
+        state.blend = blend;
+    }
+}
+
+fn blend_mode_from_operand(object: &Object<'_>) -> Option<BlendMode> {
+    let name = match object {
+        Object::Name(name) => name.as_ref().to_vec(),
+        Object::Array(array) => array.iter::<Name<'_>>().next()?.as_ref().to_vec(),
+        _ => return Some(BlendMode::Normal),
+    };
+    Some(blend_mode(&name))
+}
+
+fn blend_mode(name: &[u8]) -> BlendMode {
+    match name {
+        b"Multiply" => BlendMode::Multiply,
+        b"Screen" => BlendMode::Screen,
+        b"Overlay" => BlendMode::Overlay,
+        b"Darken" => BlendMode::Darken,
+        b"Lighten" => BlendMode::Lighten,
+        b"ColorDodge" => BlendMode::ColorDodge,
+        b"ColorBurn" => BlendMode::ColorBurn,
+        b"HardLight" => BlendMode::HardLight,
+        b"SoftLight" => BlendMode::SoftLight,
+        b"Difference" => BlendMode::Difference,
+        b"Exclusion" => BlendMode::Exclusion,
+        b"Hue" => BlendMode::Hue,
+        b"Saturation" => BlendMode::Saturation,
+        b"Color" => BlendMode::Color,
+        b"Luminosity" => BlendMode::Luminosity,
+        b"Normal" | b"Compatible" => BlendMode::Normal,
+        _ => BlendMode::Normal,
     }
 }
 
@@ -2179,6 +2222,15 @@ fn push_element(scene: &mut Scene, state: &State, element: Element) {
             clip: Some(Arc::clone(clip)),
             opacity: 1.0,
             children: vec![element],
+            ..Group::default()
+        });
+    }
+    if state.blend != BlendMode::Normal {
+        element = Element::Group(Group {
+            transform: Matrix::IDENTITY,
+            blend: state.blend,
+            children: vec![element],
+            ..Group::default()
         });
     }
     scene.root.children.push(element);
@@ -3221,6 +3273,7 @@ fn flush_path(
                     clip: Some(clip),
                     opacity: 1.0,
                     children: vec![pattern_element],
+                    ..Group::default()
                 }),
             );
         } else {

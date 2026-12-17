@@ -6,7 +6,7 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    DocumentSource, Element, LineCap, LineJoin, Paint, PathElement, TextElement,
+    BlendMode, DocumentSource, Element, LineCap, LineJoin, Paint, PathElement, TextElement,
 };
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
@@ -844,4 +844,35 @@ fn converts_multi_component_device_n_colors() {
         panic!("missing fill: {:?}", path.fill);
     };
     assert_eq!((color.r, color.g, color.b), (255, 0, 0));
+}
+
+fn has_blend(element: &Element, mode: BlendMode) -> bool {
+    match element {
+        Element::Group(group) => {
+            group.blend == mode || group.children.iter().any(|child| has_blend(child, mode))
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn reads_ext_g_state_blend_modes() {
+    let resources = dictionary! {
+        "ExtGState" => dictionary! {
+            "GS1" => dictionary! { "BM" => Object::Name(b"Multiply".to_vec()) }
+        }
+    };
+    let mut reader = HayroPdfDocument::open_bytes(single_page_with_content(
+        "q /GS1 gs 0 0 10 10 re f Q",
+        Some(resources),
+    ))
+    .expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert!(
+        page.content
+            .root
+            .children
+            .iter()
+            .any(|child| has_blend(child, BlendMode::Multiply))
+    );
 }

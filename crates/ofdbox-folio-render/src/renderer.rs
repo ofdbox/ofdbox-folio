@@ -8,16 +8,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ofdbox_folio_ir::{
-    Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop, ImageElement,
-    LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment, RadialGradient, Report,
-    Rgba, Scene, Size, StrokeStyle, TextElement,
+    BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop,
+    ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment,
+    RadialGradient, Report, Rgba, Scene, Size, StrokeStyle, TextElement,
 };
 use vello_cpu::kurbo::{
     Affine, Arc as KurboArc, BezPath, Point, Rect as KurboRect, Stroke, SvgArc, Vec2,
 };
 use vello_cpu::peniko::color::{AlphaColor, DynamicColor, Srgb};
 use vello_cpu::peniko::{
-    Blob, Brush, ColorStop, Extend, FontData, Gradient, ImageBrush, ImageSampler,
+    BlendMode as PenikoBlendMode, Blob, Brush, ColorStop, Compose, Extend, FontData, Gradient,
+    ImageBrush, ImageSampler, Mix,
 };
 use vello_cpu::peniko::{Fill, ImageAlphaType};
 use vello_cpu::{Glyph, ImageSource, PaintType, PixelMetadata, Pixmap, RenderContext, Resources};
@@ -490,7 +491,11 @@ impl CpuRenderer {
                 continue;
             }
             match command {
-                PreparedCommand::PushLayer { clip, opacity } => {
+                PreparedCommand::PushLayer {
+                    clip,
+                    opacity,
+                    blend,
+                } => {
                     context.set_transform(Affine::IDENTITY);
                     let clip_path = clip.as_ref().map(|clip| {
                         let mut path = to_bez_path(&clip.path);
@@ -499,7 +504,7 @@ impl CpuRenderer {
                     });
                     context.push_layer(
                         clip_path.as_ref(),
-                        None,
+                        (*blend != BlendMode::Normal).then(|| peniko_blend(*blend)),
                         (*opacity < 1.0).then_some(*opacity),
                         None,
                         None,
@@ -841,6 +846,29 @@ fn create_pixmap(decoded: &crate::image::DecodedImage) -> Result<Pixmap, RenderE
         decoded.height as u16,
         PixelMetadata::new(ImageAlphaType::Alpha, true),
     ))
+}
+
+fn peniko_blend(mode: BlendMode) -> PenikoBlendMode {
+    let mix = match mode {
+        BlendMode::Normal => Mix::Normal,
+        BlendMode::Multiply => Mix::Multiply,
+        BlendMode::Screen => Mix::Screen,
+        BlendMode::Overlay => Mix::Overlay,
+        BlendMode::Darken => Mix::Darken,
+        BlendMode::Lighten => Mix::Lighten,
+        BlendMode::ColorDodge => Mix::ColorDodge,
+        BlendMode::ColorBurn => Mix::ColorBurn,
+        BlendMode::HardLight => Mix::HardLight,
+        BlendMode::SoftLight => Mix::SoftLight,
+        BlendMode::Difference => Mix::Difference,
+        BlendMode::Exclusion => Mix::Exclusion,
+        BlendMode::Hue => Mix::Hue,
+        BlendMode::Saturation => Mix::Saturation,
+        BlendMode::Color => Mix::Color,
+        BlendMode::Luminosity => Mix::Luminosity,
+        _ => Mix::Normal,
+    };
+    PenikoBlendMode::new(mix, Compose::SrcOver)
 }
 
 fn affine(matrix: Matrix) -> Affine {

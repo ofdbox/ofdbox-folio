@@ -46,7 +46,7 @@ pub use meta::{
     AttachmentInfo, DateTime, Diagnostic, DiagnosticCode, Location, Metadata, Report, Severity,
 };
 pub use paint::{
-    FillRule, GradientExtend, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
+    BlendMode, FillRule, GradientExtend, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
     RadialGradient, Rgba, StrokePaint, StrokeStyle,
 };
 pub use path::{Path, PathBuilder, PathSegment};

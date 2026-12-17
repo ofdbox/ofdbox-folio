@@ -187,6 +187,45 @@ pub struct RadialGradient {
     pub angle: f64,
 }
 
+/// Blend mode used when compositing a group or painted element onto its backdrop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BlendMode {
+    /// Source-over compositing.
+    #[default]
+    Normal,
+    /// Multiply source and backdrop.
+    Multiply,
+    /// Screen source and backdrop.
+    Screen,
+    /// Overlay source and backdrop.
+    Overlay,
+    /// Keep the darker component.
+    Darken,
+    /// Keep the lighter component.
+    Lighten,
+    /// Color dodge.
+    ColorDodge,
+    /// Color burn.
+    ColorBurn,
+    /// Hard light.
+    HardLight,
+    /// Soft light.
+    SoftLight,
+    /// Difference.
+    Difference,
+    /// Exclusion.
+    Exclusion,
+    /// Hue component.
+    Hue,
+    /// Saturation component.
+    Saturation,
+    /// Color component.
+    Color,
+    /// Luminosity component.
+    Luminosity,
+}
+
 /// The paint used for filling or stroking.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]

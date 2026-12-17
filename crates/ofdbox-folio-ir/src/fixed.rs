@@ -15,7 +15,7 @@ use crate::asset::{AssetId, FontAsset, ImageAsset, ResourceStore, TemplateId};
 use crate::flow::{Attachment, LinkTarget};
 use crate::geometry::{Matrix, Point, Rect, Rotation, Size};
 use crate::meta::{Metadata, Report};
-use crate::paint::{FillRule, Paint, StrokePaint};
+use crate::paint::{BlendMode, FillRule, Paint, StrokePaint};
 use crate::path::Path;
 use crate::text::{GlyphRun, TextLayer};
 
@@ -182,6 +182,8 @@ pub struct Group {
     pub clip: Option<Arc<Clip>>,
     /// Group opacity.
     pub opacity: f32,
+    /// Blend mode applied when compositing the group onto its backdrop.
+    pub blend: BlendMode,
     /// Child elements.
     pub children: Vec<Element>,
 }
@@ -193,6 +195,7 @@ impl Group {
             transform,
             clip: None,
             opacity: 1.0,
+            blend: BlendMode::Normal,
             children: Vec::new(),
         }
     }

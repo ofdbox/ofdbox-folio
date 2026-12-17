@@ -2050,7 +2050,11 @@ fn collect_paths(
             continue;
         }
         match command {
-            PreparedCommand::PushLayer { clip, opacity } => {
+            PreparedCommand::PushLayer {
+                clip,
+                opacity,
+                blend: _,
+            } => {
                 if skip_depth > 0 {
                     skip_depth += 1;
                     continue;
@@ -2293,7 +2297,11 @@ fn collect_decorations(
             continue;
         }
         match command {
-            PreparedCommand::PushLayer { clip, opacity } => {
+            PreparedCommand::PushLayer {
+                clip,
+                opacity,
+                blend: _,
+            } => {
                 if skip_depth > 0 {
                     skip_depth += 1;
                     continue;

@@ -4,14 +4,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ofdbox_folio_ir::{
-    Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, ImageAsset, ImageElement,
-    LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment, Point, Rgba, Scene,
-    StrokeStyle, TextElement,
+    BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, ImageAsset,
+    ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment, Point,
+    Rgba, Scene, StrokeStyle, TextElement,
 };
 use owned_ttf_parser::AsFaceRef;
 use tiny_skia::{
-    Color, FillRule as SkFillRule, IntSize, LinearGradient, Mask, Paint as SkPaint, PathBuilder,
-    Pixmap, PixmapPaint, Point as SkPoint, RadialGradient, Shader, SpreadMode, Stroke, Transform,
+    BlendMode as SkBlendMode, Color, FillRule as SkFillRule, IntSize, LinearGradient, Mask,
+    Paint as SkPaint, PathBuilder, Pixmap, PixmapPaint, Point as SkPoint, RadialGradient, Shader,
+    SpreadMode, Stroke, Transform,
 };
 
 use crate::cache_budget::{CacheBudget, SharedByteCache};
@@ -243,7 +244,7 @@ impl TinySkiaRenderer {
                 .expect("base frame"),
             self.options.background,
         );
-        let mut layers: Vec<(Option<PreparedClip>, f32, bool)> = Vec::new();
+        let mut layers: Vec<(Option<PreparedClip>, f32, bool, BlendMode)> = Vec::new();
         for (index, command) in prepared.commands.iter().enumerate() {
             if device_plan.is_some_and(|plan| !plan.is_visible(index)) {
                 continue;
@@ -254,20 +255,25 @@ impl TinySkiaRenderer {
                 continue;
             }
             match command {
-                PreparedCommand::PushLayer { clip, opacity } => {
-                    let needs_layer = clip.is_some() || *opacity < 1.0;
+                PreparedCommand::PushLayer {
+                    clip,
+                    opacity,
+                    blend,
+                } => {
+                    let needs_layer =
+                        clip.is_some() || *opacity < 1.0 || *blend != BlendMode::Normal;
                     frames.push(if needs_layer {
                         Some(Pixmap::new(width, height).ok_or(RenderError::InvalidPage)?)
                     } else {
                         None
                     });
-                    layers.push((clip.clone(), *opacity, needs_layer));
+                    layers.push((clip.clone(), *opacity, needs_layer, *blend));
                 }
                 PreparedCommand::PopLayer => {
                     let Some(layer) = frames.pop() else {
                         continue;
                     };
-                    let Some((clip, opacity, needs_layer)) = layers.pop() else {
+                    let Some((clip, opacity, needs_layer, blend)) = layers.pop() else {
                         continue;
                     };
                     if !needs_layer {
@@ -301,6 +307,7 @@ impl TinySkiaRenderer {
                         layer.as_ref(),
                         &PixmapPaint {
                             opacity,
+                            blend_mode: skia_blend(blend),
                             ..PixmapPaint::default()
                         },
                         Transform::identity(),
@@ -743,6 +750,28 @@ fn to_skia_transform(matrix: Matrix) -> Transform {
         matrix.e as f32,
         matrix.f as f32,
     )
+}
+
+fn skia_blend(mode: BlendMode) -> SkBlendMode {
+    match mode {
+        BlendMode::Normal => SkBlendMode::SourceOver,
+        BlendMode::Multiply => SkBlendMode::Multiply,
+        BlendMode::Screen => SkBlendMode::Screen,
+        BlendMode::Overlay => SkBlendMode::Overlay,
+        BlendMode::Darken => SkBlendMode::Darken,
+        BlendMode::Lighten => SkBlendMode::Lighten,
+        BlendMode::ColorDodge => SkBlendMode::ColorDodge,
+        BlendMode::ColorBurn => SkBlendMode::ColorBurn,
+        BlendMode::HardLight => SkBlendMode::HardLight,
+        BlendMode::SoftLight => SkBlendMode::SoftLight,
+        BlendMode::Difference => SkBlendMode::Difference,
+        BlendMode::Exclusion => SkBlendMode::Exclusion,
+        BlendMode::Hue => SkBlendMode::Hue,
+        BlendMode::Saturation => SkBlendMode::Saturation,
+        BlendMode::Color => SkBlendMode::Color,
+        BlendMode::Luminosity => SkBlendMode::Luminosity,
+        _ => SkBlendMode::SourceOver,
+    }
 }
 
 fn to_skia_stroke(style: &StrokeStyle, width: f32) -> Stroke {

@@ -47,8 +47,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   expansion is capped at 4096 tiles (falling back to one tile); mesh shadings (types 1 and
   4-7) and non-pad gradient extension are not yet read. Pattern fills are clipped to the
   fill path, but patterned strokes are not implemented.
-- ExtGState blend modes, ExtGState soft masks and isolated transparency groups are not
-  implemented; only constant alpha and simple image masks are read.
+- ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
+  renderers; the wgpu renderer does not apply them yet. ExtGState soft masks and isolated
+  transparency groups are not implemented, and only constant alpha and simple image masks
+  are read.
 - Colour support is approximate: DeviceN with non-PostScript tint transforms is not
   handled, and ICC profiles are not applied (ICCBased uses `/Alternate` when present or
   falls back to its component count); CMYK/spot colours use the simple device model.
