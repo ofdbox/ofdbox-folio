@@ -223,6 +223,13 @@ impl HayroPdfDocument {
                 signature.signer_not_after = certificate.not_after;
                 signature.signer_signature_algorithm = certificate.signature_algorithm;
                 signature.signer_public_key_algorithm = certificate.public_key_algorithm;
+                if let (Some(modulus), Some(exponent)) = (
+                    certificate.rsa_modulus.as_deref(),
+                    certificate.rsa_exponent.as_deref(),
+                ) {
+                    signature.cms_signature_valid =
+                        cms_signature_valid(&signature.contents, modulus, exponent);
+                }
             }
             if let Some((signing_time, signature_algorithm)) =
                 cms_signer_info_details(&signature.contents)
@@ -7904,6 +7911,8 @@ struct CmsSignerCertificate {
     not_after: Option<DateTime>,
     signature_algorithm: Option<String>,
     public_key_algorithm: Option<String>,
+    rsa_modulus: Option<Vec<u8>>,
+    rsa_exponent: Option<Vec<u8>>,
 }
 
 fn der_oid_string(oid: &[u8]) -> Option<String> {
@@ -8059,6 +8068,35 @@ fn cms_signer_identifier(contents: &[u8]) -> Option<SignerIdentifier> {
     ))
 }
 
+fn rsa_public_key_from_spki(key_info: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut position = 0usize;
+    let (algorithm_tag, _) = der_tlv(key_info, &mut position)?;
+    if algorithm_tag != 0x30 {
+        return None;
+    }
+    let (bit_string_tag, bit_string) = der_tlv(key_info, &mut position)?;
+    if bit_string_tag != 0x03 || bit_string.is_empty() {
+        return None;
+    }
+    let mut key_position = 0usize;
+    let (sequence_tag, key) = der_tlv(&bit_string[1..], &mut key_position)?;
+    if sequence_tag != 0x30 {
+        return None;
+    }
+    let fields = der_children(key)?;
+    let (modulus_tag, modulus) = fields.first()?;
+    let (exponent_tag, exponent) = fields.get(1)?;
+    if *modulus_tag != 0x02 || *exponent_tag != 0x02 {
+        return None;
+    }
+    let modulus = trim_integer(modulus).to_vec();
+    let exponent = trim_integer(exponent).to_vec();
+    if modulus.is_empty() || exponent.is_empty() {
+        return None;
+    }
+    Some((modulus, exponent))
+}
+
 fn certificate_subject_key_identifier(tbs_fields: &[(u8, &[u8])]) -> Option<Vec<u8>> {
     const SUBJECT_KEY_IDENTIFIER_OID: [u8; 3] = [0x55, 0x1d, 0x0e];
     let (_, extensions) = tbs_fields.iter().find(|(tag, _)| *tag == 0xa3)?;
@@ -8166,17 +8204,26 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
             .get(1)
             .filter(|(tag, _)| *tag == 0x30)
             .and_then(|(_, algorithm)| der_algorithm_oid(algorithm));
-        let public_key_algorithm = tbs_fields
-            .get(base + 5)
-            .filter(|(tag, _)| *tag == 0x30)
-            .and_then(|(_, key_info)| {
-                let mut key_position = 0usize;
-                let (tag, algorithm) = der_tlv(key_info, &mut key_position)?;
-                if tag != 0x30 {
-                    return None;
+        let (public_key_algorithm, rsa_key) =
+            match tbs_fields.get(base + 5).filter(|(tag, _)| *tag == 0x30) {
+                Some((_, key_info)) => {
+                    let mut key_position = 0usize;
+                    let algorithm_oid =
+                        der_tlv(key_info, &mut key_position).and_then(|(tag, algorithm)| {
+                            if tag == 0x30 {
+                                der_algorithm_oid(algorithm)
+                            } else {
+                                None
+                            }
+                        });
+                    (algorithm_oid, rsa_public_key_from_spki(key_info))
                 }
-                der_algorithm_oid(algorithm)
-            });
+                None => (None, None),
+            };
+        let (rsa_modulus, rsa_exponent) = match rsa_key {
+            Some((modulus, exponent)) => (Some(modulus), Some(exponent)),
+            None => (None, None),
+        };
         let details = CmsSignerCertificate {
             common_name: der_common_name(subject),
             issuer_common_name: der_common_name(issuer),
@@ -8185,6 +8232,8 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
             not_after,
             signature_algorithm,
             public_key_algorithm,
+            rsa_modulus,
+            rsa_exponent,
         };
         let matches = match &sid {
             Some(SignerIdentifier::IssuerSerial(sid_issuer, sid_serial)) => {
@@ -8271,6 +8320,320 @@ fn cms_signer_info_details(contents: &[u8]) -> Option<(Option<DateTime>, Option<
         }
     }
     Some((signing_time, signature_algorithm))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BigUint {
+    limbs: Vec<u32>,
+}
+
+impl BigUint {
+    fn from_be_bytes(bytes: &[u8]) -> Self {
+        let mut limbs = Vec::new();
+        for chunk in bytes.rchunks(4) {
+            let mut value = 0_u32;
+            for byte in chunk {
+                value = (value << 8) | u32::from(*byte);
+            }
+            limbs.push(value);
+        }
+        let mut integer = Self { limbs };
+        integer.normalize();
+        integer
+    }
+
+    fn normalize(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        match self.limbs.len().cmp(&other.limbs.len()) {
+            std::cmp::Ordering::Equal => {
+                for (left, right) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
+                    match left.cmp(right) {
+                        std::cmp::Ordering::Equal => continue,
+                        ordering => return ordering,
+                    }
+                }
+                std::cmp::Ordering::Equal
+            }
+            ordering => ordering,
+        }
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let length = self.limbs.len().max(other.limbs.len());
+        let mut limbs = Vec::with_capacity(length + 1);
+        let mut carry = 0_u64;
+        for index in 0..length {
+            let left = *self.limbs.get(index).unwrap_or(&0);
+            let right = *other.limbs.get(index).unwrap_or(&0);
+            let sum = u64::from(left) + u64::from(right) + carry;
+            limbs.push(sum as u32);
+            carry = sum >> 32;
+        }
+        if carry != 0 {
+            limbs.push(carry as u32);
+        }
+        Self { limbs }
+    }
+
+    fn subtract(&self, other: &Self) -> Self {
+        let mut limbs = Vec::with_capacity(self.limbs.len());
+        let mut borrow = 0_i64;
+        for (index, limb) in self.limbs.iter().enumerate() {
+            let left = i64::from(*limb);
+            let right = i64::from(*other.limbs.get(index).unwrap_or(&0));
+            let mut value = left - right - borrow;
+            if value < 0 {
+                value += 1_i64 << 32;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            limbs.push(value as u32);
+        }
+        let mut result = Self { limbs };
+        result.normalize();
+        result
+    }
+
+    fn to_be_bytes_len(&self, length: usize) -> Vec<u8> {
+        let mut bytes = vec![0_u8; length];
+        for (index, limb) in self.limbs.iter().enumerate() {
+            let source = limb.to_be_bytes();
+            for (offset, byte) in source.iter().enumerate() {
+                let position = index * 4 + (3 - offset);
+                if position < length {
+                    bytes[length - 1 - position] = *byte;
+                }
+            }
+        }
+        bytes
+    }
+}
+
+fn add_mod(left: &BigUint, right: &BigUint, modulus: &BigUint) -> BigUint {
+    let sum = left.add(right);
+    if sum.compare(modulus) == std::cmp::Ordering::Less {
+        sum
+    } else {
+        sum.subtract(modulus)
+    }
+}
+
+fn multiply_mod(left: &BigUint, right: &BigUint, modulus: &BigUint) -> BigUint {
+    let mut result = BigUint { limbs: Vec::new() };
+    for index in (0..right.limbs.len()).rev() {
+        let limb = right.limbs[index];
+        for bit in (0..32).rev() {
+            result = add_mod(&result, &result, modulus);
+            if (limb >> bit) & 1 == 1 {
+                result = add_mod(&result, left, modulus);
+            }
+        }
+    }
+    result
+}
+
+fn pow_mod(base: &BigUint, exponent: &BigUint, modulus: &BigUint) -> Option<BigUint> {
+    if modulus.is_zero() {
+        return None;
+    }
+    let mut result = BigUint { limbs: vec![1] };
+    if base.compare(modulus) != std::cmp::Ordering::Less {
+        return None;
+    }
+    for index in (0..exponent.limbs.len()).rev() {
+        let limb = exponent.limbs[index];
+        for bit in (0..32).rev() {
+            result = multiply_mod(&result, &result, modulus);
+            if (limb >> bit) & 1 == 1 {
+                result = multiply_mod(&result, base, modulus);
+            }
+        }
+    }
+    Some(result)
+}
+
+fn der_encode(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut output = vec![tag];
+    let length = content.len();
+    if length < 0x80 {
+        output.push(length as u8);
+    } else {
+        let bytes = length.to_be_bytes();
+        let start = bytes
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(bytes.len() - 1);
+        let significant = &bytes[start..];
+        output.push(0x80 | significant.len() as u8);
+        output.extend_from_slice(significant);
+    }
+    output.extend_from_slice(content);
+    output
+}
+
+fn digest_algorithm_oid(algorithm: SignatureDigestAlgorithm) -> &'static [u8] {
+    match algorithm {
+        SignatureDigestAlgorithm::Sha1 => &[0x2b, 0x0e, 0x03, 0x02, 0x1a],
+        SignatureDigestAlgorithm::Sha224 => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04],
+        SignatureDigestAlgorithm::Sha256 => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
+        SignatureDigestAlgorithm::Sha384 => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02],
+        SignatureDigestAlgorithm::Sha512 => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03],
+    }
+}
+
+fn hash_bytes<D: sha2::Digest>(data: &[u8]) -> Vec<u8> {
+    let mut hasher = D::new();
+    hasher.update(data);
+    hasher.finalize().to_vec()
+}
+
+fn digest_bytes(algorithm: SignatureDigestAlgorithm, data: &[u8]) -> Vec<u8> {
+    match algorithm {
+        SignatureDigestAlgorithm::Sha1 => hash_bytes::<sha1::Sha1>(data),
+        SignatureDigestAlgorithm::Sha224 => hash_bytes::<sha2::Sha224>(data),
+        SignatureDigestAlgorithm::Sha256 => hash_bytes::<sha2::Sha256>(data),
+        SignatureDigestAlgorithm::Sha384 => hash_bytes::<sha2::Sha384>(data),
+        SignatureDigestAlgorithm::Sha512 => hash_bytes::<sha2::Sha512>(data),
+    }
+}
+
+fn rsa_pkcs1_verify(
+    signature: &[u8],
+    modulus: &[u8],
+    exponent: &[u8],
+    digest_info: &[u8],
+) -> Option<bool> {
+    if modulus.is_empty() || exponent.is_empty() {
+        return None;
+    }
+    let modulus_value = BigUint::from_be_bytes(modulus);
+    let exponent_value = BigUint::from_be_bytes(exponent);
+    if exponent_value.is_zero() || signature.len() > modulus.len() {
+        return Some(false);
+    }
+    let mut signature_bytes = vec![0_u8; modulus.len() - signature.len()];
+    signature_bytes.extend_from_slice(signature);
+    let signature_value = BigUint::from_be_bytes(&signature_bytes);
+    if signature_value.compare(&modulus_value) != std::cmp::Ordering::Less {
+        return Some(false);
+    }
+    let message = pow_mod(&signature_value, &exponent_value, &modulus_value)?;
+    let encoded = message.to_be_bytes_len(modulus.len());
+    let padding_length = modulus.len().checked_sub(digest_info.len() + 3)?;
+    if padding_length < 8 {
+        return Some(false);
+    }
+    let mut expected = Vec::with_capacity(modulus.len());
+    expected.push(0);
+    expected.push(1);
+    expected.extend(std::iter::repeat_n(0xff, padding_length));
+    expected.push(0);
+    expected.extend_from_slice(digest_info);
+    Some(encoded == expected)
+}
+
+fn rsa_signature_algorithm(oid: &str) -> bool {
+    matches!(
+        oid,
+        "1.2.840.113549.1.1.1"
+            | "1.2.840.113549.1.1.5"
+            | "1.2.840.113549.1.1.11"
+            | "1.2.840.113549.1.1.12"
+            | "1.2.840.113549.1.1.13"
+            | "1.2.840.113549.1.1.14"
+    )
+}
+
+fn digest_info(algorithm: SignatureDigestAlgorithm, digest: &[u8]) -> Vec<u8> {
+    let algorithm_identifier = der_encode(
+        0x30,
+        &[
+            der_encode(0x06, digest_algorithm_oid(algorithm)),
+            der_encode(0x05, &[]),
+        ]
+        .concat(),
+    );
+    der_encode(
+        0x30,
+        &[algorithm_identifier, der_encode(0x04, digest)].concat(),
+    )
+}
+
+fn cms_signature_valid(contents: &[u8], modulus: &[u8], exponent: &[u8]) -> Option<bool> {
+    let mut position = 0usize;
+    let (tag, content) = der_tlv(contents, &mut position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let content_info = der_children(content)?;
+    let content_type = content_info.first()?;
+    if content_type.0 != 0x06
+        || content_type.1 != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]
+    {
+        return None;
+    }
+    let explicit = content_info.iter().find(|(tag, _)| *tag == 0xa0)?.1;
+    let mut signed_position = 0usize;
+    let (tag, signed_data) = der_tlv(explicit, &mut signed_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let signer_infos = der_children(signed_data)?
+        .into_iter()
+        .rev()
+        .find(|(tag, _)| *tag == 0x31)?
+        .1;
+    let mut signer_position = 0usize;
+    let (tag, signer_info) = der_tlv(signer_infos, &mut signer_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let signer_fields = der_children(signer_info)?;
+    let (digest_tag, digest_algorithm) = signer_fields.get(2)?;
+    if *digest_tag != 0x30 {
+        return None;
+    }
+    let digest_algorithm = der_children(digest_algorithm)?;
+    let (oid_tag, digest_oid) = digest_algorithm.first()?;
+    if *oid_tag != 0x06 {
+        return None;
+    }
+    let algorithm = digest_algorithm_from_oid(digest_oid)?;
+    let signed_attributes = signer_fields
+        .iter()
+        .skip(3)
+        .find(|(tag, _)| *tag == 0xa0)?
+        .1;
+    let (signature_algorithm_index, (_, signature_algorithm)) = signer_fields
+        .iter()
+        .enumerate()
+        .skip(3)
+        .find(|(_, (tag, _))| *tag == 0x30)?;
+    let signature_algorithm = der_algorithm_oid(signature_algorithm)?;
+    if !rsa_signature_algorithm(&signature_algorithm) {
+        return None;
+    }
+    let (signature_tag, signature) = signer_fields
+        .iter()
+        .skip(signature_algorithm_index + 1)
+        .find(|(tag, _)| *tag == 0x04)?;
+    if *signature_tag != 0x04 {
+        return None;
+    }
+    let signed_attributes = der_encode(0x31, signed_attributes);
+    let digest = digest_bytes(algorithm, &signed_attributes);
+    let digest_info = digest_info(algorithm, &digest);
+    rsa_pkcs1_verify(signature, modulus, exponent, &digest_info)
 }
 
 fn digest_byte_ranges<D: sha2::Digest>(
@@ -8384,6 +8747,29 @@ mod signature_digest_tests {
             ]
             .concat(),
         );
+        let modulus = hex_bytes(
+            "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
+        );
+        let exponent = hex_bytes("010001");
+        let private = hex_bytes(
+            "254f319ee16b0007854265bba79716f8a47419f59e710afbcc2f14419968390d8d5acbee0093c668fdaf96ab139b07aad80d0fac6336abe72471f58a146da4b1",
+        );
+        let signed_attributes = [attribute.clone(), signing_time_attribute.clone()].concat();
+        let signed_attributes_der = der_encode(0x31, &signed_attributes);
+        let digest = hash_bytes::<sha2::Sha256>(&signed_attributes_der);
+        let info = digest_info(SignatureDigestAlgorithm::Sha256, &digest);
+        let padding = modulus.len() - info.len() - 3;
+        let mut encoded = vec![0, 1];
+        encoded.extend(vec![0xff; padding]);
+        encoded.push(0);
+        encoded.extend_from_slice(&info);
+        let signature = pow_mod(
+            &BigUint::from_be_bytes(&encoded),
+            &BigUint::from_be_bytes(&private),
+            &BigUint::from_be_bytes(&modulus),
+        )
+        .expect("signature")
+        .to_be_bytes_len(modulus.len());
         let sid_issuer = der_value(
             0x30,
             &der_value(
@@ -8412,9 +8798,9 @@ mod signature_digest_tests {
                 der_value(0x02, &[1]),
                 signer_identifier,
                 digest_algorithm,
-                der_value(0xa0, &[attribute, signing_time_attribute].concat()),
+                der_value(0xa0, &signed_attributes),
                 rsa_algorithm.clone(),
-                der_value(0x04, &[]),
+                der_value(0x04, &signature),
             ]
             .concat(),
         );
@@ -8442,6 +8828,18 @@ mod signature_digest_tests {
             .concat(),
         );
         let extensions = der_value(0xa3, &der_value(0x30, &ski_extension));
+        let public_key = der_value(
+            0x30,
+            &[der_value(0x02, &modulus), der_value(0x02, &exponent)].concat(),
+        );
+        let spki = der_value(
+            0x30,
+            &[
+                rsa_algorithm.clone(),
+                der_value(0x03, &[vec![0], public_key].concat()),
+            ]
+            .concat(),
+        );
         let tbs_certificate = der_value(
             0x30,
             &[
@@ -8457,7 +8855,7 @@ mod signature_digest_tests {
                     .concat(),
                 ),
                 subject,
-                der_value(0x30, &rsa_algorithm.clone()),
+                spki,
                 extensions,
             ]
             .concat(),
@@ -8504,6 +8902,50 @@ mod signature_digest_tests {
         )
     }
 
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn verifies_rsa_pkcs1_v1_5_signatures() {
+        let modulus = hex_bytes(
+            "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
+        );
+        let private = hex_bytes(
+            "254f319ee16b0007854265bba79716f8a47419f59e710afbcc2f14419968390d8d5acbee0093c668fdaf96ab139b07aad80d0fac6336abe72471f58a146da4b1",
+        );
+        let exponent = hex_bytes("010001");
+        let digest = hash_bytes::<sha2::Sha256>(b"payload");
+        let info = digest_info(SignatureDigestAlgorithm::Sha256, &digest);
+        let padding = modulus.len() - info.len() - 3;
+        let mut encoded = vec![0, 1];
+        encoded.extend(vec![0xff; padding]);
+        encoded.push(0);
+        encoded.extend_from_slice(&info);
+        let modulus_value = BigUint::from_be_bytes(&modulus);
+        let private_value = BigUint::from_be_bytes(&private);
+        let signature = pow_mod(
+            &BigUint::from_be_bytes(&encoded),
+            &private_value,
+            &modulus_value,
+        )
+        .expect("signature")
+        .to_be_bytes_len(modulus.len());
+        assert_eq!(
+            rsa_pkcs1_verify(&signature, &modulus, &exponent, &info),
+            Some(true)
+        );
+        let mut tampered = signature;
+        tampered[0] ^= 1;
+        assert_eq!(
+            rsa_pkcs1_verify(&tampered, &modulus, &exponent, &info),
+            Some(false)
+        );
+    }
+
     #[test]
     fn verifies_detached_cms_message_digests() {
         let raw = b"abcXXdefg";
@@ -8520,6 +8962,14 @@ mod signature_digest_tests {
             ..SignatureInfo::default()
         };
         assert_eq!(verify_signature_digest(raw, &signature), Some(true));
+        let modulus = hex_bytes(
+            "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
+        );
+        let exponent = hex_bytes("010001");
+        assert_eq!(
+            cms_signature_valid(&signature.contents, &modulus, &exponent),
+            Some(true)
+        );
         let certificate = cms_signer_certificate(&signature.contents).expect("certificate");
         assert_eq!(certificate.common_name.as_deref(), Some("Test Signer"));
         assert_eq!(certificate.issuer_common_name.as_deref(), Some("Test CA"));

@@ -2003,6 +2003,7 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.signatures[0].signer_public_key_algorithm, None);
     assert_eq!(info.signatures[0].cms_signing_time, None);
     assert_eq!(info.signatures[0].cms_signature_algorithm, None);
+    assert_eq!(info.signatures[0].cms_signature_valid, None);
     assert_eq!(info.signatures[0].doc_mdp_permission, Some(2));
     let field_mdp = info.signatures[0]
         .field_mdp

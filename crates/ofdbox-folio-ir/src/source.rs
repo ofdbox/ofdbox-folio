@@ -218,6 +218,9 @@ pub struct SignatureInfo {
     pub cms_signing_time: Option<DateTime>,
     /// Signature algorithm OID from the CMS SignerInfo, when present.
     pub cms_signature_algorithm: Option<String>,
+    /// Whether the CMS RSA PKCS#1 v1.5 signature over signedAttrs verifies against
+    /// the matched signer certificate public key.
+    pub cms_signature_valid: Option<bool>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).

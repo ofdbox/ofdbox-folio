@@ -128,9 +128,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   `signer_issuer_common_name`, `signer_serial_number`, `signer_not_before`,
   `signer_not_after`, `signer_signature_algorithm` and `signer_public_key_algorithm`
   (algorithm OIDs); signed `signingTime` and the SignerInfo signature algorithm are
-  exposed as `cms_signing_time` and `cms_signature_algorithm`, but certificate chains,
-  public-key signature verification, revocation checks, interactive form editing and
-  filling are not implemented. Optional content groups honor the default
+  exposed as `cms_signing_time` and `cms_signature_algorithm`, and RSA PKCS#1 v1.5
+  signatures over `signedAttrs` are verified against the matched certificate public key
+  and exposed as `cms_signature_valid`, but certificate chains, non-RSA public-key
+  algorithms, revocation checks, interactive form editing and filling are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
   metadata on `DocumentInfo` and selectable through the hayro document API; optional-content
