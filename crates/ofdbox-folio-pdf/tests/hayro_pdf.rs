@@ -3504,3 +3504,64 @@ fn clips_annotation_appearances_to_bbox() {
         "rotated appearance BBox should still paint: {red}"
     );
 }
+
+#[test]
+fn falls_back_to_field_value_for_widget_appearance_state() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let on_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()]
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let off_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()]
+        },
+        b"0 1 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let widget_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Rect" => vec![10.into(), 10.into(), 30.into(), 30.into()],
+        "F" => 4,
+        "Parent" => dictionary! { "FT" => "Btn", "T" => "Check", "V" => "On" },
+        "AP" => dictionary! {
+            "N" => dictionary! {
+                "On" => Object::Reference(on_id),
+                "Off" => Object::Reference(off_id)
+            }
+        }
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Annots", Object::Array(vec![Object::Reference(widget_id)]));
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let pixels = target.data();
+    let chunks = pixels.as_chunks::<4>().0;
+    let red = chunks
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 50 && pixel[2] < 50)
+        .count();
+    let green = chunks
+        .iter()
+        .filter(|pixel| pixel[0] < 50 && pixel[1] > 200 && pixel[2] < 50)
+        .count();
+    assert!(red > 0, "field /V On should select the On appearance");
+    assert_eq!(green, 0, "Off appearance should not be selected");
+}

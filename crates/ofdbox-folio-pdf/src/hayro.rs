@@ -294,6 +294,22 @@ impl HayroPdfDocument {
     }
 }
 
+fn field_value_state(annotation: &Dict<'_>) -> Option<Vec<u8>> {
+    let mut current = annotation.clone();
+    for _ in 0..16 {
+        if let Some(value) = current.get::<Object<'_>>(b"V") {
+            return match value {
+                Object::Name(name) => Some(name.as_ref().to_vec()),
+                Object::String(name) => Some(name.as_bytes().to_vec()),
+                _ => None,
+            };
+        }
+        let parent = current.get::<Dict<'_>>(b"Parent")?;
+        current = parent;
+    }
+    None
+}
+
 fn render_annotations(
     page: &Page<'_>,
     scene: &mut Scene,
@@ -324,10 +340,17 @@ fn render_annotations(
         let stream = match appearance.get::<Object<'_>>(b"N") {
             Some(Object::Stream(stream)) => stream,
             Some(Object::Dict(states)) => {
-                let Some(state) = annotation.get::<Name<'_>>(b"AS") else {
+                let state = annotation
+                    .get::<Name<'_>>(b"AS")
+                    .map(|name| name.as_ref().to_vec())
+                    .or_else(|| field_value_state(&annotation));
+                let Some(state) = state else {
                     continue;
                 };
-                let Some(stream) = states.get::<Stream<'_>>(state.as_ref()) else {
+                let Some(stream) = states
+                    .get::<Stream<'_>>(state.as_slice())
+                    .or_else(|| states.get::<Stream<'_>>(b"Off"))
+                else {
                     continue;
                 };
                 stream
