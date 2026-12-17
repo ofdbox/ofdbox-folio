@@ -595,6 +595,8 @@ struct State {
     clips: Vec<Arc<Clip>>,
     /// Selected fill pattern paint, applied to the next fill path.
     fill_pattern: Option<PatternPaint>,
+    /// Selected stroke pattern paint, applied to the next stroked path.
+    stroke_pattern: Option<PatternPaint>,
     /// ExtGState blend mode for subsequently painted elements.
     blend: BlendMode,
     /// PDF text render mode (`Tr`).
@@ -686,6 +688,7 @@ impl Default for State {
             stroke_alpha: 1.0,
             clips: Vec::new(),
             fill_pattern: None,
+            stroke_pattern: None,
             blend: BlendMode::Normal,
             text_render_mode: 0,
             rise: 0.0,
@@ -2842,6 +2845,17 @@ fn stroke_style(state: &State) -> StrokeStyle {
     }
 }
 
+fn user_space_stroke_style(state: &State) -> StrokeStyle {
+    StrokeStyle {
+        width: state.line_width,
+        cap: state.line_cap,
+        join: state.line_join,
+        dash: state.line_dash.clone(),
+        dash_offset: state.line_dash_offset,
+        miter_limit: state.line_miter_limit,
+    }
+}
+
 fn line_cap(value: f64) -> Option<LineCap> {
     match value.round() as i32 {
         0 => Some(LineCap::Butt),
@@ -3686,6 +3700,96 @@ fn transformed_path(path: &Path, matrix: Matrix) -> Path {
         }
     }
     out
+}
+
+fn stroke_outline(path: &Path, style: &StrokeStyle) -> Option<Path> {
+    let mut bez = kurbo::BezPath::new();
+    let mut started = false;
+    for segment in path.segments() {
+        match *segment {
+            ofdbox_folio_ir::PathSegment::MoveTo(point) => {
+                started = true;
+                bez.move_to(kurbo::Point::new(point.x, point.y));
+            }
+            ofdbox_folio_ir::PathSegment::LineTo(point) => {
+                if !started {
+                    return None;
+                }
+                bez.line_to(kurbo::Point::new(point.x, point.y));
+            }
+            ofdbox_folio_ir::PathSegment::QuadTo(control, point) => {
+                if !started {
+                    return None;
+                }
+                bez.quad_to(
+                    kurbo::Point::new(control.x, control.y),
+                    kurbo::Point::new(point.x, point.y),
+                );
+            }
+            ofdbox_folio_ir::PathSegment::CubicTo(control_a, control_b, point) => {
+                if !started {
+                    return None;
+                }
+                bez.curve_to(
+                    kurbo::Point::new(control_a.x, control_a.y),
+                    kurbo::Point::new(control_b.x, control_b.y),
+                    kurbo::Point::new(point.x, point.y),
+                );
+            }
+            ofdbox_folio_ir::PathSegment::Close => {
+                if !started {
+                    return None;
+                }
+                bez.close_path();
+            }
+            ofdbox_folio_ir::PathSegment::ArcTo { .. } => return None,
+            _ => return None,
+        }
+    }
+    let mut stroke = kurbo::Stroke::new(style.width);
+    stroke.miter_limit = style.miter_limit;
+    stroke.start_cap = match style.cap {
+        LineCap::Butt => kurbo::Cap::Butt,
+        LineCap::Round => kurbo::Cap::Round,
+        LineCap::Square => kurbo::Cap::Square,
+    };
+    stroke.end_cap = stroke.start_cap;
+    stroke.join = match style.join {
+        LineJoin::Miter => kurbo::Join::Miter,
+        LineJoin::Round => kurbo::Join::Round,
+        LineJoin::Bevel => kurbo::Join::Bevel,
+    };
+    if !style.dash.is_empty() {
+        stroke.dash_pattern = style.dash.iter().copied().collect();
+        stroke.dash_offset = style.dash_offset;
+    }
+    let stroked = kurbo::stroke(bez.iter(), &stroke, &kurbo::StrokeOpts::default(), 0.1);
+    let mut outline = Path::new();
+    for element in stroked.iter() {
+        match element {
+            kurbo::PathEl::MoveTo(point) => {
+                outline.move_to(Point::new(point.x, point.y));
+            }
+            kurbo::PathEl::LineTo(point) => {
+                outline.line_to(Point::new(point.x, point.y));
+            }
+            kurbo::PathEl::QuadTo(control, point) => {
+                outline.quadratic_to(
+                    Point::new(control.x, control.y),
+                    Point::new(point.x, point.y),
+                );
+            }
+            kurbo::PathEl::CurveTo(control_a, control_b, point) => {
+                outline.cubic_to(
+                    Point::new(control_a.x, control_a.y),
+                    Point::new(control_b.x, control_b.y),
+                    Point::new(point.x, point.y),
+                );
+            }
+            kurbo::PathEl::ClosePath => outline.close(),
+        }
+    }
+    (!outline.is_empty()).then_some(outline)
 }
 
 fn push_element(scene: &mut Scene, state: &State, element: Element) {
@@ -4762,23 +4866,57 @@ fn flush_path(
         }
     }
     if stroke {
-        let stroke_color = Rgba::new(
-            state.stroke.r,
-            state.stroke.g,
-            state.stroke.b,
-            alpha_value(state.stroke_alpha),
-        );
-        push_path(
-            scene,
-            state,
-            path,
-            None,
-            Some(StrokePaint {
-                paint: Paint::Color(stroke_color),
-                style: stroke_style(state),
-            }),
-            rule,
-        );
+        if let Some(pattern) = state.stroke_pattern.as_ref()
+            && let Some(outline) = stroke_outline(&path, &user_space_stroke_style(state))
+        {
+            let clip = Arc::new(Clip {
+                path: Arc::new(transformed_path(&outline, state.ctm)),
+                rule: FillRule::NonZero,
+            });
+            let pattern_element = match pattern {
+                PatternPaint::Tiling(group) => Element::Group(group.as_ref().clone()),
+                PatternPaint::Shading {
+                    paint,
+                    path,
+                    transform,
+                } => Element::Path(PathElement {
+                    path: Arc::clone(path),
+                    transform: *transform,
+                    fill: Some(paint.clone()),
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                }),
+            };
+            push_element(
+                scene,
+                state,
+                Element::Group(Group {
+                    transform: Matrix::IDENTITY,
+                    clip: Some(clip),
+                    opacity: 1.0,
+                    children: vec![pattern_element],
+                    ..Group::default()
+                }),
+            );
+        } else {
+            let stroke_color = Rgba::new(
+                state.stroke.r,
+                state.stroke.g,
+                state.stroke.b,
+                alpha_value(state.stroke_alpha),
+            );
+            push_path(
+                scene,
+                state,
+                path,
+                None,
+                Some(StrokePaint {
+                    paint: Paint::Color(stroke_color),
+                    style: stroke_style(state),
+                }),
+                rule,
+            );
+        }
     }
 }
 
@@ -4982,12 +5120,14 @@ fn execute(
                         (b * 255.0).round().clamp(0.0, 255.0) as u8,
                         255,
                     );
+                    state.stroke_pattern = None;
                 }
             }
             b"G" => {
                 if let Some(value) = operands.first().and_then(|object| number_of(object)) {
                     let value = (value * 255.0).round().clamp(0.0, 255.0) as u8;
                     state.stroke = Rgba::new(value, value, value, 255);
+                    state.stroke_pattern = None;
                 }
             }
             b"scn" | b"sc" => {
@@ -5059,8 +5199,72 @@ fn execute(
                 }
             }
             b"SCN" | b"SC" => {
-                if let Some(color) = color_in_space(&state.stroke_space, &operands) {
+                let pattern_name = operands.iter().find_map(|object| match object {
+                    Object::Name(name) => Some(name.as_ref().to_vec()),
+                    _ => None,
+                });
+                let mut pattern_selected = false;
+                if let Some(name) = pattern_name {
+                    let uncolored = resources
+                        .patterns
+                        .get::<Stream<'_>>(name.as_slice())
+                        .and_then(|pattern| {
+                            pattern
+                                .dict()
+                                .get::<Object<'_>>(b"PaintType")
+                                .and_then(|object| number_of(&object))
+                        })
+                        .is_some_and(|paint_type| (paint_type - 2.0).abs() < f64::EPSILON);
+                    if uncolored
+                        && let ColorSpace::Pattern { base: Some(base) } = &state.stroke_space
+                    {
+                        let values: Vec<f64> = operands
+                            .iter()
+                            .filter_map(|object| number_of(object))
+                            .collect();
+                        if !values.is_empty()
+                            && let Some(color) = rgba_for_space(base, &values)
+                        {
+                            state.stroke = color;
+                        }
+                    }
+                    if let Some(group) = tiling_pattern(
+                        &resources.patterns,
+                        name.as_slice(),
+                        state,
+                        scene.size,
+                        fonts,
+                        next_asset_id,
+                        font_cache,
+                        font_provider,
+                        depth,
+                    ) {
+                        state.stroke_pattern = Some(PatternPaint::Tiling(Arc::new(group)));
+                        pattern_selected = true;
+                    } else if let Some(pattern) = shading_type1_pattern(
+                        &resources.patterns,
+                        name.as_slice(),
+                        state,
+                        next_asset_id,
+                    ) {
+                        state.stroke_pattern = Some(pattern);
+                        pattern_selected = true;
+                    } else if let Some((paint, path, transform)) =
+                        shading_pattern(&resources.patterns, name.as_slice(), state)
+                    {
+                        state.stroke_pattern = Some(PatternPaint::Shading {
+                            paint,
+                            path,
+                            transform,
+                        });
+                        pattern_selected = true;
+                    }
+                }
+                if !pattern_selected
+                    && let Some(color) = color_in_space(&state.stroke_space, &operands)
+                {
                     state.stroke = color;
+                    state.stroke_pattern = None;
                 }
             }
             b"cs" => {
@@ -5072,6 +5276,7 @@ fn execute(
             b"CS" => {
                 if let Some(Object::Name(name)) = operands.first().copied() {
                     state.stroke_space = color_space(&resources.color_spaces, name.as_ref());
+                    state.stroke_pattern = None;
                 }
             }
             b"k" => {
@@ -5083,6 +5288,7 @@ fn execute(
             b"K" => {
                 if let Some(color) = color_from_operands(&operands) {
                     state.stroke = color;
+                    state.stroke_pattern = None;
                 }
             }
             b"Tj" => {

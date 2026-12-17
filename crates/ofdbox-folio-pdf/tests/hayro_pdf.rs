@@ -7,7 +7,7 @@ use std::io::Write as _;
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
     BlendMode, DocumentSource, Element, ImageElement, LineCap, LineJoin, LinkTarget, Paint,
-    PathElement, TextElement,
+    PathElement, Rect, TextElement,
 };
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
@@ -366,6 +366,18 @@ fn find_image(element: &Element) -> Option<&ImageElement> {
     match element {
         Element::Image(image) => Some(image),
         Element::Group(group) => group.children.iter().find_map(find_image),
+        _ => None,
+    }
+}
+
+fn first_clip_bounds(element: &Element) -> Option<Rect> {
+    match element {
+        Element::Group(group) => {
+            if let Some(clip) = &group.clip {
+                return clip.path.bounds();
+            }
+            group.children.iter().find_map(first_clip_bounds)
+        }
         _ => None,
     }
 }
@@ -1593,4 +1605,46 @@ fn reads_acroform_fields_and_signatures() {
     );
     assert_eq!(info.signatures[0].byte_range, Some([0, 10, 20, 30]));
     assert_eq!(info.signatures[0].contents_bytes, 3);
+}
+
+#[test]
+fn paints_strokes_with_tiling_patterns() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 10,
+            "YStep" => 10,
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()]
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Pattern CS /P1 SCN 2 w 0 0 m 50 0 l S".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => Object::Reference(pattern_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let bounds = first_clip_bounds(&Element::Group(page.content.root.clone()))
+        .expect("stroke pattern clip bounds");
+    assert!((bounds.width - 50.0).abs() < 0.05, "{bounds:?}");
+    assert!((bounds.height - 2.0).abs() < 0.05, "{bounds:?}");
 }

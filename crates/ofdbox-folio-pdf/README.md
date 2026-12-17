@@ -34,7 +34,7 @@ sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and 
 shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x64
 image, with shading
 matrices, linear and concentric radial `/Extend` bounds and sampled/stitching functions;
-tiling patterns and PatternType 2 gradient patterns; Lab, Indexed, Pattern fill and
+tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, Indexed, Pattern fill and
 PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation; outlines, attachments and page
@@ -56,8 +56,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   32x32 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
   per sample); mesh shadings (types 4-7) are sampled into a 64x64 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
-  large radius), while non-concentric radial cases still pad. Pattern fills are clipped to
-  the fill path, but patterned strokes are not implemented.
+  large radius), while non-concentric radial cases still pad. Pattern fills and strokes are
+  clipped to their painted paths, with strokes expanded using the current width, cap, join
+  and dash settings.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
   renderers; the wgpu renderer does not apply blend modes. Form XObjects with
   `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
