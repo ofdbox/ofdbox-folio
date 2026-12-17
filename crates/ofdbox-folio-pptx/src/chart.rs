@@ -2622,18 +2622,7 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
             let rows = ((((box_rect.height - legend_line).max(0.0)) / pitch).floor() as usize + 1)
                 .max(1)
                 .min(legend_entries.len());
-            let mut columns = legend_entries.len().div_ceil(rows);
-            // Narrow legend boxes keep a single column of entries.
-            let widest = legend_entries
-                .iter()
-                .map(|(name, _)| {
-                    swatch + 0.37 * legend_size + text_width(name, legend_size)
-                })
-                .fold(0.0, f64::max);
-            if widest > 0.0 {
-                let fitting = ((box_rect.width / widest).floor() as usize).max(1);
-                columns = columns.min(fitting);
-            }
+            let columns = legend_entries.len().div_ceil(rows);
             let column_width = box_rect.width / columns as f64;
             for (index, (name, colour)) in legend_entries.iter().enumerate() {
                 let row = index / columns;
@@ -2947,14 +2936,34 @@ fn draw_bars(
         return;
     }
     let stacked = !matches!(grouping, Grouping::Standard);
-    let gap = plot.gap_width.max(0.0) / 100.0;
+    // Bars narrower than a hairline at normal screen resolution leave no
+    // visible gap: close the sub-pixel gap so the plot reads as the solid
+    // colour band PowerPoint draws instead of a pale hatch.
+    let slot_mm = if horizontal {
+        unit * rect.height
+    } else {
+        unit * rect.width
+    };
+    let dense = slot_mm < 0.2;
+    let gap = if dense {
+        0.0
+    } else {
+        plot.gap_width.max(0.0) / 100.0
+    };
     // Bar width and cluster offset as fractions of the plot extent.
-    let (bar_unit, offset) = if stacked {
+    let (mut bar_unit, mut offset) = if stacked {
         (unit / (1.0 + gap), 0.0)
     } else {
         let width = unit / (series_count as f64 + gap);
         (width, gap * width / 2.0)
     };
+    if dense {
+        // Overlap sub-pixel bars slightly so adjacent bars of the same colour
+        // rasterize as one solid band instead of a pale hatch of seams.
+        let along = if horizontal { rect.height } else { rect.width };
+        bar_unit = bar_unit.max(0.22 / along.max(1.0));
+        offset = 0.0;
+    }
 
     // Totals for percent-stacked bars.
     let mut positive_totals = vec![0.0_f64; count];
@@ -3565,6 +3574,34 @@ fn draw_axes(
                 ),
                 stroke,
             ));
+        }
+    }
+    if !matches!(plot.kind, PlotKind::Scatter { .. }) && plot.category_axis.gridlines {
+        // Category and date axes draw their gridlines across the plot at the
+        // major tick positions.
+        let colour = plot.category_axis.grid_colour.unwrap_or(Rgba::BLACK);
+        let stroke = (colour, points_to_mm(0.75));
+        for fraction in &ticks.positions {
+            let item = if horizontal {
+                let y = rect.bottom() - fraction * rect.height;
+                stroked_path(
+                    line_path(
+                        Point::new(rect.x, y),
+                        Point::new(rect.right(), y),
+                    ),
+                    stroke,
+                )
+            } else {
+                let x = rect.x + fraction * rect.width;
+                stroked_path(
+                    line_path(
+                        Point::new(x, rect.y),
+                        Point::new(x, rect.bottom()),
+                    ),
+                    stroke,
+                )
+            };
+            items.push(item);
         }
     }
     if let Some((colour, width)) = plot.value_axis.outline() {
