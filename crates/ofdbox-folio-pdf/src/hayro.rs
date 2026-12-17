@@ -2014,6 +2014,113 @@ fn evaluate_postscript(program: &[u8], inputs: &[f64]) -> Option<Vec<f64>> {
                 let value = stack.pop()?;
                 stack.push(value.abs());
             }
+            "exp" => {
+                let exponent = stack.pop()?;
+                let base = stack.pop()?;
+                stack.push(base.powf(exponent));
+            }
+            "ln" => {
+                let value = stack.pop()?;
+                stack.push(value.ln());
+            }
+            "log" => {
+                let value = stack.pop()?;
+                stack.push(value.log10());
+            }
+            "sqrt" => {
+                let value = stack.pop()?;
+                stack.push(value.sqrt());
+            }
+            "sin" => {
+                let value = stack.pop()?;
+                stack.push(value.to_radians().sin());
+            }
+            "cos" => {
+                let value = stack.pop()?;
+                stack.push(value.to_radians().cos());
+            }
+            "atan" => {
+                let x = stack.pop()?;
+                let y = stack.pop()?;
+                stack.push(y.atan2(x).to_degrees());
+            }
+            "floor" => {
+                let value = stack.pop()?;
+                stack.push(value.floor());
+            }
+            "ceiling" => {
+                let value = stack.pop()?;
+                stack.push(value.ceil());
+            }
+            "round" => {
+                let value = stack.pop()?;
+                stack.push(value.round());
+            }
+            "truncate" => {
+                let value = stack.pop()?;
+                stack.push(value.trunc());
+            }
+            "min" | "max" => {
+                let right = stack.pop()?;
+                let left = stack.pop()?;
+                stack.push(if token == "min" {
+                    left.min(right)
+                } else {
+                    left.max(right)
+                });
+            }
+            "and" | "or" | "xor" | "bitshift" => {
+                let right = stack.pop()? as i64;
+                let left = stack.pop()? as i64;
+                stack.push(match token {
+                    "and" => left & right,
+                    "or" => left | right,
+                    "xor" => left ^ right,
+                    _ => {
+                        if right >= 0 {
+                            left.wrapping_shl(right as u32)
+                        } else {
+                            left.wrapping_shr(right.unsigned_abs() as u32)
+                        }
+                    }
+                } as f64);
+            }
+            "not" => {
+                let value = stack.pop()? as i64;
+                stack.push((!value) as f64);
+            }
+            "true" => stack.push(1.0),
+            "false" => stack.push(0.0),
+            "eq" | "ne" | "gt" | "ge" | "lt" | "le" => {
+                let right = stack.pop()?;
+                let left = stack.pop()?;
+                let result = match token {
+                    "eq" => left == right,
+                    "ne" => left != right,
+                    "gt" => left > right,
+                    "ge" => left >= right,
+                    "lt" => left < right,
+                    _ => left <= right,
+                };
+                stack.push(if result { 1.0 } else { 0.0 });
+            }
+            "copy" => {
+                let count = stack.pop()? as i64;
+                if count < 0 || count as usize > stack.len() {
+                    return None;
+                }
+                let start = stack.len() - count as usize;
+                let values = stack[start..].to_vec();
+                stack.extend(values);
+            }
+            "index" => {
+                let index = stack.pop()? as i64;
+                if index < 0 || index as usize >= stack.len() {
+                    return None;
+                }
+                let value = stack[stack.len() - 1 - index as usize];
+                stack.push(value);
+            }
             other => {
                 let value: f64 = other.parse().ok()?;
                 stack.push(value);

@@ -86,7 +86,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   CMYK/spot colours use the simple
   device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with PostScript calculator or Type 0 sampled tint transforms
-  are supported, and separation tints resolve through their alternate space.
+  are supported, and separation tints resolve through their alternate space. PostScript
+  calculator functions support arithmetic, stack, exponential/logarithmic,
+  trigonometric, rounding, min/max, bitwise and comparison operators.
 - Image color-key `/Mask` arrays are applied to uncompressed or Flate-encoded sample
   streams; masks on DCT/JPX-coded image streams are not applied.
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes 4-7 add glyph
