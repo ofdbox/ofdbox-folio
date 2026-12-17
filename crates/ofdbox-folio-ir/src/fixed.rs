@@ -184,6 +184,8 @@ pub struct Group {
     pub opacity: f32,
     /// Blend mode applied when compositing the group onto its backdrop.
     pub blend: BlendMode,
+    /// Whether the group is composited in isolation from its backdrop.
+    pub isolated: bool,
     /// Child elements.
     pub children: Vec<Element>,
 }
@@ -196,6 +198,7 @@ impl Group {
             clip: None,
             opacity: 1.0,
             blend: BlendMode::Normal,
+            isolated: false,
             children: Vec::new(),
         }
     }

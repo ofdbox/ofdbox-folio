@@ -38,6 +38,8 @@ pub enum RenderCommand {
         opacity: f32,
         /// Blend mode applied when compositing the layer.
         blend: BlendMode,
+        /// Whether the layer is isolated from its backdrop.
+        isolated: bool,
     },
     /// End the most recently pushed layer.
     PopLayer,
@@ -581,7 +583,10 @@ impl PageSnapshot {
 
 fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) {
     let transform = group.transform.then(parent);
-    let layered = group.clip.is_some() || group.opacity < 1.0 || group.blend != BlendMode::Normal;
+    let layered = group.clip.is_some()
+        || group.opacity < 1.0
+        || group.blend != BlendMode::Normal
+        || group.isolated;
     if layered {
         commands.push(RenderCommand::PushLayer {
             clip: group.clip.as_ref().map(|clip| RenderClip {
@@ -591,6 +596,7 @@ fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) 
             }),
             opacity: group.opacity.clamp(0.0, 1.0),
             blend: group.blend,
+            isolated: group.isolated,
         });
     }
     for element in &group.children {
@@ -662,6 +668,7 @@ fn hash_group(group: &Group, hasher: &mut impl Hasher) {
     }
     group.opacity.to_bits().hash(hasher);
     group.blend.hash(hasher);
+    group.isolated.hash(hasher);
     group
         .clip
         .as_ref()

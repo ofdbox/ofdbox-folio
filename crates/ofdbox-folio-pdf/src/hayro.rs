@@ -3904,6 +3904,19 @@ fn execute(
                                 }));
                             }
                         }
+                        let isolated =
+                            stream
+                                .dict()
+                                .get::<Dict<'_>>(b"Group")
+                                .is_some_and(|group| {
+                                    group
+                                        .get::<Name<'_>>(b"S")
+                                        .is_some_and(|subtype| subtype.as_ref() == b"Transparency")
+                                        && group.get::<Object<'_>>(b"I").is_some_and(|flag| {
+                                            matches!(flag, Object::Boolean(true))
+                                        })
+                                });
+                        let before = scene.root.children.len();
                         if let Ok(data) = stream.decoded_data() {
                             execute(
                                 &data,
@@ -3916,6 +3929,16 @@ fn execute(
                                 font_provider,
                                 depth + 1,
                             );
+                        }
+                        if isolated {
+                            let children = scene.root.children.split_off(before);
+                            if !children.is_empty() {
+                                scene.root.children.push(Element::Group(Group {
+                                    isolated: true,
+                                    children,
+                                    ..Group::default()
+                                }));
+                            }
                         }
                         *state = saved;
                     } else {

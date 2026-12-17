@@ -259,9 +259,12 @@ impl TinySkiaRenderer {
                     clip,
                     opacity,
                     blend,
+                    isolated,
                 } => {
-                    let needs_layer =
-                        clip.is_some() || *opacity < 1.0 || *blend != BlendMode::Normal;
+                    let needs_layer = clip.is_some()
+                        || *opacity < 1.0
+                        || *blend != BlendMode::Normal
+                        || *isolated;
                     frames.push(if needs_layer {
                         Some(Pixmap::new(width, height).ok_or(RenderError::InvalidPage)?)
                     } else {

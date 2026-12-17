@@ -495,6 +495,7 @@ impl CpuRenderer {
                     clip,
                     opacity,
                     blend,
+                    isolated: _,
                 } => {
                     context.set_transform(Affine::IDENTITY);
                     let clip_path = clip.as_ref().map(|clip| {

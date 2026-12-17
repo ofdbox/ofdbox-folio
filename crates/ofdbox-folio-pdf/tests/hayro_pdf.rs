@@ -355,6 +355,13 @@ fn count_paths(element: &Element) -> usize {
     }
 }
 
+fn has_isolated(element: &Element) -> bool {
+    match element {
+        Element::Group(group) => group.isolated || group.children.iter().any(has_isolated),
+        _ => false,
+    }
+}
+
 fn fixture_page_with_content(content: &str) -> Vec<u8> {
     let mut document =
         Document::load_mem(include_bytes!("fixtures/hayro-simple-text.pdf")).expect("fixture");
@@ -982,4 +989,39 @@ fn resolves_internal_link_destinations() {
     let page = reader.load_page(0).expect("page");
     assert_eq!(page.links.len(), 1);
     assert_eq!(page.links[0].target, LinkTarget::Page(1));
+}
+
+#[test]
+fn wraps_isolated_transparency_form_groups() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "Group" => dictionary! { "S" => "Transparency", "I" => true }
+        },
+        b"0 0 10 10 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/Fm1 Do".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert!(
+        page.content.root.children.iter().any(has_isolated),
+        "isolated Form group should become an isolated Group"
+    );
 }

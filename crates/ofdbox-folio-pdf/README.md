@@ -31,7 +31,7 @@ text (Identity-H and simple fonts, `ToUnicode`, text render modes, character spa
 horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
 `sh` axial/radial shadings with shading matrices and sampled/stitching functions,
 PatternType 2 gradient patterns and tiling patterns; Lab, Indexed, Pattern fill and
-PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping; nested
+PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping and isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation; outlines and attachments; and
 encrypted PDFs (user or owner password), URI and internal link annotations and the
 default optional content group visibility.
@@ -49,9 +49,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   4-7) and non-pad gradient extension are not yet read. Pattern fills are clipped to the
   fill path, but patterned strokes are not implemented.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
-  renderers; the wgpu renderer does not apply them yet. ExtGState soft masks and isolated
-  transparency groups are not implemented, and only constant alpha and simple image masks
-  are read.
+  renderers; the wgpu renderer does not apply blend modes. Form XObjects with
+  `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
+  masks and knockout transparency group semantics are not implemented.
 - Colour support is approximate: DeviceN with non-PostScript tint transforms is not
   handled, and ICC profiles are not applied (ICCBased uses `/Alternate` when present or
   falls back to its component count); CMYK/spot colours use the simple device model.
