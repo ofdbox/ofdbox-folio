@@ -1207,6 +1207,62 @@ fn renders_annotation_appearance_streams() {
 }
 
 #[test]
+fn selects_annotation_appearance_states() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let appearance = |rgb: &[u8]| {
+        let content = format!(
+            "{} rg 0 0 10 10 re f",
+            rgb.iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "Resources" => dictionary! {}
+            },
+            content.into_bytes(),
+        )
+    };
+    let on_id = document.add_object(appearance(&[0, 1, 0]));
+    let off_id = document.add_object(appearance(&[1, 0, 0]));
+    let annotation_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "F" => 4,
+        "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+        "AS" => "On",
+        "AP" => dictionary! {
+            "N" => dictionary! {
+                "On" => Object::Reference(on_id),
+                "Off" => Object::Reference(off_id)
+            }
+        }
+    });
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Annots", vec![Object::Reference(annotation_id)]);
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("appearance path");
+    assert!(matches!(&path.fill, Some(Paint::Color(color)) if color.g == 255 && color.r == 0));
+}
+
+#[test]
 fn honors_linear_shading_extend_bounds() {
     let resources = dictionary! {
         "Shading" => dictionary! {

@@ -205,11 +205,28 @@ fn render_annotations(
         if subtype.is_some_and(|subtype| subtype.as_ref() == b"Popup") {
             continue;
         }
+        let flags = annotation
+            .get::<Object<'_>>(b"F")
+            .and_then(|object| number_of(&object))
+            .unwrap_or(0.0) as i64;
+        if flags & (1 | 2 | 32) != 0 {
+            continue;
+        }
         let Some(appearance) = annotation.get::<Dict<'_>>(b"AP") else {
             continue;
         };
-        let Some(stream) = appearance.get::<Stream<'_>>(b"N") else {
-            continue;
+        let stream = match appearance.get::<Object<'_>>(b"N") {
+            Some(Object::Stream(stream)) => stream,
+            Some(Object::Dict(states)) => {
+                let Some(state) = annotation.get::<Name<'_>>(b"AS") else {
+                    continue;
+                };
+                let Some(stream) = states.get::<Stream<'_>>(state.as_ref()) else {
+                    continue;
+                };
+                stream
+            }
+            _ => continue,
         };
         let rect: Vec<f64> = annotation
             .get::<Array<'_>>(b"Rect")

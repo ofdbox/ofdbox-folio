@@ -69,10 +69,11 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   clip glyphs are rendered without the text clip and record one approximation diagnostic
   per page.
 - URI and internal GoTo link annotations are read into `Page::links`; `/AP /N` appearance
-  streams are rendered (including Widget appearances). AcroForm field metadata and
-  signature dictionaries are exposed on `DocumentInfo`, but interactive form editing,
-  filling and signature validation are not implemented. Optional content groups honor the
-  default configuration's flat `/ON`, `/OFF` and `/BaseState` visibility, but alternate
+  streams are rendered with `/AS` state selection (including Widget appearances), while
+  Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata and signature
+  dictionaries are exposed on `DocumentInfo`, but interactive form editing, filling and
+  signature validation are not implemented. Optional content groups honor the default
+  configuration's flat `/ON`, `/OFF` and `/BaseState` visibility, but alternate
   configurations, nested membership and viewer toggles are not exposed.
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.
