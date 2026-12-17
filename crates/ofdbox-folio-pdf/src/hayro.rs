@@ -2652,6 +2652,95 @@ fn circle_subpath(path: &mut Path, center: Point, radius: f64, clockwise: bool) 
     path.close();
 }
 
+fn arc_segments(path: &mut Path, center: Point, radius: f64, start: f64, end: f64) {
+    let delta = end - start;
+    if radius <= 0.0 || delta.abs() <= 1.0e-9 {
+        return;
+    }
+    let segments = (delta.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let step = delta / segments as f64;
+    let mut angle = start;
+    for _ in 0..segments {
+        let next = angle + step;
+        let kappa = 4.0 / 3.0 * (step / 4.0).tan();
+        let start_point = Point::new(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        );
+        let end_point = Point::new(
+            center.x + radius * next.cos(),
+            center.y + radius * next.sin(),
+        );
+        let control1 = Point::new(
+            start_point.x - kappa * radius * angle.sin(),
+            start_point.y + kappa * radius * angle.cos(),
+        );
+        let control2 = Point::new(
+            end_point.x + kappa * radius * next.sin(),
+            end_point.y - kappa * radius * next.cos(),
+        );
+        path.cubic_to(control1, control2, end_point);
+        angle = next;
+    }
+}
+
+fn circle_hull_path(
+    start_center: Point,
+    start_radius: f64,
+    end_center: Point,
+    end_radius: f64,
+) -> Arc<Path> {
+    let dx = end_center.x - start_center.x;
+    let dy = end_center.y - start_center.y;
+    let distance = dx.hypot(dy);
+    if distance <= 1.0e-9 {
+        let mut path = Path::new();
+        circle_subpath(&mut path, start_center, start_radius.max(end_radius), false);
+        return Arc::new(path);
+    }
+    if (start_radius - end_radius).abs() >= distance - 1.0e-9 {
+        let mut path = Path::new();
+        if start_radius >= end_radius {
+            circle_subpath(&mut path, start_center, start_radius, false);
+        } else {
+            circle_subpath(&mut path, end_center, end_radius, false);
+        }
+        return Arc::new(path);
+    }
+    let theta = dy.atan2(dx);
+    let beta = ((start_radius - end_radius) / distance)
+        .clamp(-1.0, 1.0)
+        .acos();
+    let start_angle = theta + beta;
+    let end_angle = theta - beta + std::f64::consts::TAU;
+    let mut path = Path::new();
+    path.move_to(Point::new(
+        start_center.x + start_radius * start_angle.cos(),
+        start_center.y + start_radius * start_angle.sin(),
+    ));
+    arc_segments(
+        &mut path,
+        start_center,
+        start_radius,
+        start_angle,
+        end_angle,
+    );
+    let end_tangent = Point::new(
+        end_center.x + end_radius * (theta - beta).cos(),
+        end_center.y + end_radius * (theta - beta).sin(),
+    );
+    path.line_to(end_tangent);
+    arc_segments(
+        &mut path,
+        end_center,
+        end_radius,
+        theta - beta,
+        theta + beta,
+    );
+    path.close();
+    Arc::new(path)
+}
+
 fn radial_shading_path(
     center: Point,
     start_radius: f64,
@@ -2731,6 +2820,13 @@ fn shading_paint_dict(
                     start_extend,
                     end_extend,
                 )
+            } else if !start_extend && !end_extend {
+                circle_hull_path(
+                    Point::new(coords[0], coords[1]),
+                    start_radius,
+                    Point::new(coords[3], coords[4]),
+                    end_radius,
+                )
             } else {
                 rect_shading_path(
                     coords[0].min(coords[3]) - start_radius.max(end_radius),
@@ -2802,8 +2898,8 @@ fn shading_type1_dict(
     let space = shading
         .get::<Object<'_>>(b"ColorSpace")
         .map(|object| color_space_from_object(&object));
-    let width = 32_u32;
-    let height = 32_u32;
+    let width = 64_u32;
+    let height = 64_u32;
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     for py in 0..height {
         for px in 0..width {
@@ -3118,13 +3214,13 @@ fn shading_mesh_stream(
     }
     let (image_width, image_height) = if width >= height {
         (
-            64_u32,
-            ((64.0 * height / width).round() as u32).clamp(1, 64),
+            128_u32,
+            ((128.0 * height / width).round() as u32).clamp(1, 128),
         )
     } else {
         (
-            ((64.0 * width / height).round() as u32).clamp(1, 64),
-            64_u32,
+            ((128.0 * width / height).round() as u32).clamp(1, 128),
+            128_u32,
         )
     };
     let mut rgba = vec![0_u8; (image_width * image_height * 4) as usize];
@@ -3695,13 +3791,13 @@ fn mesh_image(
     }
     let (image_width, image_height) = if width >= height {
         (
-            64_u32,
-            ((64.0 * height / width).round() as u32).clamp(1, 64),
+            128_u32,
+            ((128.0 * height / width).round() as u32).clamp(1, 128),
         )
     } else {
         (
-            ((64.0 * width / height).round() as u32).clamp(1, 64),
-            64_u32,
+            ((128.0 * width / height).round() as u32).clamp(1, 128),
+            128_u32,
         )
     };
     let mut rgba = vec![0_u8; (image_width * image_height * 4) as usize];

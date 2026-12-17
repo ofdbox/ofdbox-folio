@@ -1336,8 +1336,8 @@ fn samples_type1_shadings_into_images() {
         .iter()
         .find_map(find_image)
         .expect("type 1 shading image");
-    assert_eq!(image.image.pixel_width, 32);
-    assert_eq!(image.image.pixel_height, 32);
+    assert_eq!(image.image.pixel_width, 64);
+    assert_eq!(image.image.pixel_height, 64);
     let bounds = page
         .content
         .root
@@ -1399,8 +1399,8 @@ fn samples_type1_shadings_with_type0_functions() {
         .iter()
         .find_map(find_image)
         .expect("type 1 shading image");
-    assert_eq!(image.image.pixel_width, 32);
-    assert_eq!(image.image.pixel_height, 32);
+    assert_eq!(image.image.pixel_width, 64);
+    assert_eq!(image.image.pixel_height, 64);
 }
 
 #[test]
@@ -1449,8 +1449,8 @@ fn samples_type4_triangle_mesh_shadings() {
         .iter()
         .find_map(find_image)
         .expect("mesh shading image");
-    assert_eq!(image.image.pixel_width, 64);
-    assert_eq!(image.image.pixel_height, 64);
+    assert_eq!(image.image.pixel_width, 128);
+    assert_eq!(image.image.pixel_height, 128);
 }
 
 #[test]
@@ -1515,8 +1515,8 @@ fn samples_type6_coons_patch_mesh_shadings() {
         .iter()
         .find_map(find_image)
         .expect("patch mesh shading image");
-    assert_eq!(image.image.pixel_width, 64);
-    assert_eq!(image.image.pixel_height, 64);
+    assert_eq!(image.image.pixel_width, 128);
+    assert_eq!(image.image.pixel_height, 128);
 }
 
 #[test]
@@ -4171,4 +4171,61 @@ fn converts_single_component_device_n_tint_functions() {
             "single-component DeviceN exponential/stitching tint should blend red to blue: {color:?}"
         );
     }
+}
+
+#[test]
+fn clips_non_concentric_radial_shadings_to_circle_hull() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let shading_id = document.add_object(dictionary! {
+        "ShadingType" => 3,
+        "ColorSpace" => "DeviceRGB",
+        "Coords" => vec![0.into(), 0.into(), 1.into(), 10.into(), 0.into(), 5.into()],
+        "Extend" => vec![Object::Boolean(false), Object::Boolean(false)],
+        "Function" => dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.into(), 0.into(), 0.into()],
+            "C1" => vec![0.into(), 0.into(), 1.into()],
+            "N" => 1
+        }
+    });
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! { "S1" => Object::Reference(shading_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let pixel = |x: usize, y: usize| {
+        let offset = ((height - 1 - y) * width + x) * 4;
+        let data = target.data();
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let corner = pixel(14, 4);
+    assert!(
+        corner[0] > 240 && corner[1] > 240 && corner[2] > 240,
+        "corner outside circle hull should stay white: {corner:?}"
+    );
+    let inside = pixel(8, 1);
+    assert!(
+        inside[0] < 200 || inside[1] < 200,
+        "circle hull interior should be painted: {inside:?}"
+    );
 }

@@ -73,10 +73,11 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   transform (including crop, rotation and `UserUnit`), honor a transparency `/Group`
   `/I true` as an isolated layer and inherit the enclosing resources when `/Resources`
   is omitted, but the expansion is capped at 4096 tiles (falling back to one tile). ShadingType 1 is sampled at
-  32x32 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
-  per sample); mesh shadings (types 4-7) are sampled into a 64x64 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
+  64x64 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
+  per sample); mesh shadings (types 4-7) are sampled into a 128x128 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
-  large radius), while non-concentric radial cases still pad. Pattern fills and strokes are
+  large radius); non-extended non-concentric radial shadings use the convex hull of the two
+  circles, while extended non-concentric cases still pad. Pattern fills and strokes are
   clipped to their painted paths, honor fill/stroke alpha and expand strokes using the
   current width, cap, join and dash settings.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
