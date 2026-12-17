@@ -50,6 +50,12 @@ pub(crate) enum PartRequest<'a> {
         /// The diagram data relationship id.
         data_rel_id: &'a str,
     },
+    /// A chart's user-shape drawing; `rel_id` names the chart relationship
+    /// from the same slide, master or layout as the other parts.
+    ChartUserShapes {
+        /// The chart relationship id.
+        rel_id: &'a str,
+    },
 }
 
 /// What a part a slide points at turned out to be.
@@ -58,6 +64,8 @@ pub(crate) enum Part {
     Image(ImageSource),
     /// A chart part's XML.
     Chart(Arc<str>),
+    /// A chart's user-shape drawing XML (`c:userShapes`).
+    ChartUserShapes(Arc<str>),
     /// A SmartArt diagram's stored drawing XML.
     DiagramDrawing(Arc<str>),
 }
@@ -394,6 +402,49 @@ fn placeholder_reference(
     let kind = attr(element, "type").unwrap_or_else(|| "obj".to_owned());
     let idx = attr(element, "idx").filter(|value| !value.is_empty() && value != "0");
     (kind, idx)
+}
+
+/// Read the shapes of a chart's user-shape drawing (`c:userShapes`).
+///
+/// PowerPoint stores annotations and text boxes drawn over a chart in a
+/// separate drawing part related to the chart. The anchors only group the
+/// shapes; each shape carries its own transform in chart-relative millimetres.
+pub(crate) fn read_chart_user_shapes(
+    xml: &str,
+    ctx: &mut ParseCtx,
+    resolve_image: ImageResolver<'_>,
+) -> Result<Vec<ComposedItem>, PptxError> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut items = Vec::new();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "sp" | "cxnSp" => {
+                    if let Some(item) = parse_shape(&mut reader, ctx, None)? {
+                        items.push(item);
+                    }
+                }
+                "grpSp" => {
+                    if let Some(item) =
+                        parse_group(&mut reader, ctx, 1, &element, resolve_image, None)?
+                    {
+                        items.push(item);
+                    }
+                }
+                "pic" => {
+                    if let Some(item) = parse_picture(&mut reader, ctx, resolve_image)? {
+                        items.push(item);
+                    }
+                }
+                _ => {}
+            },
+            quick_xml::events::Event::Empty(_) => {}
+            quick_xml::events::Event::End(_) => {}
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(items)
 }
 
 /// Read the shapes of a SmartArt diagram's stored drawing.
@@ -967,6 +1018,13 @@ pub(crate) fn parse_picture(
             ctx.warn(
                 DiagnosticCode::Image,
                 "a picture's relationship names a chart; the picture was skipped",
+            );
+            return Ok(None);
+        }
+        Ok(Part::ChartUserShapes(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a picture's relationship names chart user shapes; the picture was skipped",
             );
             return Ok(None);
         }

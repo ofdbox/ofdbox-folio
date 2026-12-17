@@ -1131,6 +1131,15 @@ impl<'a> Engine<'a> {
         if style.space_before_lines.is_some() || style.space_after_lines.is_some() {
             let empty = LineSpan { start: 0, end: 0 };
             let single = self.max_size(&pieces, &empty) * self.font_metrics(&pieces, &empty).1;
+            // PowerPoint's percentage paragraph spacing follows the line-spacing
+            // multiple (its single spacing is a `MultipleEm(1.0)`); Word's
+            // `w:beforeLines` does not, and Word never uses `MultipleEm`.
+            let single = match style.line_spacing {
+                LineSpacing::MultipleEm(factor) if factor.is_finite() && factor > 0.0 => {
+                    single * factor
+                }
+                _ => single,
+            };
             if let Some(lines) = style.space_before_lines {
                 style.space_before = Twips::from_mm(single * lines / 100.0);
             }
@@ -1312,10 +1321,12 @@ impl<'a> Engine<'a> {
     /// in em.
     pub(crate) fn font_metrics(&self, pieces: &[Piece], line: &LineSpan) -> (f64, f64) {
         // An empty line (an empty paragraph or a whitespace-only one) has no
-        // pieces in its span; fall back to all pieces of the paragraph so the
-        // line still uses the paragraph's font metrics.
+        // pieces in its span; a line opened by a manual break uses the break
+        // run's style, otherwise fall back to all pieces of the paragraph.
         let range = if line.start < line.end {
             &pieces[line.start..line.end]
+        } else if line.start > 0 {
+            &pieces[line.start - 1..line.start]
         } else {
             pieces
         };
@@ -1383,11 +1394,14 @@ impl<'a> Engine<'a> {
     }
 
     pub(crate) fn max_size(&self, pieces: &[Piece], line: &LineSpan) -> f64 {
-        // Empty lines fall back to all pieces of the paragraph, and a fully
+        // Empty lines fall back to the piece before them (the break run's
+        // style, or the paragraph mark for an empty paragraph) and a fully
         // empty paragraph falls back to the default text size so it still
         // occupies a normal line.
         let range = if line.start < line.end {
             &pieces[line.start..line.end]
+        } else if line.start > 0 {
+            &pieces[line.start - 1..line.start]
         } else {
             pieces
         };

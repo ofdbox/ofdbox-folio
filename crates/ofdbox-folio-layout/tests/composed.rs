@@ -137,6 +137,39 @@ fn flow_box_typesets_text_and_fills_the_text_layer() {
 }
 
 #[test]
+fn centered_flow_anchors_trailing_blank_lines() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let layout = |text: &str, fonts: &mut SystemFonts| {
+        let mut page = slide(Size::new(100.0, 60.0));
+        let mut flow = FlowBox::new(
+            Size::new(80.0, 30.0),
+            vec![Block::Paragraph(paragraph(text))],
+        );
+        flow.anchor = VerticalAlign::Center;
+        flow.transform = Matrix::translate(10.0, 10.0);
+        page.items.push(ComposedItem::Flow(flow));
+        let fixed = layout_composed(&deck(page), fonts).expect("layout");
+        fixed.pages[0]
+            .text
+            .items
+            .iter()
+            .map(|item| item.bbox.y)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let with_break = layout("A\n", &mut fonts);
+    let without_break = layout("A", &mut fonts);
+    // 11 pt at 1.2 lines leaves about 2.3 mm of extra block height, which a
+    // centred anchor splits evenly above and below.
+    let shift = without_break - with_break;
+    assert!(
+        (1.9..=2.8).contains(&shift),
+        "trailing break should raise the centred text by half a line, got {shift}"
+    );
+}
+
+#[test]
 fn a_no_wrap_flow_box_keeps_its_paragraph_on_one_line() {
     let Some(mut fonts) = fonts() else {
         return;

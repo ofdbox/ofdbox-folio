@@ -385,15 +385,19 @@ impl Builder<'_, '_> {
 
         // The engine places the text at the top inset, so the free space left for
         // anchoring is measured from the laid-out content. WordArt instead
-        // stretches its ink to fill the shape box.
+        // stretches its ink to fill the shape box. Trailing empty lines from
+        // manual breaks or empty paragraphs take part in PowerPoint's anchored
+        // text block even though they draw no glyphs.
         let content = group_bounds(&page.content.root.children);
+        let trailing_blank = trailing_blank_height(flow);
         let transform = match wordart_fit(flow, &page.content.root.children, content) {
             Some(fit) => fit.then(box_transform),
             None => {
                 let bottom_limit = flow.extent.height - flow.insets.bottom;
-                let dy = match (flow.anchor, content) {
-                    (VerticalAlign::Center, Some(bounds)) => (bottom_limit - bounds.bottom()) * 0.5,
-                    (VerticalAlign::Bottom, Some(bounds)) => bottom_limit - bounds.bottom(),
+                let content_bottom = content.map(|bounds| bounds.bottom() + trailing_blank);
+                let dy = match (flow.anchor, content_bottom) {
+                    (VerticalAlign::Center, Some(bottom)) => (bottom_limit - bottom) * 0.5,
+                    (VerticalAlign::Bottom, Some(bottom)) => bottom_limit - bottom,
                     _ => 0.0,
                 };
                 Matrix::translate(0.0, dy).then(box_transform)
@@ -674,6 +678,70 @@ fn wordart_fit(flow: &FlowBox, children: &[Element], fallback: Option<Rect>) -> 
             ))
             .then(Matrix::translate(offset_x, 0.0)),
     )
+}
+
+/// The height of empty lines at the end of a flow box: trailing manual line
+/// breaks and trailing empty paragraphs still occupy lines in the anchored
+/// text block even though they draw no glyphs.
+fn trailing_blank_height(flow: &FlowBox) -> f64 {
+    let mut height = 0.0;
+    for block in flow.blocks.iter().rev() {
+        let Block::Paragraph(paragraph) = block else {
+            break;
+        };
+        let mut visible = false;
+        for run in paragraph.runs.iter().rev() {
+            match run {
+                Inline::Text(text) => {
+                    let breaks = text
+                        .text
+                        .chars()
+                        .rev()
+                        .take_while(|ch| *ch == '\n')
+                        .count();
+                    if breaks > 0 {
+                        height += blank_line_height(&text.style, &paragraph.style) * breaks as f64;
+                    }
+                    if !text.text.trim_end_matches('\n').is_empty() {
+                        visible = true;
+                        break;
+                    }
+                }
+                Inline::Image(_) | Inline::Field(_) | Inline::Link(_) | Inline::Note(_) => {
+                    visible = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if paragraph.runs.is_empty() {
+            if let Some(mark) = &paragraph.mark {
+                height += blank_line_height(mark, &paragraph.style);
+            }
+            continue;
+        }
+        if visible {
+            break;
+        }
+        // A paragraph made only of breaks: its last empty line is the one the
+        // trailing-break wording above already counted, and leading breaks are
+        // dropped by the line breaker.
+        break;
+    }
+    height
+}
+
+/// The line height an empty line takes for a character and paragraph style.
+fn blank_line_height(style: &TextStyle, paragraph: &ParaStyle) -> f64 {
+    let single = style.size.to_mm() * 1.2;
+    let height = match paragraph.line_spacing {
+        LineSpacing::Single => single,
+        LineSpacing::Multiple(factor) | LineSpacing::MultipleEm(factor) => single * factor,
+        LineSpacing::Exact(value) => value.to_mm(),
+        LineSpacing::AtLeast(value) => single.max(value.to_mm()),
+        _ => single,
+    };
+    height.max(0.0)
 }
 
 /// The ink bounds of laid-out elements: glyph outlines for text, geometry for

@@ -959,6 +959,13 @@ fn parse_background_picture(
             );
             return Ok(None);
         }
+        Ok(crate::slide::Part::ChartUserShapes(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a picture background's relationship names chart user shapes; it was skipped",
+            );
+            return Ok(None);
+        }
         Ok(crate::slide::Part::DiagramDrawing(_)) => {
             ctx.warn(
                 DiagnosticCode::Image,

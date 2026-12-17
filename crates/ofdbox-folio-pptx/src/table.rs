@@ -216,31 +216,36 @@ pub(crate) fn read_frame_scaled(
         frame.extent
     };
     match resolve(crate::slide::PartRequest::Chart { rel_id: &rel_id }) {
-        Ok(crate::slide::Part::Chart(xml)) => match crate::chart::read(&xml, extent, ctx)? {
-            Some(items) if !items.is_empty() => {
-                // Chart items are laid out in display millimetres, so inside a
-                // scaled group the wrapper maps display back to child units;
-                // the group matrix then scales them up again.
-                let transform = if scaled {
-                    Matrix::scale(1.0 / scale_x, 1.0 / scale_y).then(frame.matrix())
-                } else {
-                    frame.matrix()
-                };
-                Ok(Some((
-                    ComposedItem::Group(ComposedGroup {
-                        transform,
-                        clip: None,
-                        opacity: 1.0,
-                        children: items,
-                    }),
-                    scaled,
-                )))
+        Ok(crate::slide::Part::Chart(xml)) => {
+            let mut items = crate::chart::read(&xml, extent, ctx)?.unwrap_or_default();
+            if let Ok(crate::slide::Part::ChartUserShapes(shapes)) =
+                resolve(crate::slide::PartRequest::ChartUserShapes { rel_id: &rel_id })
+                && !shapes.is_empty()
+            {
+                items.extend(crate::slide::read_chart_user_shapes(&shapes, ctx, resolve)?);
             }
-            _ => {
+            if items.is_empty() {
                 ctx.skipped_frames += 1;
-                Ok(None)
+                return Ok(None);
             }
-        },
+            // Chart items are laid out in display millimetres, so inside a
+            // scaled group the wrapper maps display back to child units;
+            // the group matrix then scales them up again.
+            let transform = if scaled {
+                Matrix::scale(1.0 / scale_x, 1.0 / scale_y).then(frame.matrix())
+            } else {
+                frame.matrix()
+            };
+            Ok(Some((
+                ComposedItem::Group(ComposedGroup {
+                    transform,
+                    clip: None,
+                    opacity: 1.0,
+                    children: items,
+                }),
+                scaled,
+            )))
+        }
         Ok(crate::slide::Part::Image(_)) => {
             ctx.warn(
                 DiagnosticCode::Image,
@@ -253,6 +258,14 @@ pub(crate) fn read_frame_scaled(
             ctx.warn(
                 DiagnosticCode::Image,
                 "a chart's relationship names a diagram; the chart was skipped",
+            );
+            ctx.skipped_frames += 1;
+            Ok(None)
+        }
+        Ok(crate::slide::Part::ChartUserShapes(_)) => {
+            ctx.warn(
+                DiagnosticCode::Image,
+                "a chart's relationship names chart user shapes; the chart was skipped",
             );
             ctx.skipped_frames += 1;
             Ok(None)
