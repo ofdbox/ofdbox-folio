@@ -227,8 +227,13 @@ impl HayroPdfDocument {
                     certificate.rsa_modulus.as_deref(),
                     certificate.rsa_exponent.as_deref(),
                 ) {
-                    signature.cms_signature_valid =
-                        cms_signature_valid(&signature.contents, modulus, exponent);
+                    signature.cms_signature_valid = cms_signature_valid(
+                        &signature.contents,
+                        pdf.data().as_ref(),
+                        signature.byte_range,
+                        modulus,
+                        exponent,
+                    );
                 }
             }
             if let Some((signing_time, signature_algorithm)) =
@@ -8572,7 +8577,45 @@ fn digest_info(algorithm: SignatureDigestAlgorithm, digest: &[u8]) -> Vec<u8> {
     )
 }
 
-fn cms_signature_valid(contents: &[u8], modulus: &[u8], exponent: &[u8]) -> Option<bool> {
+fn signature_byte_ranges(
+    raw: &[u8],
+    byte_range: Option<[i64; 4]>,
+) -> Option<((usize, usize), (usize, usize))> {
+    let [first_offset, first_length, second_offset, second_length] = byte_range?;
+    let first_offset = usize::try_from(first_offset).ok()?;
+    let first_length = usize::try_from(first_length).ok()?;
+    let second_offset = usize::try_from(second_offset).ok()?;
+    let second_length = usize::try_from(second_length).ok()?;
+    let first_end = first_offset.checked_add(first_length)?;
+    let second_end = second_offset.checked_add(second_length)?;
+    if first_end > raw.len() || second_end > raw.len() || first_end > second_offset {
+        return None;
+    }
+    Some(((first_offset, first_length), (second_offset, second_length)))
+}
+
+fn digest_byte_ranges_with(
+    algorithm: SignatureDigestAlgorithm,
+    raw: &[u8],
+    first: (usize, usize),
+    second: (usize, usize),
+) -> Vec<u8> {
+    match algorithm {
+        SignatureDigestAlgorithm::Sha1 => digest_byte_ranges::<sha1::Sha1>(raw, first, second),
+        SignatureDigestAlgorithm::Sha224 => digest_byte_ranges::<sha2::Sha224>(raw, first, second),
+        SignatureDigestAlgorithm::Sha256 => digest_byte_ranges::<sha2::Sha256>(raw, first, second),
+        SignatureDigestAlgorithm::Sha384 => digest_byte_ranges::<sha2::Sha384>(raw, first, second),
+        SignatureDigestAlgorithm::Sha512 => digest_byte_ranges::<sha2::Sha512>(raw, first, second),
+    }
+}
+
+fn cms_signature_valid(
+    contents: &[u8],
+    raw: &[u8],
+    byte_range: Option<[i64; 4]>,
+    modulus: &[u8],
+    exponent: &[u8],
+) -> Option<bool> {
     let mut position = 0usize;
     let (tag, content) = der_tlv(contents, &mut position)?;
     if tag != 0x30 {
@@ -8615,8 +8658,8 @@ fn cms_signature_valid(contents: &[u8], modulus: &[u8], exponent: &[u8]) -> Opti
     let signed_attributes = signer_fields
         .iter()
         .skip(3)
-        .find(|(tag, _)| *tag == 0xa0)?
-        .1;
+        .find(|(tag, _)| *tag == 0xa0)
+        .map(|(_, value)| value);
     let (signature_algorithm_index, (_, signature_algorithm)) = signer_fields
         .iter()
         .enumerate()
@@ -8633,8 +8676,13 @@ fn cms_signature_valid(contents: &[u8], modulus: &[u8], exponent: &[u8]) -> Opti
     if *signature_tag != 0x04 {
         return None;
     }
-    let signed_attributes = der_encode(0x31, signed_attributes);
-    let digest = digest_bytes(algorithm, &signed_attributes);
+    let digest = if let Some(signed_attributes) = signed_attributes {
+        let signed_attributes = der_encode(0x31, signed_attributes);
+        digest_bytes(algorithm, &signed_attributes)
+    } else {
+        let (first, second) = signature_byte_ranges(raw, byte_range)?;
+        digest_byte_ranges_with(algorithm, raw, first, second)
+    };
     let digest_info = digest_info(algorithm, &digest);
     rsa_pkcs1_verify(signature, modulus, exponent, &digest_info)
 }
@@ -8944,7 +8992,12 @@ mod signature_digest_tests {
         out
     }
 
-    fn test_cms(message_digest: &[u8], use_subject_key: bool) -> Vec<u8> {
+    fn test_cms(
+        message_digest: &[u8],
+        use_subject_key: bool,
+        use_signed_attributes: bool,
+        signed_content: &[u8],
+    ) -> Vec<u8> {
         let sha256_oid = [0x60_u8, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
         let message_digest_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
         let digest_algorithm = der_value(0x30, &der_value(0x06, &sha256_oid));
@@ -8992,7 +9045,11 @@ mod signature_digest_tests {
             .expect("signature")
             .to_be_bytes_len(modulus.len())
         };
-        let signature = sign(&signed_attributes_der);
+        let signature = if use_signed_attributes {
+            sign(&signed_attributes_der)
+        } else {
+            sign(signed_content)
+        };
         let sha256_rsa_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
         let sha256_rsa_algorithm = der_value(0x30, &der_value(0x06, &sha256_rsa_oid));
         let sid_issuer = der_value(
@@ -9017,18 +9074,13 @@ mod signature_digest_tests {
                 &[sid_issuer.clone(), der_value(0x02, &[0x01, 0x02, 0xab])].concat(),
             )
         };
-        let signer_info = der_value(
-            0x30,
-            &[
-                der_value(0x02, &[1]),
-                signer_identifier,
-                digest_algorithm,
-                der_value(0xa0, &signed_attributes),
-                rsa_algorithm.clone(),
-                der_value(0x04, &signature),
-            ]
-            .concat(),
-        );
+        let mut signer_fields = vec![der_value(0x02, &[1]), signer_identifier, digest_algorithm];
+        if use_signed_attributes {
+            signer_fields.push(der_value(0xa0, &signed_attributes));
+        }
+        signer_fields.push(rsa_algorithm.clone());
+        signer_fields.push(der_value(0x04, &signature));
+        let signer_info = der_value(0x30, &signer_fields.concat());
         let cn_oid = [0x55_u8, 0x04, 0x03];
         let name = |text: &[u8]| {
             der_value(
@@ -9198,7 +9250,7 @@ mod signature_digest_tests {
         hasher.update(b"abc");
         hasher.update(b"defg");
         let digest = hasher.finalize().to_vec();
-        let mut contents = test_cms(&digest, false);
+        let mut contents = test_cms(&digest, false, true, b"abcdefg");
         contents.extend_from_slice(&[0, 0, 0, 0]);
         let signature = SignatureInfo {
             sub_filter: Some("adbe.pkcs7.detached".to_owned()),
@@ -9242,7 +9294,24 @@ mod signature_digest_tests {
         );
         let exponent = hex_bytes("010001");
         assert_eq!(
-            cms_signature_valid(&signature.contents, &modulus, &exponent),
+            cms_signature_valid(
+                &signature.contents,
+                raw,
+                signature.byte_range,
+                &modulus,
+                &exponent
+            ),
+            Some(true)
+        );
+        let unsigned_contents = test_cms(&digest, false, false, b"abcdefg");
+        assert_eq!(
+            cms_signature_valid(
+                &unsigned_contents,
+                raw,
+                Some([0, 3, 5, 4]),
+                &modulus,
+                &exponent
+            ),
             Some(true)
         );
         let certificate = cms_signer_certificate(&signature.contents).expect("certificate");
@@ -9297,9 +9366,9 @@ mod signature_digest_tests {
         );
         assert_eq!(signature_algorithm.as_deref(), Some("1.2.840.113549.1.1.1"));
         let mut tampered = signature.clone();
-        tampered.contents = test_cms(&[0; 32], false);
+        tampered.contents = test_cms(&[0; 32], false, true, b"abcdefg");
         assert_eq!(verify_signature_digest(raw, &tampered), Some(false));
-        let ski_contents = test_cms(&digest, true);
+        let ski_contents = test_cms(&digest, true, true, b"abcdefg");
         let ski_certificate = cms_signer_certificate(&ski_contents).expect("ski certificate");
         assert_eq!(ski_certificate.common_name.as_deref(), Some("Test Signer"));
         let mut unsupported = signature;
