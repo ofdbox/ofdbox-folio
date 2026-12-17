@@ -6286,7 +6286,7 @@ fn flush_path(
                 Element::Group(Group {
                     transform: Matrix::IDENTITY,
                     clip: Some(clip),
-                    opacity: 1.0,
+                    opacity: state.fill_alpha.clamp(0.0, 1.0),
                     children: vec![pattern_element],
                     ..Group::default()
                 }),
@@ -6348,7 +6348,7 @@ fn flush_path(
                 Element::Group(Group {
                     transform: Matrix::IDENTITY,
                     clip: Some(clip),
-                    opacity: 1.0,
+                    opacity: state.stroke_alpha.clamp(0.0, 1.0),
                     children: vec![pattern_element],
                     ..Group::default()
                 }),

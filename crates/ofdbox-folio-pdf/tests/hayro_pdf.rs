@@ -3336,3 +3336,58 @@ fn inherits_page_resources_in_tiling_patterns() {
         "pattern should inherit the page colour space resource"
     );
 }
+
+#[test]
+fn applies_fill_alpha_to_tiling_patterns() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 10,
+            "YStep" => 10
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q /GS1 gs /Pattern cs /P1 scn 0 0 10 10 re f Q".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ExtGState" => dictionary! { "GS1" => dictionary! { "ca" => 0.5 } },
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let chunks = target.data();
+    let pixels = chunks.as_chunks::<4>().0;
+    let blended = pixels
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && (80..=180).contains(&pixel[1]))
+        .count();
+    let opaque = pixels
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 20 && pixel[2] < 20)
+        .count();
+    assert!(blended > 0, "pattern fill should honor fill alpha");
+    assert_eq!(opaque, 0, "pattern fill should not be fully opaque");
+}

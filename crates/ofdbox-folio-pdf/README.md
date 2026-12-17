@@ -74,8 +74,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   per sample); mesh shadings (types 4-7) are sampled into a 64x64 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
   large radius), while non-concentric radial cases still pad. Pattern fills and strokes are
-  clipped to their painted paths, with strokes expanded using the current width, cap, join
-  and dash settings.
+  clipped to their painted paths, honor fill/stroke alpha and expand strokes using the
+  current width, cap, join and dash settings.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
   renderers; the wgpu renderer falls back to CPU rendering for scenes containing
   non-normal blend modes or isolated groups. Form XObjects with
