@@ -85,6 +85,10 @@ pub struct FormFieldInfo {
     pub tooltip: Option<String>,
     /// Choice options (`/Opt`).
     pub options: Vec<String>,
+    /// Default field value (`/DV`).
+    pub default_value: Option<String>,
+    /// Selected choice indices (`/I`).
+    pub selected_indices: Vec<i64>,
 }
 
 /// Metadata for one digital signature dictionary.

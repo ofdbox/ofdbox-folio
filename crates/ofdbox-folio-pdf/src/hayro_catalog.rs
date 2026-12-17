@@ -375,6 +375,22 @@ fn read_form_field(
         Object::Dict(_) => None,
         other => pdf_object_text(other),
     });
+    let default_value = field
+        .get::<Object<'_>>(b"DV")
+        .and_then(|object| match object {
+            Object::Dict(_) => None,
+            other => pdf_object_text(&other),
+        });
+    let selected_indices = field
+        .get::<Array<'_>>(b"I")
+        .map(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| number_of_object(&object))
+                .map(|value| value as i64)
+                .collect()
+        })
+        .unwrap_or_default();
     if !partial.is_empty() {
         data.form_fields.push(FormFieldInfo {
             name: name.clone(),
@@ -383,6 +399,8 @@ fn read_form_field(
             flags,
             tooltip,
             options,
+            default_value,
+            selected_indices,
         });
     }
     if let Some(Object::Dict(signature)) = value_object.as_ref()

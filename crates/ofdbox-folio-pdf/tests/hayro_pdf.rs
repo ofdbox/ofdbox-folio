@@ -1653,7 +1653,9 @@ fn reads_acroform_fields_and_signatures() {
         "Opt" => Object::Array(vec![
             Object::String(b"Alice".to_vec(), StringFormat::Literal),
             Object::String(b"Bob".to_vec(), StringFormat::Literal)
-        ])
+        ]),
+        "DV" => Object::String(b"Bob".to_vec(), StringFormat::Literal),
+        "I" => Object::Array(vec![1.into()])
     });
     let signature_field = document.add_object(dictionary! {
         "FT" => "Sig",
@@ -1692,6 +1694,8 @@ fn reads_acroform_fields_and_signatures() {
         info.form_fields[0].options,
         vec!["Alice".to_owned(), "Bob".to_owned()]
     );
+    assert_eq!(info.form_fields[0].default_value.as_deref(), Some("Bob"));
+    assert_eq!(info.form_fields[0].selected_indices, vec![1]);
     assert_eq!(info.form_fields[1].name, "sig");
     assert_eq!(info.form_fields[1].kind.as_deref(), Some("Sig"));
     assert_eq!(info.signatures.len(), 1);
