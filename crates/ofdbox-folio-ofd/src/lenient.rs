@@ -6,10 +6,99 @@
 //! Only "fill in gaps + normalize" is done; existing semantics are not rewritten, and unknown
 //! elements/attributes are kept as-is (the model simply skips them).
 
+use std::borrow::Cow;
+
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use crate::{OfdDiagnostic, OfdError, OfdRepair};
+
+/// Protect significant leading and trailing spaces of `TextCode` elements.
+/// The strict quick-xml deserializer trims text nodes; replacing boundary
+/// whitespace with a private-use sentinel keeps the character and its
+/// glyph slot aligned until the frontend maps the sentinel back to a space.
+pub(crate) fn protect_text_code_whitespace(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Cow::Borrowed(bytes);
+    };
+    if !text.contains("TextCode") {
+        return Cow::Borrowed(bytes);
+    }
+    let xml_whitespace = |character: char| matches!(character, ' ' | '\t' | '\r' | '\n');
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    while let Some(relative) = text[cursor..].find('<') {
+        let open = cursor + relative;
+        output.push_str(&text[cursor..open]);
+        let Some(close_offset) = text[open..].find('>') else {
+            output.push_str(&text[open..]);
+            cursor = text.len();
+            break;
+        };
+        let close = open + close_offset;
+        let tag = &text[open + 1..close];
+        let closing = tag.starts_with('/');
+        let self_closing = tag.ends_with('/');
+        let name = tag
+            .trim_start_matches('/')
+            .split(|character: char| character.is_whitespace() || character == '/')
+            .next()
+            .unwrap_or("");
+        let local = name.rsplit(':').next().unwrap_or(name);
+        output.push_str(&text[open..=close]);
+        cursor = close + 1;
+        if closing || self_closing || local != "TextCode" {
+            continue;
+        }
+        let Some(next_open) = text[cursor..].find('<').map(|offset| cursor + offset) else {
+            break;
+        };
+        let content = &text[cursor..next_open];
+        let first = content.find(|character| !xml_whitespace(character));
+        let trailing_start = content
+            .char_indices()
+            .rev()
+            .find(|(_, character)| !xml_whitespace(*character))
+            .map(|(index, character)| index + character.len_utf8());
+        let rewritten = match (first, trailing_start) {
+            (Some(first), Some(trailing_start)) if first <= trailing_start => {
+                changed = true;
+                let mut value = String::with_capacity(content.len());
+                for character in content[..first].chars() {
+                    value.push(if xml_whitespace(character) { '\u{E000}' } else { character });
+                }
+                value.push_str(&content[first..trailing_start]);
+                for character in content[trailing_start..].chars() {
+                    value.push(if xml_whitespace(character) { '\u{E000}' } else { character });
+                }
+                value
+            }
+            (None, _) if content.chars().any(xml_whitespace) => {
+                changed = true;
+                content
+                    .chars()
+                    .map(|character| {
+                        if xml_whitespace(character) {
+                            '\u{E000}'
+                        } else {
+                            character
+                        }
+                    })
+                    .collect()
+            }
+            _ => content.to_owned(),
+        };
+        output.push_str(&rewritten);
+        cursor = next_open;
+    }
+    output.push_str(&text[cursor..]);
+    if changed {
+        Cow::Owned(output.into_bytes())
+    } else {
+        Cow::Borrowed(bytes)
+    }
+}
 
 /// Normalizes a single XML entry.
 pub(crate) fn sanitize(
@@ -343,7 +432,11 @@ fn write_node(node: &Node, root: bool, output: &mut String) {
     }
     output.push('>');
     if !node.text.is_empty() {
-        escape_text(&node.text, output);
+        if node.name == "TextCode" {
+            escape_text_preserving_ends(&node.text, output);
+        } else {
+            escape_text(&node.text, output);
+        }
     }
     for child in &node.children {
         write_node(child, false, output);
@@ -364,6 +457,38 @@ fn escape_text(value: &str, output: &mut String) {
     }
 }
 
+/// Text code content is significant at both ends: leading and trailing
+/// spaces are real glyphs and their advances are in `DeltaX`. The strict XML
+/// parser trims text nodes, so spell those boundary characters as numeric
+/// references; otherwise the serializer's glyph matching loses the last
+/// glyphs of every run that touches whitespace.
+fn escape_text_preserving_ends(value: &str, output: &mut String) {
+    let chars: Vec<char> = value.chars().collect();
+    let first = chars
+        .iter()
+        .position(|character| !character.is_whitespace())
+        .unwrap_or(chars.len());
+    let last = chars
+        .iter()
+        .rposition(|character| !character.is_whitespace())
+        .unwrap_or(0);
+    for (index, character) in chars.iter().enumerate() {
+        let boundary = index < first || index > last;
+        if boundary && character.is_whitespace() {
+            // A private-use sentinel survives the strict parser's text
+            // trimming; the frontend turns it back into a space.
+            output.push('\u{E000}');
+            continue;
+        }
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            other => output.push(*other),
+        }
+    }
+}
+
 fn escape_attr(value: &str, output: &mut String) {
     for character in value.chars() {
         match character {
@@ -372,5 +497,30 @@ fn escape_attr(value: &str, output: &mut String) {
             '"' => output.push_str("&quot;"),
             other => output.push(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::protect_text_code_whitespace;
+
+    #[test]
+    fn text_code_edges_survive_but_other_nodes_are_unchanged() {
+        let input = br#"<ofd:Content><ofd:TextCode X="0">  a b  </ofd:TextCode><ofd:AbbreviatedData> M 0 0 </ofd:AbbreviatedData><ofd:TextCode>  x</ofd:TextCode></ofd:Content>"#;
+        let output = protect_text_code_whitespace(input);
+        let text = std::str::from_utf8(&output).unwrap();
+        assert!(text.contains("<ofd:TextCode X=\"0\">\u{E000}\u{E000}a b\u{E000}\u{E000}</ofd:TextCode>"));
+        assert!(text.contains("<ofd:AbbreviatedData> M 0 0 </ofd:AbbreviatedData>"));
+        assert!(text.contains("<ofd:TextCode>\u{E000}\u{E000}x</ofd:TextCode>"));
+    }
+
+    #[test]
+    fn all_whitespace_text_code_is_preserved() {
+        let input = b"<ofd:TextCode>   </ofd:TextCode>";
+        let output = protect_text_code_whitespace(input);
+        assert_eq!(
+            std::str::from_utf8(&output).unwrap(),
+            "<ofd:TextCode>\u{E000}\u{E000}\u{E000}</ofd:TextCode>"
+        );
     }
 }

@@ -2137,6 +2137,10 @@ fn decode_text(text: &str) -> Vec<char> {
     let mut output = Vec::new();
     let mut chars = text.chars().peekable();
     while let Some(character) = chars.next() {
+        if character == '\u{E000}' {
+            output.push(' ');
+            continue;
+        }
         if character != '\\' {
             output.push(character);
             continue;
