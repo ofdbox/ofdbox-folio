@@ -333,8 +333,8 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             let mut count = 0;
             for field in fields.iter::<Dict<'_>>() {
                 read_form_field(
-                    &field, "", None, 0, None, None, None, None, None, &widgets, &mut data,
-                    &mut seen, &mut count, 0,
+                    &field, "", None, 0, None, None, None, None, None, None, None, None, &widgets,
+                    &mut data, &mut seen, &mut count, 0,
                 );
             }
         }
@@ -708,6 +708,9 @@ fn read_form_field(
     inherited_mapping_name: Option<&str>,
     inherited_rich_text: Option<&str>,
     inherited_default_style: Option<&str>,
+    inherited_value: Option<&str>,
+    inherited_default_value: Option<&str>,
+    inherited_tooltip: Option<&str>,
     widgets: &HashMap<ObjectIdentifier, FormFieldWidgetInfo>,
     data: &mut CatalogData,
     seen: &mut HashSet<ObjectIdentifier>,
@@ -734,7 +737,8 @@ fn read_form_field(
         .unwrap_or(inherited_flags);
     let tooltip = field
         .get::<Object<'_>>(b"TU")
-        .and_then(|object| pdf_object_text(&object));
+        .and_then(|object| pdf_object_text(&object))
+        .or_else(|| inherited_tooltip.map(str::to_owned));
     let mapping_name = field
         .get::<Object<'_>>(b"TM")
         .and_then(|object| pdf_object_text(&object))
@@ -774,16 +778,20 @@ fn read_form_field(
         format!("{prefix}.{partial}")
     };
     let value_object = field.get::<Object<'_>>(b"V");
-    let value = value_object.as_ref().and_then(|object| match object {
-        Object::Dict(_) => None,
-        other => pdf_object_text(other),
-    });
+    let value = value_object
+        .as_ref()
+        .and_then(|object| match object {
+            Object::Dict(_) => None,
+            other => pdf_object_text(other),
+        })
+        .or_else(|| inherited_value.map(str::to_owned));
     let default_value = field
         .get::<Object<'_>>(b"DV")
         .and_then(|object| match object {
             Object::Dict(_) => None,
             other => pdf_object_text(&other),
-        });
+        })
+        .or_else(|| inherited_default_value.map(str::to_owned));
     let selected_indices = field
         .get::<Array<'_>>(b"I")
         .map(|array| {
@@ -836,14 +844,14 @@ fn read_form_field(
         data.form_fields.push(FormFieldInfo {
             name: name.clone(),
             kind: kind.clone(),
-            value,
+            value: value.clone(),
             flags,
-            tooltip,
+            tooltip: tooltip.clone(),
             mapping_name: mapping_name.clone(),
             rich_text: rich_text.clone(),
             default_style: default_style.clone(),
             options,
-            default_value,
+            default_value: default_value.clone(),
             selected_indices,
             default_appearance: default_appearance.clone(),
             quadding,
@@ -871,6 +879,9 @@ fn read_form_field(
                 mapping_name.as_deref(),
                 rich_text.as_deref(),
                 default_style.as_deref(),
+                value.as_deref(),
+                default_value.as_deref(),
+                tooltip.as_deref(),
                 widgets,
                 data,
                 seen,

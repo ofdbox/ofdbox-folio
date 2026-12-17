@@ -4639,3 +4639,45 @@ fn hides_annotations_from_hidden_optional_content_groups() {
     let paths: usize = page.content.root.children.iter().map(count_paths).sum();
     assert_eq!(paths, 0, "toggled-off OCG annotation must be hidden");
 }
+
+#[test]
+fn inherits_acroform_field_metadata_from_parents() {
+    let (mut document, pages_id, _pages) = blank_document(1);
+    let child = document.add_object(dictionary! {
+        "FT" => "Tx",
+        "T" => Object::String(b"child".to_vec(), StringFormat::Literal)
+    });
+    let parent = document.add_object(dictionary! {
+        "T" => Object::String(b"group".to_vec(), StringFormat::Literal),
+        "V" => Object::String(b"Alice".to_vec(), StringFormat::Literal),
+        "DV" => Object::String(b"Bob".to_vec(), StringFormat::Literal),
+        "TU" => Object::String(b"Group tip".to_vec(), StringFormat::Literal),
+        "TM" => Object::String(b"group_map".to_vec(), StringFormat::Literal),
+        "RV" => Object::String(b"Rich Alice".to_vec(), StringFormat::Literal),
+        "DS" => Object::String(b"/Helv 12 Tf 0 g".to_vec(), StringFormat::Literal),
+        "Kids" => vec![Object::Reference(child)]
+    });
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "AcroForm" => dictionary! {
+                "Fields" => vec![Object::Reference(parent)]
+            }
+        },
+    );
+    let reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let info = reader.info();
+    let field = info
+        .form_fields
+        .iter()
+        .find(|field| field.name == "group.child")
+        .expect("child field");
+    assert_eq!(field.kind.as_deref(), Some("Tx"));
+    assert_eq!(field.value.as_deref(), Some("Alice"));
+    assert_eq!(field.default_value.as_deref(), Some("Bob"));
+    assert_eq!(field.tooltip.as_deref(), Some("Group tip"));
+    assert_eq!(field.mapping_name.as_deref(), Some("group_map"));
+    assert_eq!(field.rich_text.as_deref(), Some("Rich Alice"));
+    assert_eq!(field.default_style.as_deref(), Some("/Helv 12 Tf 0 g"));
+}
