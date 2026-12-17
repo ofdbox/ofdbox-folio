@@ -4332,3 +4332,181 @@ fn applies_output_intent_to_function_shadings() {
         "output intent should colour DeviceCMYK function shading red: {pixel:?}"
     );
 }
+
+fn build_icc_red_gray_profile() -> Vec<u8> {
+    let mut tag = vec![0_u8; 32];
+    tag[0..4].copy_from_slice(b"mAB ");
+    tag[8] = 1;
+    tag[9] = 3;
+    let a_offset = tag.len() as u32;
+    push_icc_gamma_one_curve(&mut tag);
+    let clut_offset = tag.len() as u32;
+    tag.push(2);
+    tag.push(2);
+    let lightness = (53.24_f64 / 100.0 * 65535.0).round() as u16;
+    let a = ((80.09_f64 + 128.0) / 255.0 * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as u16;
+    let b = ((67.2_f64 + 128.0) / 255.0 * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as u16;
+    for _ in 0..2 {
+        tag.extend_from_slice(&lightness.to_be_bytes());
+        tag.extend_from_slice(&a.to_be_bytes());
+        tag.extend_from_slice(&b.to_be_bytes());
+    }
+    let m_offset = tag.len() as u32;
+    for _ in 0..3 {
+        push_icc_gamma_one_curve(&mut tag);
+    }
+    let b_offset = tag.len() as u32;
+    for _ in 0..3 {
+        push_icc_gamma_one_curve(&mut tag);
+    }
+    tag[12..16].copy_from_slice(&b_offset.to_be_bytes());
+    tag[16..20].copy_from_slice(&0_u32.to_be_bytes());
+    tag[20..24].copy_from_slice(&m_offset.to_be_bytes());
+    tag[24..28].copy_from_slice(&clut_offset.to_be_bytes());
+    tag[28..32].copy_from_slice(&a_offset.to_be_bytes());
+    let mut profile = vec![0_u8; 132 + 12];
+    profile[16..20].copy_from_slice(b"GRAY");
+    profile[20..24].copy_from_slice(b"Lab ");
+    profile[128..132].copy_from_slice(&1_u32.to_be_bytes());
+    while !profile.len().is_multiple_of(4) {
+        profile.push(0);
+    }
+    let offset = profile.len();
+    profile.extend_from_slice(&tag);
+    profile[132..136].copy_from_slice(b"A2B0");
+    profile[136..140].copy_from_slice(&(offset as u32).to_be_bytes());
+    profile[140..144].copy_from_slice(&(tag.len() as u32).to_be_bytes());
+    profile
+}
+
+#[test]
+fn applies_output_intent_to_mesh_shadings() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let shading_id = document.add_object(Stream::new(
+        dictionary! {
+            "ShadingType" => 4,
+            "ColorSpace" => "DeviceCMYK",
+            "BitsPerCoordinate" => 8,
+            "BitsPerComponent" => 8,
+            "BitsPerFlag" => 8,
+            "Decode" => vec![
+                0.into(), 10.into(), 0.into(), 10.into(), 0.into(), 1.into(), 0.into(), 1.into(),
+                0.into(), 1.into(), 0.into(), 1.into()
+            ],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()]
+        },
+        vec![
+            0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0,
+        ],
+    ));
+    let profile_id = document.add_object(Stream::new(dictionary! {}, build_icc_red_cmyk_profile()));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! { "S1" => Object::Reference(shading_id) }
+        },
+    );
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "OutputIntents" => Object::Array(vec![Object::Dictionary(dictionary! {
+                "Type" => "OutputIntent",
+                "S" => "GTS_PDFA1",
+                "OutputConditionIdentifier" => Object::String(b"test".to_vec(), StringFormat::Literal),
+                "DestOutputProfile" => Object::Reference(profile_id)
+            })])
+        },
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let offset = ((height - 1 - 2) * width + 2) * 4;
+    let data = target.data();
+    let pixel = [data[offset], data[offset + 1], data[offset + 2]];
+    assert!(
+        pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80,
+        "output intent should colour DeviceCMYK mesh shading red: {pixel:?}"
+    );
+}
+
+#[test]
+fn applies_output_intent_to_jpeg2000_device_images() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let image_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 3,
+            "Height" => 5,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceGray",
+            "Filter" => "JPXDecode"
+        },
+        include_bytes!("fixtures/tiny.j2k").to_vec(),
+    ));
+    let profile_id = document.add_object(Stream::new(dictionary! {}, build_icc_red_gray_profile()));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q 30 0 0 50 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+        },
+    );
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! {
+            "OutputIntents" => Object::Array(vec![Object::Dictionary(dictionary! {
+                "Type" => "OutputIntent",
+                "S" => "GTS_PDFA1",
+                "OutputConditionIdentifier" => Object::String(b"test".to_vec(), StringFormat::Literal),
+                "DestOutputProfile" => Object::Reference(profile_id)
+            })])
+        },
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let offset = ((height - 1 - 25) * width + 15) * 4;
+    let data = target.data();
+    let pixel = [data[offset], data[offset + 1], data[offset + 2]];
+    assert!(
+        pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80,
+        "output intent should colour grayscale JPEG 2000 image red: {pixel:?}"
+    );
+}
