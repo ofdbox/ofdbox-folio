@@ -811,8 +811,20 @@ impl LoadedFont {
 }
 
 #[derive(Clone)]
+struct TilingTemplate {
+    children: Vec<Element>,
+    transform: Matrix,
+    bbox: Option<[f64; 4]>,
+    bbox_clip: Option<Arc<Clip>>,
+    cell_width: f64,
+    cell_height: f64,
+    isolated: bool,
+}
+
+#[derive(Clone)]
 enum PatternPaint {
     Tiling(Arc<Group>),
+    TilingPattern(Arc<TilingTemplate>),
     Shading {
         paint: Paint,
         path: Arc<Path>,
@@ -4164,7 +4176,7 @@ fn tiling_pattern(
     font_cache: &FontCache,
     font_provider: &mut Option<Box<dyn FontProvider>>,
     depth: usize,
-) -> Option<Group> {
+) -> Option<TilingTemplate> {
     if depth > 8 {
         return None;
     }
@@ -4230,8 +4242,9 @@ fn tiling_pattern(
                 .filter_map(|object| number_of(&object))
                 .collect::<Vec<f64>>()
         })
-        .filter(|values| values.len() >= 4);
-    let bbox_clip = bbox.as_ref().map(|values| {
+        .filter(|values| values.len() >= 4)
+        .map(|values| [values[0], values[1], values[2], values[3]]);
+    let bbox_clip = bbox.map(|values| {
         let (x0, x1) = (values[0].min(values[2]), values[0].max(values[2]));
         let (y0, y1) = (values[1].min(values[3]), values[1].max(values[3]));
         let mut path = Path::new();
@@ -4245,72 +4258,115 @@ fn tiling_pattern(
             rule: FillRule::NonZero,
         })
     });
-    let single = || Group {
-        transform: combined,
-        clip: bbox_clip.clone(),
-        opacity: 1.0,
-        isolated,
-        children: inner.root.children.clone(),
-        ..Group::default()
-    };
-    let Some(bbox) = bbox else {
-        return Some(single());
-    };
     let cell_width = dict
         .get::<Object<'_>>(b"XStep")
         .and_then(|object| number_of(&object))
         .map(f64::abs)
         .filter(|value| *value > 1.0e-6)
-        .unwrap_or_else(|| (bbox[2] - bbox[0]).abs());
+        .unwrap_or_else(|| bbox.map_or(1.0, |values| (values[2] - values[0]).abs().max(1.0)));
     let cell_height = dict
         .get::<Object<'_>>(b"YStep")
         .and_then(|object| number_of(&object))
         .map(f64::abs)
         .filter(|value| *value > 1.0e-6)
-        .unwrap_or_else(|| (bbox[3] - bbox[1]).abs());
-    if !(cell_width > 1.0e-6 && cell_height > 1.0e-6) {
-        return Some(single());
-    }
-    let Some(inverse) = combined.invert() else {
-        return Some(single());
+        .unwrap_or_else(|| bbox.map_or(1.0, |values| (values[3] - values[1]).abs().max(1.0)));
+    Some(TilingTemplate {
+        children: inner.root.children,
+        transform: combined,
+        bbox,
+        bbox_clip,
+        cell_width,
+        cell_height,
+        isolated,
+    })
+}
+
+fn expand_tiling(
+    template: &TilingTemplate,
+    paint_bounds: Option<Rect>,
+    page_root: Matrix,
+    scene_size: Size,
+) -> Element {
+    let single = |transform: Matrix| {
+        Element::Group(Group {
+            transform,
+            clip: template.bbox_clip.clone(),
+            opacity: 1.0,
+            isolated: template.isolated,
+            children: template.children.clone(),
+            ..Group::default()
+        })
     };
-    let Some(root_inverse) = state.page_root.invert() else {
-        return Some(single());
+    let Some(bbox) = template.bbox else {
+        return Element::Group(Group {
+            transform: template.transform,
+            clip: None,
+            opacity: 1.0,
+            isolated: template.isolated,
+            children: template.children.clone(),
+            ..Group::default()
+        });
     };
-    let visible = root_inverse.transform_rect(Rect::new(0.0, 0.0, size.width, size.height));
-    if !(visible.width > 0.0 && visible.height > 0.0) {
-        return Some(single());
+    let Some(inverse) = template.transform.invert() else {
+        return single(template.transform);
+    };
+    let area = match paint_bounds {
+        Some(bounds) if bounds.width > 0.0 && bounds.height > 0.0 => inverse.transform_rect(bounds),
+        _ => {
+            let Some(root_inverse) = page_root.invert() else {
+                return single(template.transform);
+            };
+            let visible = root_inverse.transform_rect(Rect::new(
+                0.0,
+                0.0,
+                scene_size.width,
+                scene_size.height,
+            ));
+            inverse.transform_rect(visible)
+        }
+    };
+    if !(area.width > 0.0 && area.height > 0.0)
+        || !(template.cell_width > 1.0e-6 && template.cell_height > 1.0e-6)
+    {
+        return single(template.transform);
     }
-    let page = inverse.transform_rect(visible);
-    let columns_start = ((page.x - bbox[2]) / cell_width).floor() as i64;
-    let columns_end = ((page.x + page.width - bbox[0]) / cell_width).ceil() as i64;
-    let rows_start = ((page.y - bbox[3]) / cell_height).floor() as i64;
-    let rows_end = ((page.y + page.height - bbox[1]) / cell_height).ceil() as i64;
+    let (bx0, bx1) = (bbox[0].min(bbox[2]), bbox[0].max(bbox[2]));
+    let (by0, by1) = (bbox[1].min(bbox[3]), bbox[1].max(bbox[3]));
+    let columns_start = ((area.x - bx1) / template.cell_width).floor() as i64;
+    let columns_end = ((area.x + area.width - bx0) / template.cell_width).ceil() as i64;
+    let rows_start = ((area.y - by1) / template.cell_height).floor() as i64;
+    let rows_end = ((area.y + area.height - by0) / template.cell_height).ceil() as i64;
     let columns = columns_end - columns_start;
     let rows = rows_end - rows_start;
     if columns <= 0 || rows <= 0 || columns.saturating_mul(rows) > 4096 {
-        // A cell far smaller than the page is bounded to one tile rather than an
-        // unbounded group count; the fill clip still limits what is visible.
-        return Some(single());
+        let transform = Matrix::translate(
+            columns_start as f64 * template.cell_width,
+            rows_start as f64 * template.cell_height,
+        )
+        .then(template.transform);
+        return single(transform);
     }
-    let mut children = Vec::with_capacity(inner.root.children.len() * (columns * rows) as usize);
+    let mut children = Vec::with_capacity(template.children.len() * (columns * rows) as usize);
     for row in rows_start..rows_end {
         for column in columns_start..columns_end {
             children.push(Element::Group(Group {
-                transform: Matrix::translate(column as f64 * cell_width, row as f64 * cell_height)
-                    .then(combined),
-                clip: bbox_clip.clone(),
+                transform: Matrix::translate(
+                    column as f64 * template.cell_width,
+                    row as f64 * template.cell_height,
+                )
+                .then(template.transform),
+                clip: template.bbox_clip.clone(),
                 opacity: 1.0,
-                children: inner.root.children.clone(),
+                children: template.children.clone(),
                 ..Group::default()
             }));
         }
     }
-    Some(Group {
+    Element::Group(Group {
         transform: Matrix::IDENTITY,
         clip: None,
         opacity: 1.0,
-        isolated,
+        isolated: template.isolated,
         children,
         ..Group::default()
     })
@@ -6553,6 +6609,12 @@ fn flush_path(
             });
             let pattern_element = match pattern {
                 PatternPaint::Tiling(group) => Element::Group(group.as_ref().clone()),
+                PatternPaint::TilingPattern(template) => expand_tiling(
+                    template,
+                    path.bounds().map(|bounds| state.ctm.transform_rect(bounds)),
+                    state.page_root,
+                    scene.size,
+                ),
                 PatternPaint::Shading {
                     paint,
                     path,
@@ -6615,6 +6677,14 @@ fn flush_path(
             });
             let pattern_element = match pattern {
                 PatternPaint::Tiling(group) => Element::Group(group.as_ref().clone()),
+                PatternPaint::TilingPattern(template) => expand_tiling(
+                    template,
+                    outline
+                        .bounds()
+                        .map(|bounds| state.ctm.transform_rect(bounds)),
+                    state.page_root,
+                    scene.size,
+                ),
                 PatternPaint::Shading {
                     paint,
                     path,
@@ -6982,7 +7052,7 @@ fn execute(
                         font_provider,
                         depth,
                     ) {
-                        state.fill_pattern = Some(PatternPaint::Tiling(Arc::new(group)));
+                        state.fill_pattern = Some(PatternPaint::TilingPattern(Arc::new(group)));
                         pattern_selected = true;
                     } else if let Some(pattern) = shading_type1_pattern(
                         &resources.patterns,
@@ -7053,7 +7123,7 @@ fn execute(
                         font_provider,
                         depth,
                     ) {
-                        state.stroke_pattern = Some(PatternPaint::Tiling(Arc::new(group)));
+                        state.stroke_pattern = Some(PatternPaint::TilingPattern(Arc::new(group)));
                         pattern_selected = true;
                     } else if let Some(pattern) = shading_type1_pattern(
                         &resources.patterns,

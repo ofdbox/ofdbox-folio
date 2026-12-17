@@ -69,10 +69,13 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 ## Known Limitations
 
 - PatternType 1 tiling patterns use `XStep`/`YStep`, clip each pattern cell to `BBox`,
-  apply the pattern matrix, cover the visible page region through the page root
-  transform (including crop, rotation and `UserUnit`), honor a transparency `/Group`
+  apply the pattern matrix, expand only the tiles intersecting the painted path bounds
+  (or the visible page region when bounds are unavailable, mapped through the page root
+  transform including crop, rotation and `UserUnit`), honor a transparency `/Group`
   `/I true` as an isolated layer and inherit the enclosing resources when `/Resources`
-  is omitted, but the expansion is capped at 4096 tiles (falling back to one tile). ShadingType 1 is sampled at
+  is omitted. Expansion is capped at 4096 tiles (falling back to one tile at the first
+  visible cell); `TilingType` 2/3 device-pixel spacing alignment is not applied because
+  tiles are expanded as vectors. ShadingType 1 is sampled at
   64x64 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
   per sample); mesh shadings (types 4-7) are sampled into a 128x128 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
