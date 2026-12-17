@@ -6,7 +6,7 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    BlendMode, DiagnosticCode, DocumentSource, Element, ImageElement, LineCap, LineJoin,
+    BlendMode, DateTime, DiagnosticCode, DocumentSource, Element, ImageElement, LineCap, LineJoin,
     LinkTarget, Paint, PathElement, Rect, TextElement,
 };
 use ofdbox_folio_pdf::PdfError;
@@ -1761,5 +1761,53 @@ fn clips_page_contents_from_glyph_outlines() {
     assert!(
         blue < total / 10,
         "clipped fill should be limited to glyph outlines: {blue}/{total}"
+    );
+}
+
+#[test]
+fn reads_document_info_metadata() {
+    let (mut document, pages_id, _pages) = blank_document(1);
+    let info_id = document.add_object(dictionary! {
+        "Title" => pdf_string(utf16be("标题")),
+        "Author" => pdf_string(utf16be("Alice")),
+        "Subject" => Object::String(b"Subject".to_vec(), StringFormat::Literal),
+        "Keywords" => Object::String(b"alpha, beta; gamma".to_vec(), StringFormat::Literal),
+        "Creator" => Object::String(b"Creator".to_vec(), StringFormat::Literal),
+        "Producer" => Object::String(b"Producer".to_vec(), StringFormat::Literal),
+        "CreationDate" => Object::String(b"D:20260102103045+08'00'".to_vec(), StringFormat::Literal),
+        "ModDate" => Object::String(b"D:20260103111213Z".to_vec(), StringFormat::Literal)
+    });
+    document.trailer.set("Info", Object::Reference(info_id));
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let metadata = &reader.info().metadata;
+    assert_eq!(metadata.title.as_deref(), Some("标题"));
+    assert_eq!(metadata.author.as_deref(), Some("Alice"));
+    assert_eq!(metadata.subject.as_deref(), Some("Subject"));
+    assert_eq!(metadata.keywords, vec!["alpha", "beta", "gamma"]);
+    assert_eq!(metadata.creator.as_deref(), Some("Creator"));
+    assert_eq!(
+        metadata.created,
+        Some(DateTime {
+            year: 2026,
+            month: 1,
+            day: 2,
+            hour: 10,
+            minute: 30,
+            second: 45,
+            utc_offset_minutes: 480
+        })
+    );
+    assert_eq!(
+        metadata.modified,
+        Some(DateTime {
+            year: 2026,
+            month: 1,
+            day: 3,
+            hour: 11,
+            minute: 12,
+            second: 13,
+            utc_offset_minutes: 0
+        })
     );
 }

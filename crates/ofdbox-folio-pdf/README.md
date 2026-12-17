@@ -37,8 +37,9 @@ matrices, linear and concentric radial `/Extend` bounds and sampled/stitching fu
 tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, Indexed, Pattern fill and
 PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
-clipping paths; basic alpha transparency; page rotation; outlines, attachments and page
-labels; and
+clipping paths; basic alpha transparency; page rotation; info-dictionary metadata (title,
+author, subject, keywords, creator and creation/modification dates with UTC offsets);
+outlines, attachments and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 appearance streams, AcroForm field metadata (flags, tooltips, options) and signature
 metadata (sub-filter, byte range, reason, location, contact info), optional content group and

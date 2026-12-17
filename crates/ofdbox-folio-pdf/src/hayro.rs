@@ -19,12 +19,12 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
-    AssetId, AttachmentId, BlendMode, Clip, Cluster, Diagnostic, DiagnosticCode, DocumentInfo,
-    DocumentSource, Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun,
-    GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
-    LinearGradient, LinkArea, LinkTarget, Matrix, Metadata, Page as FixedPage, PageError, PageInfo,
-    Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene, Severity, Size,
-    SourceFormat, StrokePaint, StrokeStyle, TextElement,
+    AssetId, AttachmentId, BlendMode, Clip, Cluster, DateTime, Diagnostic, DiagnosticCode,
+    DocumentInfo, DocumentSource, Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph,
+    GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap,
+    LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata, Page as FixedPage, PageError,
+    PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene,
+    Severity, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
 
 use ttf_parser::Face;
@@ -64,6 +64,53 @@ pub struct HayroPdfDocument {
 }
 
 type FontCache = RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>;
+
+fn to_folio_datetime(value: &hayro_syntax::object::DateTime) -> DateTime {
+    let offset = i16::from(value.utc_offset_hour) * 60
+        + if value.utc_offset_hour < 0 {
+            -i16::from(value.utc_offset_minute)
+        } else {
+            i16::from(value.utc_offset_minute)
+        };
+    DateTime {
+        year: i32::from(value.year),
+        month: value.month,
+        day: value.day,
+        hour: value.hour,
+        minute: value.minute,
+        second: value.second,
+        utc_offset_minutes: offset,
+    }
+}
+
+fn pdf_metadata(pdf: &Pdf) -> Metadata {
+    let metadata = pdf.metadata();
+    let text = |value: &Option<Box<[u8]>>| {
+        value
+            .as_deref()
+            .map(crate::decode_pdf_string)
+            .filter(|text| !text.is_empty())
+    };
+    Metadata {
+        title: text(&metadata.title),
+        author: text(&metadata.author),
+        subject: text(&metadata.subject),
+        keywords: text(&metadata.keywords)
+            .map(|value| {
+                value
+                    .split([';', ','])
+                    .map(str::trim)
+                    .filter(|keyword| !keyword.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        creator: text(&metadata.creator),
+        created: metadata.creation_date.as_ref().map(to_folio_datetime),
+        modified: metadata.modification_date.as_ref().map(to_folio_datetime),
+        language: None,
+    }
+}
 
 impl HayroPdfDocument {
     /// Opens a PDF from in-memory bytes.
@@ -164,7 +211,7 @@ impl HayroPdfDocument {
         let catalog = crate::hayro_catalog::read(&pdf);
         let info = DocumentInfo {
             format: SourceFormat::Pdf,
-            metadata: Metadata::default(),
+            metadata: pdf_metadata(&pdf),
             page_count: pdf.pages().len(),
             outline: catalog.outline,
             attachments: catalog.attachments,
