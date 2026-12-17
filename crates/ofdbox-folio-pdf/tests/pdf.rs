@@ -8,7 +8,8 @@ use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
 use ofdbox_folio_ir::{
     DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop, Group,
     ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, Metadata, Page, PageInfo, Paint,
-    Path, PathElement, Point, Rect, ResourceStore, Rgba, Rotation, Scene, Size,
+    Path, PathElement, Point, Rect, ResourceStore, Rgba, Rotation, Scene, Size, StrokePaint,
+    StrokeStyle,
 };
 use ofdbox_folio_pdf::{PdfBackend, PdfOptions, probe, write_fixed};
 
@@ -524,6 +525,33 @@ fn embeds_and_reads_text() {
     let mut reader = open_reader(pdf, None).expect("read");
     let page = reader.load_page(0).expect("page");
     assert!(page.text.plain_text().contains('A'));
+}
+
+#[cfg(windows)]
+#[test]
+fn outlines_filled_and_stroked_text_with_both_paints() {
+    let Some(mut page) = text_page() else {
+        return;
+    };
+    let Some(Element::Text(text)) = page.content.root.children.last_mut() else {
+        panic!("expected the text element");
+    };
+    text.fill = Some(Paint::Color(Rgba::new(0, 255, 0, 255)));
+    text.stroke = Some(StrokePaint {
+        paint: Paint::Color(Rgba::BLACK),
+        style: StrokeStyle {
+            width: 0.5,
+            ..StrokeStyle::default()
+        },
+    });
+    let mut document = FixedDocument::default();
+    document.pages.push(page);
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let content = pdf_text(&pdf);
+    assert!(content.contains("0 1 0 rg"));
+    assert!(content.contains("0 0 0 RG"));
+    assert!(content.contains("\nf\n"));
+    assert!(content.contains("\nS\n"));
 }
 
 #[test]

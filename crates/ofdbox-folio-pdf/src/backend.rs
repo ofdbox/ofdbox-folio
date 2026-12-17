@@ -1342,17 +1342,21 @@ impl<'a> ContentBuilder<'a> {
         if units == 0 {
             return;
         }
-        let paint = element
-            .fill
+        let fill = element.fill.as_ref().and_then(solid_paint);
+        let stroke = element
+            .stroke
             .as_ref()
-            .or_else(|| element.stroke.as_ref().map(|stroke| &stroke.paint));
-        let Some(color) = paint.and_then(solid_paint) else {
+            .and_then(|stroke| solid_paint(&stroke.paint).map(|color| (color, &stroke.style)));
+        if fill.is_none() && stroke.is_none() {
             return;
-        };
-        self.set_fill_color(color);
+        }
+        // Glyph paths stay in font units; this scale maps them to text-local
+        // millimetres before the element transform, matching the renderer.
         let scale = element.font_size / f64::from(units);
-        self.raw("q\n");
-        self.apply_alpha(opacity * f32::from(color.a) / 255.0);
+        if !(scale.is_finite() && scale > 0.0) {
+            return;
+        }
+        let mut glyphs = Vec::new();
         for glyph in &element.run.glyphs {
             let Ok(glyph_id) = u16::try_from(glyph.id) else {
                 continue;
@@ -1368,12 +1372,43 @@ impl<'a> ContentBuilder<'a> {
             let transform = Matrix::scale(scale, -scale)
                 .then(Matrix::translate(glyph.x, glyph.y))
                 .then(element.transform);
-            self.raw("q\n");
-            self.matrix(transform);
-            self.path(&builder.path);
-            self.raw("f\nQ\n");
+            glyphs.push((builder.path, transform));
         }
-        self.raw("Q\n");
+        if glyphs.is_empty() {
+            return;
+        }
+        if let Some(color) = fill {
+            self.raw("q\n");
+            self.apply_alpha(opacity * f32::from(color.a) / 255.0);
+            self.set_fill_color(color);
+            for (path, transform) in &glyphs {
+                self.raw("q\n");
+                self.matrix(*transform);
+                self.path(path);
+                self.raw("f\nQ\n");
+            }
+            self.raw("Q\n");
+        }
+        if let Some((color, style)) = stroke {
+            // PDF line width lives in current user space, which includes the
+            // glyph-unit-to-millimetre scale here. The style width is expressed
+            // in text-local millimetres, so compensate for that scale.
+            let mut adjusted = style.clone();
+            adjusted.width = style.width / scale;
+            adjusted.dash_offset = style.dash_offset / scale;
+            adjusted.dash = style.dash.iter().map(|value| value / scale).collect();
+            self.raw("q\n");
+            self.apply_alpha(opacity * f32::from(color.a) / 255.0);
+            self.set_stroke_color(color);
+            self.set_stroke_style(&adjusted);
+            for (path, transform) in &glyphs {
+                self.raw("q\n");
+                self.matrix(*transform);
+                self.path(path);
+                self.raw("S\nQ\n");
+            }
+            self.raw("Q\n");
+        }
     }
 
     fn gradient_name(&self, paint: &Paint) -> Option<String> {
