@@ -433,6 +433,12 @@ enum ColorSpace {
     Separation {
         samples: Vec<Vec<f64>>,
     },
+    /// Multi-component DeviceN using a PostScript calculator tint transform.
+    DeviceN {
+        components: usize,
+        alternate: Box<ColorSpace>,
+        program: Arc<[u8]>,
+    },
 }
 
 impl ColorSpace {
@@ -442,6 +448,7 @@ impl ColorSpace {
             Self::Rgb | Self::Lab { .. } => 3,
             Self::Cmyk => 4,
             Self::Indexed { .. } => 1,
+            Self::DeviceN { components, .. } => *components,
         }
     }
 }
@@ -523,15 +530,64 @@ fn color_space_from_array(array: &Array<'_>) -> ColorSpace {
         return ColorSpace::Rgb;
     };
     match first.as_ref() {
-        b"Separation" | b"DeviceN" => {
-            // [ /Separation name alternateSpace tintTransform ] (the same shape
-            // for a DeviceN with a single component).
+        b"Separation" => {
+            // [ /Separation name alternateSpace tintTransform ]
             let Some(function) = array.iter::<Object<'_>>().nth(3) else {
                 return ColorSpace::Gray;
             };
             match sample_function(&function) {
                 Some(samples) => ColorSpace::Separation { samples },
                 None => ColorSpace::Gray,
+            }
+        }
+        b"DeviceN" => {
+            let components = array
+                .iter::<Object<'_>>()
+                .nth(1)
+                .map(|object| match object {
+                    Object::Array(names) => names.iter::<Name<'_>>().count(),
+                    _ => 0,
+                })
+                .unwrap_or(0);
+            let alternate = array
+                .iter::<Object<'_>>()
+                .nth(2)
+                .map(|object| Box::new(color_space_from_object(&object)))
+                .unwrap_or_else(|| Box::new(ColorSpace::Rgb));
+            let function = array.iter::<Object<'_>>().nth(3);
+            let program = function.as_ref().and_then(|object| match object {
+                Object::Stream(stream) => {
+                    let kind = stream
+                        .dict()
+                        .get::<Object<'_>>(b"FunctionType")
+                        .and_then(|object| number_of(&object))?;
+                    if (kind - 4.0).abs() > f64::EPSILON {
+                        return None;
+                    }
+                    let body = stream.decoded_data().ok()?;
+                    let start = body.iter().position(|byte| *byte == b'{')?;
+                    let end = body
+                        .iter()
+                        .rposition(|byte| *byte == b'}')
+                        .unwrap_or(body.len());
+                    Some(Arc::<[u8]>::from(body[start + 1..end].to_vec()))
+                }
+                _ => None,
+            });
+            if components > 0
+                && let Some(program) = program
+            {
+                ColorSpace::DeviceN {
+                    components,
+                    alternate,
+                    program,
+                }
+            } else if let Some(function) = function
+                && let Some(samples) = sample_function(&function)
+            {
+                ColorSpace::Separation { samples }
+            } else {
+                ColorSpace::Gray
             }
         }
         b"ICCBased" => array
@@ -674,6 +730,17 @@ fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
                 .map(|(from, to)| from + (to - from) * fraction)
                 .collect();
             rgba_from_components(&components)
+        }
+        ColorSpace::DeviceN {
+            components,
+            alternate,
+            program,
+        } => {
+            if values.len() < *components {
+                return None;
+            }
+            let outputs = evaluate_postscript(program, &values[..*components])?;
+            rgba_for_space(alternate, &outputs)
         }
         ColorSpace::Pattern { .. } => None,
     }

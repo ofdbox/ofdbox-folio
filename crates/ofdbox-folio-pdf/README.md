@@ -30,8 +30,8 @@ Paths with line width, cap, join, miter limit and dashes (including `ExtGState` 
 text (Identity-H and simple fonts, `ToUnicode`, text render modes, character spacing,
 horizontal scaling and rise); images (including CCITT G3/G4, JPEG 2000 and `/SMask`/`/Mask`);
 `sh` axial/radial shadings with shading matrices and sampled/stitching functions,
-PatternType 2 gradient patterns and approximate PatternType 1 tiling patterns; Lab, Indexed
-and Pattern fill colour spaces; inline images; Form XObjects with BBox clipping; nested
+PatternType 2 gradient patterns and tiling patterns; Lab, Indexed, Pattern fill and
+PostScript DeviceN colour spaces; inline images; Form XObjects with BBox clipping; nested
 clipping paths; basic alpha transparency; page rotation; outlines and attachments; and
 encrypted PDFs (user or owner password).
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
@@ -49,9 +49,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   fill path, but patterned strokes are not implemented.
 - ExtGState blend modes, ExtGState soft masks and isolated transparency groups are not
   implemented; only constant alpha and simple image masks are read.
-- Colour support is approximate: multi-component DeviceN and ICC profile colour
-  management are not handled; CMYK/spot colours use the simple device model. Lab, Indexed
-  and Pattern fill colour spaces are supported.
+- Colour support is approximate: DeviceN with non-PostScript tint transforms and ICC
+  profile colour management are not handled; CMYK/spot colours use the simple device
+  model. Lab, Indexed, Pattern fill colour spaces and PostScript multi-component DeviceN
+  are supported.
 - Type 3 fonts and vertical Type0 writing are not read; text rendering modes that also
   clip glyphs are rendered without the text clip and record one approximation diagnostic
   per page.

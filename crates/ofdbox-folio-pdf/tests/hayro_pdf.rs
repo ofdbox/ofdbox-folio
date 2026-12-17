@@ -756,3 +756,53 @@ fn expands_tiling_patterns_with_step_and_matrix() {
         "tiled pattern fill must be clipped to the fill path"
     );
 }
+
+#[test]
+fn converts_multi_component_device_n_colors() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let function_id = document.add_object(Stream::new(
+        dictionary! { "FunctionType" => 4 },
+        b"{ pop pop 1 0 0 }".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/DevN cs 0 0 sc 0 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! {
+                "DevN" => Object::Array(vec![
+                    Object::Name(b"DeviceN".to_vec()),
+                    Object::Array(vec![
+                        Object::Name(b"Cyan".to_vec()),
+                        Object::Name(b"Magenta".to_vec())
+                    ]),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    Object::Reference(function_id)
+                ])
+            }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("path");
+    let Some(Paint::Color(color)) = &path.fill else {
+        panic!("missing fill: {:?}", path.fill);
+    };
+    assert_eq!((color.r, color.g, color.b), (255, 0, 0));
+}
