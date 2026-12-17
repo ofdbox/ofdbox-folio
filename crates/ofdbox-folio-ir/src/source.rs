@@ -133,6 +133,12 @@ pub struct FormFieldInfo {
     pub flags: i64,
     /// Tooltip text (`/TU`).
     pub tooltip: Option<String>,
+    /// Mapping name export key (`/TM`).
+    pub mapping_name: Option<String>,
+    /// Rich text value (`/RV`).
+    pub rich_text: Option<String>,
+    /// Rich text default style (`/DS`).
+    pub default_style: Option<String>,
     /// Choice options (`/Opt`).
     pub options: Vec<String>,
     /// Default field value (`/DV`).
@@ -160,6 +166,8 @@ pub struct FormFieldWidgetInfo {
     pub appearance_state: Option<String>,
     /// Widget rotation in degrees (`/MK /R`).
     pub rotation: i64,
+    /// Annotation flags (`/F`).
+    pub flags: Option<i64>,
 }
 
 /// Metadata for one digital signature dictionary.

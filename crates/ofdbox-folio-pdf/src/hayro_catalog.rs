@@ -333,7 +333,8 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             let mut count = 0;
             for field in fields.iter::<Dict<'_>>() {
                 read_form_field(
-                    &field, "", None, 0, None, None, &widgets, &mut data, &mut seen, &mut count, 0,
+                    &field, "", None, 0, None, None, None, None, None, &widgets, &mut data,
+                    &mut seen, &mut count, 0,
                 );
             }
         }
@@ -614,6 +615,10 @@ fn page_annotations(
                     .and_then(|object| number_of_object(&object))
                     .map(|value| value as i64)
                     .unwrap_or(0);
+                let flags = annotation
+                    .get::<Object<'_>>(b"F")
+                    .and_then(|object| number_of_object(&object))
+                    .map(|value| value as i64);
                 widgets.insert(
                     id,
                     FormFieldWidgetInfo {
@@ -621,6 +626,7 @@ fn page_annotations(
                         rect,
                         appearance_state,
                         rotation,
+                        flags,
                     },
                 );
             }
@@ -693,6 +699,9 @@ fn read_form_field(
     inherited_flags: i64,
     inherited_da: Option<&str>,
     inherited_quadding: Option<i64>,
+    inherited_mapping_name: Option<&str>,
+    inherited_rich_text: Option<&str>,
+    inherited_default_style: Option<&str>,
     widgets: &HashMap<ObjectIdentifier, FormFieldWidgetInfo>,
     data: &mut CatalogData,
     seen: &mut HashSet<ObjectIdentifier>,
@@ -720,6 +729,18 @@ fn read_form_field(
     let tooltip = field
         .get::<Object<'_>>(b"TU")
         .and_then(|object| pdf_object_text(&object));
+    let mapping_name = field
+        .get::<Object<'_>>(b"TM")
+        .and_then(|object| pdf_object_text(&object))
+        .or_else(|| inherited_mapping_name.map(str::to_owned));
+    let rich_text = field
+        .get::<Object<'_>>(b"RV")
+        .and_then(|object| pdf_object_text(&object))
+        .or_else(|| inherited_rich_text.map(str::to_owned));
+    let default_style = field
+        .get::<Object<'_>>(b"DS")
+        .and_then(|object| pdf_object_text(&object))
+        .or_else(|| inherited_default_style.map(str::to_owned));
     let options: Vec<String> = field
         .get::<Array<'_>>(b"Opt")
         .map(|array| {
@@ -812,6 +833,9 @@ fn read_form_field(
             value,
             flags,
             tooltip,
+            mapping_name: mapping_name.clone(),
+            rich_text: rich_text.clone(),
+            default_style: default_style.clone(),
             options,
             default_value,
             selected_indices,
@@ -838,6 +862,9 @@ fn read_form_field(
                 flags,
                 default_appearance.as_deref(),
                 quadding,
+                mapping_name.as_deref(),
+                rich_text.as_deref(),
+                default_style.as_deref(),
                 widgets,
                 data,
                 seen,

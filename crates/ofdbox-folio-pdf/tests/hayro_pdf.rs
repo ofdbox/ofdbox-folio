@@ -1765,6 +1765,9 @@ fn reads_acroform_fields_and_signatures() {
         "V" => Object::String(b"Alice".to_vec(), StringFormat::Literal),
         "Ff" => 4096,
         "TU" => Object::String(b"Your name".to_vec(), StringFormat::Literal),
+        "TM" => Object::String(b"name_export".to_vec(), StringFormat::Literal),
+        "RV" => Object::String(b"Rich Alice".to_vec(), StringFormat::Literal),
+        "DS" => Object::String(b"/Helv 12 Tf 0 g".to_vec(), StringFormat::Literal),
         "Opt" => Object::Array(vec![
             Object::String(b"Alice".to_vec(), StringFormat::Literal),
             Object::String(b"Bob".to_vec(), StringFormat::Literal)
@@ -1887,6 +1890,15 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.form_fields[0].flags, 4096);
     assert_eq!(info.form_fields[0].tooltip.as_deref(), Some("Your name"));
     assert_eq!(
+        info.form_fields[0].mapping_name.as_deref(),
+        Some("name_export")
+    );
+    assert_eq!(info.form_fields[0].rich_text.as_deref(), Some("Rich Alice"));
+    assert_eq!(
+        info.form_fields[0].default_style.as_deref(),
+        Some("/Helv 12 Tf 0 g")
+    );
+    assert_eq!(
         info.form_fields[0].options,
         vec!["Alice".to_owned(), "Bob".to_owned()]
     );
@@ -1904,6 +1916,7 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(widget.rect, Rect::new(10.0, 20.0, 100.0, 50.0));
     assert_eq!(widget.appearance_state.as_deref(), Some("On"));
     assert_eq!(widget.rotation, 90);
+    assert_eq!(widget.flags, Some(4));
     assert!(info.form_fields[1].widgets.is_empty());
     assert_eq!(info.annotations.len(), 2);
     let widget_annotation = &info.annotations[0];

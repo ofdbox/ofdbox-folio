@@ -118,7 +118,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   per `/QuadPoints` quadrilateral or the `/Rect` fallback, `/AP /N` appearance streams are rendered with `/AS` state
   selection (including Widget appearances, falling back to the inherited field `/V` or
   `Off`, and rotating widgets by `/MK /R`), annotation `/CA` constant opacity and
-  appearance `/BBox` clipping, while Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata and signature
+  appearance `/BBox` clipping, while Hidden/NoView/Invisible annotations are skipped. AcroForm field metadata (including mapping names, rich-text values,
+  default styles and widget annotation flags) and signature
   dictionaries are exposed on `DocumentInfo` (including byte-range coverage and
   `contents` bytes); detached CMS `messageDigest` values are checked against `/ByteRange`
   bytes with SHA-1/224/256/384/512 and exposed as `digest_matches`; the first signer
