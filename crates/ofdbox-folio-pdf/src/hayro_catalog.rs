@@ -457,13 +457,14 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         })
         .filter(|values| values.len() >= 4)
         .map(|values| [values[0], values[1], values[2], values[3]]);
-    let contents_bytes = signature
+    let contents: Vec<u8> = signature
         .get::<Object<'_>>(b"Contents")
         .and_then(|object| match object {
-            Object::String(string) => Some(string.as_bytes().len()),
+            Object::String(string) => Some(string.as_bytes().to_vec()),
             _ => None,
         })
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let contents_bytes = contents.len();
     let mut doc_mdp_permission = None;
     let mut field_mdp = None;
     if let Some(references) = signature.get::<Array<'_>>(b"Reference") {
@@ -525,6 +526,8 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         signed_at_datetime,
         byte_range,
         contents_bytes,
+        contents,
+        digest_matches: None,
         reason: signature
             .get::<Object<'_>>(b"Reason")
             .and_then(|object| pdf_object_text(&object)),

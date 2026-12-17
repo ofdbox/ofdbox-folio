@@ -1953,6 +1953,8 @@ fn reads_acroform_fields_and_signatures() {
     assert_eq!(info.signatures[0].byte_range, Some([0, 10, 20, 30]));
     assert!(!info.signatures[0].covers_whole_file);
     assert_eq!(info.signatures[0].contents_bytes, 3);
+    assert_eq!(info.signatures[0].contents, vec![1, 2, 3]);
+    assert_eq!(info.signatures[0].digest_matches, None);
     assert_eq!(info.signatures[0].doc_mdp_permission, Some(2));
     let field_mdp = info.signatures[0]
         .field_mdp

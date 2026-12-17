@@ -23,7 +23,7 @@ use ofdbox_folio_ir::{
     GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap,
     LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata, Page as FixedPage, PageError,
     PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene,
-    Severity, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
+    Severity, SignatureInfo, Size, SourceFormat, StrokePaint, StrokeStyle, TextElement,
 };
 
 use ttf_parser::Face;
@@ -212,6 +212,10 @@ impl HayroPdfDocument {
         let catalog = crate::hayro_catalog::read(&pdf);
         let mut metadata = pdf_metadata(&pdf);
         metadata.language = catalog.language.clone();
+        let mut signatures = catalog.signatures;
+        for signature in &mut signatures {
+            signature.digest_matches = verify_signature_digest(pdf.data().as_ref(), signature);
+        }
         let output_intent = catalog
             .output_intent_profile
             .as_deref()
@@ -224,7 +228,7 @@ impl HayroPdfDocument {
             outline: catalog.outline,
             attachments: catalog.attachments,
             form_fields: catalog.form_fields,
-            signatures: catalog.signatures,
+            signatures,
             optional_content_groups: catalog.optional_content_groups,
             optional_content_configurations: catalog.optional_content_configurations,
             annotations: catalog.annotations,
@@ -7593,5 +7597,285 @@ mod tests {
         let page = document.load_page(0).expect("page");
         let text = page.text.plain_text();
         assert!(text.contains("Hello"), "extracted text: {text:?}");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SignatureDigestAlgorithm {
+    Sha1,
+    Sha224,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+fn digest_algorithm_from_oid(oid: &[u8]) -> Option<SignatureDigestAlgorithm> {
+    if oid == [0x2b, 0x0e, 0x03, 0x02, 0x1a] {
+        Some(SignatureDigestAlgorithm::Sha1)
+    } else if oid == [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04] {
+        Some(SignatureDigestAlgorithm::Sha224)
+    } else if oid == [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01] {
+        Some(SignatureDigestAlgorithm::Sha256)
+    } else if oid == [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02] {
+        Some(SignatureDigestAlgorithm::Sha384)
+    } else if oid == [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03] {
+        Some(SignatureDigestAlgorithm::Sha512)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::needless_lifetimes)]
+fn der_tlv<'a>(data: &'a [u8], position: &mut usize) -> Option<(u8, &'a [u8])> {
+    let tag = *data.get(*position)?;
+    *position += 1;
+    let first = *data.get(*position)?;
+    *position += 1;
+    let length = if first & 0x80 == 0 {
+        usize::from(first)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let mut length = 0usize;
+        for _ in 0..count {
+            length = length
+                .checked_mul(256)?
+                .checked_add(usize::from(*data.get(*position)?))?;
+            *position += 1;
+        }
+        length
+    };
+    let end = position.checked_add(length)?;
+    let value = data.get(*position..end)?;
+    *position = end;
+    Some((tag, value))
+}
+
+#[allow(clippy::needless_lifetimes)]
+fn der_children<'a>(data: &'a [u8]) -> Option<Vec<(u8, &'a [u8])>> {
+    let mut position = 0usize;
+    let mut children = Vec::new();
+    while position < data.len() {
+        children.push(der_tlv(data, &mut position)?);
+    }
+    Some(children)
+}
+
+fn cms_message_digest(contents: &[u8]) -> Option<(SignatureDigestAlgorithm, Vec<u8>)> {
+    let mut position = 0usize;
+    let (tag, content) = der_tlv(contents, &mut position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let content_info = der_children(content)?;
+    let content_type = content_info.first()?;
+    if content_type.0 != 0x06
+        || content_type.1 != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]
+    {
+        return None;
+    }
+    let explicit = content_info.iter().find(|(tag, _)| *tag == 0xa0)?.1;
+    let mut signed_position = 0usize;
+    let (tag, signed_data) = der_tlv(explicit, &mut signed_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let signed_fields = der_children(signed_data)?;
+    let signer_infos = signed_fields.iter().rev().find(|(tag, _)| *tag == 0x31)?.1;
+    let mut signer_position = 0usize;
+    let (tag, signer_info) = der_tlv(signer_infos, &mut signer_position)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let signer_fields = der_children(signer_info)?;
+    let digest_algorithm = signer_fields.get(2).filter(|(tag, _)| *tag == 0x30)?.1;
+    let algorithm_fields = der_children(digest_algorithm)?;
+    let algorithm_oid = algorithm_fields.first().filter(|(tag, _)| *tag == 0x06)?.1;
+    let algorithm = digest_algorithm_from_oid(algorithm_oid)?;
+    let signed_attributes = signer_fields
+        .iter()
+        .skip(3)
+        .find(|(tag, _)| *tag == 0xa0)?
+        .1;
+    let attributes = der_children(signed_attributes)?;
+    for (tag, attribute) in attributes {
+        if tag != 0x30 {
+            continue;
+        }
+        let parts = der_children(attribute)?;
+        let Some((part_tag, part_oid)) = parts.first() else {
+            continue;
+        };
+        if *part_tag != 0x06 || *part_oid != [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04]
+        {
+            continue;
+        }
+        let values = parts.iter().find(|(tag, _)| *tag == 0x31)?.1;
+        let mut value_position = 0usize;
+        let (value_tag, digest) = der_tlv(values, &mut value_position)?;
+        if value_tag == 0x04 {
+            return Some((algorithm, digest.to_vec()));
+        }
+    }
+    None
+}
+
+fn digest_byte_ranges<D: sha2::Digest>(
+    raw: &[u8],
+    first: (usize, usize),
+    second: (usize, usize),
+) -> Vec<u8> {
+    let mut hasher = D::new();
+    hasher.update(&raw[first.0..first.0 + first.1]);
+    hasher.update(&raw[second.0..second.0 + second.1]);
+    hasher.finalize().to_vec()
+}
+
+fn verify_signature_digest(raw: &[u8], signature: &SignatureInfo) -> Option<bool> {
+    let sub_filter = signature.sub_filter.as_deref()?;
+    if !matches!(sub_filter, "adbe.pkcs7.detached" | "ETSI.CAdES.detached") {
+        return None;
+    }
+    let [first_offset, first_length, second_offset, second_length] = signature.byte_range?;
+    let (first_offset, first_length, second_offset, second_length) = (
+        usize::try_from(first_offset).ok()?,
+        usize::try_from(first_length).ok()?,
+        usize::try_from(second_offset).ok()?,
+        usize::try_from(second_length).ok()?,
+    );
+    let first_end = first_offset.checked_add(first_length)?;
+    let second_end = second_offset.checked_add(second_length)?;
+    if first_end > raw.len() || second_end > raw.len() || first_end > second_offset {
+        return None;
+    }
+    let (algorithm, expected) = cms_message_digest(&signature.contents)?;
+    let actual = match algorithm {
+        SignatureDigestAlgorithm::Sha1 => digest_byte_ranges::<sha1::Sha1>(
+            raw,
+            (first_offset, first_length),
+            (second_offset, second_length),
+        ),
+        SignatureDigestAlgorithm::Sha224 => digest_byte_ranges::<sha2::Sha224>(
+            raw,
+            (first_offset, first_length),
+            (second_offset, second_length),
+        ),
+        SignatureDigestAlgorithm::Sha256 => digest_byte_ranges::<sha2::Sha256>(
+            raw,
+            (first_offset, first_length),
+            (second_offset, second_length),
+        ),
+        SignatureDigestAlgorithm::Sha384 => digest_byte_ranges::<sha2::Sha384>(
+            raw,
+            (first_offset, first_length),
+            (second_offset, second_length),
+        ),
+        SignatureDigestAlgorithm::Sha512 => digest_byte_ranges::<sha2::Sha512>(
+            raw,
+            (first_offset, first_length),
+            (second_offset, second_length),
+        ),
+    };
+    Some(actual == expected)
+}
+
+#[cfg(test)]
+mod signature_digest_tests {
+    use super::*;
+    use ofdbox_folio_ir::SignatureInfo;
+    use sha2::Digest as _;
+
+    fn der_length(length: usize) -> Vec<u8> {
+        if length < 0x80 {
+            vec![length as u8]
+        } else {
+            let bytes = length.to_be_bytes();
+            let start = bytes
+                .iter()
+                .position(|byte| *byte != 0)
+                .unwrap_or(bytes.len() - 1);
+            let significant = &bytes[start..];
+            let mut out = vec![0x80 | significant.len() as u8];
+            out.extend_from_slice(significant);
+            out
+        }
+    }
+
+    fn der_value(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend(der_length(content.len()));
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn test_cms(message_digest: &[u8]) -> Vec<u8> {
+        let sha256_oid = [0x60_u8, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+        let message_digest_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
+        let digest_algorithm = der_value(0x30, &der_value(0x06, &sha256_oid));
+        let attribute = der_value(
+            0x30,
+            &[
+                der_value(0x06, &message_digest_oid),
+                der_value(0x31, &der_value(0x04, message_digest)),
+            ]
+            .concat(),
+        );
+        let signer_info = der_value(
+            0x30,
+            &[
+                der_value(0x02, &[1]),
+                der_value(0x30, &[]),
+                digest_algorithm,
+                der_value(0xa0, &attribute),
+                der_value(0x30, &[]),
+                der_value(0x04, &[]),
+            ]
+            .concat(),
+        );
+        let signed_data = der_value(
+            0x30,
+            &[
+                der_value(0x02, &[1]),
+                der_value(0x31, &[]),
+                der_value(0x30, &[]),
+                der_value(0x31, &signer_info),
+            ]
+            .concat(),
+        );
+        let signed_data_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
+        der_value(
+            0x30,
+            &[
+                der_value(0x06, &signed_data_oid),
+                der_value(0xa0, &signed_data),
+            ]
+            .concat(),
+        )
+    }
+
+    #[test]
+    fn verifies_detached_cms_message_digests() {
+        let raw = b"abcXXdefg";
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"abc");
+        hasher.update(b"defg");
+        let digest = hasher.finalize().to_vec();
+        let mut contents = test_cms(&digest);
+        contents.extend_from_slice(&[0, 0, 0, 0]);
+        let signature = SignatureInfo {
+            sub_filter: Some("adbe.pkcs7.detached".to_owned()),
+            byte_range: Some([0, 3, 5, 4]),
+            contents,
+            ..SignatureInfo::default()
+        };
+        assert_eq!(verify_signature_digest(raw, &signature), Some(true));
+        let mut tampered = signature.clone();
+        tampered.contents = test_cms(&[0; 32]);
+        assert_eq!(verify_signature_digest(raw, &tampered), Some(false));
+        let mut unsupported = signature;
+        unsupported.sub_filter = Some("adbe.x509.rsa_sha1".to_owned());
+        assert_eq!(verify_signature_digest(raw, &unsupported), None);
     }
 }

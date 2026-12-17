@@ -17,6 +17,8 @@ bmp.workspace = true
 flate2.workspace = true
 hayro-ccitt.workspace = true
 jpeg-decoder.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 justbig2.workspace = true
 hayro-jpeg2000 = { workspace = true, optional = true }
 kurbo.workspace = true

@@ -179,6 +179,11 @@ pub struct SignatureInfo {
     pub byte_range: Option<[i64; 4]>,
     /// Length of the raw signature contents in bytes.
     pub contents_bytes: usize,
+    /// Raw signature contents from `/Contents`.
+    pub contents: Vec<u8>,
+    /// Whether the CMS detached `messageDigest` matches the `/ByteRange` bytes.
+    /// `None` means the signature uses an unsupported or malformed CMS encoding.
+    pub digest_matches: Option<bool>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).
