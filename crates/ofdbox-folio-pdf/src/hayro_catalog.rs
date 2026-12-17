@@ -11,8 +11,8 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AttachmentId, AttachmentInfo, Destination, FormFieldInfo, OptionalContentGroupInfo,
-    OutlineItem, Point, SignatureInfo,
+    AttachmentId, AttachmentInfo, Destination, FormFieldInfo, OptionalContentConfigurationInfo,
+    OptionalContentGroupInfo, OutlineItem, Point, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -36,6 +36,8 @@ pub(crate) struct CatalogData {
     pub(crate) signatures: Vec<SignatureInfo>,
     /// Optional content group metadata.
     pub(crate) optional_content_groups: Vec<OptionalContentGroupInfo>,
+    /// Alternate optional content configurations.
+    pub(crate) optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
 }
 
 impl CatalogData {
@@ -48,6 +50,7 @@ impl CatalogData {
             form_fields: Vec::new(),
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
+            optional_content_configurations: Vec::new(),
         }
     }
 }
@@ -104,6 +107,8 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 }
             }
         }
+        let names: HashMap<ObjectIdentifier, String> =
+            all.iter().map(|(id, name)| (*id, name.clone())).collect();
         data.optional_content_groups = all
             .into_iter()
             .map(|(id, name)| OptionalContentGroupInfo {
@@ -111,6 +116,33 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 visible: !hidden.contains(&id),
             })
             .collect();
+        if let Some(configurations) = properties.get::<Array>(b"Configs") {
+            for configuration in configurations.iter::<Dict<'_>>() {
+                let group_names = |key: &[u8]| -> Vec<String> {
+                    configuration
+                        .get::<Array>(key)
+                        .map(|array| {
+                            array
+                                .iter::<Dict<'_>>()
+                                .filter_map(|group| group.obj_id())
+                                .filter_map(|id| names.get(&id).cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                data.optional_content_configurations
+                    .push(OptionalContentConfigurationInfo {
+                        name: configuration
+                            .get::<Object<'_>>(b"Name")
+                            .and_then(|object| pdf_object_text(&object)),
+                        base_state: configuration
+                            .get::<Name<'_>>(b"BaseState")
+                            .map(|state| String::from_utf8_lossy(state.as_ref()).into_owned()),
+                        on: group_names(b"ON"),
+                        off: group_names(b"OFF"),
+                    });
+            }
+        }
         data.hidden_ocgs = hidden;
     }
     if let Some(outlines) = catalog.get::<Dict>(b"Outlines")

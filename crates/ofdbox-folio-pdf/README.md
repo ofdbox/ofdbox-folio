@@ -41,7 +41,7 @@ clipping paths; basic alpha transparency; page rotation; outlines, attachments a
 labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 appearance streams, AcroForm field metadata (flags, tooltips, options) and signature
-metadata (including byte ranges), optional content group metadata and default visibility.
+metadata (including byte ranges), optional content group and configuration metadata, and default visibility.
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
 and resource tables.
 
@@ -77,8 +77,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   dictionaries are exposed on `DocumentInfo`, but interactive form editing, filling and
   signature validation are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
-  and default visibility on `DocumentInfo`, but alternate configurations, nested
-  membership and viewer toggles are not exposed.
+  and default visibility on `DocumentInfo`; alternate configurations are exposed as
+  metadata but not applied, and nested membership and viewer toggles are not exposed.
 - Page labels follow `/PageLabels` number trees (`/Nums` and `/Kids`).
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.

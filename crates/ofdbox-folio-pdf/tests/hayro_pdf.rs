@@ -986,8 +986,14 @@ fn hides_optional_content_groups_from_default_configuration() {
 #[test]
 fn honors_ocg_base_state_off_and_on_list() {
     let (mut document, pages_id, pages) = blank_document(1);
-    let first = document.add_object(dictionary! { "Type" => "OCG" });
-    let second = document.add_object(dictionary! { "Type" => "OCG" });
+    let first = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::String(b"One".to_vec(), StringFormat::Literal)
+    });
+    let second = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::String(b"Two".to_vec(), StringFormat::Literal)
+    });
     let content_id = document.add_object(Stream::new(
         dictionary! {},
         b"q /OC /M1 BDC 0 0 10 10 re f EMC /OC /M2 BDC 20 0 10 10 re f EMC Q".to_vec(),
@@ -1017,7 +1023,13 @@ fn honors_ocg_base_state_off_and_on_list() {
                 "D" => dictionary! {
                     "BaseState" => "OFF",
                     "ON" => vec![Object::Reference(second)]
-                }
+                },
+                "Configs" => Object::Array(vec![Object::Dictionary(dictionary! {
+                    "Name" => Object::String(b"MyConfig".to_vec(), StringFormat::Literal),
+                    "BaseState" => "ON",
+                    "ON" => vec![Object::Reference(first)],
+                    "OFF" => vec![Object::Reference(second)]
+                })])
             }
         },
     );
@@ -1025,6 +1037,16 @@ fn honors_ocg_base_state_off_and_on_list() {
     let page = reader.load_page(0).expect("page");
     let paths: usize = page.content.root.children.iter().map(count_paths).sum();
     assert_eq!(paths, 1, "only the ON OCG should be drawn");
+    let info = reader.info();
+    assert_eq!(info.optional_content_groups.len(), 2);
+    assert!(!info.optional_content_groups[0].visible);
+    assert!(info.optional_content_groups[1].visible);
+    assert_eq!(info.optional_content_configurations.len(), 1);
+    let configuration = &info.optional_content_configurations[0];
+    assert_eq!(configuration.name.as_deref(), Some("MyConfig"));
+    assert_eq!(configuration.base_state.as_deref(), Some("ON"));
+    assert_eq!(configuration.on, vec!["One".to_owned()]);
+    assert_eq!(configuration.off, vec!["Two".to_owned()]);
 }
 
 #[test]

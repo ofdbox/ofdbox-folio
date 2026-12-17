@@ -44,6 +44,8 @@ pub struct DocumentInfo {
     pub signatures: Vec<SignatureInfo>,
     /// Optional content group metadata with default visibility.
     pub optional_content_groups: Vec<OptionalContentGroupInfo>,
+    /// Alternate optional content configurations (`/OCProperties /Configs`).
+    pub optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
 }
 
 /// Metadata for one optional content group.
@@ -53,6 +55,19 @@ pub struct OptionalContentGroupInfo {
     pub name: String,
     /// Visibility under the default configuration.
     pub visible: bool,
+}
+
+/// Metadata for one named optional content configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OptionalContentConfigurationInfo {
+    /// Configuration name (`/Name`).
+    pub name: Option<String>,
+    /// Default state (`/BaseState`).
+    pub base_state: Option<String>,
+    /// Groups explicitly turned on, by name.
+    pub on: Vec<String>,
+    /// Groups explicitly turned off, by name.
+    pub off: Vec<String>,
 }
 
 /// Metadata for one AcroForm field.
@@ -211,6 +226,7 @@ impl FixedDocumentSource {
             form_fields: Vec::new(),
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
+            optional_content_configurations: Vec::new(),
         };
         Self { document, info }
     }

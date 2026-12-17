@@ -209,6 +209,7 @@ impl OfdDocument {
             form_fields: Vec::new(),
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
+            optional_content_configurations: Vec::new(),
         };
         Ok(Self {
             reader,
