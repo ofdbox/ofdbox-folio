@@ -3928,3 +3928,76 @@ fn decodes_filtered_jpeg_soft_masks() {
         "Filtered JPEG soft mask should blend blue with white: {blended}"
     );
 }
+
+#[test]
+fn applies_decode_to_jpeg2000_soft_masks() {
+    fn render(inverted: bool) -> usize {
+        let (mut document, pages_id, pages) = blank_document(1);
+        let mut mask = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 3,
+            "Height" => 5,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceGray",
+            "Filter" => "JPXDecode"
+        };
+        if inverted {
+            mask.set("Decode", vec![Object::Integer(1), Object::Integer(0)]);
+        }
+        let mask_id = document.add_object(Stream::new(
+            mask,
+            include_bytes!("fixtures/tiny.j2k").to_vec(),
+        ));
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 3,
+                "Height" => 5,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => "DeviceGray",
+                "SMask" => Object::Reference(mask_id)
+            },
+            vec![0; 15],
+        ));
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"q 30 0 0 50 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let page = document
+            .objects
+            .get_mut(&pages[0])
+            .expect("page")
+            .as_dict_mut()
+            .expect("page dict");
+        page.set("Contents", content_id);
+        page.set(
+            "Resources",
+            dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+            },
+        );
+        let bytes = finish(&mut document, pages_id, dictionary! {});
+        let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        target
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] < 120 && pixel[1] < 120 && pixel[2] < 120)
+            .count()
+    }
+    let normal = render(false);
+    let inverted = render(true);
+    assert!(
+        inverted > normal,
+        "inverted mask should darken more pixels: normal={normal} inverted={inverted}"
+    );
+}
