@@ -55,7 +55,7 @@ certificate/CRL/OCSP counts, `/VRI` keys and certificate subject/issuer/serial/v
 summaries) and
 field metadata (flags, tooltips, options with parallel display and export values, default value,
 selected indices, default appearance, quadding, max length, additional-action keys and
-widget placement/appearance state/rotation/flags) and signature
+widget placement/appearance state/rotation/background and border colors/flags) and signature
 metadata (sub-filter, signed time, byte range coverage, reason, location, contact info
 and DocMDP/FieldMDP permissions), optional content group and
 configuration metadata, membership dictionaries (`/OCGs`, `/P`, `/VE`), group lock
@@ -124,7 +124,7 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   selection (including Widget appearances, falling back to the inherited field `/V` or
   `Off`, and rotating widgets by `/MK /R`), annotation `/CA` constant opacity and
   appearance `/BBox` clipping, while Hidden/NoView/Invisible and optional-content-hidden annotations are skipped. AcroForm field metadata (including inherited values, default values, tooltips, mapping names, rich-text values,
-  default styles, additional-action keys and widget annotation flags) and signature
+  default styles, additional-action keys, widget background/border colors and annotation flags) and signature
   dictionaries are exposed on `DocumentInfo` (including byte-range coverage and
   `contents` bytes); detached CMS `messageDigest` values are checked against `/ByteRange`
   bytes with SHA-1/224/256/384/512 and exposed as `digest_matches`; the signer

@@ -203,6 +203,10 @@ pub struct FormFieldWidgetInfo {
     pub appearance_state: Option<String>,
     /// Widget rotation in degrees (`/MK /R`).
     pub rotation: i64,
+    /// Widget background color (`/MK /BG`), when present.
+    pub background_color: Option<Rgba>,
+    /// Widget border color (`/MK /BC`), when present.
+    pub border_color: Option<Rgba>,
     /// Annotation flags (`/F`).
     pub flags: Option<i64>,
 }

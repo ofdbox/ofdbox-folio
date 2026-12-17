@@ -691,6 +691,19 @@ fn page_annotations(
                     .and_then(|object| number_of_object(&object))
                     .map(|value| value as i64)
                     .unwrap_or(0);
+                let (background_color, border_color) = annotation
+                    .get::<Dict<'_>>(b"MK")
+                    .map(|appearance| {
+                        (
+                            appearance
+                                .get::<Array<'_>>(b"BG")
+                                .and_then(|array| annotation_color(&array)),
+                            appearance
+                                .get::<Array<'_>>(b"BC")
+                                .and_then(|array| annotation_color(&array)),
+                        )
+                    })
+                    .unwrap_or((None, None));
                 let flags = annotation
                     .get::<Object<'_>>(b"F")
                     .and_then(|object| number_of_object(&object))
@@ -702,6 +715,8 @@ fn page_annotations(
                         rect,
                         appearance_state,
                         rotation,
+                        background_color,
+                        border_color,
                         flags,
                     },
                 );
