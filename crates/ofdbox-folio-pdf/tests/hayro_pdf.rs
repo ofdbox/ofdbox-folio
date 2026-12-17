@@ -3565,3 +3565,53 @@ fn falls_back_to_field_value_for_widget_appearance_state() {
     assert!(red > 0, "field /V On should select the On appearance");
     assert_eq!(green, 0, "Off appearance should not be selected");
 }
+
+#[test]
+fn isolates_transparency_tiling_pattern_groups() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 10,
+            "YStep" => 10,
+            "Group" => dictionary! { "S" => "Transparency", "I" => true }
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Pattern cs /P1 scn 0 0 10 10 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    fn has_isolated_group(element: &Element) -> bool {
+        match element {
+            Element::Group(group) => {
+                group.isolated || group.children.iter().any(has_isolated_group)
+            }
+            _ => false,
+        }
+    }
+    assert!(
+        page.content.root.children.iter().any(has_isolated_group),
+        "pattern with Group /I true should emit an isolated group"
+    );
+}

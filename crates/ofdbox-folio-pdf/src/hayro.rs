@@ -3983,6 +3983,14 @@ fn tiling_pattern(
     }
     let matrix = matrix_from_dict(dict, b"Matrix");
     let combined = matrix.then(state.ctm);
+    let isolated = dict.get::<Dict<'_>>(b"Group").is_some_and(|group| {
+        group
+            .get::<Name<'_>>(b"S")
+            .is_some_and(|kind| kind.as_ref() == b"Transparency")
+            && group
+                .get::<Object<'_>>(b"I")
+                .is_some_and(|value| matches!(value, Object::Boolean(true)))
+    });
     let pattern_resources = dict
         .get::<Dict<'_>>(b"Resources")
         .map(Resources::new)
@@ -4044,6 +4052,7 @@ fn tiling_pattern(
         transform: combined,
         clip: bbox_clip.clone(),
         opacity: 1.0,
+        isolated,
         children: inner.root.children.clone(),
         ..Group::default()
     };
@@ -4099,6 +4108,7 @@ fn tiling_pattern(
         transform: Matrix::IDENTITY,
         clip: None,
         opacity: 1.0,
+        isolated,
         children,
         ..Group::default()
     })
