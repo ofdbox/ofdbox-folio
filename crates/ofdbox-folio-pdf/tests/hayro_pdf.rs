@@ -4874,3 +4874,71 @@ fn test_der_certificate() -> Vec<u8> {
         &[tbs, test_der_tlv(0x30, &[]), test_der_tlv(0x03, &[0])].concat(),
     )
 }
+
+#[test]
+fn reads_xmp_metadata_when_info_fields_are_absent() {
+    let (mut document, pages_id, _pages) = blank_document(1);
+    let xmp = br#"<?xpacket begin=""?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about=""
+      xmlns:dc="http://purl.org/dc/elements/1.1/"
+      xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">XMP &amp; Title</rdf:li></rdf:Alt></dc:title>
+      <dc:creator><rdf:Seq><rdf:li>Alice</rdf:li><rdf:li>Bob</rdf:li></rdf:Seq></dc:creator>
+      <dc:description><rdf:Alt><rdf:li xml:lang="x-default">Summary</rdf:li></rdf:Alt></dc:description>
+      <dc:subject><rdf:Bag><rdf:li>pdf</rdf:li><rdf:li>metadata</rdf:li></rdf:Bag></dc:subject>
+      <xmp:CreatorTool>Test Tool</xmp:CreatorTool>
+      <xmp:CreateDate>2026-02-03T04:05:06+08:00</xmp:CreateDate>
+      <xmp:ModifyDate>2026-02-04T00:00:00Z</xmp:ModifyDate>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let metadata_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "Metadata",
+            "Subtype" => "XML"
+        },
+        xmp.to_vec(),
+    ));
+    let bytes = finish(
+        &mut document,
+        pages_id,
+        dictionary! { "Metadata" => Object::Reference(metadata_id) },
+    );
+    let reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let metadata = &reader.info().metadata;
+    assert_eq!(metadata.title.as_deref(), Some("XMP & Title"));
+    assert_eq!(metadata.author.as_deref(), Some("Alice, Bob"));
+    assert_eq!(metadata.subject.as_deref(), Some("Summary"));
+    assert_eq!(
+        metadata.keywords,
+        vec!["pdf".to_owned(), "metadata".to_owned()]
+    );
+    assert_eq!(metadata.creator.as_deref(), Some("Test Tool"));
+    assert_eq!(
+        metadata.created,
+        Some(DateTime {
+            year: 2026,
+            month: 2,
+            day: 3,
+            hour: 4,
+            minute: 5,
+            second: 6,
+            utc_offset_minutes: 480,
+        })
+    );
+    assert_eq!(
+        metadata.modified,
+        Some(DateTime {
+            year: 2026,
+            month: 2,
+            day: 4,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            utc_offset_minutes: 0,
+        })
+    );
+}

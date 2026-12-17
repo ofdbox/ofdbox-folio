@@ -41,9 +41,9 @@ tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, 
 matrix/TRC and A2B0/A2B1/A2B2 Clut8/Clut16/lutAtoB ICCBased, Indexed, Pattern fill and PostScript or Type 0 sampled DeviceN colour spaces; inline images; Form XObjects with BBox clipping and
 isolated transparency groups; nested
 clipping paths; basic alpha transparency; page rotation and `/UserUnit` scaling;
-info-dictionary metadata (title,
+info-dictionary and XMP metadata (title,
 author, subject, keywords, creator, creation/modification dates with UTC offsets and
-catalog language);
+catalog language; missing Info fields fall back to `/Metadata` XMP);
 outlines, attachments (including file-spec creation dates) and page labels; and
 encrypted PDFs (user or owner password), URI and internal link annotations, annotation
 metadata (subtype, rect, contents, author, name, appearance state, flags, color,

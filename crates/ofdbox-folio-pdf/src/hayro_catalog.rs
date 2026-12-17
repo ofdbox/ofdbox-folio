@@ -53,6 +53,8 @@ pub(crate) struct CatalogData {
     pub(crate) language: Option<String>,
     /// First output intent destination ICC profile bytes.
     pub(crate) output_intent_profile: Option<Vec<u8>>,
+    /// Decoded XMP metadata packet (`/Metadata`), when present.
+    pub(crate) xmp_metadata: Option<Vec<u8>>,
     /// Field names keyed by object id, used to resolve `/CO`.
     field_names: HashMap<ObjectIdentifier, String>,
 }
@@ -75,6 +77,7 @@ impl CatalogData {
             ocg_ids: HashMap::new(),
             language: None,
             output_intent_profile: None,
+            xmp_metadata: None,
             field_names: HashMap::new(),
         }
     }
@@ -123,6 +126,10 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         .get::<Array<'_>>(b"OutputIntents")
         .and_then(|intents| intents.iter::<Dict<'_>>().next())
         .and_then(|intent| intent.get::<Stream<'_>>(b"DestOutputProfile"))
+        .and_then(|stream| stream.decoded_data().ok())
+        .map(|data| data.into_owned());
+    data.xmp_metadata = catalog
+        .get::<Stream<'_>>(b"Metadata")
         .and_then(|stream| stream.decoded_data().ok())
         .map(|data| data.into_owned());
     if let Some(properties) = catalog.get::<Dict>(b"OCProperties") {

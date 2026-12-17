@@ -85,6 +85,178 @@ fn to_folio_datetime(value: &hayro_syntax::object::DateTime) -> DateTime {
     }
 }
 
+fn xml_unescape(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn xmp_element_texts(xmp: &str, tag: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut rest = xmp;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        if after[..gt].ends_with('/') {
+            rest = &after[gt + 1..];
+            continue;
+        }
+        let body_start = &after[gt + 1..];
+        let Some(end) = body_start.find(&close) else {
+            break;
+        };
+        let body = &body_start[..end];
+        let mut inner = Vec::new();
+        let mut inner_rest = body;
+        while let Some(li_start) = inner_rest.find("<rdf:li") {
+            let li_after = &inner_rest[li_start + 7..];
+            let Some(li_gt) = li_after.find('>') else {
+                break;
+            };
+            let li_body = &li_after[li_gt + 1..];
+            let Some(li_end) = li_body.find("</rdf:li>") else {
+                break;
+            };
+            let value = xml_unescape(li_body[..li_end].trim());
+            if !value.is_empty() {
+                inner.push(value);
+            }
+            inner_rest = &li_body[li_end + 9..];
+        }
+        if inner.is_empty() {
+            let value = xml_unescape(body.trim());
+            if !value.is_empty() {
+                texts.push(value);
+            }
+        } else {
+            texts.extend(inner);
+        }
+        rest = &body_start[end + close.len()..];
+    }
+    if texts.is_empty() {
+        for quote in ['"', '\''] {
+            let pattern = format!("{tag}={quote}");
+            if let Some(start) = xmp.find(&pattern) {
+                let after = &xmp[start + pattern.len()..];
+                if let Some(end) = after.find(quote) {
+                    let value = xml_unescape(&after[..end]);
+                    if !value.is_empty() {
+                        texts.push(value);
+                    }
+                }
+            }
+        }
+    }
+    texts
+}
+
+fn xmp_first(xmp: &str, tag: &str) -> Option<String> {
+    xmp_element_texts(xmp, tag).into_iter().next()
+}
+
+fn parse_xmp_date(text: &str) -> Option<DateTime> {
+    let text = text.trim();
+    if text.len() < 19 {
+        return None;
+    }
+    if text.as_bytes().get(4) != Some(&b'-')
+        || text.as_bytes().get(7) != Some(&b'-')
+        || !matches!(text.as_bytes().get(10), Some(b'T' | b't' | b' '))
+        || text.as_bytes().get(13) != Some(&b':')
+        || text.as_bytes().get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let year: i32 = text.get(0..4)?.parse().ok()?;
+    let month: u8 = text.get(5..7)?.parse().ok()?;
+    let day: u8 = text.get(8..10)?.parse().ok()?;
+    let hour: u8 = text.get(11..13)?.parse().ok()?;
+    let minute: u8 = text.get(14..16)?.parse().ok()?;
+    let second: u8 = text.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut utc_offset_minutes = 0_i16;
+    let remainder = &text[19..];
+    if let Some(sign) = remainder.strip_prefix(['+', '-'])
+        && sign.len() >= 5
+        && sign.as_bytes().get(2) == Some(&b':')
+    {
+        let hours: i16 = sign.get(0..2)?.parse().ok()?;
+        let minutes: i16 = sign.get(3..5)?.parse().ok()?;
+        let offset = hours * 60 + minutes;
+        utc_offset_minutes = if remainder.starts_with('+') {
+            offset
+        } else {
+            -offset
+        };
+    }
+    Some(DateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        utc_offset_minutes,
+    })
+}
+
+fn apply_xmp_metadata(metadata: &mut Metadata, xmp: &[u8]) {
+    let Ok(xmp) = std::str::from_utf8(xmp) else {
+        return;
+    };
+    if metadata.title.is_none() {
+        metadata.title = xmp_first(xmp, "dc:title");
+    }
+    if metadata.author.is_none() {
+        let creators = xmp_element_texts(xmp, "dc:creator");
+        if !creators.is_empty() {
+            metadata.author = Some(creators.join(", "));
+        }
+    }
+    if metadata.subject.is_none() {
+        metadata.subject = xmp_first(xmp, "dc:description");
+    }
+    if metadata.creator.is_none() {
+        metadata.creator = xmp_first(xmp, "xmp:CreatorTool");
+    }
+    if metadata.keywords.is_empty() {
+        let subjects = xmp_element_texts(xmp, "dc:subject");
+        if !subjects.is_empty() {
+            metadata.keywords = subjects;
+        } else if let Some(keywords) = xmp_first(xmp, "pdf:Keywords") {
+            metadata.keywords = keywords
+                .split([';', ','])
+                .map(str::trim)
+                .filter(|keyword| !keyword.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    if metadata.created.is_none() {
+        metadata.created = xmp_first(xmp, "xmp:CreateDate")
+            .as_deref()
+            .and_then(parse_xmp_date);
+    }
+    if metadata.modified.is_none() {
+        metadata.modified = xmp_first(xmp, "xmp:ModifyDate")
+            .as_deref()
+            .and_then(parse_xmp_date);
+    }
+}
+
 fn pdf_metadata(pdf: &Pdf) -> Metadata {
     let metadata = pdf.metadata();
     let text = |value: &Option<Box<[u8]>>| {
@@ -212,6 +384,9 @@ impl HayroPdfDocument {
             )?;
         let mut catalog = crate::hayro_catalog::read(&pdf);
         let mut metadata = pdf_metadata(&pdf);
+        if let Some(xmp) = catalog.xmp_metadata.as_deref() {
+            apply_xmp_metadata(&mut metadata, xmp);
+        }
         metadata.language = catalog.language.clone();
         let dss_chain_certificates = parse_certificate_streams(&catalog.dss_certificate_ders);
         let mut signatures = catalog.signatures;
