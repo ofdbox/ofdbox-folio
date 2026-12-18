@@ -669,6 +669,8 @@ fn resolve_image(
             height: picture.height,
             items: picture.items,
             skipped: picture.skipped,
+            part: relation.target.clone(),
+            diagnostics: picture.diagnostics,
         });
         metafiles.insert(relation.target.clone(), Arc::clone(&picture));
         return Ok(crate::slide::ImageSource::Metafile(picture));

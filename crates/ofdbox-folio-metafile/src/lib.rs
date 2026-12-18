@@ -20,12 +20,18 @@
 //! metafile selected, because shaping and glyph placement belong to the layout
 //! engine; GDI's exact cell metrics are approximated by the engine's own font
 //! metrics.
+//!
+//! Each picture also reports native EMF+ coverage: whether the whole stream
+//! fell back to legacy records, which legacy record types were drawn after
+//! `GetDC`, and which EMF+ records were skipped. The fallback interpreter is
+//! pure Rust and does not call the platform GDI.
 
 mod dib;
 mod emf;
 mod emfplus;
 mod wmf;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -47,6 +53,22 @@ pub struct Picture {
     pub items: Vec<ComposedItem>,
     /// Drawing records the reader did not reproduce.
     pub skipped: usize,
+    /// Details about native EMF+ coverage and legacy fallback use.
+    pub diagnostics: PictureDiagnostics,
+}
+
+/// Coverage details for one metafile picture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PictureDiagnostics {
+    /// An EMF+ stream was present but could not be played natively, so the
+    /// whole picture was drawn from its legacy records.
+    pub emf_plus_fallback: bool,
+    /// Legacy GDI records drawn after an EMF+ `GetDC` record.
+    pub legacy_fallback_records: usize,
+    /// Legacy GDI record types drawn after EMF+ `GetDC`, with their counts.
+    pub legacy_fallback_kinds: BTreeMap<u32, usize>,
+    /// EMF+ record types that were present but not reproduced, with counts.
+    pub emf_plus_skipped_records: BTreeMap<u16, usize>,
 }
 
 /// Why a metafile could not be read.
@@ -316,6 +338,8 @@ pub(crate) struct Canvas<'a> {
     pub items: Vec<ComposedItem>,
     /// Drawing records that were not reproduced.
     pub skipped: usize,
+    /// EMF+ records skipped by native playback, by record type.
+    pub(crate) emf_plus_skipped: BTreeMap<u16, usize>,
     /// While set, playback state is updated without emitting drawing items.
     pub(crate) suppress: bool,
     /// Open clipping groups collecting the items that follow.
@@ -329,6 +353,7 @@ impl<'a> Canvas<'a> {
         Self {
             items: Vec::new(),
             skipped: 0,
+            emf_plus_skipped: BTreeMap::new(),
             suppress: false,
             clips: Vec::new(),
             register,
@@ -382,6 +407,14 @@ impl<'a> Canvas<'a> {
     pub fn skip(&mut self) {
         if !self.suppress {
             self.skipped += 1;
+        }
+    }
+
+    /// Count one EMF+ record that was present but not reproduced.
+    pub(crate) fn skip_emf_plus(&mut self, kind: u16) {
+        if !self.suppress {
+            self.skipped += 1;
+            *self.emf_plus_skipped.entry(kind).or_default() += 1;
         }
     }
 

@@ -11,7 +11,8 @@ use ofdbox_folio_ir::{FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuild
 
 use crate::dib;
 use crate::{
-    Brush, Canvas, Error, Font, Object, Pen, Picture, colorref, i16_at, stroke_of, u16_at, u32_at,
+    Brush, Canvas, Error, Font, Object, Pen, Picture, PictureDiagnostics, colorref, i16_at,
+    stroke_of, u16_at, u32_at,
 };
 
 /// Whether the bytes start like a Windows Metafile.
@@ -161,6 +162,7 @@ pub(crate) fn read(
         height,
         items: wmf.canvas.items,
         skipped: wmf.canvas.skipped,
+        diagnostics: PictureDiagnostics::default(),
     })
 }
 

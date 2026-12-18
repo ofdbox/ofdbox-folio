@@ -6,6 +6,7 @@
 //! built. Every point is mapped from the record's logical coordinates to the
 //! picture's millimetres through that context.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, Point, Rect};
@@ -13,8 +14,8 @@ use ofdbox_folio_ir::{FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuild
 use crate::dib;
 use crate::emfplus::{EmfPlus, comment_payload};
 use crate::{
-    Brush, Canvas, Error, Font, Object, Pen, Picture, TextAlignX, TextAlignY, TextLine, colorref,
-    f32_at, i16_at, i32_at, stroke_of, u16_at, u32_at,
+    Brush, Canvas, Error, Font, Object, Pen, Picture, PictureDiagnostics, TextAlignX, TextAlignY,
+    TextLine, colorref, f32_at, i16_at, i32_at, stroke_of, u16_at, u32_at,
 };
 
 /// The signature EMFs carry at offset 40.
@@ -100,6 +101,8 @@ struct Emf<'r> {
     mapping: Mapping,
     plus: Option<EmfPlus>,
     gdi_active: bool,
+    /// Legacy records reproduced after an EMF+ `GetDC`, by record type.
+    legacy_fallback: BTreeMap<u32, usize>,
     dc: Dc,
     saved: Vec<Dc>,
     objects: Vec<Option<Object>>,
@@ -151,6 +154,7 @@ pub(crate) fn read(
             1.0
         },
     );
+    let emf_plus_present = EmfPlus::present(data);
     let plus = if EmfPlus::supported(data) {
         Some(EmfPlus::new(mm_per_px, (frame.0, frame.1)))
     } else {
@@ -165,6 +169,7 @@ pub(crate) fn read(
         },
         plus,
         gdi_active,
+        legacy_fallback: BTreeMap::new(),
         dc: Dc::default(),
         saved: Vec::new(),
         objects: Vec::new(),
@@ -174,11 +179,18 @@ pub(crate) fn read(
         current: Point::new(0.0, 0.0),
     };
     emf.run(data);
+    let legacy_fallback_records = emf.legacy_fallback.values().sum();
     Ok(Picture {
         width,
         height,
         items: emf.canvas.items,
         skipped: emf.canvas.skipped,
+        diagnostics: PictureDiagnostics {
+            emf_plus_fallback: emf_plus_present && emf.plus.is_none(),
+            legacy_fallback_records,
+            legacy_fallback_kinds: emf.legacy_fallback,
+            emf_plus_skipped_records: emf.canvas.emf_plus_skipped,
+        },
     })
 }
 
@@ -213,6 +225,9 @@ impl Emf<'_> {
             // skip its duplicate output. After EmfPlusGetDC the GDI stream
             // draws until the next EMF+ comment.
             self.canvas.suppress = !self.gdi_active;
+            if self.plus.is_some() && self.gdi_active {
+                *self.legacy_fallback.entry(kind).or_default() += 1;
+            }
             self.record(kind, record);
             self.canvas.suppress = false;
             position += size;
