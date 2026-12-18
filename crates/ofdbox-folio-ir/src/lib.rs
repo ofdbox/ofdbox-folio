@@ -29,7 +29,7 @@ pub use asset::{
 pub use fixed::{
     Clip, Destination, Element, EngineInfo, FixedDocument, FontFingerprint, Group, ImageElement,
     LinkArea, OutlineItem, Page, PageInfo, PathElement, Scene, SoftMask, SoftMaskMode,
-    TemplateLayer, TemplateZOrder, TextElement, ValidationError,
+    TemplateLayer, TemplateZOrder, TextElement, TilingElement, ValidationError,
 };
 pub use flow::{
     Align, Attachment, Block, Border, BorderStyle, Cell, CellBorders, Column, ColumnWidth, Field,

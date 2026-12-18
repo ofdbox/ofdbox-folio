@@ -465,23 +465,16 @@ impl CpuRenderer {
         self.render_prepared_with(prepared, target, device_plan.device(), Some(&device_plan))
     }
 
-    fn render_prepared_with(
+    fn draw_command_list(
         &mut self,
-        prepared: &PreparedScene,
-        target: &mut RasterTarget,
+        context: &mut RenderContext,
+        commands: &[RenderCommand],
         device: Matrix,
+        width: u16,
+        height: u16,
         device_plan: Option<&crate::prepared::DevicePlan>,
     ) -> Result<(), RenderError> {
-        let mut context = RenderContext::new(target.width, target.height);
-        context.set_transform(Affine::IDENTITY);
-        context.set_paint(color(self.options.background));
-        context.fill_rect(&KurboRect::new(
-            0.0,
-            0.0,
-            f64::from(target.width),
-            f64::from(target.height),
-        ));
-        for (index, command) in prepared.commands.iter().enumerate() {
+        for (index, command) in commands.iter().enumerate() {
             if device_plan.is_some_and(|plan| !plan.is_visible(index)) {
                 continue;
             }
@@ -489,8 +482,8 @@ impl CpuRenderer {
                 && !crate::prepared::bounds_visible(
                     bounds,
                     device,
-                    u32::from(target.width),
-                    u32::from(target.height),
+                    u32::from(width),
+                    u32::from(height),
                 )
             {
                 continue;
@@ -504,9 +497,7 @@ impl CpuRenderer {
                     mask,
                 } => {
                     let mask = match mask {
-                        Some(mask) => {
-                            Some(self.render_mask(mask, device, target.width, target.height)?)
-                        }
+                        Some(mask) => Some(self.render_mask(mask, device, width, height)?),
                         None => None,
                     };
                     context.set_transform(Affine::IDENTITY);
@@ -524,6 +515,20 @@ impl CpuRenderer {
                     );
                 }
                 PreparedCommand::PopLayer => context.pop_layer(),
+                PreparedCommand::DrawTiling { tiling } => {
+                    let transforms =
+                        tiling.tile_device_transforms(device, u32::from(width), u32::from(height));
+                    for tile_device in transforms {
+                        self.draw_command_list(
+                            context,
+                            &tiling.commands,
+                            tile_device,
+                            width,
+                            height,
+                            None,
+                        )?;
+                    }
+                }
                 PreparedCommand::DrawKnockoutGroup {
                     clip,
                     opacity,
@@ -533,15 +538,15 @@ impl CpuRenderer {
                     children,
                 } => {
                     self.draw_knockout_group(
-                        &mut context,
+                        context,
                         clip.as_ref(),
                         *opacity,
                         *blend,
                         mask.as_ref(),
                         children,
                         device,
-                        target.width,
-                        target.height,
+                        width,
+                        height,
                     )?;
                 }
                 PreparedCommand::FillPath {
@@ -558,7 +563,7 @@ impl CpuRenderer {
                         stroke: None,
                         rule: *rule,
                     };
-                    self.draw_path(&mut context, &element, Matrix::IDENTITY)?;
+                    self.draw_path(context, &element, Matrix::IDENTITY)?;
                 }
                 PreparedCommand::StrokePath {
                     path,
@@ -573,7 +578,7 @@ impl CpuRenderer {
                         stroke: Some(stroke.clone()),
                         rule: FillRule::NonZero,
                     };
-                    self.draw_path(&mut context, &element, Matrix::IDENTITY)?;
+                    self.draw_path(context, &element, Matrix::IDENTITY)?;
                 }
                 PreparedCommand::DrawImage {
                     image,
@@ -588,7 +593,7 @@ impl CpuRenderer {
                         transform: (*transform).then(device),
                         alpha: *alpha,
                     };
-                    self.draw_image(&mut context, &element, Matrix::IDENTITY)?;
+                    self.draw_image(context, &element, Matrix::IDENTITY)?;
                 }
                 PreparedCommand::DrawText {
                     font,
@@ -607,10 +612,38 @@ impl CpuRenderer {
                         fill: fill.clone(),
                         stroke: stroke.clone(),
                     };
-                    self.draw_text(&mut context, &element, Matrix::IDENTITY)?;
+                    self.draw_text(context, &element, Matrix::IDENTITY)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn render_prepared_with(
+        &mut self,
+        prepared: &PreparedScene,
+        target: &mut RasterTarget,
+        device: Matrix,
+        device_plan: Option<&crate::prepared::DevicePlan>,
+    ) -> Result<(), RenderError> {
+        let mut context = RenderContext::new(target.width, target.height);
+        context.set_transform(Affine::IDENTITY);
+        context.set_paint(color(self.options.background));
+        context.fill_rect(&KurboRect::new(
+            0.0,
+            0.0,
+            f64::from(target.width),
+            f64::from(target.height),
+        ));
+        self.draw_command_list(
+            &mut context,
+            &prepared.commands,
+            device,
+            target.width,
+            target.height,
+            device_plan,
+        )?;
+
         context.flush();
         let mut pixmap = Pixmap::new(target.width, target.height);
         context.render(&mut pixmap, &mut self.resources);

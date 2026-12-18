@@ -25,6 +25,8 @@ use crate::prepared::{
 };
 use crate::renderer::{PixelRect, RasterTarget, RenderCacheStats, RenderRegion};
 
+type TinyLayerState = (Option<PreparedClip>, Option<Mask>, f32, bool, BlendMode);
+
 /// A software renderer that rasterizes Fixed IR with `tiny-skia`.
 pub struct TinySkiaRenderer {
     options: RenderOptions,
@@ -247,9 +249,57 @@ impl TinySkiaRenderer {
                 .expect("base frame"),
             self.options.background,
         );
-        type LayerState = (Option<PreparedClip>, Option<Mask>, f32, bool, BlendMode);
-        let mut layers: Vec<LayerState> = Vec::new();
-        for (index, command) in prepared.commands.iter().enumerate() {
+        let mut layers: Vec<TinyLayerState> = Vec::new();
+        self.draw_commands_into_frames(
+            &prepared.commands,
+            device,
+            &mut frames,
+            &mut layers,
+            width,
+            height,
+            device_plan,
+        )?;
+        let data = frames[0].as_ref().expect("base frame").data();
+        let out = target.data_mut();
+        for (target_pixel, source) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(data.as_chunks::<4>().0)
+        {
+            let alpha = source[3];
+            if alpha == 0 {
+                target_pixel.copy_from_slice(&[0, 0, 0, 0]);
+            } else if alpha == 255 {
+                target_pixel.copy_from_slice(source);
+            } else {
+                let unpremultiply = |value: u8| {
+                    u8::try_from((u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha))
+                        .unwrap_or(255)
+                };
+                target_pixel.copy_from_slice(&[
+                    unpremultiply(source[0]),
+                    unpremultiply(source[1]),
+                    unpremultiply(source[2]),
+                    alpha,
+                ]);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_commands_into_frames(
+        &mut self,
+        commands: &[PreparedCommand],
+        device: Matrix,
+        frames: &mut Vec<Option<Pixmap>>,
+        layers: &mut Vec<TinyLayerState>,
+        width: u32,
+        height: u32,
+        device_plan: Option<&crate::prepared::DevicePlan>,
+    ) -> Result<(), RenderError> {
+        for (index, command) in commands.iter().enumerate() {
             if device_plan.is_some_and(|plan| !plan.is_visible(index)) {
                 continue;
             }
@@ -341,6 +391,19 @@ impl TinySkiaRenderer {
                         Transform::identity(),
                         combined_mask.as_ref(),
                     );
+                }
+                PreparedCommand::DrawTiling { tiling } => {
+                    for tile_device in tiling.tile_device_transforms(device, width, height) {
+                        self.draw_commands_into_frames(
+                            &tiling.commands,
+                            tile_device,
+                            frames,
+                            layers,
+                            width,
+                            height,
+                            None,
+                        )?;
+                    }
                 }
                 PreparedCommand::DrawKnockoutGroup {
                     clip,
@@ -462,32 +525,6 @@ impl TinySkiaRenderer {
                         None,
                     );
                 }
-            }
-        }
-        let data = frames[0].as_ref().expect("base frame").data();
-        let out = target.data_mut();
-        for (target_pixel, source) in out
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(data.as_chunks::<4>().0)
-        {
-            let alpha = source[3];
-            if alpha == 0 {
-                target_pixel.copy_from_slice(&[0, 0, 0, 0]);
-            } else if alpha == 255 {
-                target_pixel.copy_from_slice(source);
-            } else {
-                let unpremultiply = |value: u8| {
-                    u8::try_from((u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha))
-                        .unwrap_or(255)
-                };
-                target_pixel.copy_from_slice(&[
-                    unpremultiply(source[0]),
-                    unpremultiply(source[1]),
-                    unpremultiply(source[2]),
-                    alpha,
-                ]);
             }
         }
         Ok(())
@@ -1069,7 +1106,7 @@ impl ttf_parser::OutlineBuilder for GlyphBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ofdbox_folio_ir::{Element, Group, SoftMask};
+    use ofdbox_folio_ir::{Element, Group, Rect, SoftMask, TilingElement};
     use ofdbox_folio_ir::{PathElement, Size};
 
     fn rect_element(x: f64, y: f64, width: f64, height: f64) -> Element {
@@ -1185,6 +1222,37 @@ mod tests {
             (90..=180).contains(&pixel[0]) && (90..=180).contains(&pixel[1]) && pixel[2] > 200,
             "knockout top element should replace prior red with half-blue over white: {pixel:?}"
         );
+    }
+
+    #[test]
+    fn renders_tiling_groups() {
+        let tiling = TilingElement {
+            children: vec![rect_element(0.0, 0.0, 10.0, 10.0)],
+            transform: Matrix::IDENTITY,
+            bbox: Some(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            bbox_clip: None,
+            cell_width: 10.0,
+            cell_height: 10.0,
+            tiling_type: 2,
+            isolated: false,
+            paint_bounds: Some(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            scene_size: Size::new(20.0, 20.0),
+        };
+        let scene = scene(vec![Element::Group(Group {
+            tiling: Some(Arc::new(tiling)),
+            ..Group::default()
+        })]);
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = TinySkiaRenderer::with_defaults();
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let red = target
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 50 && pixel[2] < 50)
+            .count();
+        assert!(red > 100, "tiling cells should paint red: {red}");
     }
 
     #[test]

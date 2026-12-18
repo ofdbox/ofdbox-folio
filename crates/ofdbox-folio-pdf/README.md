@@ -75,9 +75,12 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   (or the visible page region when bounds are unavailable, mapped through the page root
   transform including crop, rotation and `UserUnit`), honor a transparency `/Group`
   `/I true` as an isolated layer and inherit the enclosing resources when `/Resources`
-  is omitted. Expansion is capped at 4096 tiles (falling back to one tile at the first
-  visible cell); `TilingType` 2/3 device-pixel spacing alignment is not applied because
-  tiles are expanded as vectors. ShadingType 1 is sampled at
+  is omitted. Tiling cells are stored as pattern-space templates and expanded at render time:
+  `TilingType` 2 snaps each cell origin to the device pixel grid without distorting the cell,
+  and `TilingType` 3 also snaps cell step vectors to whole device pixels for constant spacing;
+  `TilingType` 1 keeps exact vector spacing. Expansion is capped at 4096 tiles (falling back to
+  one tile at the first visible cell), and the wgpu renderer falls back to CPU for tiling
+  patterns. ShadingType 1 is sampled at
   64x64 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
   per sample); mesh shadings (types 4-7) are sampled into a 128x128 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed

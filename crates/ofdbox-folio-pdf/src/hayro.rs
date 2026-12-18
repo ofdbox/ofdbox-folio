@@ -24,7 +24,7 @@ use ofdbox_folio_ir::{
     ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata,
     Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect,
     Rgba, Rotation, Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat,
-    StrokePaint, StrokeStyle, TextElement,
+    StrokePaint, StrokeStyle, TextElement, TilingElement,
 };
 
 use ttf_parser::Face;
@@ -1098,6 +1098,7 @@ struct TilingTemplate {
     bbox_clip: Option<Arc<Clip>>,
     cell_width: f64,
     cell_height: f64,
+    tiling_type: u8,
     isolated: bool,
 }
 
@@ -4697,6 +4698,12 @@ fn tiling_pattern(
         .map(f64::abs)
         .filter(|value| *value > 1.0e-6)
         .unwrap_or_else(|| bbox.map_or(1.0, |values| (values[3] - values[1]).abs().max(1.0)));
+    let tiling_type = dict
+        .get::<Object<'_>>(b"TilingType")
+        .and_then(|object| number_of(&object))
+        .map(|value| value.round() as i64)
+        .filter(|value| (1..=3).contains(value))
+        .unwrap_or(1) as u8;
     Some(TilingTemplate {
         children: inner.root.children,
         transform: combined,
@@ -4704,6 +4711,7 @@ fn tiling_pattern(
         bbox_clip,
         cell_width,
         cell_height,
+        tiling_type,
         isolated,
     })
 }
@@ -4714,87 +4722,29 @@ fn expand_tiling(
     page_root: Matrix,
     scene_size: Size,
 ) -> Element {
-    let single = |transform: Matrix| {
-        Element::Group(Group {
-            transform,
-            clip: template.bbox_clip.clone(),
-            opacity: 1.0,
-            isolated: template.isolated,
-            children: template.children.clone(),
-            ..Group::default()
-        })
-    };
-    let Some(bbox) = template.bbox else {
-        return Element::Group(Group {
-            transform: template.transform,
-            clip: None,
-            opacity: 1.0,
-            isolated: template.isolated,
-            children: template.children.clone(),
-            ..Group::default()
-        });
-    };
-    let Some(inverse) = template.transform.invert() else {
-        return single(template.transform);
-    };
-    let area = match paint_bounds {
-        Some(bounds) if bounds.width > 0.0 && bounds.height > 0.0 => inverse.transform_rect(bounds),
-        _ => {
-            let Some(root_inverse) = page_root.invert() else {
-                return single(template.transform);
-            };
-            let visible = root_inverse.transform_rect(Rect::new(
-                0.0,
-                0.0,
-                scene_size.width,
-                scene_size.height,
-            ));
-            inverse.transform_rect(visible)
-        }
-    };
-    if !(area.width > 0.0 && area.height > 0.0)
-        || !(template.cell_width > 1.0e-6 && template.cell_height > 1.0e-6)
-    {
-        return single(template.transform);
-    }
-    let (bx0, bx1) = (bbox[0].min(bbox[2]), bbox[0].max(bbox[2]));
-    let (by0, by1) = (bbox[1].min(bbox[3]), bbox[1].max(bbox[3]));
-    let columns_start = ((area.x - bx1) / template.cell_width).floor() as i64;
-    let columns_end = ((area.x + area.width - bx0) / template.cell_width).ceil() as i64;
-    let rows_start = ((area.y - by1) / template.cell_height).floor() as i64;
-    let rows_end = ((area.y + area.height - by0) / template.cell_height).ceil() as i64;
-    let columns = columns_end - columns_start;
-    let rows = rows_end - rows_start;
-    if columns <= 0 || rows <= 0 || columns.saturating_mul(rows) > 4096 {
-        let transform = Matrix::translate(
-            columns_start as f64 * template.cell_width,
-            rows_start as f64 * template.cell_height,
-        )
-        .then(template.transform);
-        return single(transform);
-    }
-    let mut children = Vec::with_capacity(template.children.len() * (columns * rows) as usize);
-    for row in rows_start..rows_end {
-        for column in columns_start..columns_end {
-            children.push(Element::Group(Group {
-                transform: Matrix::translate(
-                    column as f64 * template.cell_width,
-                    row as f64 * template.cell_height,
-                )
-                .then(template.transform),
-                clip: template.bbox_clip.clone(),
-                opacity: 1.0,
-                children: template.children.clone(),
-                ..Group::default()
-            }));
-        }
-    }
+    let paint_bounds = paint_bounds.map(|bounds| page_root.transform_rect(bounds));
+    let bbox = template.bbox.map(|values| {
+        let x0 = values[0].min(values[2]);
+        let y0 = values[1].min(values[3]);
+        let x1 = values[0].max(values[2]);
+        let y1 = values[1].max(values[3]);
+        Rect::new(x0, y0, (x1 - x0).abs(), (y1 - y0).abs())
+    });
     Element::Group(Group {
         transform: Matrix::IDENTITY,
-        clip: None,
-        opacity: 1.0,
-        isolated: template.isolated,
-        children,
+        tiling: Some(Arc::new(TilingElement {
+            children: template.children.clone(),
+            transform: template.transform,
+            bbox,
+            bbox_clip: template.bbox_clip.clone(),
+            cell_width: template.cell_width,
+            cell_height: template.cell_height,
+            tiling_type: template.tiling_type,
+            isolated: template.isolated,
+            paint_bounds,
+            scene_size,
+        })),
+        children: Vec::new(),
         ..Group::default()
     })
 }
