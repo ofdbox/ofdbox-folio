@@ -1311,6 +1311,21 @@ impl WgpuBackend {
                 } if *blend != ofdbox_folio_ir::BlendMode::Normal
                     || *isolated
                     || mask.is_some()
+            ) || matches!(
+                command,
+                PreparedCommand::FillPath {
+                    shadow: Some(_),
+                    ..
+                } | PreparedCommand::StrokePath {
+                    shadow: Some(_),
+                    ..
+                } | PreparedCommand::DrawImage {
+                    shadow: Some(_),
+                    ..
+                } | PreparedCommand::DrawText {
+                    shadow: Some(_),
+                    ..
+                }
             )
         });
         if needs_cpu {
@@ -2185,7 +2200,7 @@ fn collect_paths(
                 transform,
                 paint,
                 rule,
-                bounds: _,
+                ..
             } => {
                 if skip_depth > 0 {
                     order += 1;
@@ -2263,7 +2278,7 @@ fn collect_paths(
                 path,
                 transform,
                 stroke,
-                bounds: _,
+                ..
             } => {
                 if skip_depth > 0 {
                     order += 1;
@@ -2430,7 +2445,7 @@ fn collect_decorations(
                 run,
                 fill,
                 stroke,
-                bounds: _,
+                ..
             } => {
                 if skip_depth > 0 {
                     order += 1;
@@ -2460,7 +2475,7 @@ fn collect_decorations(
                 rect,
                 transform,
                 alpha,
-                bounds: _,
+                ..
             } => {
                 if skip_depth > 0 {
                     order += 1;
