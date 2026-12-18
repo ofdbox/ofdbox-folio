@@ -829,6 +829,61 @@ impl Emf<'_> {
             0x18 => TextAlignY::Baseline,
             _ => TextAlignY::Top,
         };
+        // GDI's escapement is in tenths of a degree, counterclockwise.
+        let rotation = -(self.dc.font.escapement * 0.1).to_radians();
+        let mapping = self.transform();
+        let dx_at = u32_at(record, 72) as usize;
+        let mut advances = Vec::new();
+        if dx_at > 0
+            && count > 0
+            && let Some(end) = count
+                .checked_mul(4)
+                .and_then(|bytes| dx_at.checked_add(bytes))
+            && end <= record.len()
+        {
+            advances.reserve(count);
+            for index in 0..count {
+                advances.push(f64::from(i32_at(record, dx_at + index * 4)));
+            }
+        }
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() == count && advances.len() == count && count > 1 {
+            let total: f64 = advances.iter().sum();
+            if total.is_finite() {
+                let (dir_x, dir_y) = (rotation.cos(), rotation.sin());
+                let shift = match align_x {
+                    TextAlignX::Center => total / 2.0,
+                    TextAlignX::Right => total,
+                    TextAlignX::Left => 0.0,
+                };
+                let start = Point::new(reference.x - dir_x * shift, reference.y - dir_y * shift);
+                let mut advance = 0.0;
+                for (character, width) in chars.iter().zip(&advances) {
+                    if !character.is_whitespace() {
+                        let line = TextLine {
+                            text: character.to_string(),
+                            face: self.dc.font.face.clone(),
+                            em,
+                            color: self.dc.text_color,
+                            bold: self.dc.font.weight >= 600,
+                            italic: self.dc.font.italic,
+                            underline: self.dc.font.underline,
+                            strike: self.dc.font.strike,
+                            align_x: TextAlignX::Left,
+                            align_y,
+                            rotation,
+                            reference: Point::new(
+                                start.x + dir_x * advance,
+                                start.y + dir_y * advance,
+                            ),
+                        };
+                        self.canvas.text(&line, mapping);
+                    }
+                    advance += width;
+                }
+                return;
+            }
+        }
         let line = TextLine {
             text,
             face: self.dc.font.face.clone(),
@@ -840,11 +895,9 @@ impl Emf<'_> {
             strike: self.dc.font.strike,
             align_x,
             align_y,
-            // GDI's escapement is in tenths of a degree, counterclockwise.
-            rotation: -(self.dc.font.escapement * 0.1).to_radians(),
+            rotation,
             reference,
         };
-        let mapping = self.transform();
         self.canvas.text(&line, mapping);
     }
 

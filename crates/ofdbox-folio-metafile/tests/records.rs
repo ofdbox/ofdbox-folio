@@ -277,6 +277,62 @@ fn a_text_record_keeps_its_face_size_colour_and_anchor() {
     assert!(!run.style.bold);
 }
 
+/// `EMR_EXTTEXTOUTW` with per-character advance values in its Dx array.
+fn text_advances(reference: Point, content: &str, advances: &[i32]) -> Vec<u8> {
+    let units: Vec<u16> = content.encode_utf16().collect();
+    let string_at = 80_usize;
+    let dx_at = string_at + units.len() * 2;
+    let size = dx_at + advances.len() * 4;
+    let mut bytes = vec![0_u8; size];
+    bytes[0..4].copy_from_slice(&84_u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[24..28].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[28..32].copy_from_slice(&1.0_f32.to_le_bytes());
+    bytes[32..36].copy_from_slice(&1.0_f32.to_le_bytes());
+    bytes[36..40].copy_from_slice(&(reference.x as i32).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(reference.y as i32).to_le_bytes());
+    bytes[44..48].copy_from_slice(&(units.len() as u32).to_le_bytes());
+    bytes[48..52].copy_from_slice(&(string_at as u32).to_le_bytes());
+    bytes[72..76].copy_from_slice(&(dx_at as u32).to_le_bytes());
+    for (index, unit) in units.iter().enumerate() {
+        bytes[string_at + index * 2..string_at + 2 + index * 2]
+            .copy_from_slice(&unit.to_le_bytes());
+    }
+    for (index, advance) in advances.iter().enumerate() {
+        bytes[dx_at + index * 4..dx_at + index * 4 + 4].copy_from_slice(&advance.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn gdi_text_uses_its_character_advance_array() {
+    let select = record(37, &[0]);
+    let (picture, _) = read(&emf(&[
+        font("Calibri"),
+        select,
+        text_advances(Point::new(5.0, 15.0), "Hi", &[5, 6]),
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 2);
+    let first = &picture.items[0];
+    let second = &picture.items[1];
+    assert_eq!(
+        (item_transform(first).e, item_transform(first).f),
+        (5.0, 15.0)
+    );
+    assert_eq!(
+        (item_transform(second).e, item_transform(second).f),
+        (10.0, 15.0)
+    );
+    for (item, expected) in [(first, "H"), (second, "i")] {
+        let paragraph = paragraph(shape(item));
+        let Inline::Text(run) = &paragraph.runs[0] else {
+            panic!("expected a text run");
+        };
+        assert_eq!(run.text, expected);
+    }
+}
+
 fn item_transform(item: &ComposedItem) -> &ofdbox_folio_ir::Matrix {
     match item {
         ComposedItem::Shape(shape) => &shape.transform,
