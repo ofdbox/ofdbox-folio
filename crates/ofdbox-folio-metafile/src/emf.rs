@@ -156,7 +156,7 @@ pub(crate) fn read(
     );
     let emf_plus_present = EmfPlus::present(data);
     let plus = if EmfPlus::supported(data) {
-        Some(EmfPlus::new(mm_per_px, (frame.0, frame.1)))
+        Some(EmfPlus::new(mm_per_px, (frame.0, frame.1), (width, height)))
     } else {
         None
     };
@@ -179,6 +179,9 @@ pub(crate) fn read(
         current: Point::new(0.0, 0.0),
     };
     emf.run(data);
+    // Close clip groups left open by the last EMF+ comment so their children
+    // become top-level picture items instead of staying in the canvas stack.
+    emf.canvas.reset_clip();
     let legacy_fallback_records = emf.legacy_fallback.values().sum();
     Ok(Picture {
         width,

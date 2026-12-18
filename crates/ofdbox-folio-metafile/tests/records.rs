@@ -667,6 +667,44 @@ fn emf_plus_draw_image_points_places_an_embedded_metafile() {
 }
 
 #[test]
+fn emf_plus_set_clip_path_excludes_the_path() {
+    let mut path_object = Vec::new();
+    path_object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    path_object.extend_from_slice(&4_u32.to_le_bytes());
+    path_object.extend_from_slice(&0_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0] {
+        path_object.extend_from_slice(&value.to_le_bytes());
+    }
+    path_object.extend_from_slice(&[0, 1, 1, 1]);
+    let mut fill = Vec::new();
+    fill.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    fill.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 20.0, 20.0] {
+        fill.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0300, &path_object),
+        plus_record(0x4033, 0x0400, &[]),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.skipped, 0);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the excluded draw in a group");
+    };
+    let clip = group.clip.as_ref().expect("the group carries a clip");
+    assert_eq!(clip.rule, ofdbox_folio_ir::FillRule::EvenOdd);
+    assert_eq!(group.children.len(), 1);
+    let shape = shape(&group.children[0]);
+    assert_eq!(shape.fill, Some(Paint::Color(Rgba::new(255, 0, 0, 255))));
+}
+
+#[test]
 fn emf_plus_reports_legacy_fallback_and_skipped_records() {
     let header = plus_record(
         0x4001,
@@ -680,11 +718,11 @@ fn emf_plus_reports_legacy_fallback_and_skipped_records() {
     assert_eq!(picture.diagnostics.legacy_fallback_records, 1);
     assert_eq!(picture.diagnostics.legacy_fallback_kinds.get(&43), Some(&1));
 
-    let clip_path = plus_comment(&[header, plus_record(0x4033, 4, &[])]);
-    let (picture, _) = read(&emf(&[clip_path, eof()]));
+    let draw_image = plus_comment(&[header, plus_record(0x401A, 0, &[])]);
+    let (picture, _) = read(&emf(&[draw_image, eof()]));
     assert_eq!(picture.skipped, 1);
     assert_eq!(
-        picture.diagnostics.emf_plus_skipped_records.get(&0x4033),
+        picture.diagnostics.emf_plus_skipped_records.get(&0x401A),
         Some(&1)
     );
 
