@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, Element, FillRule, FontAsset, GlyphRun, Group, ImageAsset, LinkArea,
-    Matrix, Page, PageInfo, Paint, Path, Rect, Scene, Size, SoftMaskMode, StrokePaint, TextLayer,
+    Matrix, Page, PageInfo, Paint, Path, Rect, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
+    TextLayer,
 };
 
 /// A clip path resolved into page space.
@@ -54,6 +55,21 @@ pub enum RenderCommand {
     },
     /// End the most recently pushed layer.
     PopLayer,
+    /// Draw a knockout transparency group whose top-level elements are listed separately.
+    DrawKnockoutGroup {
+        /// Clip path in page space, if the group was clipped.
+        clip: Option<RenderClip>,
+        /// Group opacity in `0.0..=1.0`.
+        opacity: f32,
+        /// Blend mode applied when compositing the group.
+        blend: BlendMode,
+        /// Whether the group's initial backdrop is transparent.
+        isolated: bool,
+        /// Soft mask applied to the group, if any.
+        mask: Option<RenderMask>,
+        /// Flattened command lists for each top-level group element.
+        children: Vec<Vec<RenderCommand>>,
+    },
     /// Fill a path.
     FillPath {
         /// Path in local space.
@@ -217,9 +233,107 @@ impl RenderCommand {
             | Self::StrokePath { bounds, .. }
             | Self::DrawImage { bounds, .. }
             | Self::DrawText { bounds, .. } => Some(*bounds),
+            Self::DrawKnockoutGroup { children, .. } => children
+                .iter()
+                .filter_map(|child| commands_bounds(child))
+                .reduce(rect_union),
             Self::PushLayer { .. } | Self::PopLayer => None,
         }
     }
+}
+
+/// Rewrites a prepared command list into opaque-white geometry coverage commands.
+pub(crate) fn coverage_commands(commands: &[RenderCommand]) -> Vec<RenderCommand> {
+    let white = Paint::Color(Rgba::WHITE);
+    commands
+        .iter()
+        .map(|command| match command {
+            RenderCommand::PushLayer { clip, mask, .. } => RenderCommand::PushLayer {
+                clip: clip.clone(),
+                opacity: 1.0,
+                blend: BlendMode::Normal,
+                isolated: true,
+                mask: mask.clone(),
+            },
+            RenderCommand::PopLayer => RenderCommand::PopLayer,
+            RenderCommand::DrawKnockoutGroup {
+                clip,
+                mask,
+                children,
+                ..
+            } => RenderCommand::DrawKnockoutGroup {
+                clip: clip.clone(),
+                opacity: 1.0,
+                blend: BlendMode::Normal,
+                isolated: true,
+                mask: mask.clone(),
+                children: children
+                    .iter()
+                    .map(|child| coverage_commands(child))
+                    .collect(),
+            },
+            RenderCommand::FillPath {
+                path,
+                transform,
+                rule,
+                bounds,
+                ..
+            } => RenderCommand::FillPath {
+                path: Arc::clone(path),
+                transform: *transform,
+                paint: white.clone(),
+                rule: *rule,
+                bounds: *bounds,
+            },
+            RenderCommand::StrokePath {
+                path,
+                transform,
+                stroke,
+                bounds,
+            } => RenderCommand::StrokePath {
+                path: Arc::clone(path),
+                transform: *transform,
+                stroke: StrokePaint {
+                    paint: white.clone(),
+                    style: stroke.style.clone(),
+                },
+                bounds: *bounds,
+            },
+            RenderCommand::DrawImage {
+                image,
+                rect,
+                transform,
+                bounds,
+                ..
+            } => RenderCommand::DrawImage {
+                image: Arc::clone(image),
+                rect: *rect,
+                transform: *transform,
+                alpha: 1.0,
+                bounds: *bounds,
+            },
+            RenderCommand::DrawText {
+                font,
+                font_size,
+                transform,
+                run,
+                fill,
+                stroke,
+                bounds,
+            } => RenderCommand::DrawText {
+                font: Arc::clone(font),
+                font_size: *font_size,
+                transform: *transform,
+                run: Arc::clone(run),
+                fill: fill.as_ref().map(|_| white.clone()),
+                stroke: stroke.as_ref().map(|stroke| StrokePaint {
+                    paint: white.clone(),
+                    style: stroke.style.clone(),
+                }),
+                bounds: *bounds,
+            },
+        })
+        .collect()
 }
 
 /// Whether a page-space rectangle intersects a device-space target.
@@ -261,6 +375,13 @@ fn build_index(commands: &[RenderCommand]) -> HashMap<(i32, i32), Vec<usize>> {
         }
     }
     index
+}
+
+fn commands_bounds(commands: &[RenderCommand]) -> Option<Rect> {
+    commands
+        .iter()
+        .filter_map(|command| command.bounds())
+        .reduce(rect_union)
 }
 
 fn rect_union(a: Rect, b: Rect) -> Rect {
@@ -612,26 +733,48 @@ impl PageSnapshot {
 
 fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) {
     let transform = group.transform.then(parent);
-    let layered = group.clip.is_some()
+    let mask = group.mask.as_ref().map(|mask| {
+        let mut mask_commands = Vec::new();
+        walk_group(&mask.group, transform, &mut mask_commands);
+        RenderMask {
+            commands: mask_commands,
+            mode: mask.mode,
+        }
+    });
+    let clip = group.clip.as_ref().map(|clip| RenderClip {
+        path: Arc::clone(&clip.path),
+        rule: clip.rule,
+        transform,
+    });
+    if group.knockout {
+        let mut children = Vec::with_capacity(group.children.len());
+        for element in &group.children {
+            let mut child_commands = Vec::new();
+            walk_element(element, transform, &mut child_commands);
+            if !child_commands.is_empty() {
+                children.push(child_commands);
+            }
+        }
+        if !children.is_empty() {
+            commands.push(RenderCommand::DrawKnockoutGroup {
+                clip,
+                opacity: group.opacity.clamp(0.0, 1.0),
+                blend: group.blend,
+                isolated: group.isolated,
+                mask,
+                children,
+            });
+        }
+        return;
+    }
+    let layered = clip.is_some()
         || group.opacity < 1.0
         || group.blend != BlendMode::Normal
         || group.isolated
-        || group.mask.is_some();
+        || mask.is_some();
     if layered {
-        let mask = group.mask.as_ref().map(|mask| {
-            let mut commands = Vec::new();
-            walk_group(&mask.group, transform, &mut commands);
-            RenderMask {
-                commands,
-                mode: mask.mode,
-            }
-        });
         commands.push(RenderCommand::PushLayer {
-            clip: group.clip.as_ref().map(|clip| RenderClip {
-                path: Arc::clone(&clip.path),
-                rule: clip.rule,
-                transform,
-            }),
+            clip,
             opacity: group.opacity.clamp(0.0, 1.0),
             blend: group.blend,
             isolated: group.isolated,
@@ -639,50 +782,54 @@ fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) 
         });
     }
     for element in &group.children {
-        match element {
-            Element::Group(child) => walk_group(child, transform, commands),
-            Element::Path(path) => {
-                let transform = path.transform.then(transform);
-                if let Some(paint) = &path.fill {
-                    commands.push(RenderCommand::FillPath {
-                        path: Arc::clone(&path.path),
-                        transform,
-                        paint: paint.clone(),
-                        rule: path.rule,
-                        bounds: path_bounds(&path.path, transform, 0.0),
-                    });
-                }
-                if let Some(stroke) = &path.stroke {
-                    let width = stroke.style.width * uniform_scale(transform);
-                    commands.push(RenderCommand::StrokePath {
-                        path: Arc::clone(&path.path),
-                        transform,
-                        stroke: stroke.clone(),
-                        bounds: path_bounds(&path.path, transform, width),
-                    });
-                }
-            }
-            Element::Image(image) => commands.push(RenderCommand::DrawImage {
-                image: Arc::clone(&image.image),
-                rect: image.rect,
-                transform: image.transform.then(transform),
-                alpha: image.alpha.clamp(0.0, 1.0),
-                bounds: image_bounds(image, image.transform.then(transform)),
-            }),
-            Element::Text(text) => commands.push(RenderCommand::DrawText {
-                font: Arc::clone(&text.font),
-                font_size: text.font_size,
-                transform: text.transform.then(transform),
-                run: Arc::clone(&text.run),
-                fill: text.fill.clone(),
-                stroke: text.stroke.clone(),
-                bounds: text_bounds(text, text.transform.then(transform)),
-            }),
-            _ => {}
-        }
+        walk_element(element, transform, commands);
     }
     if layered {
         commands.push(RenderCommand::PopLayer);
+    }
+}
+
+fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderCommand>) {
+    match element {
+        Element::Group(child) => walk_group(child, transform, commands),
+        Element::Path(path) => {
+            let transform = path.transform.then(transform);
+            if let Some(paint) = &path.fill {
+                commands.push(RenderCommand::FillPath {
+                    path: Arc::clone(&path.path),
+                    transform,
+                    paint: paint.clone(),
+                    rule: path.rule,
+                    bounds: path_bounds(&path.path, transform, 0.0),
+                });
+            }
+            if let Some(stroke) = &path.stroke {
+                let width = stroke.style.width * uniform_scale(transform);
+                commands.push(RenderCommand::StrokePath {
+                    path: Arc::clone(&path.path),
+                    transform,
+                    stroke: stroke.clone(),
+                    bounds: path_bounds(&path.path, transform, width),
+                });
+            }
+        }
+        Element::Image(image) => commands.push(RenderCommand::DrawImage {
+            image: Arc::clone(&image.image),
+            rect: image.rect,
+            transform: image.transform.then(transform),
+            alpha: image.alpha.clamp(0.0, 1.0),
+            bounds: image_bounds(image, image.transform.then(transform)),
+        }),
+        Element::Text(text) => commands.push(RenderCommand::DrawText {
+            font: Arc::clone(&text.font),
+            font_size: text.font_size,
+            transform: text.transform.then(transform),
+            run: Arc::clone(&text.run),
+            fill: text.fill.clone(),
+            stroke: text.stroke.clone(),
+            bounds: text_bounds(text, text.transform.then(transform)),
+        }),
+        _ => {}
     }
 }
 
@@ -708,6 +855,7 @@ fn hash_group(group: &Group, hasher: &mut impl Hasher) {
     group.opacity.to_bits().hash(hasher);
     group.blend.hash(hasher);
     group.isolated.hash(hasher);
+    group.knockout.hash(hasher);
     group
         .mask
         .as_ref()

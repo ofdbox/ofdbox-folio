@@ -188,6 +188,8 @@ pub struct Group {
     pub isolated: bool,
     /// Optional soft mask applied when compositing the group.
     pub mask: Option<Arc<SoftMask>>,
+    /// Whether each top-level element composites against the group's initial backdrop.
+    pub knockout: bool,
     /// Child elements.
     pub children: Vec<Element>,
 }
@@ -202,6 +204,7 @@ impl Group {
             blend: BlendMode::Normal,
             isolated: false,
             mask: None,
+            knockout: false,
             children: Vec::new(),
         }
     }

@@ -372,13 +372,6 @@ fn count_paths(element: &Element) -> usize {
     }
 }
 
-fn has_isolated(element: &Element) -> bool {
-    match element {
-        Element::Group(group) => group.isolated || group.children.iter().any(has_isolated),
-        _ => false,
-    }
-}
-
 fn find_image(element: &Element) -> Option<&ImageElement> {
     match element {
         Element::Image(image) => Some(image),
@@ -1252,15 +1245,20 @@ fn wraps_isolated_transparency_form_groups() {
     let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
     let page = reader.load_page(0).expect("page");
     assert!(
-        page.content.root.children.iter().any(has_isolated),
-        "isolated Form group should become an isolated Group"
+        page.content.root.children.iter().any(|element| {
+            matches!(
+                element,
+                Element::Group(group) if group.isolated && group.knockout
+            )
+        }),
+        "isolated knockout Form group should become an isolated knockout Group"
     );
     assert!(
-        page.content.diagnostics.iter().any(|diagnostic| {
+        !page.content.diagnostics.iter().any(|diagnostic| {
             diagnostic.code == DiagnosticCode::Unsupported
                 && diagnostic.message.contains("knockout")
         }),
-        "knockout groups should be reported as unsupported"
+        "knockout groups should not be reported as unsupported"
     );
 }
 
@@ -5462,5 +5460,67 @@ fn applies_luminosity_soft_masks_to_painted_content() {
     assert!(
         outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
         "paint outside the luminosity mask should be masked out: {outside:?}"
+    );
+}
+
+#[test]
+fn renders_knockout_transparency_groups() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 60.into(), 60.into()],
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true,
+                "K" => true
+            },
+            "Resources" => dictionary! {
+                "ExtGState" => dictionary! {
+                    "GS50" => dictionary! { "ca" => 0.5 }
+                }
+            }
+        },
+        b"1 0 0 rg 10 10 40 40 re f /GS50 gs 0 0 1 rg 10 10 40 40 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/Fm1 Do".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Fm1" => Object::Reference(form_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert!(
+        !page
+            .content
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("knockout")),
+        "knockout groups should not be reported as unsupported"
+    );
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let offset = ((height - 1 - 30) * width + 30) * 4;
+    let data = target.data();
+    let pixel = [data[offset], data[offset + 1], data[offset + 2]];
+    assert!(
+        (90..=180).contains(&pixel[0]) && (90..=180).contains(&pixel[1]) && pixel[2] > 200,
+        "top knockout element should replace red with half-blue over white: {pixel:?}"
     );
 }

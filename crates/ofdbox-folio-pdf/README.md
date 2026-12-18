@@ -95,8 +95,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   black backdrop; non-identity `/TR` transfers, non-black `/BC` backdrops, missing/invalid
   `/G` forms and unsupported mask values record an `Unsupported` diagnostic and paint
   without the mask. Form XObjects with `/Group << /S /Transparency /I true >>` become
-  isolated group layers, but knockout transparency group semantics are not implemented;
-  pages using them paint as non-knockout and record an `Unsupported` diagnostic.
+  isolated group layers, and `/K true` knockout transparency groups composite each top-level
+  element against the group's initial backdrop; non-isolated knockout groups are rendered
+  from a transparent initial backdrop and then composited with the page.
 - Colour support is approximate:
   ICC matrix/TRC RGB and gray profiles are converted through XYZ with Bradford
   adaptation for fills, strokes, shadings and images, and A2B0/A2B1/A2B2 Clut8/Clut16

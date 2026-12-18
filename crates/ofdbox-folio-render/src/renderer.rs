@@ -29,7 +29,10 @@ use crate::cache_budget::{CacheBudget, SharedByteCache};
 use crate::error::RenderError;
 use crate::image::{decode_image, decode_image_tier};
 use crate::options::RenderOptions;
-use crate::prepared::{PreparedCommand, PreparedScene, RenderMask, scene_fingerprint};
+use crate::prepared::{
+    PreparedCommand, PreparedScene, RenderClip, RenderCommand, RenderMask, coverage_commands,
+    scene_fingerprint,
+};
 
 /// Backend-neutral renderer cache statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -521,6 +524,26 @@ impl CpuRenderer {
                     );
                 }
                 PreparedCommand::PopLayer => context.pop_layer(),
+                PreparedCommand::DrawKnockoutGroup {
+                    clip,
+                    opacity,
+                    blend,
+                    isolated: _,
+                    mask,
+                    children,
+                } => {
+                    self.draw_knockout_group(
+                        &mut context,
+                        clip.as_ref(),
+                        *opacity,
+                        *blend,
+                        mask.as_ref(),
+                        children,
+                        device,
+                        target.width,
+                        target.height,
+                    )?;
+                }
                 PreparedCommand::FillPath {
                     path,
                     transform,
@@ -613,6 +636,113 @@ impl CpuRenderer {
                     alpha,
                 ]);
             }
+        }
+        Ok(())
+    }
+
+    fn render_commands_target(
+        &mut self,
+        commands: &[RenderCommand],
+        device: Matrix,
+        width: u16,
+        height: u16,
+    ) -> Result<RasterTarget, RenderError> {
+        let prepared = PreparedScene::from_commands(commands.to_vec());
+        let mut target = RasterTarget::from_pixels(u32::from(width), u32::from(height), 25.4)?;
+        let background = self.options.background;
+        self.options.background = Rgba::TRANSPARENT;
+        let result = self.render_prepared_with(&prepared, &mut target, device, None);
+        self.options.background = background;
+        result?;
+        Ok(target)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_knockout_group(
+        &mut self,
+        context: &mut RenderContext,
+        clip: Option<&RenderClip>,
+        opacity: f32,
+        blend: BlendMode,
+        mask: Option<&RenderMask>,
+        children: &[Vec<RenderCommand>],
+        device: Matrix,
+        width: u16,
+        height: u16,
+    ) -> Result<(), RenderError> {
+        let width_px = usize::from(width);
+        let height_px = usize::from(height);
+        let mut accumulated = vec![0.0_f32; width_px * height_px * 4];
+        for child in children {
+            let layer = self.render_commands_target(child, device, width, height)?;
+            let coverage_commands = coverage_commands(child);
+            let coverage =
+                self.render_commands_target(&coverage_commands, device, width, height)?;
+            for ((destination, layer), coverage) in accumulated
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(layer.data().as_chunks::<4>().0)
+                .zip(coverage.data().as_chunks::<4>().0)
+            {
+                let alpha = f32::from(layer[3]) / 255.0;
+                let coverage_alpha = f32::from(coverage[3]) / 255.0;
+                let keep = 1.0 - coverage_alpha;
+                destination[0] = f32::from(layer[0]) * alpha + keep * destination[0];
+                destination[1] = f32::from(layer[1]) * alpha + keep * destination[1];
+                destination[2] = f32::from(layer[2]) * alpha + keep * destination[2];
+                destination[3] = alpha * 255.0 + keep * destination[3];
+            }
+        }
+        let mut pixmap = Pixmap::new(width, height);
+        for (pixel, source) in pixmap
+            .data_mut()
+            .iter_mut()
+            .zip(accumulated.as_chunks::<4>().0)
+        {
+            pixel.r = source[0].round().clamp(0.0, 255.0) as u8;
+            pixel.g = source[1].round().clamp(0.0, 255.0) as u8;
+            pixel.b = source[2].round().clamp(0.0, 255.0) as u8;
+            pixel.a = source[3].round().clamp(0.0, 255.0) as u8;
+        }
+        let mask = match mask {
+            Some(mask) => Some(self.render_mask(mask, device, width, height)?),
+            None => None,
+        };
+        let clip_path = clip.map(|clip| {
+            let mut path = to_bez_path(&clip.path);
+            path.apply_affine(affine(clip.transform.then(device)));
+            path
+        });
+        let layered =
+            clip_path.is_some() || opacity < 1.0 || blend != BlendMode::Normal || mask.is_some();
+        context.set_transform(Affine::IDENTITY);
+        if layered {
+            context.push_layer(
+                clip_path.as_ref(),
+                (blend != BlendMode::Normal).then(|| peniko_blend(blend)),
+                (opacity < 1.0).then_some(opacity),
+                mask,
+                None,
+            );
+        }
+        context.set_paint_transform(Affine::IDENTITY);
+        context.set_paint(Brush::Image(ImageBrush {
+            image: ImageSource::Pixmap(Arc::new(pixmap)),
+            sampler: ImageSampler {
+                alpha: 1.0,
+                ..ImageSampler::default()
+            },
+        }));
+        context.fill_rect(&KurboRect::new(
+            0.0,
+            0.0,
+            f64::from(width),
+            f64::from(height),
+        ));
+        context.set_paint_transform(Affine::IDENTITY);
+        if layered {
+            context.pop_layer();
         }
         Ok(())
     }
