@@ -37,6 +37,8 @@ pub(crate) struct EmfPlus {
     mm_per_px: (f64, f64),
     frame: (f64, f64),
     page_extent: (f64, f64),
+    page_scale: f64,
+    page_unit: u8,
     world: Matrix,
     saved: Vec<Saved>,
     clips: Vec<Arc<Clip>>,
@@ -47,6 +49,8 @@ pub(crate) struct EmfPlus {
 struct Saved {
     world: Matrix,
     clips: Vec<Arc<Clip>>,
+    page_scale: f64,
+    page_unit: u8,
 }
 
 struct PendingObject {
@@ -121,6 +125,8 @@ impl EmfPlus {
             mm_per_px,
             frame,
             page_extent,
+            page_scale: 1.0,
+            page_unit: 2,
             world: Matrix::IDENTITY,
             saved: Vec::new(),
             clips: Vec::new(),
@@ -252,12 +258,46 @@ impl EmfPlus {
     }
 
     fn transform(&self) -> Matrix {
+        let (unit_x, unit_y) = match self.page_unit {
+            // UnitPoint.
+            3 => (25.4 / 72.0, 25.4 / 72.0),
+            // UnitInch.
+            4 => (25.4, 25.4),
+            // UnitDocument (1/300 inch).
+            5 => (25.4 / 300.0, 25.4 / 300.0),
+            // UnitMillimeter.
+            6 => (1.0, 1.0),
+            // UnitPixel and the fallback for display/world units.
+            _ => self.mm_per_px,
+        };
         // EMF+ integer page coordinates land on pixel centres; the GDI stream
-        // and the reference renderer put the same points half a unit lower.
+        // and the reference renderer put the same points half a device pixel
+        // lower.
+        if self.page_unit == 2 && self.page_scale == 1.0 {
+            return self
+                .world
+                .then(Matrix::translate(-0.5, -0.5))
+                .then(Matrix::scale(self.mm_per_px.0, self.mm_per_px.1))
+                .then(Matrix::translate(-self.frame.0, -self.frame.1));
+        }
         self.world
-            .then(Matrix::translate(-0.5, -0.5))
-            .then(Matrix::scale(self.mm_per_px.0, self.mm_per_px.1))
+            .then(Matrix::scale(
+                self.page_scale * unit_x,
+                self.page_scale * unit_y,
+            ))
+            .then(Matrix::translate(
+                -0.5 * self.mm_per_px.0,
+                -0.5 * self.mm_per_px.1,
+            ))
             .then(Matrix::translate(-self.frame.0, -self.frame.1))
+    }
+
+    fn apply_world(&mut self, matrix: Matrix, flags: u16) {
+        if flags & 0x2000 != 0 {
+            self.world = self.world.then(matrix);
+        } else {
+            self.world = matrix.then(self.world);
+        }
     }
 
     fn clip_for_rect(&self, rect: Rect) -> Arc<Clip> {
@@ -801,7 +841,7 @@ impl EmfPlus {
     ) {
         let color = |value: u32| Some(argb(value));
         match kind {
-            0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4030 | 0x4035 => {}
+            0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 => {}
             0x401A => self.draw_image(flags, data, canvas),
             0x401B => self.draw_image_points(flags, data, canvas),
             0x401C => self.draw_string(flags, data, canvas),
@@ -820,12 +860,16 @@ impl EmfPlus {
                 self.saved.push(Saved {
                     world: self.world,
                     clips: self.clips.clone(),
+                    page_scale: self.page_scale,
+                    page_unit: self.page_unit,
                 });
             }
             0x4026 => {
                 if let Some(saved) = self.saved.pop() {
                     self.world = saved.world;
                     self.clips = saved.clips;
+                    self.page_scale = saved.page_scale;
+                    self.page_unit = saved.page_unit;
                     canvas.reset_clip();
                     for clip in &self.clips {
                         canvas.begin_clip(Arc::clone(clip));
@@ -869,6 +913,76 @@ impl EmfPlus {
             0x402C => {
                 if data.len() >= 24 {
                     self.world = self.world.then(matrix_at(data));
+                }
+            }
+            0x402D => {
+                if data.len() >= 8 {
+                    let dx = f64::from(f32_at(data, 0));
+                    let dy = f64::from(f32_at(data, 4));
+                    if dx.is_finite() && dy.is_finite() {
+                        self.apply_world(Matrix::translate(dx, dy), flags);
+                    }
+                }
+            }
+            0x402E => {
+                if data.len() >= 8 {
+                    let sx = f64::from(f32_at(data, 0));
+                    let sy = f64::from(f32_at(data, 4));
+                    if sx.is_finite() && sy.is_finite() {
+                        self.apply_world(Matrix::scale(sx, sy), flags);
+                    }
+                }
+            }
+            0x402F => {
+                if data.len() >= 4 {
+                    let angle = f64::from(f32_at(data, 0));
+                    if angle.is_finite() {
+                        self.apply_world(Matrix::rotate(angle.to_radians()), flags);
+                    }
+                }
+            }
+            0x4030 => {
+                if data.len() >= 4 {
+                    self.page_unit = (flags & 0xFF) as u8;
+                    let scale = f64::from(f32_at(data, 0));
+                    self.page_scale = if scale.is_finite() && scale > 0.0 {
+                        scale
+                    } else {
+                        1.0
+                    };
+                }
+            }
+            0x4035 => {
+                if data.len() >= 8 {
+                    let dx = f64::from(f32_at(data, 0));
+                    let dy = f64::from(f32_at(data, 4));
+                    let origin = self.transform().transform_point(Point::new(0.0, 0.0));
+                    let moved = self.transform().transform_point(Point::new(dx, dy));
+                    let (shift_x, shift_y) = (moved.x - origin.x, moved.y - origin.y);
+                    if dx.is_finite()
+                        && dy.is_finite()
+                        && self
+                            .clips
+                            .iter()
+                            .all(|clip| shift_path(&clip.path, shift_x, shift_y).is_some())
+                    {
+                        for clip in &mut self.clips {
+                            if let Some(path) = shift_path(&clip.path, shift_x, shift_y) {
+                                *clip = Arc::new(Clip {
+                                    path: Arc::new(path),
+                                    rule: clip.rule,
+                                });
+                            }
+                        }
+                        canvas.reset_clip();
+                        for clip in &self.clips {
+                            canvas.begin_clip(Arc::clone(clip));
+                        }
+                    } else {
+                        canvas.skip_emf_plus(0x4035);
+                    }
+                } else {
+                    canvas.skip_emf_plus(0x4035);
                 }
             }
             0x4008 => self.object(flags, data),
@@ -1321,6 +1435,32 @@ fn parse_region(data: &[u8]) -> Option<Rect> {
         // Infinite and any non-rectangular tree are left unclipped.
         _ => None,
     }
+}
+
+fn shift_path(path: &Path, dx: f64, dy: f64) -> Option<Path> {
+    let shift = |point: Point| Point::new(point.x + dx, point.y + dy);
+    let mut builder = PathBuilder::new();
+    for segment in path.segments() {
+        match *segment {
+            PathSegment::MoveTo(point) => {
+                builder.move_to(shift(point));
+            }
+            PathSegment::LineTo(point) => {
+                builder.line_to(shift(point));
+            }
+            PathSegment::QuadTo(control, end) => {
+                builder.quad_to(shift(control), shift(end));
+            }
+            PathSegment::CubicTo(control_a, control_b, end) => {
+                builder.cubic_to(shift(control_a), shift(control_b), shift(end));
+            }
+            PathSegment::Close => {
+                builder.close();
+            }
+            _ => return None,
+        }
+    }
+    Some(builder.into_path())
 }
 
 fn parse_string_format(data: &[u8]) -> PlusFormat {

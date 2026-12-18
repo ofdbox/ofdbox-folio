@@ -517,6 +517,84 @@ fn emf_plus_hatch_brushes_draw_diagonal_zigzag_and_wave_patterns() {
 }
 
 #[test]
+fn emf_plus_page_scale_and_world_transforms_affect_later_draws() {
+    let mut fill = Vec::new();
+    fill.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    fill.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 10.0, 10.0] {
+        fill.extend_from_slice(&value.to_le_bytes());
+    }
+    let scale = 2.0_f32.to_le_bytes();
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4030, 0x0002, &scale),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    let scaled = shape(&picture.items[0]);
+    assert_eq!((scaled.transform.a, scaled.transform.d), (2.0, 2.0));
+    assert_eq!((scaled.transform.e, scaled.transform.f), (-0.5, -0.5));
+
+    let mut translate = Vec::new();
+    translate.extend_from_slice(&10.0_f32.to_le_bytes());
+    translate.extend_from_slice(&20.0_f32.to_le_bytes());
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x402D, 0x2000, &translate),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    let shifted = shape(&picture.items[0]);
+    assert_eq!((shifted.transform.e, shifted.transform.f), (9.5, 19.5));
+}
+
+#[test]
+fn emf_plus_offset_clip_shifts_the_active_clip() {
+    let mut clip = Vec::new();
+    for value in [0.0_f32, 0.0, 10.0, 10.0] {
+        clip.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut offset = Vec::new();
+    offset.extend_from_slice(&5.0_f32.to_le_bytes());
+    offset.extend_from_slice(&0.0_f32.to_le_bytes());
+    let mut fill = Vec::new();
+    fill.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    fill.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 20.0, 20.0] {
+        fill.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4032, 0x0000, &clip),
+        plus_record(0x4035, 0, &offset),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    let ComposedItem::Group(group) = picture.items.last().expect("clipped draw") else {
+        panic!("expected a clip group");
+    };
+    assert_eq!(group.children.len(), 1);
+    let clip = group.clip.as_ref().expect("the group carries a clip");
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (4.5, -0.5, 10.0, 10.0)
+    );
+}
+
+#[test]
 fn emf_plus_clip_rect_nests_following_draws_and_reset_ends_it() {
     let mut red = Vec::new();
     red.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
