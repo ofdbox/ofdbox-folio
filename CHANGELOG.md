@@ -4,6 +4,71 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- **PDF rendering**: `ExtGState` soft masks (`/Alpha` and `/Luminosity` form groups),
+  non-normal blend modes, isolated transparency groups and knockout (`/K true`) groups
+  in the Fixed IR and CPU/tiny-skia renderers; the wgpu renderer reports unsupported
+  combinations and falls back to CPU where needed.
+- **PDF patterns and shadings**: PatternType 1 tiling pattern templates with painted-bound
+  culling, BBox/fill-path clipping, alpha, resource inheritance and isolated pattern groups;
+  `TilingType` 2/3 device-pixel origin/step alignment at render time; PatternType 2
+  gradient patterns for fills and strokes. Shadings support linear and concentric/ring
+  radial `/Extend` bounds, non-concentric hulls, sampled Type 1 shadings, mesh Types 4-7,
+  sampled/Type 0/2 function evaluation, BBox clipping and pattern strokes.
+- **PDF colour**: CalGray/CalRGB, Lab/Indexed, ICC matrix/TRC and A2B0/A2B1/A2B2 Clut8/Clut16
+  or lutAtoBType LUT profiles, device-colour conversion through document `/OutputIntents`,
+  DeviceN Type 0/2/3/4 tint transforms and Separation alternate-space resolution.
+- **PDF fonts and text**: Type 3 glyph procedures with `/Resources`, named/Differences
+  encodings, `d0`/`d1` widths, bounding-box clipping and glyph clipping modes; Type0
+  vertical writing mode (`Identity-V` or CMap `/WMode 1`) with `/DW2`/`/W2` metrics and
+  vertical `TJ` adjustments; CID horizontal widths from `/DW`/`/W`; glyph outlines added
+  to clipping paths for text rendering modes 4-7.
+- **PDF images**: color-key `/Mask` arrays for uncompressed/Flate, grayscale/RGB JPEG and
+  JPEG 2000 images, plus `/Decode` mapping in soft-mask image paths.
+- **PDF annotations and forms**: URI/internal GoTo link areas from QuadPoints and Rect;
+  Widget/text/choice/button field metadata, inherited values and default appearance
+  properties; appearance stream selection and rotation; AcroForm filling through
+  `fill_acroform` / `fill_acroform_with_password` and `PdfDocument::{fill_form,
+  set_form_field_value, save_to_bytes}` (`lopdf-pdf` feature), generating text, choice and
+  button appearances and clearing `/NeedAppearances`; reader-side value fallback for
+  widgets without appearances or with `/NeedAppearances` using `/V`/`/DV`, `/DA`, `/Q`,
+  `/MK`, `/DR` or page fonts.
+- **PDF signatures**: detached CMS `messageDigest` verification, RSA PKCS#1 v1.5 and
+  ECDSA P-256 signature verification, certificate chain validation with `/DSS /Certs`,
+  embedded CRL/OCSP checks, signer/certificate metadata (validity, serials, algorithms,
+  signing time), DocMDP/FieldMDP permissions and DSS `/VRI` metadata.
+- **PDF metadata and structure**: outlines/destinations, attachments (including dates),
+  page labels, `UserUnit` scaling, optional-content membership/configurations and
+  visibility toggles, annotation metadata, AcroForm flags/calculation order/DSS metadata,
+  and XMP fallbacks for Info metadata.
+
+### Changed
+
+- `Group` in the Fixed IR gained `mask`, `knockout` and `tiling` fields, and the IR exports
+  `TilingElement` and related mask types; struct literals need the new fields (`Group::new`
+  and `Group::default` initialize them).
+- Tiling patterns are stored as pattern-space templates and expanded at render time rather
+  than cloned into page-space tile groups during parsing.
+- PDF form filling requires the `lopdf-pdf` feature; the default `hayro-syntax` reader
+  remains read-only.
+
+### Fixed
+
+- Tiling pattern cells are clipped to their fill path and pattern BBox, honor pattern
+  alpha and inherited resources, and only expand over the painted region or visible page.
+- Type3 glyph widths fall back to `d0`/`d1` operands when `/Widths` is absent; signer
+  certificates match by issuer/serial or subject key identifier; detached CMS digests and
+  certificate chains are checked against signing time.
+
+### Notes
+
+- AcroForm completeness (comb/radio/list/rich-text/XFA details and preserving untouched
+  appearances) and signature algorithms beyond RSA/ECDSA P-256 are recorded in
+  `docs/development-plan.md` as lower-priority deferred work.
+
 ## [0.1.1] - 2026-12-17
 
 ### Changed
@@ -126,6 +191,7 @@ first where a password-protected document opens in both.
 Initial publish of the workspace: IR, layout, render, OFD/PDF adapters and the `ofdbox-folio`
 facade.
 
+[0.2.0]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.1.0
 [0.0.2]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.0.2
