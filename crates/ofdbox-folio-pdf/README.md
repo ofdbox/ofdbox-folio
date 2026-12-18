@@ -141,9 +141,11 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   `signer_not_after`, `signer_signature_algorithm` and `signer_public_key_algorithm`
   (algorithm OIDs); signed `signingTime` and the SignerInfo signature algorithm are
   exposed as `cms_signing_time` and `cms_signature_algorithm`, and RSA PKCS#1 v1.5
-  signatures over `signedAttrs` (or, when absent, over the detached `/ByteRange` content)
+  or ECDSA P-256 signatures (SHA-1/224/256/384/512) over `signedAttrs` (or, when absent,
+  over the detached `/ByteRange` content)
   are verified against the matched certificate public key (from CMS or `/DSS /Certs`)
-  and exposed as `cms_signature_valid`; RSA certificate chains using CMS certificates plus `/DSS /Certs` are verified to a
+  and exposed as `cms_signature_valid`; RSA and ECDSA P-256 certificate chains using CMS
+  certificates plus `/DSS /Certs` are verified to a
   self-signed root and checked against the CMS `signingTime` or PDF `/M` when available,
   exposed as `signer_chain_valid`, with `signer_chain_subjects` listing chain
   common names signer-first; caller-supplied trust anchors can be checked with
@@ -154,9 +156,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   the signer issuer certificate or a responder certificate issued by it, their
   CertID hashes and serial are matched to the signer, and the signer's single-response
   thisUpdate/nextUpdate window is checked before exposing the good/revoked result as
-  `signer_ocsp_valid`. Current-time checks without a signing time, non-RSA public-key
-  algorithms, external revocation sources, interactive form editing and filling are
-  not implemented. Optional content groups honor the default
+  `signer_ocsp_valid`. Current-time checks without a signing time, public-key algorithms
+  other than RSA and ECDSA P-256, external revocation sources, interactive form editing
+  and filling are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
   metadata on `DocumentInfo` and selectable through the hayro document API; optional-content
