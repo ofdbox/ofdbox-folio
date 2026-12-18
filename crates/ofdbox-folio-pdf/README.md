@@ -113,8 +113,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - Image color-key `/Mask` arrays are applied to uncompressed or Flate-encoded sample
   streams, 8-bit grayscale/RGB JPEG images and 8-bit JPEG 2000 images; CMYK JPEG and
   other JPEG pixel layouts do not apply them.
-- Type 3 fonts with `/Encoding /Differences` are rendered by executing their glyph
-  procedures as vector paths with the font `/Resources` when present (without text-layer entries); widths come from `/Widths` or, when absent, the leading `d0`/`d1` procedure operands; glyph clipping modes 4-7 add glyph paths to the
+- Type 3 fonts with a named base encoding and/or `/Encoding /Differences` are rendered by executing their glyph
+  procedures as vector paths with the font `/Resources` when present (without text-layer entries); widths come from `/Widths` or, when absent, the leading `d0`/`d1` procedure operands; leading `d1` bounding boxes clip glyph painting; glyph clipping modes 4-7 add glyph paths to the
   clipping path (modes 4 and 7 skip painting), and vertical Type0 writing
   is not read. For other fonts, text rendering modes 4-7 add glyph outlines to the
   clipping path when the font program can be outlined, otherwise the clip is skipped and

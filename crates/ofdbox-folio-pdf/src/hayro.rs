@@ -1073,6 +1073,7 @@ struct Type3Font {
     char_procs: HashMap<u32, Arc<[u8]>>,
     widths: Option<Vec<f64>>,
     fallback_widths: HashMap<u32, f64>,
+    bboxes: HashMap<u32, [f64; 4]>,
     first_char: u32,
     font_matrix: Matrix,
 }
@@ -4940,14 +4941,73 @@ fn wrap_bare_cff_font(
         .map(|bytes| (bytes, code_to_gid))
 }
 
-fn type3_proc_width(data: &[u8]) -> Option<f64> {
+fn type3_proc_metrics(data: &[u8]) -> (Option<f64>, Option<[f64; 4]>) {
     let mut operations = UntypedIter::new(data);
-    let instruction = operations.next()?;
+    let Some(instruction) = operations.next() else {
+        return (None, None);
+    };
     let operator = &**instruction.operator;
     if operator != b"d0" && operator != b"d1" {
-        return None;
+        return (None, None);
     }
-    instruction.operands().find_map(number_of)
+    let mut operands = instruction.operands().filter_map(number_of);
+    let width = operands.next();
+    if operator == b"d0" {
+        return (width, None);
+    }
+    let _wy = operands.next();
+    let bbox = match (
+        operands.next(),
+        operands.next(),
+        operands.next(),
+        operands.next(),
+    ) {
+        (Some(llx), Some(lly), Some(urx), Some(ury)) => Some([llx, lly, urx, ury]),
+        _ => None,
+    };
+    (width, bbox)
+}
+
+fn type3_encoding_names(font: &Dict<'_>) -> HashMap<u32, Vec<u8>> {
+    use crate::glyph_names::BaseEncoding;
+    let (encoding, base) = match font.get::<Object<'_>>(b"Encoding") {
+        Some(Object::Name(name)) => (
+            None,
+            BaseEncoding::from_name(name.as_ref()).unwrap_or(BaseEncoding::Standard),
+        ),
+        Some(Object::Dict(encoding)) => {
+            let base = encoding
+                .get::<Name<'_>>(b"BaseEncoding")
+                .and_then(|name| BaseEncoding::from_name(name.as_ref()))
+                .unwrap_or(BaseEncoding::Standard);
+            (Some(encoding), base)
+        }
+        _ => (None, BaseEncoding::Standard),
+    };
+    let mut names = HashMap::new();
+    for code in 0..=255_u8 {
+        if let Some(glyph_name) = base.glyph_name(code) {
+            names.insert(u32::from(code), glyph_name.as_bytes().to_vec());
+        }
+    }
+    if let Some(encoding) = encoding
+        && let Some(differences) = encoding.get::<Array<'_>>(b"Differences")
+    {
+        let mut code = 0_u32;
+        for object in differences.iter::<Object<'_>>() {
+            match object {
+                Object::Number(number) => {
+                    code = number.as_f64().max(0.0) as u32;
+                }
+                Object::Name(glyph) => {
+                    names.insert(code, glyph.as_ref().to_vec());
+                    code = code.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    names
 }
 
 fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> {
@@ -4959,28 +5019,20 @@ fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> 
         return None;
     }
     let char_procs = font.get::<Dict<'_>>(b"CharProcs")?;
-    let encoding = font.get::<Dict<'_>>(b"Encoding")?;
-    let differences = encoding.get::<Array<'_>>(b"Differences")?;
-    let mut code = 0_u32;
-    let mut names = Vec::new();
-    for object in differences.iter::<Object<'_>>() {
-        match object {
-            Object::Number(number) => code = number.as_f64() as u32,
-            Object::Name(glyph) => {
-                names.push((code, glyph.as_ref().to_vec()));
-                code = code.saturating_add(1);
-            }
-            _ => {}
-        }
-    }
+    let names = type3_encoding_names(&font);
     let mut procs = HashMap::new();
     let mut fallback_widths = HashMap::new();
+    let mut bboxes = HashMap::new();
     for (code, glyph_name) in names {
         if let Some(stream) = char_procs.get::<Stream<'_>>(glyph_name.as_slice())
             && let Ok(data) = stream.decoded_data()
         {
-            if let Some(width) = type3_proc_width(&data) {
+            let (width, bbox) = type3_proc_metrics(&data);
+            if let Some(width) = width {
                 fallback_widths.insert(code, width);
+            }
+            if let Some(bbox) = bbox {
+                bboxes.insert(code, bbox);
             }
             procs.insert(code, Arc::<[u8]>::from(data.as_ref()));
         }
@@ -5008,6 +5060,7 @@ fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> 
         char_procs: procs,
         widths,
         fallback_widths,
+        bboxes,
         first_char,
         font_matrix,
     }))
@@ -5717,6 +5770,23 @@ fn show_type3_text(
             glyph_state.line_matrix = Matrix::IDENTITY;
             glyph_state.blend = BlendMode::Normal;
             glyph_state.clips.clear();
+            if let Some(bbox) = font.bboxes.get(&code) {
+                let (x0, x1) = (bbox[0].min(bbox[2]), bbox[0].max(bbox[2]));
+                let (y0, y1) = (bbox[1].min(bbox[3]), bbox[1].max(bbox[3]));
+                let mut path = Path::new();
+                path.move_to(Point::new(x0, y0));
+                path.line_to(Point::new(x1, y0));
+                path.line_to(Point::new(x1, y1));
+                path.line_to(Point::new(x0, y1));
+                path.close();
+                let clip_path = transformed_path(&path, transform);
+                if !clip_path.is_empty() {
+                    glyph_state.clips.push(Arc::new(Clip {
+                        path: Arc::new(clip_path),
+                        rule: FillRule::NonZero,
+                    }));
+                }
+            }
             execute(
                 data,
                 glyph_resources,
