@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Clip, FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, PathSegment, Point, Rect,
-    Rgba, StrokePaint,
+    Clip, FillRule, ImageAsset, ImageFormat, Matrix, Paint, Path, PathBuilder, PathSegment, Point,
+    Rect, Rgba, StrokePaint, StrokeStyle,
 };
 
 use crate::{
@@ -56,7 +56,7 @@ struct PendingObject {
 }
 
 enum Object {
-    Brush(Option<Rgba>),
+    Brush(Option<BrushStyle>),
     Pen(Pen),
     Path(Path),
     Font(PlusFont),
@@ -78,6 +78,16 @@ enum PlusImageData {
     Metafile {
         data: Arc<[u8]>,
         mm_per_px: (f64, f64),
+    },
+}
+
+#[derive(Clone, Copy)]
+enum BrushStyle {
+    Solid(Rgba),
+    Hatch {
+        style: u32,
+        foreground: Rgba,
+        background: Rgba,
     },
 }
 
@@ -370,6 +380,189 @@ impl EmfPlus {
         }
     }
 
+    /// Fill one rectangle with a hatch pattern. Returns false when the style is
+    /// not reproduced and the caller should fall back to a solid fill.
+    fn fill_hatch_rect(
+        &self,
+        rect: Rect,
+        style: u32,
+        foreground: Rgba,
+        background: Rgba,
+        transform: Matrix,
+        canvas: &mut Canvas,
+    ) -> bool {
+        if !matches!(style, 0..=5 | 18 | 19 | 36 | 37) {
+            return false;
+        }
+        let local = rect_path(rect);
+        let Some(page_path) = self.transformed_path(&local) else {
+            return false;
+        };
+        let corners = [
+            Point::new(rect.x, rect.y),
+            Point::new(rect.right(), rect.y),
+            Point::new(rect.right(), rect.bottom()),
+            Point::new(rect.x, rect.bottom()),
+        ]
+        .map(|point| transform.transform_point(point));
+        let x0 = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let x1 = corners
+            .iter()
+            .map(|p| p.x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let y0 = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let y1 = corners
+            .iter()
+            .map(|p| p.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !(x1 > x0 && y1 > y0) {
+            return true;
+        }
+        if background.a > 0 {
+            canvas.path(local, transform, Some(background), None, FillRule::NonZero);
+        }
+        let clip = Arc::new(Clip {
+            path: Arc::new(page_path),
+            rule: FillRule::NonZero,
+        });
+        canvas.begin_clip(clip);
+        let unit_x = self.mm_per_px.0.max(1e-6);
+        let unit_y = self.mm_per_px.1.max(1e-6);
+        let width = 1.25 * unit_x;
+        let mut builder = PathBuilder::new();
+        let diagonal = |builder: &mut PathBuilder, spacing: f64, downward: bool| {
+            let (c_min, c_max) = if downward {
+                (x0 - y1, x1 - y0)
+            } else {
+                (x0 + y0, x1 + y1)
+            };
+            let start = (c_min / spacing).floor() as i32 - 1;
+            let end = (c_max / spacing).ceil() as i32 + 1;
+            for k in start..=end {
+                let c = f64::from(k) * spacing;
+                let (from, to) = if downward {
+                    // x - y = c: lines slant down to the right.
+                    ((y0.max(x0 - c)), (y1.min(x1 - c)))
+                } else {
+                    // x + y = c: lines slant up to the right.
+                    ((y0.max(c - x1)), (y1.min(c - x0)))
+                };
+                if to > from {
+                    if downward {
+                        builder.move_to(Point::new(c + from, from));
+                        builder.line_to(Point::new(c + to, to));
+                    } else {
+                        builder.move_to(Point::new(c - from, from));
+                        builder.line_to(Point::new(c - to, to));
+                    }
+                }
+            }
+        };
+        match style {
+            0 => {
+                let spacing = 4.0 * unit_y;
+                let start = (y0 / spacing).floor() as i32;
+                let end = (y1 / spacing).ceil() as i32;
+                for k in start..=end {
+                    let y = f64::from(k) * spacing;
+                    if y >= y0 && y <= y1 {
+                        builder.move_to(Point::new(x0, y));
+                        builder.line_to(Point::new(x1, y));
+                    }
+                }
+            }
+            1 => {
+                let spacing = 4.0 * unit_x;
+                let start = (x0 / spacing).floor() as i32;
+                let end = (x1 / spacing).ceil() as i32;
+                for k in start..=end {
+                    let x = f64::from(k) * spacing;
+                    if x >= x0 && x <= x1 {
+                        builder.move_to(Point::new(x, y0));
+                        builder.line_to(Point::new(x, y1));
+                    }
+                }
+            }
+            2 | 18 => diagonal(&mut builder, 4.0 * unit_x, true),
+            3 | 19 => diagonal(&mut builder, 4.0 * unit_x, false),
+            4 => {
+                let spacing = 8.0 * unit_y;
+                let start = (y0 / spacing).floor() as i32;
+                let end = (y1 / spacing).ceil() as i32;
+                for k in start..=end {
+                    let y = f64::from(k) * spacing;
+                    if y >= y0 && y <= y1 {
+                        builder.move_to(Point::new(x0, y));
+                        builder.line_to(Point::new(x1, y));
+                    }
+                }
+                let spacing = 8.0 * unit_x;
+                let start = (x0 / spacing).floor() as i32;
+                let end = (x1 / spacing).ceil() as i32;
+                for k in start..=end {
+                    let x = f64::from(k) * spacing;
+                    if x >= x0 && x <= x1 {
+                        builder.move_to(Point::new(x, y0));
+                        builder.line_to(Point::new(x, y1));
+                    }
+                }
+            }
+            5 => {
+                diagonal(&mut builder, 4.0 * unit_x, true);
+                diagonal(&mut builder, 4.0 * unit_x, false);
+            }
+            36 | 37 => {
+                let step = 4.0 * unit_x;
+                let period = 8.0 * unit_x;
+                let amplitude = 2.0 * unit_y;
+                let row_step = 4.0 * unit_y;
+                let first_row = ((y0 - amplitude) / row_step).floor() as i32 - 1;
+                let last_row = ((y1 + amplitude) / row_step).ceil() as i32 + 1;
+                let first_x = ((x0 - period) / step).floor() as i32;
+                let last_x = ((x1 + period) / step).ceil() as i32;
+                for row in first_row..=last_row {
+                    let base = f64::from(row) * row_step;
+                    let mut first = true;
+                    for index in first_x..=last_x {
+                        let x = f64::from(index) * step;
+                        let y = if style == 36 {
+                            let sign = if index.rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+                            base + sign * amplitude
+                        } else {
+                            base + amplitude * (std::f64::consts::TAU * x / period).sin()
+                        };
+                        if first {
+                            builder.move_to(Point::new(x, y));
+                            first = false;
+                        } else {
+                            builder.line_to(Point::new(x, y));
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        let path = builder.into_path();
+        if !path.is_empty() {
+            let stroke = StrokePaint {
+                paint: Paint::Color(foreground),
+                style: StrokeStyle {
+                    width,
+                    ..StrokeStyle::default()
+                },
+            };
+            canvas.path(
+                path,
+                Matrix::IDENTITY,
+                None,
+                Some(stroke),
+                FillRule::NonZero,
+            );
+        }
+        canvas.end_clip();
+        true
+    }
+
     fn apply_clip(&mut self, clip: Option<Arc<Clip>>, mode: u16, canvas: &mut Canvas) {
         match mode {
             1 => {
@@ -395,7 +588,19 @@ impl EmfPlus {
 
     fn brush(&self, value: u32) -> Option<Rgba> {
         match self.objects.get(&(value as u8)) {
-            Some(Object::Brush(color)) => *color,
+            Some(Object::Brush(Some(BrushStyle::Solid(color)))) => Some(*color),
+            Some(Object::Brush(Some(BrushStyle::Hatch { foreground, .. }))) => Some(*foreground),
+            _ => None,
+        }
+    }
+
+    fn hatch(&self, value: u32) -> Option<(u32, Rgba, Rgba)> {
+        match self.objects.get(&(value as u8)) {
+            Some(Object::Brush(Some(BrushStyle::Hatch {
+                style,
+                foreground,
+                background,
+            }))) => Some((*style, *foreground, *background)),
             _ => None,
         }
     }
@@ -617,10 +822,16 @@ impl EmfPlus {
             0x4036 => self.driver_string(flags, data, canvas),
             0x400A => {
                 // FillRects
-                let brush = if flags & 0x8000 != 0 {
+                let inline = flags & 0x8000 != 0;
+                let brush = if inline {
                     data.first().map(|_| argb(u32_at(data, 0)))
                 } else {
                     self.brush(u32_at(data, 0))
+                };
+                let hatch = if inline {
+                    None
+                } else {
+                    self.hatch(u32_at(data, 0))
                 };
                 let count = u32_at(data, 4) as usize;
                 let compressed = flags & 0x4000 != 0;
@@ -631,7 +842,10 @@ impl EmfPlus {
                         break;
                     };
                     offset = next;
-                    if let Some(fill) = brush {
+                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
+                        self.fill_hatch_rect(rect, style, foreground, background, transform, canvas)
+                    });
+                    if !hatched && let Some(fill) = brush {
                         let path = rect_path(rect);
                         canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
                     }
@@ -888,8 +1102,12 @@ impl EmfPlus {
                 // Brush
                 let brush_type = u32_at(data, 4);
                 match brush_type {
-                    0 => Object::Brush(Some(argb(u32_at(data, 8)))),
-                    1 => Object::Brush(Some(argb(u32_at(data, 12)))),
+                    0 => Object::Brush(Some(BrushStyle::Solid(argb(u32_at(data, 8))))),
+                    1 => Object::Brush(Some(BrushStyle::Hatch {
+                        style: u32_at(data, 8),
+                        foreground: argb(u32_at(data, 12)),
+                        background: argb(u32_at(data, 16)),
+                    })),
                     _ => Object::Brush(None),
                 }
             }
