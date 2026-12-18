@@ -173,3 +173,28 @@ silently reinterpret it.
 3. Phase 2 atlas/cache manager.
 4. Phase 3 reader worker.
 5. Phase 4 capabilities.
+
+## Deferred Optimization Backlog
+
+The following capabilities are intentionally lower priority than renderer
+performance, fallback coverage and general reading/writing completeness. They
+remain known gaps to revisit later.
+
+### AcroForm filling and appearances
+
+- Extend interactive filling beyond simple text, choice and button widgets:
+  comb fields, radio groups, list boxes, richer auto-sizing and wrapping, rich
+  text, and XFA handling.
+- Preserve `/NeedAppearances` and untouched appearances where appropriate
+  instead of always clearing the document flag.
+- Make form editing available on the default reader feature path, or provide a
+  unified read-fill-export entry point.
+- Preserve AcroForm fields and their appearances when writing Fixed IR exports.
+
+### Signature algorithms and validation
+
+- Add non-RSA / non-ECDSA-P-256 algorithms, including ECDSA P-384/P-521,
+  RSA-PSS and Ed25519.
+- Support external CRL/OCSP sources and RFC 3161 timestamp / CAdES validation
+  evidence.
+- Improve signature appearance rendering and signature field handling.
