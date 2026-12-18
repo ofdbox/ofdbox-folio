@@ -19,6 +19,8 @@ mod catalog;
 mod error;
 mod filters;
 #[cfg(feature = "lopdf-pdf")]
+mod forms;
+#[cfg(feature = "lopdf-pdf")]
 mod frontend;
 mod glyph_names;
 mod glyph_names_data;
@@ -46,6 +48,8 @@ pub use backend::{
     PdfBackend, PdfMetadata, PdfOptions, PdfOutline, PdfVersion, TextMode, Writer, write_fixed,
 };
 pub use error::PdfError;
+#[cfg(feature = "lopdf-pdf")]
+pub use forms::{fill_acroform, fill_acroform_with_password};
 #[cfg(feature = "lopdf-pdf")]
 pub use frontend::PdfReadOptions;
 
@@ -142,6 +146,28 @@ impl PdfDocument {
     /// Resource store.
     pub fn resources(&self) -> &ofdbox_folio_ir::ResourceStore {
         &self.store
+    }
+
+    /// Fills AcroForm fields in this document and regenerates their appearances.
+    pub fn fill_form<K: AsRef<str>, V: AsRef<str>>(
+        &mut self,
+        values: &[(K, V)],
+    ) -> Result<(), PdfError> {
+        forms::fill_document(&mut self.document, values)
+    }
+
+    /// Convenience wrapper for updating one AcroForm field value.
+    pub fn set_form_field_value(&mut self, name: &str, value: &str) -> Result<(), PdfError> {
+        forms::fill_document(&mut self.document, &[(name, value)])
+    }
+
+    /// Serializes the current PDF object graph back to bytes.
+    pub fn save_to_bytes(&mut self) -> Result<Vec<u8>, PdfError> {
+        let mut bytes = Vec::new();
+        self.document
+            .save_to(&mut bytes)
+            .map_err(error::parse_error)?;
+        Ok(bytes)
     }
 }
 

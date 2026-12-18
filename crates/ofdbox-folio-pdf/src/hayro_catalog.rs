@@ -528,7 +528,7 @@ fn parse_pdf_date(text: &str) -> Option<DateTime> {
     })
 }
 
-fn pdf_object_text(object: &Object<'_>) -> Option<String> {
+pub(crate) fn pdf_object_text(object: &Object<'_>) -> Option<String> {
     match object {
         Object::String(string) => Some(decode_pdf_string(string.as_bytes())),
         Object::Name(name) => Some(String::from_utf8_lossy(name.as_ref()).into_owned()),
@@ -1237,7 +1237,7 @@ pub(crate) fn link_destination(pdf: &Pdf, annotation: &Dict<'_>) -> Option<Desti
     walker.destination_of(annotation)
 }
 
-fn root_catalog<'a>(pdf: &'a Pdf) -> Option<Dict<'a>> {
+pub(crate) fn root_catalog<'a>(pdf: &'a Pdf) -> Option<Dict<'a>> {
     let xref = pdf.xref();
     xref.get::<Dict<'a>>(xref.root_id())
 }

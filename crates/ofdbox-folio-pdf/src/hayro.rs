@@ -2,8 +2,8 @@
 //!
 //! The lazy page content interpreter converts PDF operators into Fixed IR: paths and
 //! line styles, text, images, Form XObjects, nested clipping, shadings, patterns,
-//! blend modes, soft masks, knockout transparency groups, annotations, form appearances and
-//! optional content. Interactive forms remain out of scope.
+//! blend modes, soft masks, knockout transparency groups, annotations, form appearances,
+//! AcroForm value fallback and optional content.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -592,8 +592,485 @@ fn field_value_state(annotation: &Dict<'_>) -> Option<Vec<u8>> {
     None
 }
 
+fn inherited_field_object<'a>(annotation: &Dict<'a>, key: &[u8]) -> Option<Object<'a>> {
+    let mut current = annotation.clone();
+    for _ in 0..16 {
+        if let Some(value) = current.get::<Object<'a>>(key) {
+            return Some(value);
+        }
+        current = current.get::<Dict<'a>>(b"Parent")?;
+    }
+    None
+}
+
+fn inherited_field_dict<'a>(annotation: &Dict<'a>, key: &[u8]) -> Option<Dict<'a>> {
+    let mut current = annotation.clone();
+    for _ in 0..16 {
+        if let Some(value) = current.get::<Dict<'a>>(key) {
+            return Some(value);
+        }
+        current = current.get::<Dict<'a>>(b"Parent")?;
+    }
+    None
+}
+
+fn inherited_field_text(annotation: &Dict<'_>, key: &[u8]) -> Option<String> {
+    inherited_field_object(annotation, key)
+        .and_then(|object| crate::hayro_catalog::pdf_object_text(&object))
+}
+
+struct FallbackAppearance {
+    font_name: String,
+    font_size: f64,
+    color: [f64; 3],
+}
+
+fn parse_fallback_number(token: &str) -> Option<f64> {
+    token.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn parse_fallback_appearance(value: Option<&str>) -> FallbackAppearance {
+    let mut appearance = FallbackAppearance {
+        font_name: "Helv".to_owned(),
+        font_size: 12.0,
+        color: [0.0, 0.0, 0.0],
+    };
+    let Some(value) = value else {
+        return appearance;
+    };
+    let tokens: Vec<&str> = value.split_ascii_whitespace().collect();
+    for index in 0..tokens.len() {
+        match tokens[index] {
+            "Tf" if index >= 2 => {
+                let name = tokens[index - 2].trim_start_matches('/');
+                if !name.is_empty() {
+                    appearance.font_name = name.to_owned();
+                }
+                if let Some(size) = parse_fallback_number(tokens[index - 1])
+                    && size > 0.0
+                {
+                    appearance.font_size = size;
+                }
+            }
+            "g" if index >= 1 => {
+                if let Some(gray) = parse_fallback_number(tokens[index - 1]) {
+                    appearance.color = [gray, gray, gray];
+                }
+            }
+            "rg" if index >= 3 => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    parse_fallback_number(tokens[index - 3]),
+                    parse_fallback_number(tokens[index - 2]),
+                    parse_fallback_number(tokens[index - 1]),
+                ) {
+                    appearance.color = [r, g, b];
+                }
+            }
+            "k" if index >= 4 => {
+                if let (Some(c), Some(m), Some(y), Some(k)) = (
+                    parse_fallback_number(tokens[index - 4]),
+                    parse_fallback_number(tokens[index - 3]),
+                    parse_fallback_number(tokens[index - 2]),
+                    parse_fallback_number(tokens[index - 1]),
+                ) {
+                    appearance.color = [
+                        (1.0 - c) * (1.0 - k),
+                        (1.0 - m) * (1.0 - k),
+                        (1.0 - y) * (1.0 - k),
+                    ];
+                }
+            }
+            _ => {}
+        }
+    }
+    appearance
+}
+
+fn parse_fallback_color(array: &Array<'_>) -> Option<[f64; 3]> {
+    let values: Vec<f64> = array
+        .iter::<Object<'_>>()
+        .filter_map(|object| number_of(&object))
+        .collect();
+    match values.as_slice() {
+        [gray] => Some([*gray, *gray, *gray]),
+        [r, g, b] => Some([*r, *g, *b]),
+        [c, m, y, k] => Some([
+            (1.0 - c) * (1.0 - k),
+            (1.0 - m) * (1.0 - k),
+            (1.0 - y) * (1.0 - k),
+        ]),
+        _ => None,
+    }
+}
+
+fn encode_winansi(text: &str) -> Vec<u8> {
+    use crate::glyph_names::BaseEncoding;
+    let mut bytes = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        if let Some(code) = (0..=255_u8)
+            .find(|code| BaseEncoding::WinAnsi.code_to_unicode(*code) == Some(character))
+        {
+            bytes.push(code);
+        } else {
+            bytes.push(b'?');
+        }
+    }
+    bytes
+}
+
+fn pdf_literal_string(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('(');
+    for &byte in bytes {
+        match byte {
+            b'(' | b')' | b'\\' => {
+                out.push('\\');
+                out.push(byte as char);
+            }
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(byte as char),
+            _ => out.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    out.push(')');
+    out
+}
+
+fn encode_fallback_text(line: &str, font: Option<&LoadedFont>) -> String {
+    if let Some(font) = font
+        && font.identity
+    {
+        let mut reverse = HashMap::new();
+        for (&code, segment) in &font.to_unicode {
+            for character in segment.chars() {
+                reverse.entry(character).or_insert(code);
+            }
+        }
+        let mut encoded = String::from("<");
+        for character in line.chars() {
+            let code = reverse.get(&character).copied().unwrap_or(0) & 0xFFFF;
+            encoded.push_str(&format!("{code:04X}"));
+        }
+        encoded.push('>');
+        encoded
+    } else {
+        pdf_literal_string(&encode_winansi(line))
+    }
+}
+
+fn format_pdf_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let mut text = format!("{value:.4}");
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_widget_value_fallback(
+    annotation: &Dict<'_>,
+    acroform: Option<&Dict<'_>>,
+    page: &Page<'_>,
+    page_root: Matrix,
+    output_intent: Option<Arc<ColorSpace>>,
+    scene: &mut Scene,
+    fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    next_asset_id: &Cell<u64>,
+    font_cache: &FontCache,
+    font_provider: &mut Option<Box<dyn FontProvider>>,
+    hidden_ocgs: &Arc<HashSet<ObjectIdentifier>>,
+) -> bool {
+    let Some(rect) = annotation.get::<Array<'_>>(b"Rect").map(|array| {
+        array
+            .iter::<Object<'_>>()
+            .filter_map(|object| number_of(&object))
+            .collect::<Vec<_>>()
+    }) else {
+        return false;
+    };
+    if rect.len() < 4 {
+        return false;
+    }
+    let (rx0, rx1) = (rect[0].min(rect[2]), rect[0].max(rect[2]));
+    let (ry0, ry1) = (rect[1].min(rect[3]), rect[1].max(rect[3]));
+    let width = rx1 - rx0;
+    let height = ry1 - ry0;
+    if width <= 1.0e-6 || height <= 1.0e-6 {
+        return false;
+    }
+    let kind = inherited_field_text(annotation, b"FT").unwrap_or_default();
+    if !matches!(kind.as_str(), "Tx" | "Ch" | "Btn") {
+        return false;
+    }
+    let flags = inherited_field_object(annotation, b"Ff")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as i64;
+    let quadding = inherited_field_object(annotation, b"Q")
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as i64;
+    let appearance = parse_fallback_appearance(inherited_field_text(annotation, b"DA").as_deref());
+    let value = if kind == "Btn" {
+        let state = annotation
+            .get::<Name<'_>>(b"AS")
+            .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
+            .or_else(|| inherited_field_text(annotation, b"V"));
+        match state {
+            Some(state) if state != "Off" && !state.is_empty() => Some("X".to_owned()),
+            _ => None,
+        }
+    } else {
+        let text = inherited_field_text(annotation, b"V")
+            .or_else(|| inherited_field_text(annotation, b"DV"))
+            .unwrap_or_default();
+        if text.is_empty() {
+            None
+        } else if flags & (1 << 13) != 0 {
+            Some(
+                text.chars()
+                    .map(|character| {
+                        if character.is_whitespace() {
+                            character
+                        } else {
+                            '*'
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            Some(text)
+        }
+    };
+    let mk = annotation.get::<Dict<'_>>(b"MK");
+    let background = mk
+        .as_ref()
+        .and_then(|mk| mk.get::<Array<'_>>(b"BG"))
+        .and_then(|array| parse_fallback_color(&array));
+    let border_color = mk
+        .as_ref()
+        .and_then(|mk| mk.get::<Array<'_>>(b"BC"))
+        .and_then(|array| parse_fallback_color(&array));
+    let mut border_width = annotation
+        .get::<Dict<'_>>(b"BS")
+        .and_then(|bs| bs.get::<Object<'_>>(b"W"))
+        .and_then(|object| number_of(&object))
+        .unwrap_or_else(|| {
+            annotation
+                .get::<Array<'_>>(b"Border")
+                .and_then(|array| array.iter::<Object<'_>>().next())
+                .and_then(|object| number_of(&object))
+                .unwrap_or(0.0)
+        });
+    if border_color.is_some() && border_width <= 0.0 {
+        border_width = 1.0;
+    }
+    let mut resources = inherited_field_dict(annotation, b"DR")
+        .or_else(|| acroform.and_then(|form| form.get::<Dict<'_>>(b"DR")))
+        .map(Resources::new)
+        .unwrap_or_else(|| page.resources().clone());
+    let mut font_name = appearance.font_name.clone();
+    let mut has_font = resources.fonts.contains_key(font_name.as_bytes());
+    if !has_font {
+        if let Some(name) = resources.fonts.keys().next() {
+            font_name = String::from_utf8_lossy(name.as_ref()).into_owned();
+            has_font = true;
+        } else {
+            let page_resources = page.resources().clone();
+            let first_name = page_resources
+                .fonts
+                .keys()
+                .next()
+                .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned());
+            if page_resources.fonts.contains_key(font_name.as_bytes()) {
+                resources = page_resources;
+                has_font = true;
+            } else if let Some(name) = first_name {
+                font_name = name;
+                resources = page_resources;
+                has_font = true;
+            }
+        }
+    }
+    let loaded_font = if has_font {
+        let name = Name::new_unescaped(font_name.as_bytes());
+        load_font(
+            &resources.fonts,
+            &name,
+            next_asset_id,
+            font_cache,
+            font_provider,
+        )
+    } else {
+        None
+    };
+    let mut content = String::new();
+    if let Some([r, g, b]) = background {
+        content.push_str(&format!(
+            "{} {} {} rg 0 0 {} {} re f\n",
+            format_pdf_number(r),
+            format_pdf_number(g),
+            format_pdf_number(b),
+            format_pdf_number(width),
+            format_pdf_number(height)
+        ));
+    }
+    if let (Some([r, g, b]), true) = (border_color, border_width > 0.0) {
+        content.push_str(&format!(
+            "{} {} {} RG {} w 0 0 {} {} re S\n",
+            format_pdf_number(r),
+            format_pdf_number(g),
+            format_pdf_number(b),
+            format_pdf_number(border_width),
+            format_pdf_number(width),
+            format_pdf_number(height)
+        ));
+    }
+    if let Some(text) = value.as_ref()
+        && loaded_font.is_some()
+    {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let character_count = text.chars().count().max(1) as f64;
+        let mut font_size = appearance.font_size;
+        if font_size <= 0.0 {
+            let by_height = height * 0.75 / lines.len().max(1) as f64;
+            let by_width = width * 0.9 / (character_count * 0.5);
+            font_size = by_height.min(by_width).clamp(4.0, 72.0);
+        }
+        let margin = 1.5_f64;
+        let line_height = font_size * 1.2;
+        let single_y = ((height - font_size) / 2.0).max(0.0) + font_size * 0.2;
+        let multiline_y = height - margin - font_size * 0.8;
+        let base_y = if lines.len() == 1 {
+            single_y
+        } else {
+            multiline_y
+        };
+        for (line_index, line) in lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let count = line.chars().count().max(1) as f64;
+            let estimate = count * font_size * 0.5;
+            let x = match quadding {
+                1 => ((width - estimate) / 2.0).max(margin),
+                2 => (width - margin - estimate).max(margin),
+                _ => margin,
+            };
+            let y = base_y - line_index as f64 * line_height;
+            if y < -font_size {
+                break;
+            }
+            content.push_str(&format!(
+                "BT /{} {} Tf {} {} {} rg 1 0 0 1 {} {} Tm {} Tj ET\n",
+                font_name,
+                format_pdf_number(font_size),
+                format_pdf_number(appearance.color[0]),
+                format_pdf_number(appearance.color[1]),
+                format_pdf_number(appearance.color[2]),
+                format_pdf_number(x),
+                format_pdf_number(y),
+                encode_fallback_text(line, loaded_font.as_deref())
+            ));
+        }
+    }
+    if content.is_empty() {
+        return false;
+    }
+    let wrapped = format!(
+        "q\n0 0 {} {} re W n\n{}Q\n",
+        format_pdf_number(width),
+        format_pdf_number(height),
+        content
+    );
+    let rotation_degrees = annotation
+        .get::<Dict<'_>>(b"MK")
+        .and_then(|characteristics| characteristics.get::<Object<'_>>(b"R"))
+        .and_then(|object| number_of(&object))
+        .unwrap_or(0.0) as i64;
+    let normalized_rotation = rotation_degrees.rem_euclid(360);
+    let rotation = if normalized_rotation == 0 {
+        Matrix::IDENTITY
+    } else {
+        let center_x = (rx0 + rx1) / 2.0;
+        let center_y = (ry0 + ry1) / 2.0;
+        Matrix::translate(-center_x, -center_y)
+            .then(Matrix::rotate((normalized_rotation as f64).to_radians()))
+            .then(Matrix::translate(center_x, center_y))
+    };
+    let form_transform = Matrix::translate(rx0, ry0).then(rotation);
+    let mut state = State {
+        page_root,
+        hidden_ocgs: Arc::clone(hidden_ocgs),
+        output_intent,
+        ctm: form_transform,
+        ..State::default()
+    };
+    let mut clip = Path::new();
+    clip.move_to(Point::new(rx0, ry0));
+    clip.line_to(Point::new(rx1, ry0));
+    clip.line_to(Point::new(rx1, ry1));
+    clip.line_to(Point::new(rx0, ry1));
+    clip.close();
+    state.clips.push(Arc::new(Clip {
+        path: Arc::new(clip),
+        rule: FillRule::NonZero,
+    }));
+    let opacity = annotation
+        .get::<Object<'_>>(b"CA")
+        .and_then(|object| number_of(&object))
+        .map(|value| value.clamp(0.0, 1.0) as f32)
+        .unwrap_or(1.0);
+    if opacity < 1.0 {
+        let mut appearance_scene = Scene {
+            size: scene.size,
+            root: Group::default(),
+            diagnostics: Vec::new(),
+        };
+        execute(
+            wrapped.as_bytes(),
+            &resources,
+            &mut state,
+            &mut appearance_scene,
+            fonts,
+            next_asset_id,
+            font_cache,
+            font_provider,
+            1,
+        );
+        scene.diagnostics.append(&mut appearance_scene.diagnostics);
+        if !appearance_scene.root.children.is_empty() {
+            scene.root.children.push(Element::Group(Group {
+                opacity,
+                children: appearance_scene.root.children,
+                ..Group::default()
+            }));
+        }
+    } else {
+        execute(
+            wrapped.as_bytes(),
+            &resources,
+            &mut state,
+            scene,
+            fonts,
+            next_asset_id,
+            font_cache,
+            font_provider,
+            1,
+        );
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_annotations(
+    pdf: &Pdf,
     page: &Page<'_>,
     page_root: Matrix,
     output_intent: Option<Arc<ColorSpace>>,
@@ -607,9 +1084,20 @@ fn render_annotations(
     let Some(annotations) = page.raw().get::<Array<'_>>(b"Annots") else {
         return;
     };
+    let acroform = crate::hayro_catalog::root_catalog(pdf)
+        .and_then(|catalog| catalog.get::<Dict<'_>>(b"AcroForm"));
+    let need_appearances = acroform.as_ref().is_some_and(|form| {
+        matches!(
+            form.get::<Object<'_>>(b"NeedAppearances"),
+            Some(Object::Boolean(true))
+        )
+    });
     for annotation in annotations.iter::<Dict<'_>>() {
         let subtype = annotation.get::<Name<'_>>(b"Subtype");
-        if subtype.is_some_and(|subtype| subtype.as_ref() == b"Popup") {
+        if subtype
+            .as_ref()
+            .is_some_and(|subtype| subtype.as_ref() == b"Popup")
+        {
             continue;
         }
         let flags = annotation
@@ -622,6 +1110,36 @@ fn render_annotations(
         if let Some(optional_content) = annotation.get::<Dict<'_>>(b"OC")
             && ocg_dict_hidden(&optional_content, hidden_ocgs, 0)
         {
+            continue;
+        }
+        let is_widget = subtype
+            .as_ref()
+            .is_some_and(|subtype| subtype.as_ref() == b"Widget");
+        let is_text_widget = is_widget
+            && matches!(
+                inherited_field_text(&annotation, b"FT").as_deref(),
+                Some("Tx" | "Ch" | "Btn")
+            );
+        let has_appearance = annotation.get::<Dict<'_>>(b"AP").is_some_and(|appearance| {
+            matches!(
+                appearance.get::<Object<'_>>(b"N"),
+                Some(Object::Stream(_) | Object::Dict(_))
+            )
+        });
+        if is_text_widget && (need_appearances || !has_appearance) {
+            let _ = render_widget_value_fallback(
+                &annotation,
+                acroform.as_ref(),
+                page,
+                page_root,
+                output_intent.clone(),
+                scene,
+                fonts,
+                next_asset_id,
+                font_cache,
+                font_provider,
+                hidden_ocgs,
+            );
             continue;
         }
         let Some(appearance) = annotation.get::<Dict<'_>>(b"AP") else {
@@ -975,6 +1493,7 @@ impl DocumentSource for HayroPdfDocument {
             );
         }
         render_annotations(
+            pdf,
             page,
             root,
             output_intent.clone(),

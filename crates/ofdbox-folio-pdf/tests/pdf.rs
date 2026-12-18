@@ -850,6 +850,154 @@ fn opens_encrypted_pdf_with_password() {
     assert!(!page.content.root.children.is_empty());
 }
 
+#[cfg(feature = "lopdf-pdf")]
+#[test]
+fn fills_acroform_text_and_button_fields() {
+    use lopdf::{Dictionary, Document, Object, Stream, StringFormat, dictionary};
+
+    fn acroform_pdf() -> Vec<u8> {
+        let mut document = Document::with_version("1.7");
+        let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let field_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
+            "V" => Object::String(b"Old".to_vec(), StringFormat::Literal),
+            "DA" => Object::String(b"/Helv 12 Tf 0 g".to_vec(), StringFormat::Literal),
+            "Q" => 1,
+            "Rect" => vec![10.into(), 20.into(), 210.into(), 60.into()],
+            "F" => 4
+        });
+        let checkbox_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Btn",
+            "T" => Object::String(b"agree".to_vec(), StringFormat::Literal),
+            "V" => "Off",
+            "Rect" => vec![10.into(), 70.into(), 40.into(), 100.into()],
+            "F" => 4
+        });
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Contents" => Object::Reference(content_id),
+            "Annots" => vec![
+                Object::Reference(field_id),
+                Object::Reference(checkbox_id)
+            ]
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1
+            }),
+        );
+        let helvetica_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding"
+        });
+        let mut font_dict = Dictionary::new();
+        font_dict.set("Helv", Object::Reference(helvetica_id));
+        let mut dr = Dictionary::new();
+        dr.set("Font", Object::Dictionary(font_dict));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => dictionary! {
+                "Fields" => vec![
+                    Object::Reference(field_id),
+                    Object::Reference(checkbox_id)
+                ],
+                "NeedAppearances" => true,
+                "DR" => Object::Dictionary(dr)
+            }
+        });
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        bytes
+    }
+
+    let bytes = acroform_pdf();
+    let filled = ofdbox_folio_pdf::fill_acroform(&bytes, &[("name", "Bob"), ("agree", "Yes")])
+        .expect("fill");
+    let document = Document::load_mem(&filled).expect("load filled");
+    let catalog = document.catalog().expect("catalog");
+    let form = catalog
+        .get(b"AcroForm")
+        .expect("AcroForm")
+        .as_dict()
+        .expect("form dict");
+    assert_eq!(
+        form.get(b"NeedAppearances").expect("flag"),
+        &Object::Boolean(false)
+    );
+    let fields = form
+        .get(b"Fields")
+        .expect("fields")
+        .as_array()
+        .expect("array");
+    let name_id = match &fields[0] {
+        Object::Reference(id) => *id,
+        _ => panic!("name field reference"),
+    };
+    let checkbox_id = match &fields[1] {
+        Object::Reference(id) => *id,
+        _ => panic!("checkbox reference"),
+    };
+    let name = document.get_dictionary(name_id).expect("name field");
+    assert_eq!(
+        name.get(b"V").expect("value"),
+        &Object::String(b"Bob".to_vec(), StringFormat::Literal)
+    );
+    let appearance = name
+        .get(b"AP")
+        .expect("AP")
+        .as_dict()
+        .expect("AP dict")
+        .get(b"N")
+        .expect("normal appearance");
+    let appearance_id = match appearance {
+        Object::Reference(id) => *id,
+        _ => panic!("appearance reference"),
+    };
+    let stream = document
+        .get_object(appearance_id)
+        .expect("appearance stream")
+        .as_stream()
+        .expect("stream");
+    let content = String::from_utf8(stream.content.clone()).expect("content utf8");
+    assert!(content.contains("(Bob)"), "appearance content: {content}");
+    assert!(
+        content.contains("/Helv 12 Tf"),
+        "appearance content: {content}"
+    );
+    let checkbox = document.get_dictionary(checkbox_id).expect("checkbox");
+    assert_eq!(
+        checkbox.get(b"AS").expect("state"),
+        &Object::Name(b"Yes".to_vec())
+    );
+    let states = checkbox
+        .get(b"AP")
+        .expect("AP")
+        .as_dict()
+        .expect("AP dict")
+        .get(b"N")
+        .expect("states")
+        .as_dict()
+        .expect("state dict");
+    assert!(states.get(b"Off").is_ok());
+    assert!(states.get(b"Yes").is_ok());
+    assert!(ofdbox_folio_pdf::fill_acroform(&bytes, &[("missing", "x")]).is_err());
+}
+
 #[test]
 fn opens_permission_only_encrypted_pdf() {
     let bytes = include_bytes!("fixtures/encrypted_owner.pdf").to_vec();
