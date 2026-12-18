@@ -671,6 +671,19 @@ impl EmfPlus {
             .iter()
             .map(|point| transform.transform_point(*point))
             .collect::<Vec<_>>();
+        self.draw_image_quad(image, src, [q[0], q[1], q[2]], 0x401B, canvas);
+    }
+
+    /// Draw an image scaled into the parallelogram described by its
+    /// top-left, top-right and bottom-left page-space corners.
+    fn draw_image_quad(
+        &self,
+        image: &PlusImage,
+        src: Rect,
+        q: [Point; 3],
+        kind: u16,
+        canvas: &mut Canvas,
+    ) {
         match &image.data {
             PlusImageData::Bitmap {
                 format,
@@ -689,7 +702,7 @@ impl EmfPlus {
                     f64::from(*height)
                 };
                 if sw.abs() <= f64::EPSILON || sh.abs() <= f64::EPSILON {
-                    canvas.skip_emf_plus(0x401B);
+                    canvas.skip_emf_plus(kind);
                     return;
                 }
                 let (qx, qy) = (q[1].x - q[0].x, q[1].y - q[0].y);
@@ -713,7 +726,7 @@ impl EmfPlus {
                     src.height.abs() * mm_per_px.1,
                 );
                 if sw <= f64::EPSILON || sh <= f64::EPSILON {
-                    canvas.skip_emf_plus(0x401B);
+                    canvas.skip_emf_plus(kind);
                     return;
                 }
                 let (qx, qy) = (q[1].x - q[0].x, q[1].y - q[0].y);
@@ -734,10 +747,40 @@ impl EmfPlus {
                     rule: FillRule::NonZero,
                 });
                 if !canvas.nested_metafile(data, mapping, clip) {
-                    canvas.skip_emf_plus(0x401B);
+                    canvas.skip_emf_plus(kind);
                 }
             }
         }
+    }
+
+    fn draw_image(&mut self, flags: u16, data: &[u8], canvas: &mut Canvas) {
+        let image = match self.objects.get(&((flags & 0xFF) as u8)) {
+            Some(Object::Image(Some(image))) => image,
+            _ => {
+                canvas.skip_emf_plus(0x401A);
+                return;
+            }
+        };
+        if data.len() < 32 {
+            canvas.skip_emf_plus(0x401A);
+            return;
+        }
+        let Some((src, _)) = rect_at(data, 8, false) else {
+            canvas.skip_emf_plus(0x401A);
+            return;
+        };
+        let compressed = flags & 0x4000 != 0;
+        let Some((rect, _)) = rect_at(data, 24, compressed) else {
+            canvas.skip_emf_plus(0x401A);
+            return;
+        };
+        let transform = self.transform();
+        let q = [
+            transform.transform_point(Point::new(rect.x, rect.y)),
+            transform.transform_point(Point::new(rect.right(), rect.y)),
+            transform.transform_point(Point::new(rect.x, rect.bottom())),
+        ];
+        self.draw_image_quad(image, src, q, 0x401A, canvas);
     }
 
     fn record(
@@ -751,8 +794,9 @@ impl EmfPlus {
         let color = |value: u32| Some(argb(value));
         match kind {
             0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4030 | 0x4035 => {}
-            0x401A | 0x401C | 0x4037 => canvas.skip_emf_plus(kind),
+            0x401A => self.draw_image(flags, data, canvas),
             0x401B => self.draw_image_points(flags, data, canvas),
+            0x401C | 0x4037 => canvas.skip_emf_plus(kind),
             0x4033 => self.set_clip_path(flags, canvas),
             0x4004 => {
                 // GDI fallback records draw text and other content that does
