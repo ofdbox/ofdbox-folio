@@ -10,7 +10,8 @@ use std::fs;
 
 use ofdbox_folio::ir::{DocumentSource, FixedDocument};
 use ofdbox_folio::ofd::{OfdDocument, OfdReadOptions};
-use ofdbox_folio::pdf::{PdfDocument, PdfOptions, PdfReadOptions, write_fixed};
+use ofdbox_folio::pdf::{PdfOptions, write_fixed};
+use ofdbox_folio::{Document, OpenOptions};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
@@ -31,7 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let bytes = write_fixed(&fixed, &PdfOptions::default())?;
     fs::write(&output, &bytes)?;
 
-    let written = PdfDocument::open_bytes(bytes.clone(), PdfReadOptions::default())?;
+    let written = Document::open_bytes(bytes.clone(), OpenOptions::default())?;
     println!(
         "pages: {page_count} -> {}  bytes: {}  title: {:?}",
         written.info().page_count,

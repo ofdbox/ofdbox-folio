@@ -28,10 +28,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let png = args.next();
 
     let bytes = fs::read(&input)?;
-    let composed = ofdbox_folio::pptx::read(
-        &bytes,
-        &ofdbox_folio::pptx::PptxReadOptions::default(),
-    )?;
+    let composed =
+        ofdbox_folio::pptx::read(&bytes, &ofdbox_folio::pptx::PptxReadOptions::default())?;
     println!(
         "read: {} slides, {} images, {} diagnostics",
         composed.pages.len(),

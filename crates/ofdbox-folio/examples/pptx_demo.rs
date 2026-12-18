@@ -1,4 +1,4 @@
-﻿//! Builds a small presentation, opens it through the reader and renders every
+//! Builds a small presentation, opens it through the reader and renders every
 //! slide to PNG.
 //!
 //! ```text
@@ -29,7 +29,10 @@ const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships"
 struct Fonts(SystemFonts);
 
 impl FontProvider for Fonts {
-    fn load(&mut self, request: &FontRequest<'_>) -> Result<Option<std::sync::Arc<[u8]>>, FontError> {
+    fn load(
+        &mut self,
+        request: &FontRequest<'_>,
+    ) -> Result<Option<std::sync::Arc<[u8]>>, FontError> {
         self.0.load(request)
     }
 }
@@ -50,10 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("wrote {}", deck_path.display());
 
     // Show what the adapter reported before typesetting.
-    let composed = ofdbox_folio::pptx::read(
-        &deck,
-        &ofdbox_folio::pptx::PptxReadOptions::default(),
-    )?;
+    let composed =
+        ofdbox_folio::pptx::read(&deck, &ofdbox_folio::pptx::PptxReadOptions::default())?;
     println!(
         "composed {} slides, {} diagnostics",
         composed.pages.len(),
@@ -75,7 +76,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             shape.fill.is_some()
                         );
                         if let Some(text) = &shape.text {
-                            println!("      text extent={:?} blocks={}", text.extent, text.blocks.len());
+                            println!(
+                                "      text extent={:?} blocks={}",
+                                text.extent,
+                                text.blocks.len()
+                            );
                             for block in &text.blocks {
                                 if let Block::Paragraph(paragraph) = block {
                                     println!(
@@ -151,10 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn write_png(
-    path: &Path,
-    target: &RasterTarget,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn write_png(path: &Path, target: &RasterTarget) -> Result<(), Box<dyn std::error::Error>> {
     let file = File::create(path)?;
     let mut encoder = png::Encoder::new(
         BufWriter::new(file),
@@ -619,25 +621,13 @@ fn build_deck() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
             text(&layout_rels),
         ),
         ("ppt/slides/slide1.xml", text(&slide_one)),
-        (
-            "ppt/slides/_rels/slide1.xml.rels",
-            text(&slide_one_rels),
-        ),
+        ("ppt/slides/_rels/slide1.xml.rels", text(&slide_one_rels)),
         ("ppt/slides/slide2.xml", text(&slide_two)),
-        (
-            "ppt/slides/_rels/slide2.xml.rels",
-            text(&slide_two_rels),
-        ),
+        ("ppt/slides/_rels/slide2.xml.rels", text(&slide_two_rels)),
         ("ppt/slides/slide3.xml", text(&shapes_slide())),
         ("ppt/slides/slide4.xml", text(&table_slide())),
-        (
-            "ppt/slides/_rels/slide4.xml.rels",
-            text(&slide_one_rels),
-        ),
-        (
-            "ppt/slides/_rels/slide3.xml.rels",
-            text(&slide_one_rels),
-        ),
+        ("ppt/slides/_rels/slide4.xml.rels", text(&slide_one_rels)),
+        ("ppt/slides/_rels/slide3.xml.rels", text(&slide_one_rels)),
         ("ppt/media/image1.png", picture()?),
     ])
 }

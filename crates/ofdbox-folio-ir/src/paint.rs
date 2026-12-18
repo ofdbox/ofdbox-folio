@@ -25,7 +25,9 @@ impl Shadow {
     /// transform's linear part and the blur scales with it.
     pub fn in_space(&self, transform: Matrix) -> Self {
         let (dx, dy) = self.offset;
-        let scale = (transform.a * transform.d - transform.b * transform.c).abs().sqrt();
+        let scale = (transform.a * transform.d - transform.b * transform.c)
+            .abs()
+            .sqrt();
         Self {
             offset: (
                 transform.a * dx + transform.c * dy,

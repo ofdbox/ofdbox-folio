@@ -92,7 +92,14 @@ impl SystemFonts {
 
     /// Resolves a family name to a font file; returns `None` when nothing is found.
     pub fn resolve(&self, family: &str) -> Option<PathBuf> {
-        resolve_in(&self.dirs, family, false, false, &self.resolved, &self.index)
+        resolve_in(
+            &self.dirs,
+            family,
+            false,
+            false,
+            &self.resolved,
+            &self.index,
+        )
     }
 
     fn load_bytes(&self, path: &Path) -> Option<Arc<[u8]>> {
@@ -235,7 +242,12 @@ fn office_faces(name: &str) -> Option<[&'static str; 4]> {
     const TABLE: &[(&[&str], [&str; 4])] = &[
         (
             &["constantia"],
-            ["constan.ttf", "constanb.ttf", "constani.ttf", "constanz.ttf"],
+            [
+                "constan.ttf",
+                "constanb.ttf",
+                "constani.ttf",
+                "constanz.ttf",
+            ],
         ),
         (
             &["corbel"],
@@ -243,23 +255,48 @@ fn office_faces(name: &str) -> Option<[&'static str; 4]> {
         ),
         (
             &["candara"],
-            ["Candara.ttf", "Candarab.ttf", "Candarai.ttf", "Candaraz.ttf"],
+            [
+                "Candara.ttf",
+                "Candarab.ttf",
+                "Candarai.ttf",
+                "Candaraz.ttf",
+            ],
         ),
         (
             &["calibri"],
-            ["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"],
+            [
+                "calibri.ttf",
+                "calibrib.ttf",
+                "calibrii.ttf",
+                "calibriz.ttf",
+            ],
         ),
         (
             &["cambria"],
-            ["cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf"],
+            [
+                "cambria.ttc",
+                "cambriab.ttf",
+                "cambriai.ttf",
+                "cambriaz.ttf",
+            ],
         ),
         (
             &["segoe"],
-            ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"],
+            [
+                "segoeui.ttf",
+                "segoeuib.ttf",
+                "segoeuii.ttf",
+                "segoeuiz.ttf",
+            ],
         ),
         (
             &["consolas"],
-            ["consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"],
+            [
+                "consola.ttf",
+                "consolab.ttf",
+                "consolai.ttf",
+                "consolaz.ttf",
+            ],
         ),
         (
             &["book antiqua"],
@@ -279,7 +316,12 @@ fn office_faces(name: &str) -> Option<[&'static str; 4]> {
         ),
         (
             &["georgia"],
-            ["georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"],
+            [
+                "georgia.ttf",
+                "georgiab.ttf",
+                "georgiai.ttf",
+                "georgiaz.ttf",
+            ],
         ),
         (
             &["palatino"],
@@ -295,7 +337,12 @@ fn office_faces(name: &str) -> Option<[&'static str; 4]> {
         ),
         (
             &["verdana"],
-            ["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"],
+            [
+                "verdana.ttf",
+                "verdanab.ttf",
+                "verdanai.ttf",
+                "verdanaz.ttf",
+            ],
         ),
         (
             &["tahoma"],
@@ -315,19 +362,39 @@ fn office_faces(name: &str) -> Option<[&'static str; 4]> {
         ),
         (
             &["wingdings 2"],
-            ["WINGDNG2.TTF", "WINGDNG2.TTF", "WINGDNG2.TTF", "WINGDNG2.TTF"],
+            [
+                "WINGDNG2.TTF",
+                "WINGDNG2.TTF",
+                "WINGDNG2.TTF",
+                "WINGDNG2.TTF",
+            ],
         ),
         (
             &["wingdings 3"],
-            ["WINGDNG3.TTF", "WINGDNG3.TTF", "WINGDNG3.TTF", "WINGDNG3.TTF"],
+            [
+                "WINGDNG3.TTF",
+                "WINGDNG3.TTF",
+                "WINGDNG3.TTF",
+                "WINGDNG3.TTF",
+            ],
         ),
         (
             &["wingdings"],
-            ["wingding.ttf", "wingding.ttf", "wingding.ttf", "wingding.ttf"],
+            [
+                "wingding.ttf",
+                "wingding.ttf",
+                "wingding.ttf",
+                "wingding.ttf",
+            ],
         ),
         (
             &["webdings"],
-            ["Webdings.ttf", "Webdings.ttf", "Webdings.ttf", "Webdings.ttf"],
+            [
+                "Webdings.ttf",
+                "Webdings.ttf",
+                "Webdings.ttf",
+                "Webdings.ttf",
+            ],
         ),
         (
             &["symbol"],
@@ -397,9 +464,7 @@ fn indexed_family(
     // when the run asks for another style.
     faces
         .iter()
-        .min_by_key(|face| {
-            u8::from(face.bold != bold) * 2 + u8::from(face.italic != italic)
-        })
+        .min_by_key(|face| u8::from(face.bold != bold) * 2 + u8::from(face.italic != italic))
         .map(|face| face.path.clone())
 }
 
@@ -448,11 +513,7 @@ fn build_font_index(dirs: &[PathBuf]) -> FontIndex {
                     names.push(key);
                 }
             }
-            let entry = FaceEntry {
-                path,
-                bold,
-                italic,
-            };
+            let entry = FaceEntry { path, bold, italic };
             for key in names {
                 let faces = index.entry(key).or_default();
                 // One directory earlier in `dirs` wins for the same family.
@@ -569,8 +630,7 @@ mod tests {
         ) else {
             return;
         };
-        let dir =
-            std::env::temp_dir().join(format!("ofdbox-fonts-narrow-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ofdbox-fonts-narrow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create directory");
         std::fs::copy(&regular, dir.join("regular.ttf")).expect("copy regular");
@@ -621,10 +681,7 @@ mod tests {
         if copied_comic {
             let fonts = SystemFonts::with_dirs(vec![dir.clone()]);
             // The regular face of Comic Sans MS.
-            assert_eq!(
-                fonts.resolve("Comic Sans MS"),
-                Some(dir.join("comic.ttf"))
-            );
+            assert_eq!(fonts.resolve("Comic Sans MS"), Some(dir.join("comic.ttf")));
             let mut fonts = SystemFonts::with_dirs(vec![dir.clone()]);
             let loaded = fonts
                 .load(&FontRequest {

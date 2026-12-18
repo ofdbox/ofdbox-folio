@@ -336,12 +336,8 @@ fn load_layouts(
                         .map(crate::slide::Part::Chart)
                 }
                 crate::slide::PartRequest::ChartUserShapes { rel_id } => {
-                    resolve_chart_user_shapes(
-                        package,
-                        master_relations.get(rel_id),
-                        chart_cache,
-                    )
-                    .map(crate::slide::Part::ChartUserShapes)
+                    resolve_chart_user_shapes(package, master_relations.get(rel_id), chart_cache)
+                        .map(crate::slide::Part::ChartUserShapes)
                 }
                 crate::slide::PartRequest::OlePreview { spid } => resolve_ole_preview(
                     package,
@@ -407,17 +403,15 @@ fn load_layouts(
                         )
                         .map(crate::slide::Part::ChartUserShapes)
                     }
-                    crate::slide::PartRequest::OlePreview { spid } => {
-                        resolve_ole_preview(
-                            package,
-                            &layout_relations,
-                            spid,
-                            media_cache,
-                            metafile_cache,
-                            resources,
-                        )
-                        .map(crate::slide::Part::OlePreview)
-                    }
+                    crate::slide::PartRequest::OlePreview { spid } => resolve_ole_preview(
+                        package,
+                        &layout_relations,
+                        spid,
+                        media_cache,
+                        metafile_cache,
+                        resources,
+                    )
+                    .map(crate::slide::Part::OlePreview),
                     crate::slide::PartRequest::DiagramDrawing { data_rel_id } => {
                         resolve_diagram(package, &layout_relations, data_rel_id, chart_cache)
                             .map(crate::slide::Part::DiagramDrawing)
@@ -445,10 +439,7 @@ fn load_layouts(
 }
 
 /// The layout parts a master references, in order.
-fn layout_parts(
-    master_text: &str,
-    master_relations: &HashMap<String, Relation>,
-) -> Vec<String> {
+fn layout_parts(master_text: &str, master_relations: &HashMap<String, Relation>) -> Vec<String> {
     let mut reader = crate::xml::XmlReader::from_str(master_text);
     let mut ids = Vec::new();
     loop {
@@ -533,7 +524,8 @@ fn resolve_chart(
     relation: Option<&Relation>,
     cache: &mut HashMap<String, Arc<str>>,
 ) -> Result<Arc<str>, String> {
-    let relation = relation.ok_or_else(|| "a chart points at an unknown relationship".to_owned())?;
+    let relation =
+        relation.ok_or_else(|| "a chart points at an unknown relationship".to_owned())?;
     if relation.external {
         return Err(format!(
             "the linked chart {} is not in the package; it was skipped",
@@ -578,11 +570,20 @@ fn resolve_ole_preview(
         let Some((rel_id, crop)) = crate::slide::vml_preview(&text, spid) else {
             continue;
         };
-        let vml_relations = package.relations(&target).map_err(|error| error.to_string())?;
-        let relation = vml_relations
-            .get(&rel_id)
-            .ok_or_else(|| "an embedded object's preview image relationship is missing".to_owned())?;
-        let source = resolve_image(package, Some(relation), media_cache, metafiles, resources, &[])?;
+        let vml_relations = package
+            .relations(&target)
+            .map_err(|error| error.to_string())?;
+        let relation = vml_relations.get(&rel_id).ok_or_else(|| {
+            "an embedded object's preview image relationship is missing".to_owned()
+        })?;
+        let source = resolve_image(
+            package,
+            Some(relation),
+            media_cache,
+            metafiles,
+            resources,
+            &[],
+        )?;
         return Ok(Arc::new(crate::slide::OlePreview::new(source, crop)));
     }
     Err("an embedded object has no VML preview image; it was not drawn".to_owned())
@@ -633,7 +634,8 @@ fn resolve_image(
     resources: &mut ResourceStore,
     effects: &[ofdbox_folio_ir::ImageEffect],
 ) -> Result<crate::slide::ImageSource, String> {
-    let relation = relation.ok_or_else(|| "a picture points at an unknown relationship".to_owned())?;
+    let relation =
+        relation.ok_or_else(|| "a picture points at an unknown relationship".to_owned())?;
     if relation.external {
         return Err(format!(
             "the linked image {} is not in the package; it was skipped",
@@ -802,7 +804,9 @@ mod tests {
 
     #[test]
     fn emu_millimetre_round_trip_is_exact() {
-        for emu in [0_i64, 1, 36_000, 914_400, 12_192_000, 51_206_400, -3_600_000] {
+        for emu in [
+            0_i64, 1, 36_000, 914_400, 12_192_000, 51_206_400, -3_600_000,
+        ] {
             assert_eq!(mm_to_emu(emu_to_mm(emu)), emu, "round trip of {emu} EMU");
         }
         assert!((emu_to_mm(36_000) - 1.0).abs() < 1e-9);
@@ -815,10 +819,10 @@ mod tests {
             <p:sldSz cx="12192000" cy="6858000"/>
         </p:presentation>"#;
         let parts = parse_presentation(xml).expect("parse");
-        assert_eq!(parts.slides, vec![
-            Some("rId2".to_owned()),
-            Some("rId3".to_owned())
-        ]);
+        assert_eq!(
+            parts.slides,
+            vec![Some("rId2".to_owned()), Some("rId3".to_owned())]
+        );
         assert!((parts.size.width - 338.666_666).abs() < 0.001);
         assert!((parts.size.height - 190.5).abs() < 0.001);
         assert!(parts.diagnostics.is_empty());
@@ -837,7 +841,11 @@ mod tests {
     fn an_oversized_slide_is_clamped_and_reported() {
         let xml = r#"<p:presentation xmlns:p="p"><p:sldSz cx="999999999" cy="6858000"/></p:presentation>"#;
         let parts = parse_presentation(xml).expect("parse");
-        assert!((parts.size.width - 1422.4).abs() < 0.01, "{}", parts.size.width);
+        assert!(
+            (parts.size.width - 1422.4).abs() < 0.01,
+            "{}",
+            parts.size.width
+        );
         assert_eq!(parts.diagnostics.len(), 1);
     }
 

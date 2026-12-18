@@ -152,9 +152,10 @@ impl SlideTemplate {
                         && candidate.idx == layout_placeholder.idx
                 })
                 .or_else(|| {
-                    master.placeholders.iter().find(|candidate| {
-                        compatible(&candidate.kind, &layout_placeholder.kind)
-                    })
+                    master
+                        .placeholders
+                        .iter()
+                        .find(|candidate| compatible(&candidate.kind, &layout_placeholder.kind))
                 });
             placeholders.push(PlaceholderTemplate {
                 kind: layout_placeholder.kind.clone(),
@@ -248,8 +249,7 @@ pub(crate) fn read_part(
                     );
                 }
                 "bg" => {
-                    part.background =
-                        parse_background(&mut reader, ctx, resolve_image, page_size)?;
+                    part.background = parse_background(&mut reader, ctx, resolve_image, page_size)?;
                 }
                 "spTree" => {
                     let tree = crate::slide::read_template_tree(&mut reader, ctx, resolve_image)?;

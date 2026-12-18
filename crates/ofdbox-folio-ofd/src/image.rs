@@ -317,11 +317,10 @@ mod tests {
 
     #[test]
     fn a_duotone_effect_is_baked_into_the_pixels() {
-        let image =
-            tiny_png([255, 255, 255, 255]).with_effects(vec![ImageEffect::Duotone {
-                dark: ofdbox_folio_ir::Rgba::from_rgb(0, 0, 0),
-                light: ofdbox_folio_ir::Rgba::from_rgb(20, 200, 40),
-            }]);
+        let image = tiny_png([255, 255, 255, 255]).with_effects(vec![ImageEffect::Duotone {
+            dark: ofdbox_folio_ir::Rgba::from_rgb(0, 0, 0),
+            light: ofdbox_folio_ir::Rgba::from_rgb(20, 200, 40),
+        }]);
         let (format, bytes) = bake(&image).expect("baked");
         assert_eq!(format, ImageFormat::Png);
         let (width, height, pixels) = decode_png(&bytes).expect("decode");

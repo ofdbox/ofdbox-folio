@@ -183,10 +183,7 @@ mod tests {
             resolve_target("", "ppt/presentation.xml"),
             "ppt/presentation.xml"
         );
-        assert_eq!(
-            resolve_target("ppt", "/ppt/media/a.png"),
-            "ppt/media/a.png"
-        );
+        assert_eq!(resolve_target("ppt", "/ppt/media/a.png"), "ppt/media/a.png");
     }
 
     #[test]

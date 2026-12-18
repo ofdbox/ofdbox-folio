@@ -1,4 +1,4 @@
-﻿//! Renders every page of a document to PNG, whatever its format.
+//! Renders every page of a document to PNG, whatever its format.
 //!
 //! ```text
 //! cargo run -p ofdbox-folio --example document_to_png -- input out/prefix [dpi]
@@ -136,7 +136,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let page = document.page(index)?;
         if env::var("DOCUMENT_TO_PNG_DEBUG").is_ok() {
             use ofdbox_folio::ir::Element;
-            eprintln!("page {}: {} elements", index + 1, page.content.root.children.len());
+            eprintln!(
+                "page {}: {} elements",
+                index + 1,
+                page.content.root.children.len()
+            );
             for element in &page.content.root.children {
                 match element {
                     Element::Image(image) => eprintln!(
@@ -164,7 +168,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut target = RasterTarget::from_size(size, dpi)?;
         renderer.render_page(&page, &mut target)?;
         for diagnostic in renderer.take_report().diagnostics {
-            eprintln!("page {} render: {:?}: {}", index + 1, diagnostic.code, diagnostic.message);
+            eprintln!(
+                "page {} render: {:?}: {}",
+                index + 1,
+                diagnostic.code,
+                diagnostic.message
+            );
         }
         let path = format!("{prefix}-{:03}.png", index + 1);
         let file = File::create(&path)?;
@@ -177,11 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header()?;
         writer.write_image_data(target.data())?;
-        println!(
-            "{index}\t{path}\t{}x{}",
-            target.width(),
-            target.height()
-        );
+        println!("{index}\t{path}\t{}x{}", target.width(), target.height());
     }
     println!("pages={pages}");
     Ok(())

@@ -66,11 +66,19 @@ pub(crate) fn protect_text_code_whitespace(bytes: &[u8]) -> Cow<'_, [u8]> {
                 changed = true;
                 let mut value = String::with_capacity(content.len());
                 for character in content[..first].chars() {
-                    value.push(if xml_whitespace(character) { '\u{E000}' } else { character });
+                    value.push(if xml_whitespace(character) {
+                        '\u{E000}'
+                    } else {
+                        character
+                    });
                 }
                 value.push_str(&content[first..trailing_start]);
                 for character in content[trailing_start..].chars() {
-                    value.push(if xml_whitespace(character) { '\u{E000}' } else { character });
+                    value.push(if xml_whitespace(character) {
+                        '\u{E000}'
+                    } else {
+                        character
+                    });
                 }
                 value
             }
@@ -509,7 +517,11 @@ mod tests {
         let input = br#"<ofd:Content><ofd:TextCode X="0">  a b  </ofd:TextCode><ofd:AbbreviatedData> M 0 0 </ofd:AbbreviatedData><ofd:TextCode>  x</ofd:TextCode></ofd:Content>"#;
         let output = protect_text_code_whitespace(input);
         let text = std::str::from_utf8(&output).unwrap();
-        assert!(text.contains("<ofd:TextCode X=\"0\">\u{E000}\u{E000}a b\u{E000}\u{E000}</ofd:TextCode>"));
+        assert!(
+            text.contains(
+                "<ofd:TextCode X=\"0\">\u{E000}\u{E000}a b\u{E000}\u{E000}</ofd:TextCode>"
+            )
+        );
         assert!(text.contains("<ofd:AbbreviatedData> M 0 0 </ofd:AbbreviatedData>"));
         assert!(text.contains("<ofd:TextCode>\u{E000}\u{E000}x</ofd:TextCode>"));
     }

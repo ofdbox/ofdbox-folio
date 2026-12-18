@@ -482,8 +482,7 @@ impl Geometry {
 
     /// The shape's own size.
     pub fn extent(&self) -> Option<Size> {
-        self.bounds()
-            .map(|rect| Size::new(rect.width, rect.height))
+        self.bounds().map(|rect| Size::new(rect.width, rect.height))
     }
 }
 
@@ -503,7 +502,14 @@ fn round_rect_path(rect: Rect, radius: f64) -> Path {
     let mut path = Path::new();
     path.move_to(Point::new(x + radius, y));
     path.line_to(Point::new(right - radius, y));
-    path.arc_to(radius, radius, 0.0, false, true, Point::new(right, y + radius));
+    path.arc_to(
+        radius,
+        radius,
+        0.0,
+        false,
+        true,
+        Point::new(right, y + radius),
+    );
     path.line_to(Point::new(right, bottom - radius));
     path.arc_to(
         radius,
@@ -637,8 +643,8 @@ pub enum ComposedError {
 #[cfg(test)]
 mod tests {
     use super::{
-        Autofit, BoxWrap, ComposedDocument, ComposedError, ComposedGroup, ComposedItem, ComposedPage,
-        FlowBox, Geometry, Insets, WritingMode,
+        Autofit, BoxWrap, ComposedDocument, ComposedError, ComposedGroup, ComposedItem,
+        ComposedPage, FlowBox, Geometry, Insets, WritingMode,
     };
     use crate::flow::VerticalAlign;
     use crate::geometry::{Matrix, Rect, Size};

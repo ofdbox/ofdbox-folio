@@ -477,7 +477,10 @@ mod tests {
     #[test]
     fn every_listed_preset_builds_inside_its_box() {
         for preset in SUPPORTED {
-            assert!(is_supported(preset), "{preset} should be listed as supported");
+            assert!(
+                is_supported(preset),
+                "{preset} should be listed as supported"
+            );
             let path = build(preset, 100.0, 60.0, &Adjust::new())
                 .unwrap_or_else(|| panic!("{preset} should build"));
             assert!(!path.is_empty(), "{preset} should not be empty");

@@ -8,13 +8,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ofdbox_folio_ir::{
-    Clip, FillRule, Matrix, Path, PathBuilder, Point, Rect, Rgba, StrokePaint,
-};
+use ofdbox_folio_ir::{Clip, FillRule, Matrix, Path, PathBuilder, Point, Rect, Rgba, StrokePaint};
 
-use crate::{
-    Canvas, Pen, TextAlignX, TextAlignY, TextLine, f32_at, i16_at, stroke_of, u32_at,
-};
+use crate::{Canvas, Pen, TextAlignX, TextAlignY, TextLine, f32_at, i16_at, stroke_of, u32_at};
 
 const MAGIC: [u8; 4] = [0x02, 0x10, 0xC0, 0xDB];
 
@@ -127,8 +123,18 @@ impl EmfPlus {
             }
             let data = &payload[position + 12..position + size];
             match kind {
-                0x4001 | 0x4002 | 0x4003 | 0x4004 | 0x4009 | 0x401D..=0x4024 | 0x4025
-                | 0x4026 | 0x402A..=0x4036 | 0x400A..=0x400F | 0x4014 | 0x4015 => {}
+                0x4001
+                | 0x4002
+                | 0x4003
+                | 0x4004
+                | 0x4009
+                | 0x401D..=0x4024
+                | 0x4025
+                | 0x4026
+                | 0x402A..=0x4036
+                | 0x400A..=0x400F
+                | 0x4014
+                | 0x4015 => {}
                 0x401A..=0x401C | 0x4037 => {}
                 0x4008 => {
                     let object_type = (flags >> 8) & 0x7F;
@@ -252,10 +258,23 @@ impl EmfPlus {
         }
     }
 
-    fn record(&mut self, kind: u16, flags: u16, data: &[u8], canvas: &mut Canvas, state: &mut State) {
+    fn record(
+        &mut self,
+        kind: u16,
+        flags: u16,
+        data: &[u8],
+        canvas: &mut Canvas,
+        state: &mut State,
+    ) {
         let color = |value: u32| Some(argb(value));
         match kind {
-            0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4030 | 0x4033
+            0x4001
+            | 0x4002
+            | 0x4003
+            | 0x4009
+            | 0x401D..=0x4024
+            | 0x402D..=0x4030
+            | 0x4033
             | 0x4035 => {}
             0x4004 => {
                 // GDI fallback records draw text and other content that does
@@ -375,13 +394,7 @@ impl EmfPlus {
                 let points = points_at(data, 8, count.min(1_000_000), compressed);
                 if let Some(fill) = brush {
                     let path = polygon_path(&points, true);
-                    canvas.path(
-                        path,
-                        self.transform(),
-                        Some(fill),
-                        None,
-                        FillRule::NonZero,
-                    );
+                    canvas.path(path, self.transform(), Some(fill), None, FillRule::NonZero);
                 }
             }
             0x400D => {
@@ -413,13 +426,7 @@ impl EmfPlus {
                     && let Some(fill) = brush
                 {
                     let path = ellipse_path(rect);
-                    canvas.path(
-                        path,
-                        self.transform(),
-                        Some(fill),
-                        None,
-                        FillRule::NonZero,
-                    );
+                    canvas.path(path, self.transform(), Some(fill), None, FillRule::NonZero);
                 }
             }
             0x400F => {
@@ -551,7 +558,8 @@ impl EmfPlus {
             if at + 8 > data.len() {
                 break;
             }
-            let mut reference = Point::new(f64::from(f32_at(data, at)), f64::from(f32_at(data, at + 4)));
+            let mut reference =
+                Point::new(f64::from(f32_at(data, at)), f64::from(f32_at(data, at + 4)));
             if let Some(matrix) = matrix {
                 reference = matrix.transform_point(reference);
             }
@@ -583,14 +591,11 @@ impl EmfPlus {
                 return;
             }
             let total = u32_at(data, 0) as usize;
-            let pending = self
-                .pending
-                .entry(id)
-                .or_insert_with(|| PendingObject {
-                    kind,
-                    total,
-                    data: Vec::with_capacity(total),
-                });
+            let pending = self.pending.entry(id).or_insert_with(|| PendingObject {
+                kind,
+                total,
+                data: Vec::with_capacity(total),
+            });
             pending.total = total;
             pending.data.extend_from_slice(&data[4..]);
             if pending.data.len() < pending.total {

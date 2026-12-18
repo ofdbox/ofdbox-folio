@@ -143,6 +143,7 @@ fn shadowed(children: Vec<Element>, shadow: Shadow) -> Element {
         opacity: 1.0,
         children,
         shadow: Some(shadow),
+        ..Group::default()
     })
 }
 
@@ -253,6 +254,7 @@ impl Builder<'_, '_> {
             opacity: group.opacity.clamp(0.0, 1.0),
             children: inner,
             shadow: None,
+            ..Group::default()
         }));
         Ok(())
     }
@@ -646,7 +648,9 @@ fn rehome_image(store: &mut ResourceStore, image: &Arc<ImageAsset>) -> Arc<Image
         asset = asset.with_effects(image.effects.clone());
     }
     let id = store.add_image(asset);
-    store.image(id).map_or_else(|| Arc::clone(image), Arc::clone)
+    store
+        .image(id)
+        .map_or_else(|| Arc::clone(image), Arc::clone)
 }
 
 /// The transform that fits a laid-out WordArt page into its box: the ink of the
@@ -699,12 +703,7 @@ fn trailing_blank_height(flow: &FlowBox) -> f64 {
         for run in paragraph.runs.iter().rev() {
             match run {
                 Inline::Text(text) => {
-                    let breaks = text
-                        .text
-                        .chars()
-                        .rev()
-                        .take_while(|ch| *ch == '\n')
-                        .count();
+                    let breaks = text.text.chars().rev().take_while(|ch| *ch == '\n').count();
                     if breaks > 0 {
                         height += blank_line_height(&text.style, &paragraph.style) * breaks as f64;
                     }
@@ -753,7 +752,10 @@ fn blank_line_height(style: &TextStyle, paragraph: &ParaStyle) -> f64 {
 /// The ink bounds of laid-out elements: glyph outlines for text, geometry for
 /// paths and pictures, combined through group transforms.
 fn ink_bounds(children: &[Element]) -> Option<Rect> {
-    children.iter().filter_map(ink_element_bounds).reduce(union_rect)
+    children
+        .iter()
+        .filter_map(ink_element_bounds)
+        .reduce(union_rect)
 }
 
 fn ink_element_bounds(element: &Element) -> Option<Rect> {
@@ -790,14 +792,18 @@ fn ink_element_bounds(element: &Element) -> Option<Rect> {
             }
             Some(text.transform.transform_rect(ink?))
         }
-        Element::Group(group) => ink_bounds(&group.children)
-            .map(|bounds| group.transform.transform_rect(bounds)),
+        Element::Group(group) => {
+            ink_bounds(&group.children).map(|bounds| group.transform.transform_rect(bounds))
+        }
         _ => element_bounds(element),
     }
 }
 
 fn group_bounds(children: &[Element]) -> Option<Rect> {
-    children.iter().filter_map(element_bounds).reduce(union_rect)
+    children
+        .iter()
+        .filter_map(element_bounds)
+        .reduce(union_rect)
 }
 
 fn element_bounds(element: &Element) -> Option<Rect> {

@@ -19,7 +19,7 @@
 
 use ofdbox_folio_ir::{
     Align, Autofit, Block, BoxWrap, DiagnosticCode, FontFamily, Inline, Insets, LineSpacing,
-    Paragraph, ParaStyle, Rgba, Shadow, TabAlign, TabLeader, TabStop, TextOutline, TextRun,
+    ParaStyle, Paragraph, Rgba, Shadow, TabAlign, TabLeader, TabStop, TextOutline, TextRun,
     TextStyle, Twips, VerticalAlign, WordArt, WritingMode,
 };
 
@@ -438,7 +438,9 @@ fn parse_level_styles(
             }
             quick_xml::events::Event::End(_) => return Ok(TemplateText { levels }),
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("a:titleStyle has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "a:titleStyle has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -453,13 +455,11 @@ pub(crate) fn parse_default_text_style(text: &str, ctx: &mut ParseCtx) -> Option
     let mut reader = XmlReader::from_str(text);
     loop {
         match reader.read_event().ok()? {
-            quick_xml::events::Event::Start(element) => {
-                match element.local_name().as_ref() {
-                    "defaultTextStyle" => return parse_level_styles(&mut reader, ctx).ok(),
-                    "presentation" => {}
-                    _ => skip_element(&mut reader, &element).ok()?,
-                }
-            }
+            quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
+                "defaultTextStyle" => return parse_level_styles(&mut reader, ctx).ok(),
+                "presentation" => {}
+                _ => skip_element(&mut reader, &element).ok()?,
+            },
             quick_xml::events::Event::Eof => return None,
             _ => {}
         }
@@ -786,8 +786,7 @@ pub(crate) fn parse_tx_body(
                     list_style = over;
                 }
                 "p" => {
-                    let paragraph =
-                        parse_paragraph(reader, ctx, &mut counters, template.as_ref())?;
+                    let paragraph = parse_paragraph(reader, ctx, &mut counters, template.as_ref())?;
                     body.blocks.push(Block::Paragraph(paragraph));
                 }
                 _ => skip_element(reader, &element)?,
@@ -1738,7 +1737,9 @@ fn parse_paragraph_space(
             }
             quick_xml::events::Event::End(_) => return Ok(spacing),
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("paragraph spacing has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "paragraph spacing has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -1842,7 +1843,8 @@ fn parse_run_props(
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
                 "solidFill" => {
-                    if let Some(color) = crate::shape::parse_solid_fill(reader, ctx, &child, true)? {
+                    if let Some(color) = crate::shape::parse_solid_fill(reader, ctx, &child, true)?
+                    {
                         run.color = Some(color);
                     }
                 }
@@ -2239,10 +2241,7 @@ mod tests {
         let (body, mut ctx) = parse(
             r#"<p:txBody><a:bodyPr vert="vert" anchor="just"/><a:lstStyle/><a:p/></p:txBody>"#,
         );
-        assert_eq!(
-            body.writing_mode,
-            ofdbox_folio_ir::WritingMode::Vert90
-        );
+        assert_eq!(body.writing_mode, ofdbox_folio_ir::WritingMode::Vert90);
         assert_eq!(body.anchor, VerticalAlign::Top);
         assert_eq!(ctx.approximated_anchors, 1);
         ctx.finish();
@@ -2309,13 +2308,22 @@ mod tests {
                  <a:p><a:pPr marL="342900" indent="-342900"><a:buChar char="•"/></a:pPr>
                    <a:r><a:t>two</a:t></a:r></a:p></p:txBody>"#,
         );
-        assert_eq!(paragraph_text(&body, 0), format!("•{}one", super::MARKER_TAB));
-        assert_eq!(paragraph_text(&body, 1), format!("•{}two", super::MARKER_TAB));
+        assert_eq!(
+            paragraph_text(&body, 0),
+            format!("•{}one", super::MARKER_TAB)
+        );
+        assert_eq!(
+            paragraph_text(&body, 1),
+            format!("•{}two", super::MARKER_TAB)
+        );
         let Block::Paragraph(paragraph) = &body.blocks[0] else {
             panic!("expected a paragraph");
         };
         assert_eq!(paragraph.style.tabs.len(), 1);
-        assert_eq!(paragraph.style.tabs[0].position, paragraph.style.left_indent);
+        assert_eq!(
+            paragraph.style.tabs[0].position,
+            paragraph.style.left_indent
+        );
     }
 
     #[test]
@@ -2457,12 +2465,24 @@ mod tests {
                  <a:p><a:pPr marL="342900" indent="-342900"><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:t>d</a:t></a:r></a:p>
                  </p:txBody>"#,
         );
-        assert_eq!(paragraph_text(&body, 0), format!("1.{}a", super::MARKER_TAB));
-        assert_eq!(paragraph_text(&body, 1), format!("2.{}b", super::MARKER_TAB));
-        assert_eq!(paragraph_text(&body, 2), format!("a.{}c", super::MARKER_TAB));
+        assert_eq!(
+            paragraph_text(&body, 0),
+            format!("1.{}a", super::MARKER_TAB)
+        );
+        assert_eq!(
+            paragraph_text(&body, 1),
+            format!("2.{}b", super::MARKER_TAB)
+        );
+        assert_eq!(
+            paragraph_text(&body, 2),
+            format!("a.{}c", super::MARKER_TAB)
+        );
         // Returning to level 0 continues its sequence, so the nested level does
         // not reset it.
-        assert_eq!(paragraph_text(&body, 3), format!("3.{}d", super::MARKER_TAB));
+        assert_eq!(
+            paragraph_text(&body, 3),
+            format!("3.{}d", super::MARKER_TAB)
+        );
     }
 
     #[test]
