@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment,
-    RadialGradient, Report, Rgba, Scene, Size, StrokeStyle, TextElement,
+    RadialGradient, Report, Rgba, Scene, Size, SoftMaskMode, StrokeStyle, TextElement,
 };
 use vello_cpu::kurbo::{
     Affine, Arc as KurboArc, BezPath, Point, Rect as KurboRect, Stroke, SvgArc, Vec2,
@@ -21,13 +21,15 @@ use vello_cpu::peniko::{
     ImageBrush, ImageSampler, Mix,
 };
 use vello_cpu::peniko::{Fill, ImageAlphaType};
-use vello_cpu::{Glyph, ImageSource, PaintType, PixelMetadata, Pixmap, RenderContext, Resources};
+use vello_cpu::{
+    Glyph, ImageSource, Mask, PaintType, PixelMetadata, Pixmap, RenderContext, Resources,
+};
 
 use crate::cache_budget::{CacheBudget, SharedByteCache};
 use crate::error::RenderError;
 use crate::image::{decode_image, decode_image_tier};
 use crate::options::RenderOptions;
-use crate::prepared::{PreparedCommand, PreparedScene, scene_fingerprint};
+use crate::prepared::{PreparedCommand, PreparedScene, RenderMask, scene_fingerprint};
 
 /// Backend-neutral renderer cache statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -496,7 +498,14 @@ impl CpuRenderer {
                     opacity,
                     blend,
                     isolated: _,
+                    mask,
                 } => {
+                    let mask = match mask {
+                        Some(mask) => {
+                            Some(self.render_mask(mask, device, target.width, target.height)?)
+                        }
+                        None => None,
+                    };
                     context.set_transform(Affine::IDENTITY);
                     let clip_path = clip.as_ref().map(|clip| {
                         let mut path = to_bez_path(&clip.path);
@@ -507,7 +516,7 @@ impl CpuRenderer {
                         clip_path.as_ref(),
                         (*blend != BlendMode::Normal).then(|| peniko_blend(*blend)),
                         (*opacity < 1.0).then_some(*opacity),
-                        None,
+                        mask,
                         None,
                     );
                 }
@@ -606,6 +615,39 @@ impl CpuRenderer {
             }
         }
         Ok(())
+    }
+
+    fn render_mask(
+        &mut self,
+        mask: &RenderMask,
+        device: Matrix,
+        width: u16,
+        height: u16,
+    ) -> Result<Mask, RenderError> {
+        let prepared = PreparedScene::from_commands(mask.commands.clone());
+        let mut target = RasterTarget::from_pixels(u32::from(width), u32::from(height), 25.4)?;
+        let background = self.options.background;
+        self.options.background = Rgba::TRANSPARENT;
+        let result = self.render_prepared_with(&prepared, &mut target, device, None);
+        self.options.background = background;
+        result?;
+        let mut data = Vec::with_capacity(target.data().len() / 4);
+        for pixel in target.data().as_chunks::<4>().0 {
+            let coverage = match mask.mode {
+                SoftMaskMode::Alpha => pixel[3],
+                SoftMaskMode::Luminosity => {
+                    let alpha = f64::from(pixel[3]) / 255.0;
+                    let luminance = (0.3 * f64::from(pixel[0])
+                        + 0.59 * f64::from(pixel[1])
+                        + 0.11 * f64::from(pixel[2]))
+                        / 255.0
+                        * alpha;
+                    (luminance * 255.0).round().clamp(0.0, 255.0) as u8
+                }
+            };
+            data.push(coverage);
+        }
+        Ok(Mask::from_parts(data, width, height))
     }
 
     fn draw_path(

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, ImageAsset,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment, Point,
-    Rgba, Scene, StrokeStyle, TextElement,
+    Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement,
 };
 use owned_ttf_parser::AsFaceRef;
 use tiny_skia::{
@@ -19,7 +19,9 @@ use crate::cache_budget::{CacheBudget, SharedByteCache};
 use crate::error::RenderError;
 use crate::image::{decode_image, decode_image_tier};
 use crate::options::RenderOptions;
-use crate::prepared::{PreparedClip, PreparedCommand, PreparedScene, scene_fingerprint};
+use crate::prepared::{
+    PreparedClip, PreparedCommand, PreparedScene, RenderMask, scene_fingerprint,
+};
 use crate::renderer::{PixelRect, RasterTarget, RenderCacheStats, RenderRegion};
 
 /// A software renderer that rasterizes Fixed IR with `tiny-skia`.
@@ -244,7 +246,8 @@ impl TinySkiaRenderer {
                 .expect("base frame"),
             self.options.background,
         );
-        let mut layers: Vec<(Option<PreparedClip>, f32, bool, BlendMode)> = Vec::new();
+        type LayerState = (Option<PreparedClip>, Option<Mask>, f32, bool, BlendMode);
+        let mut layers: Vec<LayerState> = Vec::new();
         for (index, command) in prepared.commands.iter().enumerate() {
             if device_plan.is_some_and(|plan| !plan.is_visible(index)) {
                 continue;
@@ -260,8 +263,14 @@ impl TinySkiaRenderer {
                     opacity,
                     blend,
                     isolated,
+                    mask,
                 } => {
+                    let soft_mask = match mask {
+                        Some(mask) => Some(self.render_mask(mask, device, width, height)?),
+                        None => None,
+                    };
                     let needs_layer = clip.is_some()
+                        || soft_mask.is_some()
                         || *opacity < 1.0
                         || *blend != BlendMode::Normal
                         || *isolated;
@@ -270,13 +279,13 @@ impl TinySkiaRenderer {
                     } else {
                         None
                     });
-                    layers.push((clip.clone(), *opacity, needs_layer, *blend));
+                    layers.push((clip.clone(), soft_mask, *opacity, needs_layer, *blend));
                 }
                 PreparedCommand::PopLayer => {
                     let Some(layer) = frames.pop() else {
                         continue;
                     };
-                    let Some((clip, opacity, needs_layer, blend)) = layers.pop() else {
+                    let Some((clip, soft_mask, opacity, needs_layer, blend)) = layers.pop() else {
                         continue;
                     };
                     if !needs_layer {
@@ -288,7 +297,7 @@ impl TinySkiaRenderer {
                     let Some(parent) = frames.last_mut().and_then(|frame| frame.as_mut()) else {
                         continue;
                     };
-                    let mask = clip.as_ref().map(|clip| {
+                    let clip_mask = clip.as_ref().map(|clip| {
                         let mut mask = Mask::new(width, height)
                             .expect("mask dimensions are checked by the target");
                         if let Some(path) = to_skia_path(&clip.path) {
@@ -304,6 +313,21 @@ impl TinySkiaRenderer {
                         }
                         mask
                     });
+                    let combined_mask = match (clip_mask, soft_mask) {
+                        (Some(mut clip), Some(soft)) => {
+                            for (coverage, soft_coverage) in
+                                clip.data_mut().iter_mut().zip(soft.data())
+                            {
+                                *coverage = ((u16::from(*coverage) * u16::from(*soft_coverage)
+                                    + 127)
+                                    / 255) as u8;
+                            }
+                            Some(clip)
+                        }
+                        (Some(clip), None) => Some(clip),
+                        (None, Some(soft)) => Some(soft),
+                        (None, None) => None,
+                    };
                     parent.draw_pixmap(
                         0,
                         0,
@@ -314,7 +338,7 @@ impl TinySkiaRenderer {
                             ..PixmapPaint::default()
                         },
                         Transform::identity(),
-                        mask.as_ref(),
+                        combined_mask.as_ref(),
                     );
                 }
                 PreparedCommand::FillPath {
@@ -443,6 +467,43 @@ impl TinySkiaRenderer {
             }
         }
         Ok(())
+    }
+
+    fn render_mask(
+        &mut self,
+        mask: &RenderMask,
+        device: Matrix,
+        width: u32,
+        height: u32,
+    ) -> Result<Mask, RenderError> {
+        let prepared = PreparedScene::from_commands(mask.commands.clone());
+        let mut target = RasterTarget::from_pixels(width, height, 25.4)?;
+        let background = self.options.background;
+        self.options.background = Rgba::TRANSPARENT;
+        let result = self.render_prepared_with(&prepared, &mut target, device, None);
+        self.options.background = background;
+        result?;
+        let mut data = Vec::with_capacity(target.data().len() / 4);
+        for pixel in target.data().as_chunks::<4>().0 {
+            let coverage = match mask.mode {
+                SoftMaskMode::Alpha => pixel[3],
+                SoftMaskMode::Luminosity => {
+                    let alpha = f64::from(pixel[3]) / 255.0;
+                    let luminance = (0.3 * f64::from(pixel[0])
+                        + 0.59 * f64::from(pixel[1])
+                        + 0.11 * f64::from(pixel[2]))
+                        / 255.0
+                        * alpha;
+                    (luminance * 255.0).round().clamp(0.0, 255.0) as u8
+                }
+            };
+            data.push(coverage);
+        }
+        Mask::from_vec(
+            data,
+            IntSize::from_wh(width, height).ok_or(RenderError::InvalidPage)?,
+        )
+        .ok_or(RenderError::InvalidPage)
     }
 
     fn draw_path(
@@ -873,7 +934,7 @@ impl ttf_parser::OutlineBuilder for GlyphBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ofdbox_folio_ir::{Element, Group};
+    use ofdbox_folio_ir::{Element, Group, SoftMask};
     use ofdbox_folio_ir::{PathElement, Size};
 
     fn rect_element(x: f64, y: f64, width: f64, height: f64) -> Element {
@@ -914,6 +975,40 @@ mod tests {
         let index = (y * usize::from(target.width()) + x) * 4;
         assert!(target.data()[index] > 200);
         assert!(target.data()[index + 1] < 40);
+    }
+
+    #[test]
+    fn applies_group_soft_mask() {
+        let mask = Group {
+            children: vec![rect_element(0.0, 0.0, 10.0, 20.0)],
+            ..Group::default()
+        };
+        let masked = Element::Group(Group {
+            mask: Some(Arc::new(SoftMask {
+                group: Arc::new(mask),
+                mode: SoftMaskMode::Alpha,
+            })),
+            children: vec![rect_element(0.0, 0.0, 20.0, 20.0)],
+            ..Group::default()
+        });
+        let scene = scene(vec![masked]);
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = TinySkiaRenderer::with_defaults();
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let pixel = |x_mm: f64, y_mm: f64| {
+            let x = (x_mm / 25.4 * 96.0) as usize;
+            let y = (y_mm / 25.4 * 96.0) as usize;
+            let index = (y * width + x) * 4;
+            &target.data()[index..index + 4]
+        };
+        let inside = pixel(5.0, 10.0);
+        assert!(inside[0] > 200 && inside[1] < 40, "masked red: {inside:?}");
+        let outside = pixel(15.0, 10.0);
+        assert!(
+            outside[0] > 200 && outside[1] > 200 && outside[2] > 200,
+            "masked-out area should stay white: {outside:?}"
+        );
     }
 
     #[test]

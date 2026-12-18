@@ -1302,8 +1302,11 @@ impl WgpuBackend {
                 PreparedCommand::PushLayer {
                     blend,
                     isolated,
+                    mask,
                     ..
-                } if *blend != ofdbox_folio_ir::BlendMode::Normal || *isolated
+                } if *blend != ofdbox_folio_ir::BlendMode::Normal
+                    || *isolated
+                    || mask.is_some()
             )
         });
         if needs_cpu {
@@ -2122,6 +2125,7 @@ fn collect_paths(
                 opacity,
                 blend: _,
                 isolated: _,
+                mask: _,
             } => {
                 if skip_depth > 0 {
                     skip_depth += 1;
@@ -2370,6 +2374,7 @@ fn collect_decorations(
                 opacity,
                 blend: _,
                 isolated: _,
+                mask: _,
             } => {
                 if skip_depth > 0 {
                     skip_depth += 1;

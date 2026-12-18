@@ -5379,3 +5379,88 @@ fn clips_both_extend_non_concentric_radial_shading_to_cone() {
         "point outside the extended cone should stay white: {outside:?}"
     );
 }
+
+fn soft_mask_document(mode: &str, mask_content: &[u8]) -> Vec<u8> {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let mask_form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 30.into(), 60.into()],
+            "Group" => dictionary! {
+                "S" => "Transparency",
+                "I" => true
+            }
+        },
+        mask_content.to_vec(),
+    ));
+    let ext_id = document.add_object(dictionary! {
+        "Type" => "ExtGState",
+        "SMask" => dictionary! {
+            "S" => mode,
+            "G" => Object::Reference(mask_form_id)
+        }
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/GS1 gs 1 0 0 rg 10 10 60 60 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ExtGState" => dictionary! { "GS1" => Object::Reference(ext_id) }
+        },
+    );
+    finish(&mut document, pages_id, dictionary! {})
+}
+
+fn render_soft_mask_pixel(mode: &str, mask_content: &[u8], x: usize, y: usize) -> [u8; 3] {
+    let bytes = soft_mask_document(mode, mask_content);
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let offset = ((height - 1 - y) * width + x) * 4;
+    let data = target.data();
+    [data[offset], data[offset + 1], data[offset + 2]]
+}
+
+#[test]
+fn applies_alpha_soft_masks_to_painted_content() {
+    let inside = render_soft_mask_pixel("Alpha", b"0 0 30 60 re f", 15, 15);
+    assert!(
+        inside[0] > 200 && inside[1] < 80 && inside[2] < 80,
+        "paint inside the alpha mask should remain red: {inside:?}"
+    );
+    let outside = render_soft_mask_pixel("Alpha", b"0 0 30 60 re f", 45, 15);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "paint outside the alpha mask should be masked out: {outside:?}"
+    );
+}
+
+#[test]
+fn applies_luminosity_soft_masks_to_painted_content() {
+    let inside = render_soft_mask_pixel("Luminosity", b"0.5 g 0 0 30 60 re f", 15, 15);
+    assert!(
+        inside[0] > 200 && (90..=170).contains(&inside[1]) && (90..=170).contains(&inside[2]),
+        "half-luminance mask should blend red with white: {inside:?}"
+    );
+    let outside = render_soft_mask_pixel("Luminosity", b"1 g 0 0 30 60 re f", 45, 15);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "paint outside the luminosity mask should be masked out: {outside:?}"
+    );
+}

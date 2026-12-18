@@ -186,6 +186,8 @@ pub struct Group {
     pub blend: BlendMode,
     /// Whether the group is composited in isolation from its backdrop.
     pub isolated: bool,
+    /// Optional soft mask applied when compositing the group.
+    pub mask: Option<Arc<SoftMask>>,
     /// Child elements.
     pub children: Vec<Element>,
 }
@@ -199,6 +201,7 @@ impl Group {
             opacity: 1.0,
             blend: BlendMode::Normal,
             isolated: false,
+            mask: None,
             children: Vec::new(),
         }
     }
@@ -208,6 +211,25 @@ impl Default for Group {
     fn default() -> Self {
         Self::new(Matrix::IDENTITY)
     }
+}
+
+/// How a soft mask group's rendered pixels are converted to mask coverage.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub enum SoftMaskMode {
+    /// Use the rendered group's alpha channel.
+    #[default]
+    Alpha,
+    /// Use the rendered group's luminance against a black backdrop.
+    Luminosity,
+}
+
+/// A soft mask group in the masked group's local coordinate space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoftMask {
+    /// Group whose rendered alpha or luminance provides mask coverage.
+    pub group: Arc<Group>,
+    /// Conversion applied to the rendered group.
+    pub mode: SoftMaskMode,
 }
 
 /// A clipping path.
