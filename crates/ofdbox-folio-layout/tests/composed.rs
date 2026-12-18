@@ -64,7 +64,10 @@ fn one_composed_page_becomes_one_fixed_page() {
     };
     let fixed = layout_composed(&deck(slide(Size::new(100.0, 60.0))), &mut fonts).expect("layout");
     assert_eq!(fixed.pages.len(), 1);
-    assert_eq!(fixed.pages[0].info.media_box, Rect::new(0.0, 0.0, 100.0, 60.0));
+    assert_eq!(
+        fixed.pages[0].info.media_box,
+        Rect::new(0.0, 0.0, 100.0, 60.0)
+    );
     assert_eq!(fixed.pages[0].info.rotation, Rotation::None);
     assert!(fixed.pages[0].text.items.is_empty());
 }
@@ -227,7 +230,9 @@ fn wordart_stretches_its_text_to_the_box() {
     normal.items.push(ComposedItem::Flow(flow(None)));
     let normal = layout_composed(&deck(normal), &mut fonts).expect("layout");
     let mut wordart_page = slide(Size::new(140.0, 60.0));
-    wordart_page.items.push(ComposedItem::Flow(flow(Some(WordArt::Plain))));
+    wordart_page
+        .items
+        .push(ComposedItem::Flow(flow(Some(WordArt::Plain))));
     let wordart = layout_composed(&deck(wordart_page), &mut fonts).expect("layout");
     let normal_box = normal.pages[0].text.items[0].bbox;
     let wordart_box = wordart.pages[0].text.items[0].bbox;
@@ -393,7 +398,10 @@ fn text_inside_a_translucent_group_is_in_page_space() {
     assert!((bbox.y - 25.0).abs() < 2.0, "y = {}", bbox.y);
     // Hit testing relies on the same page-space transform.
     let hit = fixed.pages[0].hit_test(ofdbox_folio_ir::Point::new(bbox.x + 1.0, bbox.y + 2.0));
-    assert!(hit.is_some(), "hit testing should find text inside the group");
+    assert!(
+        hit.is_some(),
+        "hit testing should find text inside the group"
+    );
 }
 
 #[test]
@@ -498,14 +506,12 @@ fn pictures_are_rehomed_into_the_document_resources() {
         return;
     };
     let mut document = ComposedDocument::new(Metadata::default());
-    let asset = document
-        .resources
-        .add_image(ImageAsset::new(
-            ImageFormat::Png,
-            Arc::from(&b"png"[..]),
-            4,
-            4,
-        ));
+    let asset = document.resources.add_image(ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(&b"png"[..]),
+        4,
+        4,
+    ));
     let mut page = slide(Size::new(100.0, 60.0));
     page.items.push(ComposedItem::Image(ComposedImage {
         asset,

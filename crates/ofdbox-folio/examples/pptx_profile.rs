@@ -46,10 +46,12 @@ fn walk_elements(prefix: &str, elements: &[ofdbox_folio::ir::Element], depth: us
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {    let input = env::args().nth(1).ok_or("missing input path")?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let input = env::args().nth(1).ok_or("missing input path")?;
     let bytes = fs::read(&input)?;
     let started = Instant::now();
-    let composed = ofdbox_folio::pptx::read(&bytes, &ofdbox_folio::pptx::PptxReadOptions::default())?;
+    let composed =
+        ofdbox_folio::pptx::read(&bytes, &ofdbox_folio::pptx::PptxReadOptions::default())?;
     eprintln!(
         "compose: {:?}, {} pages, {} diagnostics",
         started.elapsed(),
@@ -60,8 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {    let input = env::args()
     // message, and skips typesetting: the quickest way to see where a folder of
     // decks still loses content.
     if env::var("PPTX_PROFILE_DIAGNOSTICS").is_ok() {
-        let mut counts: std::collections::BTreeMap<&str, usize> =
-            std::collections::BTreeMap::new();
+        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
         for diagnostic in &composed.report.diagnostics {
             *counts.entry(diagnostic.message.as_str()).or_default() += 1;
         }
@@ -89,10 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {    let input = env::args()
                         shape.geometry.extent(),
                         shape.fill.is_some(),
                         shape.stroke.is_some(),
-                        shape
-                            .text
-                            .as_ref()
-                            .map(|text| (text.extent, text.autofit, text.blocks.len()))
+                        shape.text.as_ref().map(|text| (
+                            text.extent,
+                            text.autofit,
+                            text.blocks.len()
+                        ))
                     ),
                     ComposedItem::Image(image) => {
                         eprintln!("  image rect={:?} alpha={}", image.rect, image.alpha)
@@ -109,7 +111,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {    let input = env::args()
                         table.table.rows.len()
                     ),
                     ComposedItem::Group(group) => {
-                        eprintln!("  group children={} clip={}", group.children.len(), group.clip.is_some())
+                        eprintln!(
+                            "  group children={} clip={}",
+                            group.children.len(),
+                            group.clip.is_some()
+                        )
                     }
                     _ => eprintln!("  other"),
                 }

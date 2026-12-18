@@ -678,8 +678,8 @@ impl PageWriter<'_> {
         let id = self.state.alloc();
         // OFD cannot carry DrawingML blip effects and its BMP decoder only
         // reads 1/4/8/24-bit files, so those assets are baked into a PNG.
-        let (format, bytes) = crate::image::bake(image)
-            .unwrap_or_else(|| (image.format, Arc::clone(&image.encoded)));
+        let (format, bytes) =
+            crate::image::bake(image).unwrap_or_else(|| (image.format, Arc::clone(&image.encoded)));
         let extension = image_extension(format);
         let file = format!("Image_{id}.{extension}");
         self.state.images.insert(key, id);
@@ -1582,17 +1582,14 @@ mod tests {
 
         let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
         let page: OfdPage = model_xml::from_str(&content).expect("parse page");
-        let GraphicObject::Path(path) = &page.content.as_ref().expect("content").layers[0].objects[0]
+        let GraphicObject::Path(path) =
+            &page.content.as_ref().expect("content").layers[0].objects[0]
         else {
             panic!("expected a path");
         };
-        let clips = path
-            .content
-            .graphic
-            .clips
-            .as_ref()
-            .expect("clipping area");
-        let ofdbox_core::model::page::ClipContent::Path(clip) = &clips.clips[0].areas[0].content else {
+        let clips = path.content.graphic.clips.as_ref().expect("clipping area");
+        let ofdbox_core::model::page::ClipContent::Path(clip) = &clips.clips[0].areas[0].content
+        else {
             panic!("expected a path clip");
         };
         let data = clip.content.abbreviated_data.as_str();

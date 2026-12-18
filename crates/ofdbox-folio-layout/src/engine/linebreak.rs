@@ -141,18 +141,12 @@ fn break_lines_with_slack(
                 start += 1;
                 continue;
             }
-            lines.push(LineSpan {
-                start,
-                end: start,
-            });
+            lines.push(LineSpan { start, end: start });
             start += 1;
             // A break after the last line opens one more empty line: a trailing
             // manual line break leaves the paragraph mark on its own line.
             if start >= pieces.len() {
-                lines.push(LineSpan {
-                    start,
-                    end: start,
-                });
+                lines.push(LineSpan { start, end: start });
             }
             available = width.max(1.0);
             continue;
@@ -222,10 +216,7 @@ fn break_lines_with_slack(
             // A trailing manual line break leaves an empty final line (the
             // paragraph mark's own line).
             if start >= pieces.len() {
-                lines.push(LineSpan {
-                    start,
-                    end: start,
-                });
+                lines.push(LineSpan { start, end: start });
             }
         } else {
             start = end;

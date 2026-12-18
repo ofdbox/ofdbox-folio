@@ -271,8 +271,7 @@ fn a_declared_fallback_family_supplies_the_missing_glyphs() {
 
 #[test]
 fn a_declared_fallback_family_wins_over_the_generic_face() {
-    let (Some(latin), Some(declared), Some(generic)) =
-        (latin_font(), cjk_font(), other_cjk_font())
+    let (Some(latin), Some(declared), Some(generic)) = (latin_font(), cjk_font(), other_cjk_font())
     else {
         return;
     };

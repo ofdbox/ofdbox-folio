@@ -1337,11 +1337,7 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
         let has = |id: &str| referenced.is_empty() || referenced.iter().any(|item| item == id);
         let mut x: Option<(String, AxisSpec)> = None;
         for (id, axis, position) in &axes {
-            if axis.value
-                && has(id)
-                && matches!(position.as_str(), "b" | "t")
-                && x.is_none()
-            {
+            if axis.value && has(id) && matches!(position.as_str(), "b" | "t") && x.is_none() {
                 x = Some((id.clone(), axis.clone()));
             }
         }
@@ -1855,13 +1851,7 @@ fn scale_of(plot: &PlotSpec) -> Scale {
 }
 
 /// Scale one value axis to data bounds, honouring explicit limits and units.
-fn scale_from_bounds(
-    axis: &AxisSpec,
-    low: f64,
-    high: f64,
-    percent: bool,
-    headroom: bool,
-) -> Scale {
+fn scale_from_bounds(axis: &AxisSpec, low: f64, high: f64, percent: bool, headroom: bool) -> Scale {
     if percent {
         return Scale {
             min: 0.0,
@@ -1876,8 +1866,16 @@ fn scale_from_bounds(
     // leave a tenth of the data range as headroom before rounding to ticks.
     let (data_low, data_high) = if headroom && axis.min.is_none() && axis.max.is_none() {
         let pad = (high - low).abs() * 0.1;
-        let low = if low.is_finite() { (low - pad).min(0.0) } else { 0.0 };
-        let high = if high.is_finite() { (high + pad).max(0.0) } else { 0.0 };
+        let low = if low.is_finite() {
+            (low - pad).min(0.0)
+        } else {
+            0.0
+        };
+        let high = if high.is_finite() {
+            (high + pad).max(0.0)
+        } else {
+            0.0
+        };
         (low, high)
     } else {
         (
@@ -2258,15 +2256,17 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
                 .iter()
                 .map(|tick| {
                     let fraction = ((tick - scale.min) / span).clamp(0.0, 1.0);
-                    if scale.reversed { 1.0 - fraction } else { fraction }
+                    if scale.reversed {
+                        1.0 - fraction
+                    } else {
+                        fraction
+                    }
                 })
                 .collect(),
             labels: scale
                 .ticks
                 .iter()
-                .map(|tick| {
-                    format_number(*tick, plot.category_axis.format.as_deref())
-                })
+                .map(|tick| format_number(*tick, plot.category_axis.format.as_deref()))
                 .collect(),
             rotation: plot.category_axis.label_rotation,
         }
@@ -3241,12 +3241,7 @@ fn draw_lines(
 }
 
 /// Draw a series marker centred on a data point.
-fn push_marker(
-    items: &mut Vec<ComposedItem>,
-    point: Point,
-    marker: &MarkerSpec,
-    fallback: Rgba,
-) {
+fn push_marker(items: &mut Vec<ComposedItem>, point: Point, marker: &MarkerSpec, fallback: Rgba) {
     let Some(path) = marker_path(point, marker.size, marker.symbol) else {
         return;
     };
@@ -3278,9 +3273,7 @@ fn marker_path(centre: Point, size: f64, symbol: MarkerSymbol) -> Option<Path> {
             polygon(&[(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)])
         }
         MarkerSymbol::Diamond => polygon(&[(0.0, -1.15), (1.15, 0.0), (0.0, 1.15), (-1.15, 0.0)]),
-        MarkerSymbol::Triangle => {
-            polygon(&[(0.0, -1.15), (1.0, 0.75), (-1.0, 0.75)])
-        }
+        MarkerSymbol::Triangle => polygon(&[(0.0, -1.15), (1.0, 0.75), (-1.0, 0.75)]),
         MarkerSymbol::Circle => circle_path(centre, half),
         MarkerSymbol::Dot => circle_path(centre, half * 0.55),
         MarkerSymbol::Dash => polygon(&[(-1.0, -0.35), (1.0, -0.35), (1.0, 0.35), (-1.0, 0.35)]),
@@ -3439,10 +3432,7 @@ fn draw_scatter(
                         *value,
                     );
                     let height = line_height(style.size) * parts.len() as f64;
-                    let centre = Point::new(
-                        point.x,
-                        point.y - 0.2 * style.size - height / 2.0,
-                    );
+                    let centre = Point::new(point.x, point.y - 0.2 * style.size - height / 2.0);
                     items.extend(label_items(&parts, &style, centre));
                 }
             }
@@ -3568,10 +3558,7 @@ fn draw_axes(
         for fraction in &ticks.positions {
             let x = rect.x + fraction * rect.width;
             items.push(stroked_path(
-                line_path(
-                    Point::new(x, rect.y),
-                    Point::new(x, rect.bottom()),
-                ),
+                line_path(Point::new(x, rect.y), Point::new(x, rect.bottom())),
                 stroke,
             ));
         }
@@ -3585,19 +3572,13 @@ fn draw_axes(
             let item = if horizontal {
                 let y = rect.bottom() - fraction * rect.height;
                 stroked_path(
-                    line_path(
-                        Point::new(rect.x, y),
-                        Point::new(rect.right(), y),
-                    ),
+                    line_path(Point::new(rect.x, y), Point::new(rect.right(), y)),
                     stroke,
                 )
             } else {
                 let x = rect.x + fraction * rect.width;
                 stroked_path(
-                    line_path(
-                        Point::new(x, rect.y),
-                        Point::new(x, rect.bottom()),
-                    ),
+                    line_path(Point::new(x, rect.y), Point::new(x, rect.bottom())),
                     stroke,
                 )
             };
@@ -3746,9 +3727,7 @@ fn draw_axes(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AxisSpec, MarkerSymbol, Point, marker_path, scale_from_bounds, slice_path,
-    };
+    use super::{AxisSpec, MarkerSymbol, Point, marker_path, scale_from_bounds, slice_path};
     use ofdbox_folio_ir::PathSegment;
 
     #[test]
@@ -3776,7 +3755,6 @@ mod tests {
             .expect("the circle symbol has a path");
         assert!(!path.is_empty());
     }
-
 
     #[test]
     fn a_quarter_slice_follows_the_circle() {

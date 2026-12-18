@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment,
-    RadialGradient, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint, StrokeStyle,
-    TextElement, apply_image_effects,
+    RadialGradient, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint, StrokeStyle, TextElement,
+    apply_image_effects,
 };
 use vello_cpu::filter_effects::{Filter, FilterFunction};
 use vello_cpu::kurbo::{
@@ -248,8 +248,11 @@ fn push_shadow_layer(context: &mut RenderContext, shadow: &ShadowPaint, device: 
     let scale = device.a.abs().max(device.d.abs());
     // `blurRad` is the radius of the blur, which maps to the blur's standard deviation.
     let sigma = shadow.blur * scale;
-    let filter =
-        (sigma > 0.01).then(|| Filter::from_function(FilterFunction::Blur { radius: sigma as f32 }));
+    let filter = (sigma > 0.01).then(|| {
+        Filter::from_function(FilterFunction::Blur {
+            radius: sigma as f32,
+        })
+    });
     context.push_layer(None, None, None, None, filter);
 }
 
@@ -667,19 +670,13 @@ impl CpuRenderer {
                         match self.pixmap(&element, max_dim) {
                             Ok(pixmap) => {
                                 push_shadow_layer(context, shadow, device);
-                                let silhouette =
-                                    Arc::new(shadow_pixmap(&pixmap, shadow.color));
+                                let silhouette = Arc::new(shadow_pixmap(&pixmap, shadow.color));
                                 let shadowed = ImageElement {
                                     transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                         .then(full),
                                     ..element.clone()
                                 };
-                                self.paint_image(
-                                    context,
-                                    &shadowed,
-                                    Matrix::IDENTITY,
-                                    &silhouette,
-                                );
+                                self.paint_image(context, &shadowed, Matrix::IDENTITY, &silhouette);
                                 context.pop_layer();
                             }
                             Err(error) => {

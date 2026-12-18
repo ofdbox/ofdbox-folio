@@ -128,8 +128,7 @@ impl Theme {
         } else {
             index.checked_sub(1)?
         };
-        list.get(usize::try_from(offset).ok()?)
-            .map(String::as_str)
+        list.get(usize::try_from(offset).ok()?).map(String::as_str)
     }
 
     /// Resolve a theme font reference such as `+mn-lt` or `+mj-ea`.
@@ -266,7 +265,9 @@ fn parse_color_scheme(reader: &mut XmlReader<'_>, theme: &mut Theme) -> Result<(
             }
             quick_xml::events::Event::End(_) => return Ok(()),
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("a:clrScheme has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "a:clrScheme has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -291,7 +292,9 @@ fn read_scheme_color(reader: &mut XmlReader<'_>) -> Result<Option<Rgba>, PptxErr
             }
             quick_xml::events::Event::End(_) => return Ok(color),
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("a:clrScheme slot has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "a:clrScheme slot has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -327,7 +330,9 @@ fn parse_font_set(reader: &mut XmlReader<'_>) -> Result<ThemeFontSet, PptxError>
             quick_xml::events::Event::Empty(element) => apply_font_element(&mut set, &element),
             quick_xml::events::Event::End(_) => return Ok(set),
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("a:majorFont has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "a:majorFont has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -517,9 +522,8 @@ pub(crate) fn apply_color_transform(color: Rgba, name: &str, value: i64) -> Rgba
         "tint" => {
             // The value is the share of the original colour that is kept; the
             // rest is white, blended in linear light.
-            let blend = |channel: u8| {
-                linear_to_srgb(srgb_to_linear(channel) * amount + (1.0 - amount))
-            };
+            let blend =
+                |channel: u8| linear_to_srgb(srgb_to_linear(channel) * amount + (1.0 - amount));
             Rgba::new(blend(color.r), blend(color.g), blend(color.b), color.a)
         }
         "shade" => {
@@ -697,7 +701,10 @@ mod tests {
         // The deck's own scheme wins over the variants PowerPoint keeps for
         // switching a slide's theme.
         assert_eq!(theme.color(ThemeSlot::Lt1), Some(Rgba::WHITE));
-        assert_eq!(theme.color(ThemeSlot::Accent1), Some(Rgba::from_rgb(0x44, 0x72, 0xC4)));
+        assert_eq!(
+            theme.color(ThemeSlot::Accent1),
+            Some(Rgba::from_rgb(0x44, 0x72, 0xC4))
+        );
     }
 
     #[test]
@@ -739,7 +746,10 @@ mod tests {
         assert!(u16::from(lighter.r) > u16::from(color.r));
         let alpha = apply_color_transform(color, "alpha", 50_000);
         assert_eq!(alpha.a, 128);
-        assert_eq!(apply_color_transform(color, "inv", 100_000).r, 255 - color.r);
+        assert_eq!(
+            apply_color_transform(color, "inv", 100_000).r,
+            255 - color.r
+        );
     }
 
     /// The transforms are applied in document order, the way a colour element
@@ -755,7 +765,9 @@ mod tests {
     fn assert_close(actual: (u8, u8, u8), expected: (u8, u8, u8)) {
         let close = |a: u8, b: u8| a.abs_diff(b) <= 1;
         assert!(
-            close(actual.0, expected.0) && close(actual.1, expected.1) && close(actual.2, expected.2),
+            close(actual.0, expected.0)
+                && close(actual.1, expected.1)
+                && close(actual.2, expected.2),
             "{actual:?} is not within one of {expected:?}"
         );
     }

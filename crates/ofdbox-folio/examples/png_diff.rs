@@ -37,9 +37,8 @@ fn load(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
             for chunk in bytes.as_chunks::<4>().0 {
                 // Composite over white so a transparent background compares as paper.
                 let alpha = u32::from(chunk[3]);
-                let blend = |value: u8| {
-                    ((u32::from(value) * alpha + 255 * (255 - alpha)) / 255) as u8
-                };
+                let blend =
+                    |value: u8| ((u32::from(value) * alpha + 255 * (255 - alpha)) / 255) as u8;
                 pixels.push([blend(chunk[0]), blend(chunk[1]), blend(chunk[2])]);
             }
         }
@@ -112,8 +111,8 @@ fn resize(image: &Image, width: u32) -> Image {
 }
 
 fn is_ink(pixel: [u8; 3]) -> bool {
-    let luminance = (u32::from(pixel[0]) * 299 + u32::from(pixel[1]) * 587 + u32::from(pixel[2]) * 114)
-        / 1000;
+    let luminance =
+        (u32::from(pixel[0]) * 299 + u32::from(pixel[1]) * 587 + u32::from(pixel[2]) * 114) / 1000;
     luminance < 200
 }
 
@@ -151,7 +150,9 @@ fn collect_pages(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let ours = args.next().ok_or("missing our render directory")?;
-    let theirs = args.next().ok_or("missing the reference render directory")?;
+    let theirs = args
+        .next()
+        .ok_or("missing the reference render directory")?;
     let width: u32 = args
         .next()
         .map(|value| value.parse::<u32>())
@@ -211,7 +212,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     println!("\nworst pages by mean absolute error:");
     for (page, mae, only_ours, only_theirs) in scores.iter().take(10) {
-        println!("  page {page}: mae {mae:.2}, ink only ours {only_ours:.2}%, only theirs {only_theirs:.2}%");
+        println!(
+            "  page {page}: mae {mae:.2}, ink only ours {only_ours:.2}%, only theirs {only_theirs:.2}%"
+        );
     }
     Ok(())
 }

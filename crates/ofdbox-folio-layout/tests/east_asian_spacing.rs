@@ -122,7 +122,10 @@ fn no_gap_between_two_characters_of_one_script() {
     };
     for (first, second) in [("中", "文"), ("A", "B"), ("1", "2"), ("中", "、")] {
         let gap = gap(&font, first, second);
-        assert!(gap.abs() < 0.01, "{first}|{second} should have no gap, measured {gap} mm");
+        assert!(
+            gap.abs() < 0.01,
+            "{first}|{second} should have no gap, measured {gap} mm"
+        );
     }
 }
 

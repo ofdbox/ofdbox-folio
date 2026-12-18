@@ -24,8 +24,9 @@ pub mod text;
 pub mod units;
 
 pub use asset::{
-    AnchorId, AssetId, AttachmentId, FontAsset, ImageAsset, ImageEffect, ImageFormat, ResourceStore,
-    TemplateId, apply_image_effects, apply_image_mask, detect_image_format, image_dimensions,
+    AnchorId, AssetId, AttachmentId, FontAsset, ImageAsset, ImageEffect, ImageFormat,
+    ResourceStore, TemplateId, apply_image_effects, apply_image_mask, detect_image_format,
+    image_dimensions,
 };
 pub use composed::{
     Autofit, BoxWrap, ComposedDocument, ComposedError, ComposedGroup, ComposedImage, ComposedItem,
@@ -42,8 +43,7 @@ pub use flow::{
     Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, NamedStyle, Note, NoteKind,
     NoteRef, PageSetup, ParaStyle, Paragraph, PositionFrom, Row, RowHeightRule, Section,
     StyleSheet, TabAlign, TabLeader, TabStop, Table, TableBorders, TableWidth, TextOutline,
-    TextRun, TextStyle,
-    TocBlock, TocStyle, VMerge, VerticalAlign, WrapMode,
+    TextRun, TextStyle, TocBlock, TocStyle, VMerge, VerticalAlign, WrapMode,
 };
 pub use font::{FontError, FontProvider, FontRequest, extract_truetype_face, subset_truetype};
 pub use geometry::{Matrix, Point, Rect, Rotation, Size};

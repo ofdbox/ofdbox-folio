@@ -72,7 +72,9 @@ fn presentation(slides: &[(&str, &str)], size: &str) -> String {
 fn presentation_rels(slides: &[(&str, &str)]) -> String {
     let entries: String = slides
         .iter()
-        .map(|(rel, target)| format!(r#"<Relationship Id="{rel}" Type="{SLIDE}" Target="{target}"/>"#))
+        .map(|(rel, target)| {
+            format!(r#"<Relationship Id="{rel}" Type="{SLIDE}" Target="{target}"/>"#)
+        })
         .collect();
     format!(
         r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{entries}</Relationships>"#
@@ -80,9 +82,7 @@ fn presentation_rels(slides: &[(&str, &str)]) -> String {
 }
 
 fn slide() -> String {
-    format!(
-        r#"<p:sld xmlns:p="{PRESENTATIONML}"><p:cSld><p:spTree/></p:cSld></p:sld>"#
-    )
+    format!(r#"<p:sld xmlns:p="{PRESENTATIONML}"><p:cSld><p:spTree/></p:cSld></p:sld>"#)
 }
 
 fn deck(slides: &[(&str, &str)], size: &str) -> Vec<u8> {
@@ -109,10 +109,7 @@ fn deck(slides: &[(&str, &str)], size: &str) -> Vec<u8> {
 
 fn two_slides() -> Vec<u8> {
     deck(
-        &[
-            ("rId2", "slides/slide1.xml"),
-            ("rId3", "slides/slide2.xml"),
-        ],
+        &[("rId2", "slides/slide1.xml"), ("rId3", "slides/slide2.xml")],
         r#"<p:sldSz cx="12192000" cy="6858000"/>"#,
     )
 }
@@ -132,13 +129,25 @@ fn reads_the_slide_list_and_the_page_geometry() {
     assert_eq!(document.pages.len(), 2);
     assert!(document.validate().is_ok());
     for page in &document.pages {
-        assert!((page.size.width - 338.666_666).abs() < 0.001, "{}", page.size.width);
-        assert!((page.size.height - 190.5).abs() < 0.001, "{}", page.size.height);
+        assert!(
+            (page.size.width - 338.666_666).abs() < 0.001,
+            "{}",
+            page.size.width
+        );
+        assert!(
+            (page.size.height - 190.5).abs() < 0.001,
+            "{}",
+            page.size.height
+        );
         assert!(page.items.is_empty());
     }
     assert_eq!(document.pages[0].label.as_deref(), Some("1"));
     assert_eq!(document.pages[1].label.as_deref(), Some("2"));
-    assert!(document.report.is_empty(), "{:?}", document.report.diagnostics);
+    assert!(
+        document.report.is_empty(),
+        "{:?}",
+        document.report.diagnostics
+    );
 }
 
 #[test]
@@ -161,10 +170,7 @@ fn an_unreadable_package_is_rejected() {
 #[test]
 fn a_missing_slide_part_keeps_the_page_and_reports_it() {
     // The second slide is declared but its part is not in the package.
-    let slides = [
-        ("rId2", "slides/slide1.xml"),
-        ("rId3", "slides/absent.xml"),
-    ];
+    let slides = [("rId2", "slides/slide1.xml"), ("rId3", "slides/absent.xml")];
     let parts: Vec<(String, String)> = vec![
         ("_rels/.rels".to_owned(), root_rels()),
         (
@@ -270,7 +276,10 @@ fn deck_with_slides(bodies: &[String], size: &str) -> Vec<u8> {
         .collect();
     let mut parts: Vec<(String, String)> = vec![
         ("_rels/.rels".to_owned(), root_rels()),
-        ("ppt/presentation.xml".to_owned(), presentation(&pairs, size)),
+        (
+            "ppt/presentation.xml".to_owned(),
+            presentation(&pairs, size),
+        ),
         (
             "ppt/_rels/presentation.xml.rels".to_owned(),
             presentation_rels(&pairs),
@@ -316,11 +325,13 @@ fn slide_shapes_reach_the_fixed_page() {
         ofdbox_folio_ir::Element::Path(path) => {
             assert_eq!(
                 path.fill,
-                Some(ofdbox_folio_ir::Paint::Color(ofdbox_folio_ir::Rgba::from_rgb(
-                    0x1F, 0x4E, 0x79
-                )))
+                Some(ofdbox_folio_ir::Paint::Color(
+                    ofdbox_folio_ir::Rgba::from_rgb(0x1F, 0x4E, 0x79)
+                ))
             );
-            let origin = path.transform.transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
+            let origin = path
+                .transform
+                .transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
             assert!((origin.x - 25.4).abs() < 1e-6, "x = {}", origin.x);
             assert!((origin.y - 12.7).abs() < 1e-6, "y = {}", origin.y);
         }
@@ -353,9 +364,9 @@ fn a_negative_shape_offset_keeps_its_place() {
     let elements = &fixed.pages[0].content.root.children;
     match &elements[0] {
         ofdbox_folio_ir::Element::Path(path) => {
-            let origin =
-                path.transform
-                    .transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
+            let origin = path
+                .transform
+                .transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
             assert!((origin.x + 25.4).abs() < 1e-6, "x = {}", origin.x);
             assert!((origin.y + 12.7).abs() < 1e-6, "y = {}", origin.y);
         }
@@ -385,7 +396,9 @@ fn a_slide_group_scales_its_children() {
         ofdbox_folio_ir::Element::Path(path) => {
             // The child sits at 1 in inside the child space, and the group doubles
             // it, so its local origin lands at 2 in.
-            let origin = path.transform.transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
+            let origin = path
+                .transform
+                .transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
             assert!((origin.x - 50.8).abs() < 1e-6, "x = {}", origin.x);
         }
         other => panic!("expected a grouped path, got {other:?}"),
@@ -438,9 +451,7 @@ fn a_scaled_group_keeps_text_at_its_authored_size() {
 
 #[test]
 fn a_slide_with_a_picture_is_reported() {
-    let body = shape_slide(
-        r#"<p:pic><p:nvPicPr/><p:blipFill/><p:spPr/></p:pic>"#,
-    );
+    let body = shape_slide(r#"<p:pic><p:nvPicPr/><p:blipFill/><p:spPr/></p:pic>"#);
     let bytes = deck_with_slides(&[body], r#"<p:sldSz cx="12192000" cy="6858000"/>"#);
     let document = read(&bytes, &PptxReadOptions::default()).expect("read");
     assert!(document.pages[0].items.is_empty());
@@ -462,8 +473,7 @@ fn picture_body(xfrm: &str, blip_fill: &str) -> String {
     )
 }
 
-const IMAGE_REL: &str =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+const IMAGE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
 
 fn picture_deck(body: &str, with_media: bool) -> Vec<u8> {
     let slide_rels = format!(
@@ -512,7 +522,12 @@ fn pictures_reach_the_fixed_page() {
     );
     let bytes = picture_deck(&body, true);
     let document = read(&bytes, &PptxReadOptions::default()).expect("read");
-    assert_eq!(document.pages[0].items.len(), 1, "{:?}", document.pages[0].items);
+    assert_eq!(
+        document.pages[0].items.len(),
+        1,
+        "{:?}",
+        document.pages[0].items
+    );
     assert_eq!(document.resources.image_count(), 1);
 
     let fixed = ofdbox_folio_layout::layout_composed(&document, &mut NoFonts).expect("typeset");
@@ -521,7 +536,9 @@ fn pictures_reach_the_fixed_page() {
     assert_eq!(elements.len(), 1);
     match &elements[0] {
         ofdbox_folio_ir::Element::Image(image) => {
-            let origin = image.transform.transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
+            let origin = image
+                .transform
+                .transform_point(ofdbox_folio_ir::Point::new(0.0, 0.0));
             assert!((origin.x - 25.4).abs() < 1e-6, "x = {}", origin.x);
             assert!((origin.y - 25.4).abs() < 1e-6, "y = {}", origin.y);
             assert!((image.rect.width - 50.8).abs() < 1e-6);
@@ -548,7 +565,10 @@ fn a_cropped_picture_is_clipped_to_its_box() {
         ofdbox_folio_ir::Element::Group(group) => {
             assert!(group.clip.is_some(), "the crop needs a clip");
             assert_eq!(group.children.len(), 1);
-            assert!(matches!(&group.children[0], ofdbox_folio_ir::Element::Image(_)));
+            assert!(matches!(
+                &group.children[0],
+                ofdbox_folio_ir::Element::Image(_)
+            ));
         }
         other => panic!("expected a clipped group, got {other:?}"),
     }
@@ -573,7 +593,11 @@ fn a_negative_crop_insets_the_picture_inside_its_box() {
             match &group.children[0] {
                 ofdbox_folio_ir::Element::Image(image) => {
                     // 25.4 mm / 1.5: the picture is inset inside its 25.4 mm box.
-                    assert!((image.rect.width - 25.4 / 1.5).abs() < 1e-6, "{:?}", image.rect);
+                    assert!(
+                        (image.rect.width - 25.4 / 1.5).abs() < 1e-6,
+                        "{:?}",
+                        image.rect
+                    );
                     assert!(image.transform.e > 0.0, "x = {}", image.transform.e);
                 }
                 other => panic!("expected an image, got {other:?}"),
@@ -785,7 +809,10 @@ fn themed_deck(slide_body: &str, with_theme: bool) -> Vec<u8> {
                 .as_bytes()
                 .to_vec(),
         ));
-        parts.push(("ppt/theme/theme1.xml".to_owned(), THEME_PART.as_bytes().to_vec()));
+        parts.push((
+            "ppt/theme/theme1.xml".to_owned(),
+            THEME_PART.as_bytes().to_vec(),
+        ));
     }
     let owned: Vec<(&str, &[u8])> = parts
         .iter()
@@ -980,17 +1007,38 @@ fn layout_deck() -> Vec<u8> {
 #[test]
 fn a_slide_inherits_its_placeholder_placement_from_the_layout() {
     let document = read(&layout_deck(), &PptxReadOptions::default()).expect("read");
-    assert_eq!(document.pages[0].items.len(), 3, "{:?}", document.pages[0].items);
+    assert_eq!(
+        document.pages[0].items.len(),
+        3,
+        "{:?}",
+        document.pages[0].items
+    );
     // The master's shape paints first, then the layout's, then the slide's.
     let ofdbox_folio_ir::ComposedItem::Shape(title) = &document.pages[0].items[2] else {
         panic!("expected the title shape");
     };
     // Placement comes from the layout: (1 in, 0.5 in), 12 in by 1.25 in.
-    assert!((title.transform.e - 25.4).abs() < 1e-6, "x = {}", title.transform.e);
-    assert!((title.transform.f - 12.7).abs() < 1e-6, "y = {}", title.transform.f);
+    assert!(
+        (title.transform.e - 25.4).abs() < 1e-6,
+        "x = {}",
+        title.transform.e
+    );
+    assert!(
+        (title.transform.f - 12.7).abs() < 1e-6,
+        "y = {}",
+        title.transform.f
+    );
     let text = title.text.as_ref().expect("the title carries text");
-    assert!((text.extent.width - 304.8).abs() < 1e-6, "{}", text.extent.width);
-    assert!((text.extent.height - 31.75).abs() < 1e-6, "{}", text.extent.height);
+    assert!(
+        (text.extent.width - 304.8).abs() < 1e-6,
+        "{}",
+        text.extent.width
+    );
+    assert!(
+        (text.extent.height - 31.75).abs() < 1e-6,
+        "{}",
+        text.extent.height
+    );
 }
 
 #[test]
@@ -1095,10 +1143,21 @@ fn a_smartart_diagram_is_drawn_from_its_stored_drawing() {
     let bytes = package_parts(&owned);
     let document = read(&bytes, &PptxReadOptions::default()).expect("read");
     let ofdbox_folio_ir::ComposedItem::Group(group) = &document.pages[0].items[0] else {
-        panic!("expected the diagram group, got {:?}", document.pages[0].items);
+        panic!(
+            "expected the diagram group, got {:?}",
+            document.pages[0].items
+        );
     };
-    assert!((group.transform.e - 25.4).abs() < 1e-6, "{:?}", group.transform);
-    assert!((group.transform.f - 12.7).abs() < 1e-6, "{:?}", group.transform);
+    assert!(
+        (group.transform.e - 25.4).abs() < 1e-6,
+        "{:?}",
+        group.transform
+    );
+    assert!(
+        (group.transform.f - 12.7).abs() < 1e-6,
+        "{:?}",
+        group.transform
+    );
     let ofdbox_folio_ir::ComposedItem::Shape(shape) = &group.children[0] else {
         panic!("expected a diagram shape");
     };
@@ -1190,7 +1249,10 @@ fn a_slideless_deck_typesets_into_fixed_pages() {
     let document = read(&two_slides(), &PptxReadOptions::default()).expect("read");
     let fixed = ofdbox_folio_layout::layout_composed(&document, &mut NoFonts).expect("typeset");
     assert_eq!(fixed.pages.len(), 2);
-    assert_eq!(fixed.pages[0].info.media_box.width, document.pages[0].size.width);
+    assert_eq!(
+        fixed.pages[0].info.media_box.width,
+        document.pages[0].size.width
+    );
     assert_eq!(fixed.pages[1].info.label.as_deref(), Some("2"));
 }
 
@@ -1271,6 +1333,9 @@ fn a_table_typesets_its_cell_text() {
     let fixed = ofdbox_folio_layout::layout_composed(&document, &mut fonts).expect("typeset");
     let text = fixed.pages[0].text.plain_text();
     for expected in ["Quarter", "Revenue", "Merged"] {
-        assert!(text.contains(expected), "{expected} is missing from {text:?}");
+        assert!(
+            text.contains(expected),
+            "{expected} is missing from {text:?}"
+        );
     }
 }

@@ -296,7 +296,8 @@ pub fn apply_image_effects(rgba: &mut [u8], effects: &[ImageEffect]) {
                     contrast,
                 } => {
                     let shift = |value: f64| {
-                        ((value / 255.0 - 0.5) * (1.0 + contrast) + 0.5 + brightness).clamp(0.0, 1.0)
+                        ((value / 255.0 - 0.5) * (1.0 + contrast) + 0.5 + brightness)
+                            .clamp(0.0, 1.0)
                             * 255.0
                     };
                     red = shift(red);
@@ -745,7 +746,7 @@ fn tiff_dimensions(data: &[u8], little_endian: bool) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssetId, FontAsset, ImageAsset, ImageFormat, ImageEffect, ResourceStore, Rgba,
+        AssetId, FontAsset, ImageAsset, ImageEffect, ImageFormat, ResourceStore, Rgba,
         apply_image_effects, apply_image_mask, detect_image_format, image_dimensions,
     };
     use std::sync::Arc;

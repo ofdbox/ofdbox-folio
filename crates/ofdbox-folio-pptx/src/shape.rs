@@ -109,8 +109,7 @@ pub(crate) struct ParseCtx {
 impl ParseCtx {
     /// Record a warning.
     pub fn warn(&mut self, code: DiagnosticCode, message: impl Into<String>) {
-        self.diagnostics
-            .push(Diagnostic::warning(code, message));
+        self.diagnostics.push(Diagnostic::warning(code, message));
     }
 
     /// Turn the accumulated counters into one diagnostic per category.
@@ -139,11 +138,7 @@ impl ParseCtx {
             );
         }
         if !self.skipped_presets.is_empty() {
-            let names: Vec<&str> = self
-                .skipped_presets
-                .iter()
-                .map(String::as_str)
-                .collect();
+            let names: Vec<&str> = self.skipped_presets.iter().map(String::as_str).collect();
             self.warn(
                 DiagnosticCode::Approximation,
                 format!(
@@ -256,8 +251,7 @@ impl ParseCtx {
                 ),
             );
         }
-        let decorations =
-            self.highlighted_runs + self.text_outline_runs + self.text_effect_runs;
+        let decorations = self.highlighted_runs + self.text_outline_runs + self.text_effect_runs;
         if decorations > 0 {
             self.warn(
                 DiagnosticCode::Paint,
@@ -399,7 +393,8 @@ impl Xfrm {
 
     /// The matrix from a group's child space to the group's own parent.
     pub fn group_matrix(&self) -> Matrix {
-        let (Some(child_offset), Some(child_extent)) = (self.child_offset, self.child_extent) else {
+        let (Some(child_offset), Some(child_extent)) = (self.child_offset, self.child_extent)
+        else {
             return self.matrix();
         };
         let scale_x = if child_extent.width > 0.0 {
@@ -463,11 +458,7 @@ enum CustomCommand {
 
 impl CustomPath {
     /// Append this path's commands to `builder`, scaled into `extent`.
-    fn append_to(
-        &self,
-        builder: &mut ofdbox_folio_ir::PathBuilder,
-        extent: Size,
-    ) {
+    fn append_to(&self, builder: &mut ofdbox_folio_ir::PathBuilder, extent: Size) {
         let sx = if self.width > 0.0 {
             extent.width / self.width
         } else {
@@ -494,10 +485,7 @@ impl CustomPath {
                     );
                 }
                 CustomCommand::QuadTo(cx, cy, x, y) => {
-                    builder.quad_to(
-                        Point::new(cx * sx, cy * sy),
-                        Point::new(x * sx, y * sy),
-                    );
+                    builder.quad_to(Point::new(cx * sx, cy * sy), Point::new(x * sx, y * sy));
                 }
                 CustomCommand::Close => {
                     builder.close();
@@ -555,7 +543,10 @@ impl GeometryKind {
                 let mut path = Path::new();
                 path.move_to(Point::new(0.0, 0.0));
                 path.line_to(Point::new(width, height));
-                (ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)), false)
+                (
+                    ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)),
+                    false,
+                )
             }
             Self::Unsupported(_) => (ofdbox_folio_ir::Geometry::Rect(rect), true),
             Self::Custom(paths) => {
@@ -570,11 +561,15 @@ impl GeometryKind {
                     (ofdbox_folio_ir::Geometry::Path(Arc::new(path)), false)
                 }
             }
-            Self::Preset { name, adjust } => match crate::preset::build(name, width, height, adjust)
-            {
-                Some(path) => (ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)), false),
-                None => (ofdbox_folio_ir::Geometry::Rect(rect), true),
-            },
+            Self::Preset { name, adjust } => {
+                match crate::preset::build(name, width, height, adjust) {
+                    Some(path) => (
+                        ofdbox_folio_ir::Geometry::Path(std::sync::Arc::new(path)),
+                        false,
+                    ),
+                    None => (ofdbox_folio_ir::Geometry::Rect(rect), true),
+                }
+            }
         }
     }
 }
@@ -632,12 +627,7 @@ impl FillSpec {
 /// in the pixels its renderer produces), while the IR's radial gradient is
 /// linear in the distance. The ramp is therefore resampled over the distance so
 /// that the squared parameter is drawn as a piecewise-linear one.
-fn radial_gradient(
-    stops: &[GradientStop],
-    extent: Size,
-    focus_x: f64,
-    focus_y: f64,
-) -> Paint {
+fn radial_gradient(stops: &[GradientStop], extent: Size, focus_x: f64, focus_y: f64) -> Paint {
     let width = extent.width.max(0.0);
     let height = extent.height.max(0.0);
     let centre = Point::new(focus_x * width, focus_y * height);
@@ -686,9 +676,8 @@ fn stop_color(stops: &[GradientStop], offset: f64) -> Rgba {
             } else {
                 (offset - from.offset) / span
             };
-            let mix = |a: u8, b: u8| {
-                (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8
-            };
+            let mix =
+                |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
             return Rgba::new(
                 mix(from.color.r, to.color.r),
                 mix(from.color.g, to.color.g),
@@ -732,7 +721,14 @@ pub(crate) struct ShapeProperties {
 
 impl ShapeProperties {
     /// Convert into the three pieces of a composed shape.
-    pub fn build(&self) -> (ofdbox_folio_ir::Geometry, Option<Paint>, Option<StrokePaint>, bool) {
+    pub fn build(
+        &self,
+    ) -> (
+        ofdbox_folio_ir::Geometry,
+        Option<Paint>,
+        Option<StrokePaint>,
+        bool,
+    ) {
         let fill = self.fill.as_ref().map(|fill| fill.build(self.xfrm.extent));
         let stroke = self.stroke.clone();
         let (geometry, approximated) = match &self.geometry {
@@ -823,9 +819,9 @@ pub(crate) fn parse_fill(
     has_children: bool,
 ) -> Result<Option<FillSpec>, PptxError> {
     match element.local_name().as_ref() {
-        "solidFill" => Ok(
-            parse_solid_fill(reader, ctx, element, has_children)?.map(FillSpec::Solid),
-        ),
+        "solidFill" => {
+            Ok(parse_solid_fill(reader, ctx, element, has_children)?.map(FillSpec::Solid))
+        }
         "gradFill" => parse_gradient_fill(reader, ctx, element, has_children),
         "noFill" | "grpFill" => {
             if has_children {
@@ -878,7 +874,9 @@ pub(crate) fn parse_effect_list(
             },
             quick_xml::events::Event::End(_) => return Ok(shadow),
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("a:effectLst has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "a:effectLst has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -914,7 +912,9 @@ fn parse_outer_shadow(
                 }
                 quick_xml::events::Event::End(_) => break,
                 quick_xml::events::Event::Eof => {
-                    return Err(PptxError::Structure("a:outerShdw has no end tag".to_owned()));
+                    return Err(PptxError::Structure(
+                        "a:outerShdw has no end tag".to_owned(),
+                    ));
                 }
                 _ => {}
             }
@@ -980,13 +980,8 @@ fn parse_background_properties(
                     background = fill.map(|fill| PageBackground::Paint(fill.build(page_size)));
                 }
                 "blipFill" => {
-                    background = parse_background_picture(
-                        reader,
-                        ctx,
-                        true,
-                        resolve_image,
-                        page_size,
-                    )?;
+                    background =
+                        parse_background_picture(reader, ctx, true, resolve_image, page_size)?;
                 }
                 _ => skip_element(reader, &element)?,
             },
@@ -1019,7 +1014,14 @@ fn parse_background_picture(
     let mut alpha = 1.0_f32;
     let mut effects: Vec<ofdbox_folio_ir::ImageEffect> = Vec::new();
     if has_children {
-        crate::slide::parse_blip_fill(reader, ctx, &mut embed, &mut crop, &mut alpha, &mut effects)?;
+        crate::slide::parse_blip_fill(
+            reader,
+            ctx,
+            &mut embed,
+            &mut crop,
+            &mut alpha,
+            &mut effects,
+        )?;
     }
     let Some(embed) = embed else {
         ctx.warn(
@@ -1115,7 +1117,11 @@ pub(crate) fn parse_duotone_effect(
             }
         }
     }
-    Ok(colors.as_slice().first().zip(colors.get(1)).map(|(dark, light)| (*dark, *light)))
+    Ok(colors
+        .as_slice()
+        .first()
+        .zip(colors.get(1))
+        .map(|(dark, light)| (*dark, *light)))
 }
 
 /// A `p:bgRef`: the index names a fill in the theme's format scheme, and the
@@ -1207,42 +1213,30 @@ pub(crate) fn parse_xfrm(
                         // Offsets may be negative (pictures pushed past the
                         // slide edge, group child origins).
                         xfrm.offset = Point::new(
-                            attr_f64(&child, "x").map_or(0.0, |value| {
-                                emu_to_mm(value as i64)
-                            }),
-                            attr_f64(&child, "y").map_or(0.0, |value| {
-                                emu_to_mm(value as i64)
-                            }),
+                            attr_f64(&child, "x").map_or(0.0, |value| emu_to_mm(value as i64)),
+                            attr_f64(&child, "y").map_or(0.0, |value| emu_to_mm(value as i64)),
                         );
                     }
                     "ext" => {
                         xfrm.extent = Size::new(
-                            attr_u64(&child, "cx").map_or(0.0, |value| {
-                                emu_to_mm(i64::try_from(value).unwrap_or(0))
-                            }),
-                            attr_u64(&child, "cy").map_or(0.0, |value| {
-                                emu_to_mm(i64::try_from(value).unwrap_or(0))
-                            }),
+                            attr_u64(&child, "cx")
+                                .map_or(0.0, |value| emu_to_mm(i64::try_from(value).unwrap_or(0))),
+                            attr_u64(&child, "cy")
+                                .map_or(0.0, |value| emu_to_mm(i64::try_from(value).unwrap_or(0))),
                         );
                     }
                     "chOff" => {
                         xfrm.child_offset = Some(Point::new(
-                            attr_f64(&child, "x").map_or(0.0, |value| {
-                                emu_to_mm(value as i64)
-                            }),
-                            attr_f64(&child, "y").map_or(0.0, |value| {
-                                emu_to_mm(value as i64)
-                            }),
+                            attr_f64(&child, "x").map_or(0.0, |value| emu_to_mm(value as i64)),
+                            attr_f64(&child, "y").map_or(0.0, |value| emu_to_mm(value as i64)),
                         ));
                     }
                     "chExt" => {
                         xfrm.child_extent = Some(Size::new(
-                            attr_u64(&child, "cx").map_or(0.0, |value| {
-                                emu_to_mm(i64::try_from(value).unwrap_or(0))
-                            }),
-                            attr_u64(&child, "cy").map_or(0.0, |value| {
-                                emu_to_mm(i64::try_from(value).unwrap_or(0))
-                            }),
+                            attr_u64(&child, "cx")
+                                .map_or(0.0, |value| emu_to_mm(i64::try_from(value).unwrap_or(0))),
+                            attr_u64(&child, "cy")
+                                .map_or(0.0, |value| emu_to_mm(i64::try_from(value).unwrap_or(0))),
                         ));
                     }
                     _ => {}
@@ -1338,10 +1332,7 @@ fn parse_guide_list(
     }
 }
 
-fn record_guide(
-    element: &quick_xml::events::BytesStart<'_>,
-    guides: &mut HashMap<String, String>,
-) {
+fn record_guide(element: &quick_xml::events::BytesStart<'_>, guides: &mut HashMap<String, String>) {
     if let (Some(name), Some(formula)) = (attr(element, "name"), attr(element, "fmla")) {
         guides.insert(name, formula);
     }
@@ -1475,10 +1466,8 @@ fn parse_path_commands(
                             "arcTo" => {
                                 let start = st_ang.to_radians();
                                 let sweep = sw_ang.to_radians();
-                                let centre = (
-                                    current.0 - wr * start.cos(),
-                                    current.1 - hr * start.sin(),
-                                );
+                                let centre =
+                                    (current.0 - wr * start.cos(), current.1 - hr * start.sin());
                                 let steps = ((sweep.abs() / std::f64::consts::FRAC_PI_2).ceil()
                                     as usize)
                                     .clamp(1, 16);
@@ -1486,14 +1475,10 @@ fn parse_path_commands(
                                 let mut angle = start;
                                 for _ in 0..steps {
                                     let next = angle + delta;
-                                    let p0 = (
-                                        centre.0 + wr * angle.cos(),
-                                        centre.1 + hr * angle.sin(),
-                                    );
-                                    let p1 = (
-                                        centre.0 + wr * next.cos(),
-                                        centre.1 + hr * next.sin(),
-                                    );
+                                    let p0 =
+                                        (centre.0 + wr * angle.cos(), centre.1 + hr * angle.sin());
+                                    let p1 =
+                                        (centre.0 + wr * next.cos(), centre.1 + hr * next.sin());
                                     let alpha = 4.0 / 3.0 * ((next - angle) / 4.0).tan();
                                     let c1 = (
                                         p0.0 - alpha * wr * angle.sin(),
@@ -1770,7 +1755,9 @@ pub(crate) fn parse_solid_fill(
             }
             quick_xml::events::Event::End(_) => return Ok(None),
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("a:solidFill has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "a:solidFill has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -1780,7 +1767,9 @@ pub(crate) fn parse_solid_fill(
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::End(_) => break,
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("a:solidFill has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "a:solidFill has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -1813,7 +1802,10 @@ fn parse_gradient_fill(
                 }
                 "path" => {
                     radial = Some((0.5, 0.5));
-                    if attr(&child, "path").as_deref().is_some_and(|kind| kind != "circle") {
+                    if attr(&child, "path")
+                        .as_deref()
+                        .is_some_and(|kind| kind != "circle")
+                    {
                         ctx.warn(
                             DiagnosticCode::Approximation,
                             "a rectangular or shape gradient path is drawn as a circular one",
@@ -1980,8 +1972,8 @@ fn parse_color(
                     match name.as_str() {
                         "alpha" | "alphaMod" | "alphaOff" | "lumMod" | "lumOff" | "satMod"
                         | "satOff" | "hueMod" | "hueOff" | "tint" | "shade" => {
-                            if let Some(value) = attr_u64(&child, "val")
-                                .and_then(|value| i64::try_from(value).ok())
+                            if let Some(value) =
+                                attr_u64(&child, "val").and_then(|value| i64::try_from(value).ok())
                             {
                                 *color = apply_color_transform(*color, &name, value);
                             }
@@ -1995,7 +1987,9 @@ fn parse_color(
             }
             quick_xml::events::Event::End(_) => return Ok(color),
             quick_xml::events::Event::Eof => {
-                return Err(PptxError::Structure("colour element has no end tag".to_owned()));
+                return Err(PptxError::Structure(
+                    "colour element has no end tag".to_owned(),
+                ));
             }
             _ => {}
         }
@@ -2061,9 +2055,8 @@ pub(crate) fn parse_line(
     element: &quick_xml::events::BytesStart<'_>,
     has_children: bool,
 ) -> Result<Option<StrokePaint>, PptxError> {
-    let width = attr_u64(element, "w").map_or(0.0, |value| {
-        emu_to_mm(i64::try_from(value).unwrap_or(0))
-    });
+    let width =
+        attr_u64(element, "w").map_or(0.0, |value| emu_to_mm(i64::try_from(value).unwrap_or(0)));
     if width <= 0.0 {
         // A line of zero width paints nothing.
         if has_children {
@@ -2438,7 +2431,8 @@ mod tests {
                </a:gsLst><a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path></a:gradFill></p:spPr>"#,
         );
         let fill = properties.fill.expect("fill");
-        let ofdbox_folio_ir::Paint::RadialGradient(radial) = fill.build(Size::new(50.8, 25.4)) else {
+        let ofdbox_folio_ir::Paint::RadialGradient(radial) = fill.build(Size::new(50.8, 25.4))
+        else {
             panic!("expected a radial gradient");
         };
         // The focus is the centre, so the farthest corner is
@@ -2470,9 +2464,8 @@ mod tests {
 
     #[test]
     fn theme_colours_are_counted_not_invented() {
-        let (properties, mut ctx) = parse(
-            r#"<p:spPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:spPr>"#,
-        );
+        let (properties, mut ctx) =
+            parse(r#"<p:spPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:spPr>"#);
         assert!(properties.fill.is_none());
         assert_eq!(ctx.theme_colours, 1);
         ctx.finish();

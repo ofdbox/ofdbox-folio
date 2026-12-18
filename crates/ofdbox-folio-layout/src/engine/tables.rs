@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use super::*;
 use super::scripts;
+use super::*;
 
 /// Per-cell bookkeeping for vertical alignment.
 struct CellAlignMetrics {
@@ -1124,7 +1124,8 @@ impl<'a> Engine<'a> {
     ) -> LaidParagraph {
         let style = self.resolve_paragraph_style(&paragraph.style);
         let page_number = self.page_number();
-        let (mut pieces, links, images) = self.measure_paragraph(paragraph, page_number, total_pages);
+        let (mut pieces, links, images) =
+            self.measure_paragraph(paragraph, page_number, total_pages);
         let content = self.content_width();
         // Break lines against the full width here; paragraphs that overlap a
         // floating object are re-laid out line by line by
@@ -1950,50 +1951,46 @@ impl<'a> Engine<'a> {
     }
 
     /// Give tab pieces the width they advance on the first line, so line breaking
-/// and justification see the same left tab stops the emission uses. Tabs
-/// aligned right, centre or on a decimal keep zero width: their content is
-/// placed against the stop rather than after it.
-fn apply_tab_widths(
-    pieces: &mut [Piece],
-    style: &ParaStyle,
-    indent_left: f64,
-    default_step: f64,
-) {
-    let mut x = indent_left + style.first_line_indent.to_mm();
-    for piece in pieces {
-        if piece.ch == '\n' {
-            x = indent_left;
-            continue;
-        }
-        if !piece.is_tab() {
-            x += piece.width;
-            continue;
-        }
-        let default_step = if piece.marker_tab {
-            12.5
-        } else {
-            default_step
-        };
-        let stop = style
-            .tabs
-            .iter()
-            .filter(|stop| stop.position.to_mm() > x + 0.01)
-            .min_by(|a, b| a.position.cmp(&b.position));
-        let (target, align) = match stop {
-            Some(stop) => (stop.position.to_mm(), stop.align),
-            None => {
-                let next = ((x / default_step).floor() + 1.0) * default_step;
-                (next, TabAlign::Left)
+    /// and justification see the same left tab stops the emission uses. Tabs
+    /// aligned right, centre or on a decimal keep zero width: their content is
+    /// placed against the stop rather than after it.
+    fn apply_tab_widths(
+        pieces: &mut [Piece],
+        style: &ParaStyle,
+        indent_left: f64,
+        default_step: f64,
+    ) {
+        let mut x = indent_left + style.first_line_indent.to_mm();
+        for piece in pieces {
+            if piece.ch == '\n' {
+                x = indent_left;
+                continue;
             }
-        };
-        if align == TabAlign::Left && target > x {
-            piece.width = target - x;
-            x = target;
+            if !piece.is_tab() {
+                x += piece.width;
+                continue;
+            }
+            let default_step = if piece.marker_tab { 12.5 } else { default_step };
+            let stop = style
+                .tabs
+                .iter()
+                .filter(|stop| stop.position.to_mm() > x + 0.01)
+                .min_by(|a, b| a.position.cmp(&b.position));
+            let (target, align) = match stop {
+                Some(stop) => (stop.position.to_mm(), stop.align),
+                None => {
+                    let next = ((x / default_step).floor() + 1.0) * default_step;
+                    (next, TabAlign::Left)
+                }
+            };
+            if align == TabAlign::Left && target > x {
+                piece.width = target - x;
+                x = target;
+            }
         }
     }
-}
 
-/// Draw the tab leader.
+    /// Draw the tab leader.
     pub(crate) fn draw_leader(
         &mut self,
         leader: TabLeader,

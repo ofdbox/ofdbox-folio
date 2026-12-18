@@ -1090,5 +1090,8 @@ fn small_matrix_scales_keep_relative_precision() {
     scene.root.children.push(Element::Group(group));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
-    assert!(text.contains("0.0069403"), "small transform scale lost precision");
+    assert!(
+        text.contains("0.0069403"),
+        "small transform scale lost precision"
+    );
 }

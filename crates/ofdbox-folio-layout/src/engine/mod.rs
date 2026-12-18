@@ -262,13 +262,8 @@ fn layout_with_inner(
     let mut last = None;
     let mut stable = false;
     for _ in 0..4 {
-        let (fixed, headings, result) =
-            Engine::new_with_wrap(document, options.clone(), no_wrap).run(
-                fonts,
-                total_pages,
-                toc_entries.clone(),
-                float_plan.clone(),
-            );
+        let (fixed, headings, result) = Engine::new_with_wrap(document, options.clone(), no_wrap)
+            .run(fonts, total_pages, toc_entries.clone(), float_plan.clone());
         let next_plan = result.plan;
         let next_entries: Option<Vec<TocEntry>> = needs_toc.then(|| {
             headings

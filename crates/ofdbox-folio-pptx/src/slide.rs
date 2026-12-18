@@ -212,8 +212,7 @@ pub(crate) struct MetafilePicture {
 ///
 /// The resolver lives in [`crate::presentation`], which owns the package; the
 /// error string is user-facing and ends up in a diagnostic.
-pub(crate) type ImageResolver<'a> =
-    &'a mut dyn FnMut(PartRequest<'_>) -> Result<Part, String>;
+pub(crate) type ImageResolver<'a> = &'a mut dyn FnMut(PartRequest<'_>) -> Result<Part, String>;
 
 /// What one slide part contributes to its composed page.
 pub(crate) struct SlideContent {
@@ -275,8 +274,7 @@ pub(crate) fn read(
                     );
                 }
                 "bg" => {
-                    background =
-                        parse_background(&mut reader, &mut ctx, resolve_image, page_size)?;
+                    background = parse_background(&mut reader, &mut ctx, resolve_image, page_size)?;
                 }
                 "spTree" => parse_shape_tree(
                     &mut reader,
@@ -346,9 +344,7 @@ fn parse_tree_child(
             }
         }
         "grpSp" => {
-            if let Some(item) =
-                parse_group(reader, ctx, depth, element, resolve_image, template)?
-            {
+            if let Some(item) = parse_group(reader, ctx, depth, element, resolve_image, template)? {
                 items.push(item);
             }
         }
@@ -389,9 +385,9 @@ fn parse_shape(
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
                 "nvSpPr" => {
                     reference = parse_placeholder_reference(reader)?;
-                    matched = reference.as_ref().and_then(|(kind, idx)| {
-                        template?.placeholder(kind, idx.as_deref())
-                    });
+                    matched = reference
+                        .as_ref()
+                        .and_then(|(kind, idx)| template?.placeholder(kind, idx.as_deref()));
                 }
                 "spPr" => properties = parse_sp_pr(reader, ctx)?,
                 "style" => style = Some(crate::shape::parse_style_text(reader, ctx)?),
@@ -399,22 +395,21 @@ fn parse_shape(
                     let role = matched
                         .map(|placeholder| placeholder.role)
                         .or_else(|| reference.as_ref().map(|(kind, _)| role_of(kind)));
-                    let role_template: Option<crate::text::TemplateText> =
-                        match (template, role) {
-                            (Some(template), Some(role)) => Some(template.text_for(role).clone()),
-                            // A shape without a placeholder role takes the
-                            // master's `otherStyle`, refined by the
-                            // presentation's `defaultTextStyle`.
-                            (Some(template), None) => {
-                                let other = template.text_for(crate::template::Role::Other);
-                                Some(match &ctx.default_text_style {
-                                    Some(default) => other.merged_with(default),
-                                    None => other.clone(),
-                                })
-                            }
-                            (None, Some(_)) => None,
-                            (None, None) => ctx.default_text_style.clone(),
-                        };
+                    let role_template: Option<crate::text::TemplateText> = match (template, role) {
+                        (Some(template), Some(role)) => Some(template.text_for(role).clone()),
+                        // A shape without a placeholder role takes the
+                        // master's `otherStyle`, refined by the
+                        // presentation's `defaultTextStyle`.
+                        (Some(template), None) => {
+                            let other = template.text_for(crate::template::Role::Other);
+                            Some(match &ctx.default_text_style {
+                                Some(default) => other.merged_with(default),
+                                None => other.clone(),
+                            })
+                        }
+                        (None, Some(_)) => None,
+                        (None, None) => ctx.default_text_style.clone(),
+                    };
                     // The layout or master placeholder's `a:lstStyle` refines the
                     // role's text styles; the shape's own `a:lstStyle` refines
                     // those again inside the text body parser.
@@ -523,9 +518,7 @@ fn parse_non_visual_properties(
 }
 
 /// The `(type, idx)` a `p:ph` declares; the type defaults to `obj`.
-fn placeholder_reference(
-    element: &quick_xml::events::BytesStart<'_>,
-) -> (String, Option<String>) {
+fn placeholder_reference(element: &quick_xml::events::BytesStart<'_>) -> (String, Option<String>) {
     let kind = attr(element, "type").unwrap_or_else(|| "obj".to_owned());
     let idx = attr(element, "idx").filter(|value| !value.is_empty() && value != "0");
     (kind, idx)
@@ -754,7 +747,9 @@ fn compensate_scale(items: &mut [ComposedItem], skip: &[usize], scale_x: f64, sc
             continue;
         }
         match item {
-            ComposedItem::Group(group) => compensate_scale(&mut group.children, &[], scale_x, scale_y),
+            ComposedItem::Group(group) => {
+                compensate_scale(&mut group.children, &[], scale_x, scale_y)
+            }
             ComposedItem::Shape(shape) => {
                 scale_geometry(&mut shape.geometry, scale_x, scale_y);
                 if let Some(text) = &mut shape.text {
@@ -1106,14 +1101,9 @@ pub(crate) fn parse_picture(
     loop {
         match reader.read_event().map_err(xml_error)? {
             quick_xml::events::Event::Start(element) => match element.local_name().as_ref() {
-                "blipFill" => parse_blip_fill(
-                    reader,
-                    ctx,
-                    &mut embed,
-                    &mut crop,
-                    &mut alpha,
-                    &mut effects,
-                )?,
+                "blipFill" => {
+                    parse_blip_fill(reader, ctx, &mut embed, &mut crop, &mut alpha, &mut effects)?
+                }
                 "spPr" => {
                     let properties = parse_sp_pr(reader, ctx)?;
                     xfrm = properties.xfrm;
@@ -1179,9 +1169,7 @@ pub(crate) fn parse_picture(
         return Ok(None);
     }
     Ok(Some(match source {
-        ImageSource::Raster(asset) => {
-            composed_picture(asset, crop.clamped(), alpha, xfrm, shadow)
-        }
+        ImageSource::Raster(asset) => composed_picture(asset, crop.clamped(), alpha, xfrm, shadow),
         ImageSource::Metafile(picture) => {
             metafile_picture(&picture, crop.clamped(), alpha, xfrm, shadow, ctx)
         }
@@ -1254,8 +1242,10 @@ fn metafile_picture(
         children: vec![ComposedItem::Group(ComposedGroup {
             // Draw the uncropped picture at the size it would need and shift it
             // by the crop, inside the clip.
-            transform: scaled(full_width, full_height)
-                .then(Matrix::translate(-crop.left * full_width, -crop.top * full_height)),
+            transform: scaled(full_width, full_height).then(Matrix::translate(
+                -crop.left * full_width,
+                -crop.top * full_height,
+            )),
             clip: None,
             opacity: alpha,
             children: items,
@@ -1378,9 +1368,11 @@ fn read_lum_effect(element: &quick_xml::events::BytesStart<'_>) -> ofdbox_folio_
 }
 
 /// `a:biLevel` on a blip: the luminance threshold, one half by default.
-fn read_bilevel_effect(element: &quick_xml::events::BytesStart<'_>) -> ofdbox_folio_ir::ImageEffect {
-    let threshold = attr_f64(element, "thresh")
-        .map_or(0.5, |value| (value / 100_000.0).clamp(0.0, 1.0));
+fn read_bilevel_effect(
+    element: &quick_xml::events::BytesStart<'_>,
+) -> ofdbox_folio_ir::ImageEffect {
+    let threshold =
+        attr_f64(element, "thresh").map_or(0.5, |value| (value / 100_000.0).clamp(0.0, 1.0));
     ofdbox_folio_ir::ImageEffect::Threshold { threshold }
 }
 

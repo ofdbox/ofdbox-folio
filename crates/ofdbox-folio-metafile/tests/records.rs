@@ -446,14 +446,21 @@ fn emf_plus_hatch_brush_fills_its_rectangles() {
         rects.extend_from_slice(&value.to_le_bytes());
     }
     let stream = plus_comment(&[
-        plus_record(0x4001, 1, &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0]),
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
         plus_record(0x4008, 0x0101, &object),
         plus_record(0x400A, 0x0000, &rects),
     ]);
     let (picture, _) = read(&emf(&[stream, eof()]));
     assert_eq!(picture.items.len(), 1);
     let shape = shape(&picture.items[0]);
-    assert_eq!(shape.fill, Some(Paint::Color(Rgba::new(0x11, 0x22, 0x33, 255))));
+    assert_eq!(
+        shape.fill,
+        Some(Paint::Color(Rgba::new(0x11, 0x22, 0x33, 255)))
+    );
     let bounds = path(shape).bounds().expect("the rectangle has bounds");
     assert_eq!(
         (bounds.x, bounds.y, bounds.width, bounds.height),
@@ -481,7 +488,11 @@ fn emf_plus_clip_rect_nests_following_draws_and_reset_ends_it() {
         clip.extend_from_slice(&value.to_le_bytes());
     }
     let stream = plus_comment(&[
-        plus_record(0x4001, 1, &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0]),
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
         plus_record(0x4032, 0x0000, &clip),
         plus_record(0x400A, 0x8000, &red),
         plus_record(0x4031, 0, &[]),
@@ -497,7 +508,10 @@ fn emf_plus_clip_rect_nests_following_draws_and_reset_ends_it() {
     let clipped = shape(&group.children[0]);
     assert_eq!(clipped.fill, Some(Paint::Color(Rgba::new(255, 0, 0, 255))));
     let unclipped = shape(&picture.items[1]);
-    assert_eq!(unclipped.fill, Some(Paint::Color(Rgba::new(0, 255, 0, 255))));
+    assert_eq!(
+        unclipped.fill,
+        Some(Paint::Color(Rgba::new(0, 255, 0, 255)))
+    );
 }
 
 #[test]
@@ -518,7 +532,11 @@ fn emf_plus_continued_path_objects_are_reassembled() {
     second.extend_from_slice(&object[split..]);
     let fill = 0xFF00_00FF_u32.to_le_bytes();
     let stream = plus_comment(&[
-        plus_record(0x4001, 1, &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0]),
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
         plus_record(0x4008, 0x8303, &first),
         plus_record(0x4008, 0x8303, &second),
         plus_record(0x4014, 0x8003, &fill),
@@ -563,7 +581,11 @@ fn emf_plus_draw_driver_string_emits_positioned_text_runs() {
     }
 
     let stream = plus_comment(&[
-        plus_record(0x4001, 1, &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0]),
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
         plus_record(0x4008, 0x0604, &font),
         plus_record(0x4036, 0x8004, &driver),
     ]);

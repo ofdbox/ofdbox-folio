@@ -13,8 +13,8 @@
 //! to the resolver and turns the chart part into composed items.
 
 use ofdbox_folio_ir::flow::{
-    Border, BorderStyle, Cell, Column, ColumnWidth, Margins, Row, RowHeightRule,
-    Table, TableBorders, TableWidth, VMerge, VerticalAlign,
+    Border, BorderStyle, Cell, Column, ColumnWidth, Margins, Row, RowHeightRule, Table,
+    TableBorders, TableWidth, VMerge, VerticalAlign,
 };
 use ofdbox_folio_ir::{
     Block, ComposedGroup, ComposedItem, ComposedTable, DiagnosticCode, Inline, Matrix, Rgba, Size,
@@ -22,11 +22,11 @@ use ofdbox_folio_ir::{
 };
 use quick_xml::events::Event;
 
+use crate::PptxError;
 use crate::presentation::emu_to_mm;
 use crate::shape::ParseCtx;
 use crate::theme::apply_color_transform;
-use crate::xml::{attr, attr_prefixed, attr_u64, read_text, skip_element, xml_error, XmlReader};
-use crate::PptxError;
+use crate::xml::{XmlReader, attr, attr_prefixed, attr_u64, read_text, skip_element, xml_error};
 
 /// The built-in table style PowerPoint gives a new table: Medium Style 2,
 /// Accent 1.
@@ -228,10 +228,7 @@ pub(crate) fn read_frame_scaled(
         return Ok(None);
     }
     let extent = if scaled {
-        Size::new(
-            frame.extent.width * scale_x,
-            frame.extent.height * scale_y,
-        )
+        Size::new(frame.extent.width * scale_x, frame.extent.height * scale_y)
     } else {
         frame.extent
     };
@@ -369,7 +366,10 @@ fn parse_table(reader: &mut XmlReader<'_>, ctx: &mut ParseCtx) -> Result<Table, 
         autofit: false,
     };
     if let Some(id) = style_id.as_deref() {
-        let known = id.trim().trim_matches(|c: char| c == '{' || c == '}').to_ascii_lowercase();
+        let known = id
+            .trim()
+            .trim_matches(|c: char| c == '{' || c == '}')
+            .to_ascii_lowercase();
         if known == MEDIUM_STYLE_2_ACCENT_1.trim_matches(|c: char| c == '{' || c == '}') {
             match crate::shape::scheme_color(ctx, "accent1") {
                 Some(accent) => apply_medium_style_2(&mut table, accent, flags),
@@ -425,7 +425,11 @@ fn apply_medium_style_2(table: &mut Table, accent: Rgba, flags: TableFlags) {
         let header = row_index < header_rows;
         let band = if flags.band_row && !header {
             let position = row_index - header_rows;
-            Some(if position % 2 == 0 { band_one } else { band_two })
+            Some(if position % 2 == 0 {
+                band_one
+            } else {
+                band_two
+            })
         } else {
             None
         };
@@ -800,7 +804,10 @@ mod tests {
         assert_eq!(inner.rows[1].cells.len(), 1);
         assert_eq!(inner.rows[1].cells[0].span, 2);
         // The header cell kept its fill and its anchor.
-        assert_eq!(inner.rows[0].cells[0].shading, Some(Rgba::new(0x44, 0x72, 0xC4, 255)));
+        assert_eq!(
+            inner.rows[0].cells[0].shading,
+            Some(Rgba::new(0x44, 0x72, 0xC4, 255))
+        );
         assert_eq!(inner.rows[0].cells[0].vertical_align, VerticalAlign::Center);
         // The bottom border was read and the style sheet was replaced by a grid.
         assert!(inner.rows[1].cells[0].borders.bottom.is_some());
@@ -809,7 +816,15 @@ mod tests {
         // Text landed in the cell.
         assert_eq!(inner.rows[0].cells[1].blocks.len(), 1);
         // The frame offset became the table transform.
-        assert!((table.transform.e - 25.4).abs() < 1e-6, "{:?}", table.transform);
-        assert!((table.transform.f - 50.0).abs() < 1e-6, "{:?}", table.transform);
+        assert!(
+            (table.transform.e - 25.4).abs() < 1e-6,
+            "{:?}",
+            table.transform
+        );
+        assert!(
+            (table.transform.f - 50.0).abs() < 1e-6,
+            "{:?}",
+            table.transform
+        );
     }
 }
