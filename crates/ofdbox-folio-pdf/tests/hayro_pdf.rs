@@ -5115,3 +5115,267 @@ fn uses_type3_glyph_procedure_width_when_widths_are_absent() {
         );
     }
 }
+
+#[test]
+fn renders_type3_glyph_through_base_encoding() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let glyph_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"1000 0 d0 0 0 1000 1000 re f".to_vec(),
+    ));
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "Name" => "Type3WinAnsi",
+        "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+        "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into()],
+        "Encoding" => "WinAnsiEncoding",
+        "CharProcs" => dictionary! {
+            "A" => Object::Reference(glyph_id)
+        },
+        "FirstChar" => 65,
+        "LastChar" => 65
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 20 Tf 1 0 0 rg 10 50 Td (A) Tj ET".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Font" => dictionary! { "F1" => Object::Reference(font_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    assert_eq!(
+        paths, 1,
+        "WinAnsi code 65 should resolve to the A glyph procedure"
+    );
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let offset = ((height - 1 - 55) * width + 15) * 4;
+    let data = target.data();
+    let pixel = [data[offset], data[offset + 1], data[offset + 2]];
+    assert!(
+        pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80,
+        "WinAnsi Type3 glyph should be painted red: {pixel:?}"
+    );
+}
+
+#[test]
+fn clips_type3_glyph_painting_to_d1_bounding_box() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let glyph_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"1000 0 0 0 500 500 d1 0 0 1000 1000 re f".to_vec(),
+    ));
+    let font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "Name" => "Type3BBox",
+        "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+        "FontMatrix" => vec![0.001.into(), 0.into(), 0.0.into(), 0.001.into(), 0.into(), 0.into()],
+        "Encoding" => dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![65.into(), Object::Name(b"square".to_vec())]
+        },
+        "CharProcs" => dictionary! {
+            "square" => Object::Reference(glyph_id)
+        },
+        "FirstChar" => 65,
+        "LastChar" => 65
+    });
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 20 Tf 1 0 0 rg 10 50 Td (A) Tj ET".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Font" => dictionary! { "F1" => Object::Reference(font_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let pixel_at = |x: usize, y: usize| {
+        let offset = ((height - 1 - y) * width + x) * 4;
+        let data = target.data();
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let inside = pixel_at(15, 55);
+    assert!(
+        inside[0] > 200 && inside[1] < 80 && inside[2] < 80,
+        "painting inside the d1 bounding box should be red: {inside:?}"
+    );
+    let outside = pixel_at(25, 55);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "painting outside the d1 bounding box should stay white: {outside:?}"
+    );
+}
+
+#[test]
+fn clips_one_sided_non_concentric_radial_shading_to_apex_hull() {
+    let resources = dictionary! {
+        "Shading" => dictionary! {
+            "S1" => dictionary! {
+                "ShadingType" => 3,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![0.into(), 0.into(), 0.into(), 100.into(), 0.into(), 50.into()],
+                "Extend" => vec![Object::Boolean(true), Object::Boolean(false)],
+                "Function" => dictionary! {
+                    "FunctionType" => 2,
+                    "Domain" => vec![0.into(), 1.into()],
+                    "C0" => vec![1.into(), 0.into(), 0.into()],
+                    "C1" => vec![0.into(), 0.into(), 1.into()],
+                    "N" => 1
+                }
+            }
+        }
+    };
+    let mut reader =
+        HayroPdfDocument::open_bytes(single_page_with_content("/S1 sh", Some(resources)))
+            .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let pixel = |x: usize, y: usize| {
+        let offset = ((height - 1 - y) * width + x) * 4;
+        let data = target.data();
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let inside = pixel(50, 0);
+    assert!(
+        inside[0] < 240 || inside[1] < 240 || inside[2] < 240,
+        "point inside the apex-to-circle hull should be painted: {inside:?}"
+    );
+    let outside = pixel(50, 40);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "point outside the cone hull should stay white: {outside:?}"
+    );
+}
+
+#[test]
+fn extends_unbounded_one_sided_radial_shading_without_padded_rectangle() {
+    let resources = dictionary! {
+        "Shading" => dictionary! {
+            "S1" => dictionary! {
+                "ShadingType" => 3,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![150.into(), 50.into(), 50.into(), 200.into(), 50.into(), 10.into()],
+                "Extend" => vec![Object::Boolean(true), Object::Boolean(false)],
+                "Function" => dictionary! {
+                    "FunctionType" => 2,
+                    "Domain" => vec![0.into(), 1.into()],
+                    "C0" => vec![1.into(), 0.into(), 0.into()],
+                    "C1" => vec![0.into(), 0.into(), 1.into()],
+                    "N" => 1
+                }
+            }
+        }
+    };
+    let mut reader =
+        HayroPdfDocument::open_bytes(single_page_with_content("/S1 sh", Some(resources)))
+            .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let pixel = |x: usize, y: usize| {
+        let offset = ((height - 1 - y) * width + x) * 4;
+        let data = target.data();
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let extended = pixel(50, 50);
+    assert!(
+        extended[0] < 240 || extended[1] < 240 || extended[2] < 240,
+        "the radially extended region left of the start circle should be painted: {extended:?}"
+    );
+}
+
+#[test]
+fn clips_both_extend_non_concentric_radial_shading_to_cone() {
+    let resources = dictionary! {
+        "Shading" => dictionary! {
+            "S1" => dictionary! {
+                "ShadingType" => 3,
+                "ColorSpace" => "DeviceRGB",
+                "Coords" => vec![0.into(), 0.into(), 0.into(), 100.into(), 0.into(), 50.into()],
+                "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+                "Function" => dictionary! {
+                    "FunctionType" => 2,
+                    "Domain" => vec![0.into(), 1.into()],
+                    "C0" => vec![1.into(), 0.into(), 0.into()],
+                    "C1" => vec![0.into(), 0.into(), 1.into()],
+                    "N" => 1
+                }
+            }
+        }
+    };
+    let mut reader =
+        HayroPdfDocument::open_bytes(single_page_with_content("/S1 sh", Some(resources)))
+            .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let height = target.height() as usize;
+    let pixel = |x: usize, y: usize| {
+        let offset = ((height - 1 - y) * width + x) * 4;
+        let data = target.data();
+        [data[offset], data[offset + 1], data[offset + 2]]
+    };
+    let inside = pixel(50, 0);
+    assert!(
+        inside[0] < 240 || inside[1] < 240 || inside[2] < 240,
+        "point inside the extended cone should be painted: {inside:?}"
+    );
+    let outside = pixel(50, 40);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "point outside the extended cone should stay white: {outside:?}"
+    );
+}

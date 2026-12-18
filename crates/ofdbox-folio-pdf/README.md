@@ -82,8 +82,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   per sample); mesh shadings (types 4-7) are sampled into a 128x128 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
   large radius); non-extended non-concentric radial shadings use the convex hull of the two
-  circles, both-extend non-concentric shadings cover the visible page region mapped into
-  shading space, while one-sided-extend non-concentric cases still pad. Pattern fills and strokes are
+  circles, one-sided non-concentric extensions whose radius decreases use the convex hull of
+  the cone apex and the remaining circle, and unbounded one-sided or both-extend
+  non-concentric shadings use far-circle hulls sized from the visible region (including
+  apex-to-far-circle cones). Pattern fills and strokes are
   clipped to their painted paths, honor fill/stroke alpha and expand strokes using the
   current width, cap, join and dash settings.
 - ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
@@ -113,8 +115,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - Image color-key `/Mask` arrays are applied to uncompressed or Flate-encoded sample
   streams, 8-bit grayscale/RGB JPEG images and 8-bit JPEG 2000 images; CMYK JPEG and
   other JPEG pixel layouts do not apply them.
-- Type 3 fonts with `/Encoding /Differences` are rendered by executing their glyph
-  procedures as vector paths with the font `/Resources` when present (without text-layer entries); widths come from `/Widths` or, when absent, the leading `d0`/`d1` procedure operands; glyph clipping modes 4-7 add glyph paths to the
+- Type 3 fonts with a named base encoding and/or `/Encoding /Differences` are rendered by executing their glyph
+  procedures as vector paths with the font `/Resources` when present (without text-layer entries); widths come from `/Widths` or, when absent, the leading `d0`/`d1` procedure operands; leading `d1` bounding boxes clip glyph painting; glyph clipping modes 4-7 add glyph paths to the
   clipping path (modes 4 and 7 skip painting), and vertical Type0 writing
   is not read. For other fonts, text rendering modes 4-7 add glyph outlines to the
   clipping path when the font program can be outlined, otherwise the clip is skipped and
@@ -140,9 +142,17 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   and exposed as `cms_signature_valid`; RSA certificate chains using CMS certificates plus `/DSS /Certs` are verified to a
   self-signed root and checked against the CMS `signingTime` or PDF `/M` when available,
   exposed as `signer_chain_valid`, with `signer_chain_subjects` listing chain
-  common names signer-first; external trust anchors, current-time checks without
-  a signing time, non-RSA public-key algorithms, revocation checks, interactive form
-  editing and filling are not implemented. Optional content groups honor the default
+  common names signer-first; caller-supplied trust anchors can be checked with
+  `signature_chain_valid_with_trust_anchors`; embedded `/DSS /CRLs` are
+  signature-verified, checked against the signing time window and each non-root
+  certificate serial in the matched chain, and exposed as `signer_crl_valid`;
+  embedded `/DSS /OCSPs` basic responses are signature-verified only when signed by
+  the signer issuer certificate or a responder certificate issued by it, their
+  CertID hashes and serial are matched to the signer, and the signer's single-response
+  thisUpdate/nextUpdate window is checked before exposing the good/revoked result as
+  `signer_ocsp_valid`. Current-time checks without a signing time, non-RSA public-key
+  algorithms, external revocation sources, interactive form editing and filling are
+  not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
   metadata on `DocumentInfo` and selectable through the hayro document API; optional-content

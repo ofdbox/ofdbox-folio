@@ -47,6 +47,10 @@ pub(crate) struct CatalogData {
     pub(crate) acroform: AcroFormInfo,
     /// Raw DER bytes of `/DSS /Certs` streams.
     pub(crate) dss_certificate_ders: Vec<Vec<u8>>,
+    /// Raw DER bytes of `/DSS /CRLs` streams.
+    pub(crate) dss_crl_ders: Vec<Vec<u8>>,
+    /// Raw DER bytes of `/DSS /OCSPs` streams.
+    pub(crate) dss_ocsp_ders: Vec<Vec<u8>>,
     /// Optional content group object ids keyed by display name.
     pub(crate) ocg_ids: HashMap<String, ObjectIdentifier>,
     /// Document language (`/Lang`).
@@ -74,6 +78,8 @@ impl CatalogData {
             annotations: Vec::new(),
             acroform: AcroFormInfo::default(),
             dss_certificate_ders: Vec::new(),
+            dss_crl_ders: Vec::new(),
+            dss_ocsp_ders: Vec::new(),
             ocg_ids: HashMap::new(),
             language: None,
             output_intent_profile: None,
@@ -331,6 +337,8 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     let mut vri_keys = Vec::new();
     let mut dss_vri_entries = Vec::new();
     let mut dss_certificate_ders = Vec::new();
+    let mut dss_crl_ders = Vec::new();
+    let mut dss_ocsp_ders = Vec::new();
     if let Some(dss) = catalog.get::<Dict<'_>>(b"DSS") {
         if let Some(certs) = dss.get::<Array<'_>>(b"Certs") {
             for stream in certs.iter::<Stream<'_>>() {
@@ -340,14 +348,22 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 }
             }
         }
-        dss_crls = dss
-            .get::<Array<'_>>(b"CRLs")
-            .map(|array| array.iter::<Stream<'_>>().count())
-            .unwrap_or(0);
-        dss_ocsps = dss
-            .get::<Array<'_>>(b"OCSPs")
-            .map(|array| array.iter::<Stream<'_>>().count())
-            .unwrap_or(0);
+        if let Some(crls) = dss.get::<Array<'_>>(b"CRLs") {
+            for stream in crls.iter::<Stream<'_>>() {
+                dss_crls += 1;
+                if let Ok(data) = stream.decoded_data() {
+                    dss_crl_ders.push(data.into_owned());
+                }
+            }
+        }
+        if let Some(ocsps) = dss.get::<Array<'_>>(b"OCSPs") {
+            for stream in ocsps.iter::<Stream<'_>>() {
+                dss_ocsps += 1;
+                if let Ok(data) = stream.decoded_data() {
+                    dss_ocsp_ders.push(data.into_owned());
+                }
+            }
+        }
         if let Some(vri) = dss.get::<Dict<'_>>(b"VRI") {
             let mut entries = Vec::new();
             for name in vri.keys() {
@@ -385,6 +401,8 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         }
     }
     data.dss_certificate_ders = dss_certificate_ders;
+    data.dss_crl_ders = dss_crl_ders;
+    data.dss_ocsp_ders = dss_ocsp_ders;
     if let Some(form) = catalog.get::<Dict<'_>>(b"AcroForm") {
         data.acroform = AcroFormInfo {
             need_appearances: form
@@ -617,6 +635,8 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         cms_signature_valid: None,
         signer_chain_valid: None,
         signer_chain_subjects: Vec::new(),
+        signer_crl_valid: None,
+        signer_ocsp_valid: None,
         reason: signature
             .get::<Object<'_>>(b"Reason")
             .and_then(|object| pdf_object_text(&object)),

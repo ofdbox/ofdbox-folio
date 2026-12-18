@@ -280,6 +280,12 @@ pub struct SignatureInfo {
     pub signer_chain_valid: Option<bool>,
     /// Common names of the matched embedded certificate chain, signer first.
     pub signer_chain_subjects: Vec<String>,
+    /// Whether a matching embedded DSS CRL is valid and does not revoke the signer.
+    /// `None` means no applicable CRL was supplied.
+    pub signer_crl_valid: Option<bool>,
+    /// Whether a matching embedded DSS OCSP response reports the signer as good.
+    /// `None` means no applicable response was supplied or the status is unknown.
+    pub signer_ocsp_valid: Option<bool>,
     /// Reason for signing (`/Reason`).
     pub reason: Option<String>,
     /// Signing location (`/Location`).

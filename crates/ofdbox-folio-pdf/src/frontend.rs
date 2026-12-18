@@ -1213,6 +1213,7 @@ impl Builder<'_> {
                 })),
                 opacity: 1.0,
                 children: vec![node],
+                ..Group::default()
             });
         }
         scene.root.children.push(node);
