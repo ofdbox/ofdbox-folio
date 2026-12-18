@@ -88,12 +88,15 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   apex-to-far-circle cones). Pattern fills and strokes are
   clipped to their painted paths, honor fill/stroke alpha and expand strokes using the
   current width, cap, join and dash settings.
-- ExtGState blend modes are parsed into the Fixed IR and applied by the CPU and tiny-skia
-  renderers; the wgpu renderer falls back to CPU rendering for scenes containing
-  non-normal blend modes or isolated groups. Form XObjects with
-  `/Group << /S /Transparency /I true >>` become isolated group layers, but ExtGState soft
-  masks and knockout transparency group semantics are not implemented; pages using them
-  paint without those effects and record an `Unsupported` diagnostic.
+- ExtGState blend modes and soft masks are parsed into the Fixed IR and applied by the CPU
+  and tiny-skia renderers; the wgpu renderer falls back to CPU rendering for scenes
+  containing non-normal blend modes, isolated groups or soft masks. Soft masks support
+  `/S /Alpha` and `/S /Luminosity` groups with form `/Resources`, `/Matrix`, `/BBox` and a
+  black backdrop; non-identity `/TR` transfers, non-black `/BC` backdrops, missing/invalid
+  `/G` forms and unsupported mask values record an `Unsupported` diagnostic and paint
+  without the mask. Form XObjects with `/Group << /S /Transparency /I true >>` become
+  isolated group layers, but knockout transparency group semantics are not implemented;
+  pages using them paint as non-knockout and record an `Unsupported` diagnostic.
 - Colour support is approximate:
   ICC matrix/TRC RGB and gray profiles are converted through XYZ with Bradford
   adaptation for fills, strokes, shadings and images, and A2B0/A2B1/A2B2 Clut8/Clut16

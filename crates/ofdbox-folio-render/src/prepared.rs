@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, Element, FillRule, FontAsset, GlyphRun, Group, ImageAsset, LinkArea,
-    Matrix, Page, PageInfo, Paint, Path, Rect, Scene, Size, StrokePaint, TextLayer,
+    Matrix, Page, PageInfo, Paint, Path, Rect, Scene, Size, SoftMaskMode, StrokePaint, TextLayer,
 };
 
 /// A clip path resolved into page space.
@@ -24,6 +24,15 @@ pub struct RenderClip {
     pub rule: FillRule,
     /// Transform from the path's local space to page space.
     pub transform: Matrix,
+}
+
+/// A soft mask flattened into page-space commands.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderMask {
+    /// Commands whose rendered pixels provide mask coverage.
+    pub commands: Vec<RenderCommand>,
+    /// How rendered pixels are converted into coverage.
+    pub mode: SoftMaskMode,
 }
 
 /// One command in a prepared scene.
@@ -40,6 +49,8 @@ pub enum RenderCommand {
         blend: BlendMode,
         /// Whether the layer is isolated from its backdrop.
         isolated: bool,
+        /// Soft mask applied to the layer, if any.
+        mask: Option<RenderMask>,
     },
     /// End the most recently pushed layer.
     PopLayer,
@@ -113,6 +124,24 @@ pub struct RenderPlan {
 }
 
 impl RenderPlan {
+    /// Builds a command list with no spatial index, used for offscreen mask passes.
+    pub fn from_commands(commands: Vec<RenderCommand>) -> Self {
+        let mut bounds = None;
+        for command in &commands {
+            if let Some(command_bounds) = command.bounds() {
+                bounds = Some(bounds.map_or(command_bounds, |current: Rect| {
+                    rect_union(current, command_bounds)
+                }));
+            }
+        }
+        Self {
+            size: Size::new(0.0, 0.0),
+            commands,
+            bounds,
+            index: HashMap::new(),
+        }
+    }
+
     /// Resolves a Fixed IR scene into a prepared command list.
     pub fn from_scene(scene: &Scene) -> Self {
         let mut commands = Vec::new();
@@ -586,8 +615,17 @@ fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) 
     let layered = group.clip.is_some()
         || group.opacity < 1.0
         || group.blend != BlendMode::Normal
-        || group.isolated;
+        || group.isolated
+        || group.mask.is_some();
     if layered {
+        let mask = group.mask.as_ref().map(|mask| {
+            let mut commands = Vec::new();
+            walk_group(&mask.group, transform, &mut commands);
+            RenderMask {
+                commands,
+                mode: mask.mode,
+            }
+        });
         commands.push(RenderCommand::PushLayer {
             clip: group.clip.as_ref().map(|clip| RenderClip {
                 path: Arc::clone(&clip.path),
@@ -597,6 +635,7 @@ fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) 
             opacity: group.opacity.clamp(0.0, 1.0),
             blend: group.blend,
             isolated: group.isolated,
+            mask,
         });
     }
     for element in &group.children {
@@ -669,6 +708,11 @@ fn hash_group(group: &Group, hasher: &mut impl Hasher) {
     group.opacity.to_bits().hash(hasher);
     group.blend.hash(hasher);
     group.isolated.hash(hasher);
+    group
+        .mask
+        .as_ref()
+        .map(|mask| (Arc::as_ptr(&mask.group) as usize, mask.mode))
+        .hash(hasher);
     group
         .clip
         .as_ref()

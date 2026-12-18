@@ -2,8 +2,8 @@
 //!
 //! The lazy page content interpreter converts PDF operators into Fixed IR: paths and
 //! line styles, text, images, Form XObjects, nested clipping, shadings, patterns,
-//! blend modes, annotations, form appearances and optional content. Soft masks,
-//! knockout groups, interactive forms and cryptographic validation remain out of scope.
+//! blend modes, soft masks, annotations, form appearances and optional content. Knockout
+//! groups, interactive forms and cryptographic validation remain out of scope.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -23,8 +23,8 @@ use ofdbox_folio_ir::{
     FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
     ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata,
     Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect,
-    Rgba, Rotation, Scene, Severity, SignatureInfo, Size, SourceFormat, StrokePaint, StrokeStyle,
-    TextElement,
+    Rgba, Rotation, Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat,
+    StrokePaint, StrokeStyle, TextElement,
 };
 
 use ttf_parser::Face;
@@ -1158,13 +1158,15 @@ struct State {
     stroke_pattern: Option<PatternPaint>,
     /// ExtGState blend mode for subsequently painted elements.
     blend: BlendMode,
+    /// ExtGState /SMask for subsequently painted elements.
+    soft_mask: Option<Arc<SoftMask>>,
     /// PDF text render mode (`Tr`).
     text_render_mode: u8,
     /// PDF text rise (`Ts`), kept in text-space units.
     rise: f64,
     /// One diagnostic per page when a text rendering mode also requests a glyph clip.
     text_clip_warned: bool,
-    /// One diagnostic per page when an ExtGState soft mask is encountered.
+    /// One diagnostic per page when an ExtGState /SMask is encountered.
     smask_warned: bool,
     /// One diagnostic per page when a knockout transparency group is encountered.
     knockout_warned: bool,
@@ -1365,6 +1367,7 @@ impl Default for State {
             fill_pattern: None,
             stroke_pattern: None,
             blend: BlendMode::Normal,
+            soft_mask: None,
             text_render_mode: 0,
             rise: 0.0,
             text_clip_warned: false,
@@ -6123,6 +6126,130 @@ fn stroke_outline(path: &Path, style: &StrokeStyle) -> Option<Path> {
     (!outline.is_empty()).then_some(outline)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_soft_mask(
+    mask: &Dict<'_>,
+    state: &State,
+    resources: &Resources<'_>,
+    scene: &mut Scene,
+    fonts: &mut HashMap<Vec<u8>, Arc<LoadedFont>>,
+    next_asset_id: &Cell<u64>,
+    font_cache: &FontCache,
+    font_provider: &mut Option<Box<dyn FontProvider>>,
+    depth: usize,
+) -> Result<Arc<SoftMask>, &'static str> {
+    let subtype = mask
+        .get::<Name<'_>>(b"S")
+        .ok_or("ExtGState /SMask has no /S subtype")?;
+    let mode = match subtype.as_ref() {
+        b"Alpha" => SoftMaskMode::Alpha,
+        b"Luminosity" => SoftMaskMode::Luminosity,
+        _ => return Err("ExtGState /SMask has an unsupported /S subtype"),
+    };
+    if let Some(transfer) = mask.get::<Object<'_>>(b"TR")
+        && !matches!(&transfer, Object::Name(name) if name.as_ref() == b"Identity")
+    {
+        return Err("ExtGState /SMask transfer functions (/TR) are not implemented");
+    }
+    if let Some(backdrop) = mask.get::<Array<'_>>(b"BC") {
+        let values: Vec<f64> = backdrop
+            .iter::<Object<'_>>()
+            .filter_map(|object| match object {
+                Object::Number(number) => Some(number.as_f64()),
+                _ => None,
+            })
+            .collect();
+        if values.iter().any(|value| value.abs() > 1.0e-9) {
+            return Err("non-black ExtGState /SMask backdrops (/BC) are not implemented");
+        }
+    }
+    let stream = mask
+        .get::<Stream<'_>>(b"G")
+        .ok_or("ExtGState /SMask has no /G form XObject")?;
+    let form_resources = stream
+        .dict()
+        .get::<Dict<'_>>(b"Resources")
+        .map(Resources::new)
+        .unwrap_or_else(|| resources.clone());
+    let form_matrix = stream
+        .dict()
+        .get::<Array<'_>>(b"Matrix")
+        .and_then(|array| {
+            let values: Vec<f64> = array
+                .iter::<Object<'_>>()
+                .filter_map(|object| match object {
+                    Object::Number(number) => Some(number.as_f64()),
+                    _ => None,
+                })
+                .collect();
+            (values.len() >= 6).then(|| {
+                Matrix::new(
+                    values[0], values[1], values[2], values[3], values[4], values[5],
+                )
+            })
+        })
+        .unwrap_or(Matrix::IDENTITY);
+    let data = stream
+        .decoded_data()
+        .map_err(|_| "ExtGState /SMask form content could not be decoded")?;
+    let mut mask_state = state.clone();
+    mask_state.soft_mask = None;
+    mask_state.ctm = form_matrix.then(state.ctm);
+    if let Some(bbox) = stream.dict().get::<Array<'_>>(b"BBox") {
+        let values: Vec<f64> = bbox
+            .iter::<Object<'_>>()
+            .filter_map(|object| number_of(&object))
+            .collect();
+        if values.len() >= 4 {
+            let corners = [
+                (values[0], values[1]),
+                (values[2], values[1]),
+                (values[2], values[3]),
+                (values[0], values[3]),
+            ];
+            let mut clip = Path::new();
+            for (index, (x, y)) in corners.into_iter().enumerate() {
+                let point = mask_state.ctm.transform_point(Point::new(x, y));
+                if index == 0 {
+                    clip.move_to(point);
+                } else {
+                    clip.line_to(point);
+                }
+            }
+            clip.close();
+            mask_state.clips.push(Arc::new(Clip {
+                path: Arc::new(clip),
+                rule: FillRule::NonZero,
+            }));
+        }
+    }
+    let mut mask_scene = Scene {
+        size: scene.size,
+        root: Group::default(),
+        diagnostics: Vec::new(),
+    };
+    execute(
+        &data,
+        &form_resources,
+        &mut mask_state,
+        &mut mask_scene,
+        fonts,
+        next_asset_id,
+        font_cache,
+        font_provider,
+        depth + 1,
+    );
+    scene.diagnostics.append(&mut mask_scene.diagnostics);
+    Ok(Arc::new(SoftMask {
+        group: Arc::new(Group {
+            isolated: true,
+            children: mask_scene.root.children,
+            ..Group::default()
+        }),
+        mode,
+    }))
+}
+
 fn push_element(scene: &mut Scene, state: &State, element: Element) {
     // Every active clip wraps the element once: nested groups intersect their clip
     // paths, whereas a single group would only keep the last clip.
@@ -6136,10 +6263,11 @@ fn push_element(scene: &mut Scene, state: &State, element: Element) {
             ..Group::default()
         });
     }
-    if state.blend != BlendMode::Normal {
+    if state.blend != BlendMode::Normal || state.soft_mask.is_some() {
         element = Element::Group(Group {
             transform: Matrix::IDENTITY,
             blend: state.blend,
+            mask: state.soft_mask.clone(),
             children: vec![element],
             ..Group::default()
         });
@@ -8157,17 +8285,45 @@ fn execute(
                     && let Some(ext) = resources.ext_g_states.get::<Dict<'_>>(name.as_ref())
                 {
                     apply_graphics_state(&ext, state);
-                    if let Some(mask) = ext.get::<Object<'_>>(b"SMask")
-                        && !matches!(mask, Object::Null(_))
-                        && !matches!(&mask, Object::Name(value) if value.as_ref() == b"None")
-                        && !state.smask_warned
-                    {
-                        state.smask_warned = true;
-                        diagnose(
-                            scene,
-                            DiagnosticCode::Unsupported,
-                            "ExtGState soft mask (/SMask) is not implemented; painting without it",
-                        );
+                    match ext.get::<Object<'_>>(b"SMask") {
+                        None => {}
+                        Some(Object::Null(_)) => state.soft_mask = None,
+                        Some(Object::Name(name)) if name.as_ref() == b"None" => {
+                            state.soft_mask = None;
+                        }
+                        Some(Object::Dict(mask)) => {
+                            match build_soft_mask(
+                                &mask,
+                                state,
+                                resources,
+                                scene,
+                                fonts,
+                                next_asset_id,
+                                font_cache,
+                                font_provider,
+                                depth,
+                            ) {
+                                Ok(mask) => state.soft_mask = Some(mask),
+                                Err(message) => {
+                                    state.soft_mask = None;
+                                    if !state.smask_warned {
+                                        state.smask_warned = true;
+                                        diagnose(scene, DiagnosticCode::Unsupported, message);
+                                    }
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            state.soft_mask = None;
+                            if !state.smask_warned {
+                                state.smask_warned = true;
+                                diagnose(
+                                    scene,
+                                    DiagnosticCode::Unsupported,
+                                    "ExtGState /SMask value is not a dictionary; painting without it",
+                                );
+                            }
+                        }
                     }
                 }
             }
