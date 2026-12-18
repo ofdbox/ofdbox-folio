@@ -3083,6 +3083,18 @@ fn shading_paint_dict(
             let (start_extend, end_extend) = shading_extend(shading);
             let concentric =
                 (coords[0] - coords[3]).abs() <= 1.0e-9 && (coords[1] - coords[4]).abs() <= 1.0e-9;
+            let visible = page_root.invert().and_then(|page_inverse| {
+                let page = page_inverse.transform_rect(Rect::new(
+                    0.0,
+                    0.0,
+                    scene_size.width,
+                    scene_size.height,
+                ));
+                matrix
+                    .then(outer_transform)
+                    .invert()
+                    .map(|inverse| inverse.transform_rect(page))
+            });
             let path = if concentric {
                 radial_shading_path(
                     Point::new(coords[0], coords[1]),
@@ -3098,40 +3110,101 @@ fn shading_paint_dict(
                     Point::new(coords[3], coords[4]),
                     end_radius,
                 )
-            } else if start_extend && end_extend {
-                let visible = page_root.invert().and_then(|page_inverse| {
-                    let page = page_inverse.transform_rect(Rect::new(
-                        0.0,
-                        0.0,
-                        scene_size.width,
-                        scene_size.height,
-                    ));
-                    matrix
-                        .then(outer_transform)
-                        .invert()
-                        .map(|inverse| inverse.transform_rect(page))
-                });
-                match visible.filter(|area| area.width > 0.0 && area.height > 0.0) {
-                    Some(area) => rect_shading_path(
-                        area.x - 1.0,
-                        area.y - 1.0,
-                        area.x + area.width + 1.0,
-                        area.y + area.height + 1.0,
-                    ),
-                    None => rect_shading_path(
-                        coords[0].min(coords[3]) - start_radius.max(end_radius),
-                        coords[1].min(coords[4]) - start_radius.max(end_radius),
-                        coords[0].max(coords[3]) + start_radius.max(end_radius),
-                        coords[1].max(coords[4]) + start_radius.max(end_radius),
-                    ),
-                }
+            } else if start_extend && !end_extend && end_radius > start_radius {
+                let ratio = start_radius / (end_radius - start_radius);
+                let apex = Point::new(
+                    coords[0] - ratio * (coords[3] - coords[0]),
+                    coords[1] - ratio * (coords[4] - coords[1]),
+                );
+                circle_hull_path(apex, 0.0, Point::new(coords[3], coords[4]), end_radius)
+            } else if end_extend && !start_extend && start_radius > end_radius {
+                let ratio = end_radius / (start_radius - end_radius);
+                let apex = Point::new(
+                    coords[3] + ratio * (coords[3] - coords[0]),
+                    coords[4] + ratio * (coords[4] - coords[1]),
+                );
+                circle_hull_path(Point::new(coords[0], coords[1]), start_radius, apex, 0.0)
+            } else if start_extend && !end_extend && start_radius >= end_radius {
+                let delta = start_radius - end_radius;
+                let start_center = Point::new(coords[0], coords[1]);
+                let end_center = Point::new(coords[3], coords[4]);
+                let dx = end_center.x - start_center.x;
+                let dy = end_center.y - start_center.y;
+                let distance = dx.hypot(dy);
+                let bound = visible
+                    .map(|rect| {
+                        let center_x = rect.x + rect.width / 2.0;
+                        let center_y = rect.y + rect.height / 2.0;
+                        (center_x - start_center.x).hypot(center_y - start_center.y)
+                            + (rect.width / 2.0).hypot(rect.height / 2.0)
+                    })
+                    .unwrap_or(1000.0);
+                let denominator = (distance - delta).max(distance * 0.25).max(1.0e-9);
+                let steps = ((bound + start_radius + delta) / denominator).max(1.0) * 2.0;
+                let far_center =
+                    Point::new(start_center.x - steps * dx, start_center.y - steps * dy);
+                let far_radius = start_radius + steps * delta;
+                circle_hull_path(far_center, far_radius, end_center, end_radius)
+            } else if end_extend && !start_extend && end_radius >= start_radius {
+                let delta = end_radius - start_radius;
+                let start_center = Point::new(coords[0], coords[1]);
+                let end_center = Point::new(coords[3], coords[4]);
+                let dx = end_center.x - start_center.x;
+                let dy = end_center.y - start_center.y;
+                let distance = dx.hypot(dy);
+                let bound = visible
+                    .map(|rect| {
+                        let center_x = rect.x + rect.width / 2.0;
+                        let center_y = rect.y + rect.height / 2.0;
+                        (center_x - end_center.x).hypot(center_y - end_center.y)
+                            + (rect.width / 2.0).hypot(rect.height / 2.0)
+                    })
+                    .unwrap_or(1000.0);
+                let denominator = (distance - delta).max(distance * 0.25).max(1.0e-9);
+                let steps = ((bound + end_radius + delta) / denominator).max(1.0) * 2.0;
+                let far_center = Point::new(end_center.x + steps * dx, end_center.y + steps * dy);
+                let far_radius = end_radius + steps * delta;
+                circle_hull_path(start_center, start_radius, far_center, far_radius)
             } else {
-                rect_shading_path(
-                    coords[0].min(coords[3]) - start_radius.max(end_radius),
-                    coords[1].min(coords[4]) - start_radius.max(end_radius),
-                    coords[0].max(coords[3]) + start_radius.max(end_radius),
-                    coords[1].max(coords[4]) + start_radius.max(end_radius),
-                )
+                let start_center = Point::new(coords[0], coords[1]);
+                let end_center = Point::new(coords[3], coords[4]);
+                let dx = end_center.x - start_center.x;
+                let dy = end_center.y - start_center.y;
+                let distance = dx.hypot(dy);
+                let bound = visible
+                    .map(|rect| {
+                        let center_x = rect.x + rect.width / 2.0;
+                        let center_y = rect.y + rect.height / 2.0;
+                        (center_x - start_center.x).hypot(center_y - start_center.y)
+                            + (rect.width / 2.0).hypot(rect.height / 2.0)
+                    })
+                    .unwrap_or(1000.0);
+                let delta = (end_radius - start_radius).abs();
+                if delta <= 1.0e-9 {
+                    let steps = ((bound + start_radius) / distance.max(1.0e-9)).max(1.0) * 2.0;
+                    let far_start =
+                        Point::new(start_center.x - steps * dx, start_center.y - steps * dy);
+                    let far_end = Point::new(end_center.x + steps * dx, end_center.y + steps * dy);
+                    circle_hull_path(far_start, start_radius, far_end, end_radius)
+                } else if end_radius > start_radius {
+                    let ratio = start_radius / delta;
+                    let apex = Point::new(start_center.x - ratio * dx, start_center.y - ratio * dy);
+                    let denominator = (distance - delta).max(distance * 0.25).max(1.0e-9);
+                    let steps = ((bound + start_radius + delta) / denominator).max(1.0) * 2.0;
+                    let far_center =
+                        Point::new(end_center.x + steps * dx, end_center.y + steps * dy);
+                    let far_radius = end_radius + steps * delta;
+                    circle_hull_path(apex, 0.0, far_center, far_radius)
+                } else {
+                    let ratio = end_radius / delta;
+                    let apex = Point::new(end_center.x + ratio * dx, end_center.y + ratio * dy);
+                    let denominator = (distance - delta).max(distance * 0.25).max(1.0e-9);
+                    let steps = ((bound + end_radius + delta) / denominator).max(1.0) * 2.0;
+                    let far_center =
+                        Point::new(start_center.x - steps * dx, start_center.y - steps * dy);
+                    let far_radius = start_radius + steps * delta;
+                    circle_hull_path(far_center, far_radius, apex, 0.0)
+                }
             };
             (
                 Paint::RadialGradient(RadialGradient {
