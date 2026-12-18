@@ -8,7 +8,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ofdbox_folio_ir::{Clip, FillRule, Matrix, Path, PathBuilder, Point, Rect, Rgba, StrokePaint};
+use ofdbox_folio_ir::{
+    Clip, FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, Point, Rect, Rgba,
+    StrokePaint,
+};
 
 use crate::{Canvas, Pen, TextAlignX, TextAlignY, TextLine, f32_at, i16_at, stroke_of, u32_at};
 
@@ -57,6 +60,16 @@ enum Object {
     /// `None` is an infinite region (no clipping); `Some` is its rectangle
     /// in the coordinates the object was created in.
     Region(Option<Rect>),
+    /// A compressed bitmap image; `None` is an image encoding that is not
+    /// reproduced yet (for example an embedded metafile).
+    Image(Option<PlusImage>),
+}
+
+struct PlusImage {
+    format: ImageFormat,
+    encoded: Arc<[u8]>,
+    width: u32,
+    height: u32,
 }
 
 struct PlusFont {
@@ -82,6 +95,27 @@ impl EmfPlus {
             objects: HashMap::new(),
             pending: HashMap::new(),
         }
+    }
+
+    /// Whether the EMF contains an EMF+ comment, whether or not all its
+    /// records are reproduced natively.
+    pub(crate) fn present(data: &[u8]) -> bool {
+        let mut position = (u32_at(data, 4) as usize).clamp(88, data.len());
+        while position + 8 <= data.len() {
+            let kind = u32_at(data, position);
+            let size = u32_at(data, position + 4) as usize;
+            if size < 8 || position + size > data.len() {
+                break;
+            }
+            if kind == 14 {
+                break;
+            }
+            if kind == 70 && comment_payload(&data[position..position + size]).is_some() {
+                return true;
+            }
+            position += size;
+        }
+        false
     }
 
     /// Whether the EMF+ stream only uses records this renderer reproduces.
@@ -258,6 +292,90 @@ impl EmfPlus {
         }
     }
 
+    fn draw_image_points(&mut self, flags: u16, data: &[u8], canvas: &mut Canvas) {
+        let image = match self.objects.get(&((flags & 0xFF) as u8)) {
+            Some(Object::Image(Some(image))) => image,
+            _ => {
+                canvas.skip_emf_plus(0x401B);
+                return;
+            }
+        };
+        if data.len() < 28 {
+            canvas.skip_emf_plus(0x401B);
+            return;
+        }
+        let Some((src, _)) = rect_at(data, 8, false) else {
+            canvas.skip_emf_plus(0x401B);
+            return;
+        };
+        let count = u32_at(data, 24) as usize;
+        if count < 3 {
+            canvas.skip_emf_plus(0x401B);
+            return;
+        }
+        let compressed = flags & 0x4000 != 0;
+        let relative = flags & 0x0800 != 0;
+        let mut points = Vec::with_capacity(3);
+        let mut previous = Point::new(0.0, 0.0);
+        for index in 0..3 {
+            let at = 28 + index * if relative || compressed { 4 } else { 8 };
+            if at + 4 > data.len() {
+                canvas.skip_emf_plus(0x401B);
+                return;
+            }
+            let (mut x, mut y) = if relative || compressed {
+                (f64::from(i16_at(data, at)), f64::from(i16_at(data, at + 2)))
+            } else {
+                if at + 8 > data.len() {
+                    canvas.skip_emf_plus(0x401B);
+                    return;
+                }
+                (f64::from(f32_at(data, at)), f64::from(f32_at(data, at + 4)))
+            };
+            if relative {
+                x += previous.x;
+                y += previous.y;
+            }
+            previous = Point::new(x, y);
+            points.push(previous);
+        }
+        let sw = if src.width.abs() > f64::EPSILON {
+            src.width
+        } else {
+            f64::from(image.width)
+        };
+        let sh = if src.height.abs() > f64::EPSILON {
+            src.height
+        } else {
+            f64::from(image.height)
+        };
+        if sw.abs() <= f64::EPSILON || sh.abs() <= f64::EPSILON {
+            canvas.skip_emf_plus(0x401B);
+            return;
+        }
+        let transform = self.transform();
+        let q = points
+            .iter()
+            .map(|point| transform.transform_point(*point))
+            .collect::<Vec<_>>();
+        let (qx, qy) = (q[1].x - q[0].x, q[1].y - q[0].y);
+        let (rx, ry) = (q[2].x - q[0].x, q[2].y - q[0].y);
+        let (a, b) = (qx / sw, qy / sw);
+        let (c, d) = (rx / sh, ry / sh);
+        let (e, f) = (
+            q[0].x - a * src.x - c * src.y,
+            q[0].y - b * src.x - d * src.y,
+        );
+        let mapping = Matrix::new(a, b, c, d, e, f);
+        let asset = ImageAsset::new(
+            image.format,
+            Arc::clone(&image.encoded),
+            image.width,
+            image.height,
+        );
+        canvas.image(asset, src, mapping);
+    }
+
     fn record(
         &mut self,
         kind: u16,
@@ -268,14 +386,9 @@ impl EmfPlus {
     ) {
         let color = |value: u32| Some(argb(value));
         match kind {
-            0x4001
-            | 0x4002
-            | 0x4003
-            | 0x4009
-            | 0x401D..=0x4024
-            | 0x402D..=0x4030
-            | 0x4033
-            | 0x4035 => {}
+            0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4030 | 0x4035 => {}
+            0x401A | 0x401C | 0x4033 | 0x4037 => canvas.skip_emf_plus(kind),
+            0x401B => self.draw_image_points(flags, data, canvas),
             0x4004 => {
                 // GDI fallback records draw text and other content that does
                 // not use the EMF+ clip state; close the clip groups so their
@@ -642,6 +755,7 @@ impl EmfPlus {
                 None => Object::Region(None),
             },
             4 => Object::Region(parse_region(data)),
+            5 => Object::Image(parse_plus_image(data)),
             6 => {
                 let count = u32_at(data, 20) as usize;
                 let bytes = count
@@ -686,6 +800,76 @@ fn parse_region(data: &[u8]) -> Option<Rect> {
         // Infinite and any non-rectangular tree are left unclipped.
         _ => None,
     }
+}
+
+fn parse_plus_image(data: &[u8]) -> Option<PlusImage> {
+    // EmfPlusImage: version, ImageDataType (bitmap), then EmfPlusBitmap.
+    if data.len() < 28 || u32_at(data, 4) != 1 {
+        return None;
+    }
+    let bitmap = &data[8..];
+    // Compressed bitmap encodings carry PNG or JPEG bytes after the header.
+    if u32_at(bitmap, 16) != 1 {
+        return None;
+    }
+    let encoded = &bitmap[20..];
+    let (format, width, height) = encoded_image_info(encoded)?;
+    Some(PlusImage {
+        format,
+        encoded: Arc::from(encoded),
+        width,
+        height,
+    })
+}
+
+fn encoded_image_info(data: &[u8]) -> Option<(ImageFormat, u32, u32)> {
+    if data.len() >= 24 && data[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        let width = u32::from_be_bytes(data[16..20].try_into().ok()?);
+        let height = u32::from_be_bytes(data[20..24].try_into().ok()?);
+        return Some((ImageFormat::Png, width, height));
+    }
+    if data.len() >= 2 && data[..2] == [0xFF, 0xD8] {
+        let mut at = 2;
+        while at + 4 <= data.len() {
+            if data[at] != 0xFF {
+                at += 1;
+                continue;
+            }
+            let marker = data[at + 1];
+            if marker == 0xFF {
+                at += 1;
+                continue;
+            }
+            let length = usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]]));
+            if length < 2 {
+                return None;
+            }
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) && at + 9 <= data.len()
+            {
+                let height = u32::from(u16::from_be_bytes([data[at + 5], data[at + 6]]));
+                let width = u32::from(u16::from_be_bytes([data[at + 7], data[at + 8]]));
+                return Some((ImageFormat::Jpeg, width, height));
+            }
+            at = at.checked_add(2 + length)?;
+        }
+        return None;
+    }
+    if data.len() >= 10 && (&data[..4] == b"GIF8") {
+        let width = u32::from(u16::from_le_bytes([data[6], data[7]]));
+        let height = u32::from(u16::from_le_bytes([data[8], data[9]]));
+        return Some((ImageFormat::Gif, width, height));
+    }
+    if data.len() >= 26 && &data[..2] == b"BM" {
+        let width = i32::from_le_bytes(data[18..22].try_into().ok()?);
+        let height = i32::from_le_bytes(data[22..26].try_into().ok()?).abs();
+        if width > 0 {
+            return Some((ImageFormat::Bmp, width as u32, height as u32));
+        }
+    }
+    None
 }
 
 pub(crate) fn comment_payload(record: &[u8]) -> Option<&[u8]> {

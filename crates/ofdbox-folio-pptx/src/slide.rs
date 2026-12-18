@@ -205,6 +205,10 @@ pub(crate) struct MetafilePicture {
     pub items: Vec<ComposedItem>,
     /// Drawing records that were not reproduced.
     pub skipped: usize,
+    /// Package part name, used in diagnostics.
+    pub part: String,
+    /// Native EMF+ coverage and legacy fallback details.
+    pub diagnostics: ofdbox_folio_metafile::PictureDiagnostics,
 }
 
 /// Resolves the relationship ids a slide part points at — pictures, metafiles
@@ -1199,8 +1203,49 @@ fn metafile_picture(
         ctx.warn(
             DiagnosticCode::Image,
             format!(
-                "{} drawing record(s) of a metafile picture were not reproduced",
-                picture.skipped
+                "{} drawing record(s) of metafile {} were not reproduced",
+                picture.skipped, picture.part
+            ),
+        );
+    }
+    if picture.diagnostics.emf_plus_fallback {
+        ctx.warn(
+            DiagnosticCode::Image,
+            format!(
+                "the EMF+ stream of metafile {} is not fully supported; it was rendered from legacy GDI records",
+                picture.part
+            ),
+        );
+    }
+    if picture.diagnostics.legacy_fallback_records > 0 {
+        let kinds = picture
+            .diagnostics
+            .legacy_fallback_kinds
+            .iter()
+            .map(|(kind, count)| format!("{kind:#x}x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ctx.warn(
+            DiagnosticCode::Image,
+            format!(
+                "metafile {} drew {} legacy GDI record(s) after EMF+ GetDC ({kinds})",
+                picture.part, picture.diagnostics.legacy_fallback_records
+            ),
+        );
+    }
+    if !picture.diagnostics.emf_plus_skipped_records.is_empty() {
+        let kinds = picture
+            .diagnostics
+            .emf_plus_skipped_records
+            .iter()
+            .map(|(kind, count)| format!("{kind:#x}x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ctx.warn(
+            DiagnosticCode::Image,
+            format!(
+                "metafile {} skipped unsupported EMF+ record(s) ({kinds})",
+                picture.part
             ),
         );
     }
