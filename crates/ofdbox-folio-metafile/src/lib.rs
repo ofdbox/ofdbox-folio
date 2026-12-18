@@ -444,6 +444,36 @@ impl<'a> Canvas<'a> {
         })));
     }
 
+    /// Draw a nested metafile picture under `transform`, clipped to `clip`.
+    ///
+    /// Image objects in EMF+ streams can embed a complete EMF metafile,
+    /// usually a small vector drawing such as a chart ornament or logo. This
+    /// recurses through the same pure-Rust reader and registers nested bitmaps
+    /// through the outer canvas callback.
+    pub(crate) fn nested_metafile(
+        &mut self,
+        data: &[u8],
+        transform: Matrix,
+        clip: Arc<Clip>,
+    ) -> bool {
+        if self.suppress {
+            return true;
+        }
+        let picture = match crate::read(data, self.register) {
+            Ok(picture) => picture,
+            Err(_) => return false,
+        };
+        if !picture.items.is_empty() {
+            self.push_item(ComposedItem::Group(ComposedGroup {
+                transform,
+                clip: Some(clip),
+                children: picture.items,
+                ..ComposedGroup::default()
+            }));
+        }
+        true
+    }
+
     /// A bitmap drawn into `rect` (in the metafile's logical units) under
     /// `transform`.
     pub fn image(&mut self, asset: ImageAsset, rect: Rect, transform: Matrix) {

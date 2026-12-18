@@ -13,7 +13,9 @@ use ofdbox_folio_ir::{
     StrokePaint,
 };
 
-use crate::{Canvas, Pen, TextAlignX, TextAlignY, TextLine, f32_at, i16_at, stroke_of, u32_at};
+use crate::{
+    Canvas, Pen, TextAlignX, TextAlignY, TextLine, f32_at, i16_at, i32_at, stroke_of, u32_at,
+};
 
 const MAGIC: [u8; 4] = [0x02, 0x10, 0xC0, 0xDB];
 
@@ -65,11 +67,21 @@ enum Object {
     Image(Option<PlusImage>),
 }
 
+enum PlusImageData {
+    Bitmap {
+        format: ImageFormat,
+        encoded: Arc<[u8]>,
+        width: u32,
+        height: u32,
+    },
+    Metafile {
+        data: Arc<[u8]>,
+        mm_per_px: (f64, f64),
+    },
+}
+
 struct PlusImage {
-    format: ImageFormat,
-    encoded: Arc<[u8]>,
-    width: u32,
-    height: u32,
+    data: PlusImageData,
 }
 
 struct PlusFont {
@@ -339,41 +351,78 @@ impl EmfPlus {
             previous = Point::new(x, y);
             points.push(previous);
         }
-        let sw = if src.width.abs() > f64::EPSILON {
-            src.width
-        } else {
-            f64::from(image.width)
-        };
-        let sh = if src.height.abs() > f64::EPSILON {
-            src.height
-        } else {
-            f64::from(image.height)
-        };
-        if sw.abs() <= f64::EPSILON || sh.abs() <= f64::EPSILON {
-            canvas.skip_emf_plus(0x401B);
-            return;
-        }
         let transform = self.transform();
         let q = points
             .iter()
             .map(|point| transform.transform_point(*point))
             .collect::<Vec<_>>();
-        let (qx, qy) = (q[1].x - q[0].x, q[1].y - q[0].y);
-        let (rx, ry) = (q[2].x - q[0].x, q[2].y - q[0].y);
-        let (a, b) = (qx / sw, qy / sw);
-        let (c, d) = (rx / sh, ry / sh);
-        let (e, f) = (
-            q[0].x - a * src.x - c * src.y,
-            q[0].y - b * src.x - d * src.y,
-        );
-        let mapping = Matrix::new(a, b, c, d, e, f);
-        let asset = ImageAsset::new(
-            image.format,
-            Arc::clone(&image.encoded),
-            image.width,
-            image.height,
-        );
-        canvas.image(asset, src, mapping);
+        match &image.data {
+            PlusImageData::Bitmap {
+                format,
+                encoded,
+                width,
+                height,
+            } => {
+                let sw = if src.width.abs() > f64::EPSILON {
+                    src.width
+                } else {
+                    f64::from(*width)
+                };
+                let sh = if src.height.abs() > f64::EPSILON {
+                    src.height
+                } else {
+                    f64::from(*height)
+                };
+                if sw.abs() <= f64::EPSILON || sh.abs() <= f64::EPSILON {
+                    canvas.skip_emf_plus(0x401B);
+                    return;
+                }
+                let (qx, qy) = (q[1].x - q[0].x, q[1].y - q[0].y);
+                let (rx, ry) = (q[2].x - q[0].x, q[2].y - q[0].y);
+                let (a, b) = (qx / sw, qy / sw);
+                let (c, d) = (rx / sh, ry / sh);
+                let (e, f) = (
+                    q[0].x - a * src.x - c * src.y,
+                    q[0].y - b * src.x - d * src.y,
+                );
+                let mapping = Matrix::new(a, b, c, d, e, f);
+                let asset = ImageAsset::new(*format, Arc::clone(encoded), *width, *height);
+                canvas.image(asset, src, mapping);
+            }
+            PlusImageData::Metafile { data, mm_per_px } => {
+                // Source rectangles of metafile images are in reference-device
+                // pixels; convert the crop to the nested picture's millimetres.
+                let (sx, sy) = (src.x * mm_per_px.0, src.y * mm_per_px.1);
+                let (sw, sh) = (
+                    src.width.abs() * mm_per_px.0,
+                    src.height.abs() * mm_per_px.1,
+                );
+                if sw <= f64::EPSILON || sh <= f64::EPSILON {
+                    canvas.skip_emf_plus(0x401B);
+                    return;
+                }
+                let (qx, qy) = (q[1].x - q[0].x, q[1].y - q[0].y);
+                let (rx, ry) = (q[2].x - q[0].x, q[2].y - q[0].y);
+                let (a, b) = (qx / sw, qy / sw);
+                let (c, d) = (rx / sh, ry / sh);
+                let (e, f) = (q[0].x - a * sx - c * sy, q[0].y - b * sx - d * sy);
+                let mapping = Matrix::new(a, b, c, d, e, f);
+                let (cx, cy) = (q[1].x + q[2].x - q[0].x, q[1].y + q[2].y - q[0].y);
+                let mut builder = PathBuilder::new();
+                builder.move_to(q[0]);
+                builder.line_to(q[1]);
+                builder.line_to(Point::new(cx, cy));
+                builder.line_to(q[2]);
+                builder.close();
+                let clip = Arc::new(Clip {
+                    path: Arc::new(builder.into_path()),
+                    rule: FillRule::NonZero,
+                });
+                if !canvas.nested_metafile(data, mapping, clip) {
+                    canvas.skip_emf_plus(0x401B);
+                }
+            }
+        }
     }
 
     fn record(
@@ -803,23 +852,81 @@ fn parse_region(data: &[u8]) -> Option<Rect> {
 }
 
 fn parse_plus_image(data: &[u8]) -> Option<PlusImage> {
-    // EmfPlusImage: version, ImageDataType (bitmap), then EmfPlusBitmap.
-    if data.len() < 28 || u32_at(data, 4) != 1 {
+    if data.len() < 12 {
         return None;
     }
-    let bitmap = &data[8..];
-    // Compressed bitmap encodings carry PNG or JPEG bytes after the header.
-    if u32_at(bitmap, 16) != 1 {
+    match u32_at(data, 4) {
+        // EmfPlusBitmap: compressed PNG, JPEG, GIF or BMP bytes after its header.
+        1 => {
+            if data.len() < 28 {
+                return None;
+            }
+            let bitmap = &data[8..];
+            if u32_at(bitmap, 16) != 1 {
+                return None;
+            }
+            let encoded = &bitmap[20..];
+            let (format, width, height) = encoded_image_info(encoded)?;
+            Some(PlusImage {
+                data: PlusImageData::Bitmap {
+                    format,
+                    encoded: Arc::from(encoded),
+                    width,
+                    height,
+                },
+            })
+        }
+        // EmfPlusMetafile: type, byte size, then an embedded metafile.
+        2 => {
+            let metafile = &data[8..];
+            let size = u32_at(metafile, 4) as usize;
+            let bytes = metafile.get(8..8usize.checked_add(size)?)?;
+            if !crate::emf::looks(bytes) {
+                return None;
+            }
+            Some(PlusImage {
+                data: PlusImageData::Metafile {
+                    mm_per_px: embedded_mm_per_px(bytes)?,
+                    data: Arc::from(bytes),
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Millimetres per reference-device pixel of an embedded EMF.
+fn embedded_mm_per_px(data: &[u8]) -> Option<(f64, f64)> {
+    if data.len() < 88 || data[..4] != [1, 0, 0, 0] || &data[40..44] != b" EMF" {
         return None;
     }
-    let encoded = &bitmap[20..];
-    let (format, width, height) = encoded_image_info(encoded)?;
-    Some(PlusImage {
-        format,
-        encoded: Arc::from(encoded),
-        width,
-        height,
-    })
+    let frame = (
+        f64::from(i32_at(data, 32) - i32_at(data, 24)) * 0.01,
+        f64::from(i32_at(data, 36) - i32_at(data, 28)) * 0.01,
+    );
+    let bounds = (
+        f64::from(i32_at(data, 8)),
+        f64::from(i32_at(data, 12)),
+        f64::from(i32_at(data, 16)),
+        f64::from(i32_at(data, 20)),
+    );
+    let device = (f64::from(i32_at(data, 72)), f64::from(i32_at(data, 76)));
+    let millimetres = (f64::from(i32_at(data, 80)), f64::from(i32_at(data, 84)));
+    let x = if device.0 > 0.0 && millimetres.0 > 0.0 {
+        millimetres.0 / device.0
+    } else if bounds.2 > bounds.0 {
+        frame.0 / (bounds.2 - bounds.0)
+    } else {
+        1.0
+    };
+    let y = if device.1 > 0.0 && millimetres.1 > 0.0 {
+        millimetres.1 / device.1
+    } else if bounds.3 > bounds.1 {
+        frame.1 / (bounds.3 - bounds.1)
+    } else {
+        1.0
+    };
+    Some((x, y))
 }
 
 fn encoded_image_info(data: &[u8]) -> Option<(ImageFormat, u32, u32)> {
