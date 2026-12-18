@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Clip, FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, Point, Rect, Rgba,
-    StrokePaint,
+    Clip, FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, PathSegment, Point, Rect,
+    Rgba, StrokePaint,
 };
 
 use crate::{
@@ -36,6 +36,7 @@ fn argb(value: u32) -> Rgba {
 pub(crate) struct EmfPlus {
     mm_per_px: (f64, f64),
     frame: (f64, f64),
+    page_extent: (f64, f64),
     world: Matrix,
     saved: Vec<Saved>,
     clips: Vec<Arc<Clip>>,
@@ -97,10 +98,11 @@ struct State {
 }
 
 impl EmfPlus {
-    pub(crate) fn new(mm_per_px: (f64, f64), frame: (f64, f64)) -> Self {
+    pub(crate) fn new(mm_per_px: (f64, f64), frame: (f64, f64), page_extent: (f64, f64)) -> Self {
         Self {
             mm_per_px,
             frame,
+            page_extent,
             world: Matrix::IDENTITY,
             saved: Vec::new(),
             clips: Vec::new(),
@@ -258,6 +260,114 @@ impl EmfPlus {
             path: Arc::new(builder.into_path()),
             rule: FillRule::NonZero,
         })
+    }
+
+    fn transformed_path(&self, path: &Path) -> Option<Path> {
+        let transform = self.transform();
+        let mut builder = PathBuilder::new();
+        for segment in path.segments() {
+            match *segment {
+                PathSegment::MoveTo(point) => {
+                    builder.move_to(transform.transform_point(point));
+                }
+                PathSegment::LineTo(point) => {
+                    builder.line_to(transform.transform_point(point));
+                }
+                PathSegment::QuadTo(control, end) => {
+                    builder.quad_to(
+                        transform.transform_point(control),
+                        transform.transform_point(end),
+                    );
+                }
+                PathSegment::CubicTo(control_a, control_b, end) => {
+                    builder.cubic_to(
+                        transform.transform_point(control_a),
+                        transform.transform_point(control_b),
+                        transform.transform_point(end),
+                    );
+                }
+                PathSegment::Close => {
+                    builder.close();
+                }
+                _ => return None,
+            }
+        }
+        Some(builder.into_path())
+    }
+
+    fn clip_for_path(&self, id: u32) -> Option<Arc<Clip>> {
+        match self.objects.get(&(id as u8)) {
+            Some(Object::Path(path)) => {
+                let transformed = self.transformed_path(path)?;
+                Some(Arc::new(Clip {
+                    path: Arc::new(transformed),
+                    rule: FillRule::NonZero,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// A clip that covers the page except the given path. Nested clips
+    /// intersect, so this implements the Exclude combine mode without
+    /// changing the fixed IR clip representation.
+    fn complement_clip(&self, clip: &Clip) -> Arc<Clip> {
+        let (width, height) = (self.page_extent.0.max(1.0), self.page_extent.1.max(1.0));
+        let mut builder = PathBuilder::new();
+        builder.move_to(Point::new(0.0, 0.0));
+        builder.line_to(Point::new(width, 0.0));
+        builder.line_to(Point::new(width, height));
+        builder.line_to(Point::new(0.0, height));
+        builder.close();
+        for segment in clip.path.segments() {
+            match *segment {
+                PathSegment::MoveTo(point) => {
+                    builder.move_to(point);
+                }
+                PathSegment::LineTo(point) => {
+                    builder.line_to(point);
+                }
+                PathSegment::QuadTo(control, end) => {
+                    builder.quad_to(control, end);
+                }
+                PathSegment::CubicTo(control_a, control_b, end) => {
+                    builder.cubic_to(control_a, control_b, end);
+                }
+                PathSegment::Close => {
+                    builder.close();
+                }
+                _ => {}
+            }
+        }
+        Arc::new(Clip {
+            path: Arc::new(builder.into_path()),
+            rule: FillRule::EvenOdd,
+        })
+    }
+
+    fn set_clip_path(&mut self, flags: u16, canvas: &mut Canvas) {
+        let Some(clip) = self.clip_for_path(u32::from(flags & 0xFF)) else {
+            canvas.skip_emf_plus(0x4033);
+            return;
+        };
+        match (flags >> 8) & 0x0F {
+            0 => {
+                self.clips.clear();
+                canvas.reset_clip();
+                self.clips.push(Arc::clone(&clip));
+                canvas.begin_clip(clip);
+            }
+            1 => {
+                self.clips.push(Arc::clone(&clip));
+                canvas.begin_clip(clip);
+            }
+            4 => {
+                let clip = self.complement_clip(&clip);
+                self.clips.push(Arc::clone(&clip));
+                canvas.begin_clip(clip);
+            }
+            _ => canvas.skip_emf_plus(0x4033),
+        }
     }
 
     fn apply_clip(&mut self, clip: Option<Arc<Clip>>, mode: u16, canvas: &mut Canvas) {
@@ -436,8 +546,9 @@ impl EmfPlus {
         let color = |value: u32| Some(argb(value));
         match kind {
             0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4030 | 0x4035 => {}
-            0x401A | 0x401C | 0x4033 | 0x4037 => canvas.skip_emf_plus(kind),
+            0x401A | 0x401C | 0x4037 => canvas.skip_emf_plus(kind),
             0x401B => self.draw_image_points(flags, data, canvas),
+            0x4033 => self.set_clip_path(flags, canvas),
             0x4004 => {
                 // GDI fallback records draw text and other content that does
                 // not use the EMF+ clip state; close the clip groups so their
