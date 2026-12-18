@@ -20,7 +20,8 @@ use crate::error::RenderError;
 use crate::image::{decode_image, decode_image_tier};
 use crate::options::RenderOptions;
 use crate::prepared::{
-    PreparedClip, PreparedCommand, PreparedScene, RenderMask, scene_fingerprint,
+    PreparedClip, PreparedCommand, PreparedScene, RenderCommand, RenderMask, coverage_commands,
+    scene_fingerprint,
 };
 use crate::renderer::{PixelRect, RasterTarget, RenderCacheStats, RenderRegion};
 
@@ -341,6 +342,29 @@ impl TinySkiaRenderer {
                         combined_mask.as_ref(),
                     );
                 }
+                PreparedCommand::DrawKnockoutGroup {
+                    clip,
+                    opacity,
+                    blend,
+                    isolated: _,
+                    mask,
+                    children,
+                } => {
+                    let Some(parent) = frames.last_mut().and_then(|frame| frame.as_mut()) else {
+                        continue;
+                    };
+                    self.draw_knockout_group(
+                        parent,
+                        clip.as_ref(),
+                        *opacity,
+                        *blend,
+                        mask.as_ref(),
+                        children,
+                        device,
+                        width,
+                        height,
+                    )?;
+                }
                 PreparedCommand::FillPath {
                     path,
                     transform,
@@ -466,6 +490,117 @@ impl TinySkiaRenderer {
                 ]);
             }
         }
+        Ok(())
+    }
+
+    fn render_commands_target(
+        &mut self,
+        commands: &[RenderCommand],
+        device: Matrix,
+        width: u32,
+        height: u32,
+    ) -> Result<RasterTarget, RenderError> {
+        let prepared = PreparedScene::from_commands(commands.to_vec());
+        let mut target = RasterTarget::from_pixels(width, height, 25.4)?;
+        let background = self.options.background;
+        self.options.background = Rgba::TRANSPARENT;
+        let result = self.render_prepared_with(&prepared, &mut target, device, None);
+        self.options.background = background;
+        result?;
+        Ok(target)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_knockout_group(
+        &mut self,
+        parent: &mut Pixmap,
+        clip: Option<&PreparedClip>,
+        opacity: f32,
+        blend: BlendMode,
+        mask: Option<&RenderMask>,
+        children: &[Vec<RenderCommand>],
+        device: Matrix,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        let mut accumulated = vec![0.0_f32; width as usize * height as usize * 4];
+        for child in children {
+            let layer = self.render_commands_target(child, device, width, height)?;
+            let coverage_commands = coverage_commands(child);
+            let coverage =
+                self.render_commands_target(&coverage_commands, device, width, height)?;
+            for ((destination, layer), coverage) in accumulated
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(layer.data().as_chunks::<4>().0)
+                .zip(coverage.data().as_chunks::<4>().0)
+            {
+                let alpha = f32::from(layer[3]) / 255.0;
+                let coverage_alpha = f32::from(coverage[3]) / 255.0;
+                let keep = 1.0 - coverage_alpha;
+                destination[0] = f32::from(layer[0]) * alpha + keep * destination[0];
+                destination[1] = f32::from(layer[1]) * alpha + keep * destination[1];
+                destination[2] = f32::from(layer[2]) * alpha + keep * destination[2];
+                destination[3] = alpha * 255.0 + keep * destination[3];
+            }
+        }
+        let mut pixmap = Pixmap::new(width, height).ok_or(RenderError::InvalidPage)?;
+        for (pixel, source) in pixmap
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(accumulated.as_chunks::<4>().0)
+        {
+            for channel in 0..4 {
+                pixel[channel] = source[channel].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let clip_mask = clip.map(|clip| {
+            let mut mask =
+                Mask::new(width, height).expect("mask dimensions are checked by the target");
+            if let Some(path) = to_skia_path(&clip.path) {
+                mask.fill_path(
+                    &path,
+                    match clip.rule {
+                        FillRule::NonZero => SkFillRule::Winding,
+                        FillRule::EvenOdd => SkFillRule::EvenOdd,
+                    },
+                    true,
+                    to_skia_transform(clip.transform.then(device)),
+                );
+            }
+            mask
+        });
+        let soft_mask = match mask {
+            Some(mask) => Some(self.render_mask(mask, device, width, height)?),
+            None => None,
+        };
+        let combined_mask = match (clip_mask, soft_mask) {
+            (Some(mut clip), Some(soft)) => {
+                for (coverage, soft_coverage) in clip.data_mut().iter_mut().zip(soft.data()) {
+                    *coverage =
+                        ((u16::from(*coverage) * u16::from(*soft_coverage) + 127) / 255) as u8;
+                }
+                Some(clip)
+            }
+            (Some(clip), None) => Some(clip),
+            (None, Some(soft)) => Some(soft),
+            (None, None) => None,
+        };
+        parent.draw_pixmap(
+            0,
+            0,
+            pixmap.as_ref(),
+            &PixmapPaint {
+                opacity,
+                blend_mode: skia_blend(blend),
+                ..PixmapPaint::default()
+            },
+            Transform::identity(),
+            combined_mask.as_ref(),
+        );
         Ok(())
     }
 
@@ -1008,6 +1143,47 @@ mod tests {
         assert!(
             outside[0] > 200 && outside[1] > 200 && outside[2] > 200,
             "masked-out area should stay white: {outside:?}"
+        );
+    }
+
+    #[test]
+    fn applies_knockout_group_semantics() {
+        let mut blue = Path::new();
+        blue.move_to(Point::new(0.0, 0.0));
+        blue.line_to(Point::new(20.0, 0.0));
+        blue.line_to(Point::new(20.0, 20.0));
+        blue.line_to(Point::new(0.0, 20.0));
+        blue.close();
+        let blue = Element::Path(PathElement {
+            path: Arc::new(blue),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(Rgba::from_rgb(0, 0, 255))),
+            stroke: None,
+            rule: FillRule::NonZero,
+        });
+        let top = Element::Group(Group {
+            opacity: 0.5,
+            children: vec![blue],
+            ..Group::default()
+        });
+        let knockout = Element::Group(Group {
+            isolated: true,
+            knockout: true,
+            children: vec![rect_element(0.0, 0.0, 20.0, 20.0), top],
+            ..Group::default()
+        });
+        let scene = scene(vec![knockout]);
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = TinySkiaRenderer::with_defaults();
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let x = (10.0_f64 / 25.4 * 96.0) as usize;
+        let y = (10.0_f64 / 25.4 * 96.0) as usize;
+        let index = (y * width + x) * 4;
+        let pixel = &target.data()[index..index + 4];
+        assert!(
+            (90..=180).contains(&pixel[0]) && (90..=180).contains(&pixel[1]) && pixel[2] > 200,
+            "knockout top element should replace prior red with half-blue over white: {pixel:?}"
         );
     }
 

@@ -2,8 +2,8 @@
 //!
 //! The lazy page content interpreter converts PDF operators into Fixed IR: paths and
 //! line styles, text, images, Form XObjects, nested clipping, shadings, patterns,
-//! blend modes, soft masks, annotations, form appearances and optional content. Knockout
-//! groups, interactive forms and cryptographic validation remain out of scope.
+//! blend modes, soft masks, knockout transparency groups, annotations, form appearances and
+//! optional content. Interactive forms remain out of scope.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1168,8 +1168,6 @@ struct State {
     text_clip_warned: bool,
     /// One diagnostic per page when an ExtGState /SMask is encountered.
     smask_warned: bool,
-    /// One diagnostic per page when a knockout transparency group is encountered.
-    knockout_warned: bool,
     /// Optional content groups hidden by the catalog default configuration.
     hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
     /// Document output intent profile for device colour conversion.
@@ -1372,7 +1370,6 @@ impl Default for State {
             rise: 0.0,
             text_clip_warned: false,
             smask_warned: false,
-            knockout_warned: false,
             hidden_ocgs: Arc::new(HashSet::new()),
             output_intent: None,
             ocg_stack: Vec::new(),
@@ -8391,27 +8388,21 @@ fn execute(
                             }
                         }
                         let group = stream.dict().get::<Dict<'_>>(b"Group");
-                        if group
-                            .as_ref()
-                            .and_then(|group| group.get::<Object<'_>>(b"K"))
-                            .is_some_and(|flag| matches!(flag, Object::Boolean(true)))
-                            && !state.knockout_warned
-                        {
-                            state.knockout_warned = true;
-                            diagnose(
-                                scene,
-                                DiagnosticCode::Unsupported,
-                                "transparency group knockout (/K true) is not implemented; painting as non-knockout",
-                            );
-                        }
-                        let isolated = group.as_ref().is_some_and(|group| {
+                        let transparency_group = group.as_ref().is_some_and(|group| {
                             group
                                 .get::<Name<'_>>(b"S")
                                 .is_some_and(|subtype| subtype.as_ref() == b"Transparency")
-                                && group
-                                    .get::<Object<'_>>(b"I")
-                                    .is_some_and(|flag| matches!(flag, Object::Boolean(true)))
                         });
+                        let knockout = transparency_group
+                            && group
+                                .as_ref()
+                                .and_then(|group| group.get::<Object<'_>>(b"K"))
+                                .is_some_and(|flag| matches!(flag, Object::Boolean(true)));
+                        let isolated = transparency_group
+                            && group
+                                .as_ref()
+                                .and_then(|group| group.get::<Object<'_>>(b"I"))
+                                .is_some_and(|flag| matches!(flag, Object::Boolean(true)));
                         let before = scene.root.children.len();
                         if let Ok(data) = stream.decoded_data() {
                             execute(
@@ -8426,11 +8417,12 @@ fn execute(
                                 depth + 1,
                             );
                         }
-                        if isolated {
+                        if isolated || knockout {
                             let children = scene.root.children.split_off(before);
                             if !children.is_empty() {
                                 scene.root.children.push(Element::Group(Group {
-                                    isolated: true,
+                                    isolated,
+                                    knockout,
                                     children,
                                     ..Group::default()
                                 }));
