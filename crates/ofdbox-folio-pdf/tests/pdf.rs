@@ -8,8 +8,7 @@ use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
 use ofdbox_folio_ir::{
     DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop, Group,
     ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, Metadata, Page, PageInfo, Paint,
-    Path, PathElement, Point, Rect, ResourceStore, Rgba, Rotation, Scene, Size, StrokePaint,
-    StrokeStyle,
+    Path, PathElement, Point, Rect, ResourceStore, Rgba, Rotation, Scene, Size,
 };
 use ofdbox_folio_pdf::{PdfBackend, PdfOptions, probe, write_fixed};
 
@@ -551,11 +550,11 @@ fn outlines_filled_and_stroked_text_with_both_paints() {
         panic!("expected the text element");
     };
     text.fill = Some(Paint::Color(Rgba::new(0, 255, 0, 255)));
-    text.stroke = Some(StrokePaint {
+    text.stroke = Some(ofdbox_folio_ir::StrokePaint {
         paint: Paint::Color(Rgba::BLACK),
-        style: StrokeStyle {
+        style: ofdbox_folio_ir::StrokeStyle {
             width: 0.5,
-            ..StrokeStyle::default()
+            ..Default::default()
         },
     });
     let mut document = FixedDocument::default();
