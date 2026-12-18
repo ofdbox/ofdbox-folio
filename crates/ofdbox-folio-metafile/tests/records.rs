@@ -455,18 +455,65 @@ fn emf_plus_hatch_brush_fills_its_rectangles() {
         plus_record(0x400A, 0x0000, &rects),
     ]);
     let (picture, _) = read(&emf(&[stream, eof()]));
-    assert_eq!(picture.items.len(), 1);
-    let shape = shape(&picture.items[0]);
+    assert_eq!(picture.items.len(), 2);
+    let background = shape(&picture.items[0]);
     assert_eq!(
-        shape.fill,
-        Some(Paint::Color(Rgba::new(0x11, 0x22, 0x33, 255)))
+        background.fill,
+        Some(Paint::Color(Rgba::new(255, 255, 255, 255)))
     );
-    let bounds = path(shape).bounds().expect("the rectangle has bounds");
+    let bounds = path(background).bounds().expect("the rectangle has bounds");
     assert_eq!(
         (bounds.x, bounds.y, bounds.width, bounds.height),
         (10.0, 20.0, 30.0, 40.0)
     );
-    assert_eq!((shape.transform.e, shape.transform.f), (-0.5, -0.5));
+    assert_eq!(
+        (background.transform.e, background.transform.f),
+        (-0.5, -0.5)
+    );
+    let ComposedItem::Group(pattern) = &picture.items[1] else {
+        panic!("expected the hatch lines in a clipped group");
+    };
+    assert!(pattern.clip.is_some());
+    let lines = shape(&pattern.children[0]);
+    assert!(lines.fill.is_none());
+    let stroke = lines.stroke.as_ref().expect("hatch stroke");
+    assert_eq!(stroke.paint, Paint::Color(Rgba::new(0x11, 0x22, 0x33, 255)));
+    assert!(!path(lines).is_empty());
+}
+
+#[test]
+fn emf_plus_hatch_brushes_draw_diagonal_zigzag_and_wave_patterns() {
+    for style in [18_u32, 19, 36, 37] {
+        let mut object = Vec::new();
+        object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+        object.extend_from_slice(&1_u32.to_le_bytes());
+        object.extend_from_slice(&style.to_le_bytes());
+        object.extend_from_slice(&0xFF00_8000_u32.to_le_bytes());
+        object.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        let mut rects = Vec::new();
+        rects.extend_from_slice(&1_u32.to_le_bytes());
+        rects.extend_from_slice(&1_u32.to_le_bytes());
+        for value in [10.0_f32, 20.0, 30.0, 40.0] {
+            rects.extend_from_slice(&value.to_le_bytes());
+        }
+        let stream = plus_comment(&[
+            plus_record(
+                0x4001,
+                1,
+                &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+            ),
+            plus_record(0x4008, 0x0101, &object),
+            plus_record(0x400A, 0x0000, &rects),
+        ]);
+        let (picture, _) = read(&emf(&[stream, eof()]));
+        assert_eq!(picture.items.len(), 2, "style {style}");
+        let ComposedItem::Group(pattern) = &picture.items[1] else {
+            panic!("style {style}: expected a pattern group");
+        };
+        assert!(pattern.clip.is_some(), "style {style} is clipped");
+        let lines = shape(&pattern.children[0]);
+        assert!(!path(lines).is_empty(), "style {style} draws lines");
+    }
 }
 
 #[test]
