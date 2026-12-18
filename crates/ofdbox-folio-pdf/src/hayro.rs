@@ -403,6 +403,11 @@ impl HayroPdfDocument {
             if let Some(certificate) =
                 cms_signer_certificate_with_extra(&signature.contents, &dss_chain_certificates)
             {
+                let cms_key = signature_public_key(
+                    certificate.rsa_modulus.as_deref(),
+                    certificate.rsa_exponent.as_deref(),
+                    certificate.p256_public_key.as_deref(),
+                );
                 signature.signer_common_name = certificate.common_name;
                 signature.signer_issuer_common_name = certificate.issuer_common_name;
                 signature.signer_serial_number = certificate.serial_number;
@@ -410,16 +415,12 @@ impl HayroPdfDocument {
                 signature.signer_not_after = certificate.not_after;
                 signature.signer_signature_algorithm = certificate.signature_algorithm;
                 signature.signer_public_key_algorithm = certificate.public_key_algorithm;
-                if let (Some(modulus), Some(exponent)) = (
-                    certificate.rsa_modulus.as_deref(),
-                    certificate.rsa_exponent.as_deref(),
-                ) {
-                    signature.cms_signature_valid = cms_signature_valid(
+                if let Some(key) = cms_key {
+                    signature.cms_signature_valid = cms_signature_valid_with_key(
                         &signature.contents,
                         pdf.data().as_ref(),
                         signature.byte_range,
-                        modulus,
-                        exponent,
+                        &key,
                     );
                 }
             }
@@ -8552,7 +8553,7 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SignatureDigestAlgorithm {
     Sha1,
     Sha224,
@@ -8726,6 +8727,7 @@ struct CmsSignerCertificate {
     public_key_algorithm: Option<String>,
     rsa_modulus: Option<Vec<u8>>,
     rsa_exponent: Option<Vec<u8>>,
+    p256_public_key: Option<Vec<u8>>,
 }
 
 fn der_oid_string(oid: &[u8]) -> Option<String> {
@@ -8923,6 +8925,34 @@ fn rsa_public_key_from_spki(key_info: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((modulus, exponent))
 }
 
+fn ecdsa_p256_public_key_from_spki(key_info: &[u8]) -> Option<Vec<u8>> {
+    const EC_PUBLIC_KEY_OID: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    const P256_CURVE_OID: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    let mut position = 0usize;
+    let (algorithm_tag, algorithm) = der_tlv(key_info, &mut position)?;
+    if algorithm_tag != 0x30 {
+        return None;
+    }
+    let algorithm_fields = der_children(algorithm)?;
+    let (algorithm_oid_tag, algorithm_oid) = algorithm_fields.first()?;
+    let (curve_oid_tag, curve_oid) = algorithm_fields.get(1)?;
+    if *algorithm_oid_tag != 0x06
+        || *curve_oid_tag != 0x06
+        || *algorithm_oid != EC_PUBLIC_KEY_OID
+        || *curve_oid != P256_CURVE_OID
+    {
+        return None;
+    }
+    let (bit_string_tag, bit_string) = der_tlv(key_info, &mut position)?;
+    if bit_string_tag != 0x03 || bit_string.len() != 66 || bit_string[0] != 0 || bit_string[1] != 4
+    {
+        return None;
+    }
+    let coordinates = bit_string[2..].to_vec();
+    p256_point_from_coordinates(&coordinates)?;
+    Some(coordinates)
+}
+
 fn certificate_subject_key_identifier(tbs_fields: &[(u8, &[u8])]) -> Option<Vec<u8>> {
     const SUBJECT_KEY_IDENTIFIER_OID: [u8; 3] = [0x55, 0x1d, 0x0e];
     let (_, extensions) = tbs_fields.iter().find(|(tag, _)| *tag == 0xa3)?;
@@ -9031,22 +9061,20 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
             .get(1)
             .filter(|(tag, _)| *tag == 0x30)
             .and_then(|(_, algorithm)| der_algorithm_oid(algorithm));
-        let (public_key_algorithm, rsa_key) =
-            match tbs_fields.get(base + 5).filter(|(tag, _)| *tag == 0x30) {
-                Some((_, key_info)) => {
-                    let mut key_position = 0usize;
-                    let algorithm_oid =
-                        der_tlv(key_info, &mut key_position).and_then(|(tag, algorithm)| {
-                            if tag == 0x30 {
-                                der_algorithm_oid(algorithm)
-                            } else {
-                                None
-                            }
-                        });
-                    (algorithm_oid, rsa_public_key_from_spki(key_info))
-                }
-                None => (None, None),
-            };
+        let key_info = tbs_fields
+            .get(base + 5)
+            .filter(|(tag, _)| *tag == 0x30)
+            .map(|(_, key_info)| *key_info);
+        let public_key_algorithm = key_info.and_then(|key_info| {
+            let mut key_position = 0usize;
+            let (tag, algorithm) = der_tlv(key_info, &mut key_position)?;
+            if tag != 0x30 {
+                return None;
+            }
+            der_algorithm_oid(algorithm)
+        });
+        let rsa_key = key_info.and_then(rsa_public_key_from_spki);
+        let p256_public_key = key_info.and_then(ecdsa_p256_public_key_from_spki);
         let (rsa_modulus, rsa_exponent) = match rsa_key {
             Some((modulus, exponent)) => (Some(modulus), Some(exponent)),
             None => (None, None),
@@ -9061,6 +9089,7 @@ fn cms_signer_certificate(contents: &[u8]) -> Option<CmsSignerCertificate> {
             public_key_algorithm,
             rsa_modulus,
             rsa_exponent,
+            p256_public_key,
         };
         let matches = match &sid {
             Some(SignerIdentifier::IssuerSerial(sid_issuer, sid_serial)) => {
@@ -9369,16 +9398,93 @@ fn rsa_pkcs1_verify(
     Some(encoded == expected)
 }
 
-fn rsa_signature_algorithm(oid: &str) -> bool {
-    matches!(
-        oid,
-        "1.2.840.113549.1.1.1"
-            | "1.2.840.113549.1.1.5"
-            | "1.2.840.113549.1.1.11"
-            | "1.2.840.113549.1.1.12"
-            | "1.2.840.113549.1.1.13"
-            | "1.2.840.113549.1.1.14"
-    )
+#[derive(Clone)]
+enum SignatureKey {
+    Rsa { modulus: Vec<u8>, exponent: Vec<u8> },
+    P256 { coordinates: Vec<u8> },
+}
+
+#[derive(Clone, Copy)]
+enum SignatureScheme {
+    RsaPkcs1(SignatureDigestAlgorithm),
+    Ecdsa(SignatureDigestAlgorithm),
+}
+
+impl SignatureScheme {
+    fn digest_algorithm(self) -> SignatureDigestAlgorithm {
+        match self {
+            Self::RsaPkcs1(algorithm) | Self::Ecdsa(algorithm) => algorithm,
+        }
+    }
+}
+
+fn signature_public_key(
+    rsa_modulus: Option<&[u8]>,
+    rsa_exponent: Option<&[u8]>,
+    p256_public_key: Option<&[u8]>,
+) -> Option<SignatureKey> {
+    if let (Some(modulus), Some(exponent)) = (rsa_modulus, rsa_exponent) {
+        return Some(SignatureKey::Rsa {
+            modulus: modulus.to_vec(),
+            exponent: exponent.to_vec(),
+        });
+    }
+    p256_public_key.map(|coordinates| SignatureKey::P256 {
+        coordinates: coordinates.to_vec(),
+    })
+}
+
+fn signature_scheme(oid: &str) -> Option<SignatureScheme> {
+    match oid {
+        "1.2.840.113549.1.1.5" => Some(SignatureScheme::RsaPkcs1(SignatureDigestAlgorithm::Sha1)),
+        "1.2.840.113549.1.1.14" => {
+            Some(SignatureScheme::RsaPkcs1(SignatureDigestAlgorithm::Sha224))
+        }
+        "1.2.840.113549.1.1.11" => {
+            Some(SignatureScheme::RsaPkcs1(SignatureDigestAlgorithm::Sha256))
+        }
+        "1.2.840.113549.1.1.12" => {
+            Some(SignatureScheme::RsaPkcs1(SignatureDigestAlgorithm::Sha384))
+        }
+        "1.2.840.113549.1.1.13" => {
+            Some(SignatureScheme::RsaPkcs1(SignatureDigestAlgorithm::Sha512))
+        }
+        "1.2.840.10045.4.1" => Some(SignatureScheme::Ecdsa(SignatureDigestAlgorithm::Sha1)),
+        "1.2.840.10045.4.3.1" => Some(SignatureScheme::Ecdsa(SignatureDigestAlgorithm::Sha224)),
+        "1.2.840.10045.4.3.2" => Some(SignatureScheme::Ecdsa(SignatureDigestAlgorithm::Sha256)),
+        "1.2.840.10045.4.3.3" => Some(SignatureScheme::Ecdsa(SignatureDigestAlgorithm::Sha384)),
+        "1.2.840.10045.4.3.4" => Some(SignatureScheme::Ecdsa(SignatureDigestAlgorithm::Sha512)),
+        _ => None,
+    }
+}
+
+fn verify_signature_digest_with_key(
+    signature: &[u8],
+    digest: &[u8],
+    scheme: SignatureScheme,
+    key: &SignatureKey,
+) -> Option<bool> {
+    match (scheme, key) {
+        (SignatureScheme::RsaPkcs1(algorithm), SignatureKey::Rsa { modulus, exponent }) => {
+            let digest_info = digest_info(algorithm, digest);
+            rsa_pkcs1_verify(signature, modulus, exponent, &digest_info)
+        }
+        (SignatureScheme::Ecdsa(_), SignatureKey::P256 { coordinates }) => {
+            ecdsa_p256_verify(signature, digest, coordinates)
+        }
+        _ => None,
+    }
+}
+
+fn verify_signature_with_key(
+    signature: &[u8],
+    message: &[u8],
+    algorithm_oid: &str,
+    key: &SignatureKey,
+) -> Option<bool> {
+    let scheme = signature_scheme(algorithm_oid)?;
+    let digest = digest_bytes(scheme.digest_algorithm(), message);
+    verify_signature_digest_with_key(signature, &digest, scheme, key)
 }
 
 fn digest_info(algorithm: SignatureDigestAlgorithm, digest: &[u8]) -> Vec<u8> {
@@ -9394,6 +9500,299 @@ fn digest_info(algorithm: SignatureDigestAlgorithm, digest: &[u8]) -> Vec<u8> {
         0x30,
         &[algorithm_identifier, der_encode(0x04, digest)].concat(),
     )
+}
+
+fn p256_hex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("P-256 constant"))
+        .collect()
+}
+
+fn p256_one() -> BigUint {
+    BigUint::from_be_bytes(&[1])
+}
+
+struct P256Curve {
+    p: BigUint,
+    n: BigUint,
+    b: BigUint,
+    g: P256Jacobian,
+}
+
+#[derive(Clone)]
+struct P256Jacobian {
+    x: BigUint,
+    y: BigUint,
+    z: BigUint,
+}
+
+fn p256_infinity() -> P256Jacobian {
+    P256Jacobian {
+        x: BigUint::from_be_bytes(&[]),
+        y: p256_one(),
+        z: BigUint::from_be_bytes(&[]),
+    }
+}
+
+fn p256_curve() -> P256Curve {
+    let p = BigUint::from_be_bytes(&p256_hex(
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+    ));
+    let n = BigUint::from_be_bytes(&p256_hex(
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+    ));
+    let b = BigUint::from_be_bytes(&p256_hex(
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+    ));
+    let g = P256Jacobian {
+        x: BigUint::from_be_bytes(&p256_hex(
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        )),
+        y: BigUint::from_be_bytes(&p256_hex(
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        )),
+        z: p256_one(),
+    };
+    P256Curve { p, n, b, g }
+}
+
+fn p256_sub_mod(left: &BigUint, right: &BigUint, modulus: &BigUint) -> BigUint {
+    if left.compare(right) == std::cmp::Ordering::Less {
+        left.add(modulus).subtract(right)
+    } else {
+        left.subtract(right)
+    }
+}
+
+fn p256_mul2(value: &BigUint, modulus: &BigUint) -> BigUint {
+    add_mod(value, value, modulus)
+}
+
+fn p256_mul3(value: &BigUint, modulus: &BigUint) -> BigUint {
+    add_mod(&p256_mul2(value, modulus), value, modulus)
+}
+
+fn p256_mul4(value: &BigUint, modulus: &BigUint) -> BigUint {
+    let doubled = p256_mul2(value, modulus);
+    p256_mul2(&doubled, modulus)
+}
+
+fn p256_mul8(value: &BigUint, modulus: &BigUint) -> BigUint {
+    let doubled = p256_mul2(value, modulus);
+    let quadrupled = p256_mul2(&doubled, modulus);
+    p256_mul2(&quadrupled, modulus)
+}
+
+fn p256_on_curve(x: &BigUint, y: &BigUint, curve: &P256Curve) -> bool {
+    let x2 = multiply_mod(x, x, &curve.p);
+    let x3 = multiply_mod(&x2, x, &curve.p);
+    let three_x = p256_mul3(x, &curve.p);
+    let rhs = add_mod(&p256_sub_mod(&x3, &three_x, &curve.p), &curve.b, &curve.p);
+    let y2 = multiply_mod(y, y, &curve.p);
+    y2.compare(&rhs) == std::cmp::Ordering::Equal
+}
+
+fn p256_point_from_coordinates(coordinates: &[u8]) -> Option<(BigUint, BigUint)> {
+    if coordinates.len() != 64 {
+        return None;
+    }
+    let x = BigUint::from_be_bytes(&coordinates[..32]);
+    let y = BigUint::from_be_bytes(&coordinates[32..]);
+    let curve = p256_curve();
+    if x.compare(&curve.p) != std::cmp::Ordering::Less
+        || y.compare(&curve.p) != std::cmp::Ordering::Less
+        || !p256_on_curve(&x, &y, &curve)
+    {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn p256_double(point: &P256Jacobian, curve: &P256Curve) -> P256Jacobian {
+    if point.z.is_zero() {
+        return point.clone();
+    }
+    let delta = multiply_mod(&point.z, &point.z, &curve.p);
+    let gamma = multiply_mod(&point.y, &point.y, &curve.p);
+    let beta = multiply_mod(&point.x, &gamma, &curve.p);
+    let x_minus_delta = p256_sub_mod(&point.x, &delta, &curve.p);
+    let x_plus_delta = add_mod(&point.x, &delta, &curve.p);
+    let alpha = p256_mul3(
+        &multiply_mod(&x_minus_delta, &x_plus_delta, &curve.p),
+        &curve.p,
+    );
+    let alpha2 = multiply_mod(&alpha, &alpha, &curve.p);
+    let beta4 = p256_mul4(&beta, &curve.p);
+    let beta8 = p256_mul8(&beta, &curve.p);
+    let x3 = p256_sub_mod(&alpha2, &beta8, &curve.p);
+    let y_plus_z = add_mod(&point.y, &point.z, &curve.p);
+    let y_plus_z2 = multiply_mod(&y_plus_z, &y_plus_z, &curve.p);
+    let z3 = p256_sub_mod(
+        &p256_sub_mod(&y_plus_z2, &gamma, &curve.p),
+        &delta,
+        &curve.p,
+    );
+    let gamma2 = multiply_mod(&gamma, &gamma, &curve.p);
+    let gamma2_8 = p256_mul8(&gamma2, &curve.p);
+    let four_beta_minus_x3 = p256_sub_mod(&beta4, &x3, &curve.p);
+    let y3 = p256_sub_mod(
+        &multiply_mod(&alpha, &four_beta_minus_x3, &curve.p),
+        &gamma2_8,
+        &curve.p,
+    );
+    P256Jacobian {
+        x: x3,
+        y: y3,
+        z: z3,
+    }
+}
+
+fn p256_add_points(left: &P256Jacobian, right: &P256Jacobian, curve: &P256Curve) -> P256Jacobian {
+    if left.z.is_zero() {
+        return right.clone();
+    }
+    if right.z.is_zero() {
+        return left.clone();
+    }
+    let z1z1 = multiply_mod(&left.z, &left.z, &curve.p);
+    let z2z2 = multiply_mod(&right.z, &right.z, &curve.p);
+    let u1 = multiply_mod(&left.x, &z2z2, &curve.p);
+    let u2 = multiply_mod(&right.x, &z1z1, &curve.p);
+    let s1 = multiply_mod(&left.y, &multiply_mod(&right.z, &z2z2, &curve.p), &curve.p);
+    let s2 = multiply_mod(&right.y, &multiply_mod(&left.z, &z1z1, &curve.p), &curve.p);
+    if u1.compare(&u2) == std::cmp::Ordering::Equal {
+        if s1.compare(&s2) == std::cmp::Ordering::Equal {
+            return p256_double(left, curve);
+        }
+        return p256_infinity();
+    }
+    let h = p256_sub_mod(&u2, &u1, &curve.p);
+    let h2 = p256_mul2(&h, &curve.p);
+    let i = multiply_mod(&h2, &h2, &curve.p);
+    let j = multiply_mod(&h, &i, &curve.p);
+    let v = multiply_mod(&u1, &i, &curve.p);
+    let s_diff = p256_sub_mod(&s2, &s1, &curve.p);
+    let r = p256_mul2(&s_diff, &curve.p);
+    let r2 = multiply_mod(&r, &r, &curve.p);
+    let v2 = p256_mul2(&v, &curve.p);
+    let x3 = p256_sub_mod(&p256_sub_mod(&r2, &j, &curve.p), &v2, &curve.p);
+    let v_minus_x3 = p256_sub_mod(&v, &x3, &curve.p);
+    let r_v = multiply_mod(&r, &v_minus_x3, &curve.p);
+    let s1_j = multiply_mod(&s1, &j, &curve.p);
+    let s1_j2 = p256_mul2(&s1_j, &curve.p);
+    let y3 = p256_sub_mod(&r_v, &s1_j2, &curve.p);
+    let z_sum = add_mod(&left.z, &right.z, &curve.p);
+    let z_sum2 = multiply_mod(&z_sum, &z_sum, &curve.p);
+    let z_diff = p256_sub_mod(&p256_sub_mod(&z_sum2, &z1z1, &curve.p), &z2z2, &curve.p);
+    let z3 = multiply_mod(&z_diff, &h, &curve.p);
+    P256Jacobian {
+        x: x3,
+        y: y3,
+        z: z3,
+    }
+}
+
+fn p256_double_scalar_mul(
+    first_scalar: &BigUint,
+    first_point: &P256Jacobian,
+    second_scalar: &BigUint,
+    second_point: &P256Jacobian,
+    curve: &P256Curve,
+) -> P256Jacobian {
+    let first_bytes = first_scalar.to_be_bytes_len(32);
+    let second_bytes = second_scalar.to_be_bytes_len(32);
+    let combined = p256_add_points(first_point, second_point, curve);
+    let mut result = p256_infinity();
+    for index in 0..32 {
+        for bit in (0..8).rev() {
+            result = p256_double(&result, curve);
+            let first = (first_bytes[index] >> bit) & 1;
+            let second = (second_bytes[index] >> bit) & 1;
+            match (first, second) {
+                (1, 1) => result = p256_add_points(&result, &combined, curve),
+                (1, 0) => result = p256_add_points(&result, first_point, curve),
+                (0, 1) => result = p256_add_points(&result, second_point, curve),
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+fn ecdsa_signature_components(signature: &[u8]) -> Option<(BigUint, BigUint)> {
+    let mut position = 0usize;
+    let (tag, content) = der_tlv(signature, &mut position)?;
+    if tag != 0x30 || position != signature.len() {
+        return None;
+    }
+    let fields = der_children(content)?;
+    let (r_tag, r) = fields.first()?;
+    let (s_tag, s) = fields.get(1)?;
+    if *r_tag != 0x02
+        || *s_tag != 0x02
+        || fields.len() != 2
+        || r.first().is_some_and(|byte| byte & 0x80 != 0)
+        || s.first().is_some_and(|byte| byte & 0x80 != 0)
+    {
+        return None;
+    }
+    let r = trim_integer(r);
+    let s = trim_integer(s);
+    if r.is_empty() || s.is_empty() || r.len() > 32 || s.len() > 32 {
+        return None;
+    }
+    let r = BigUint::from_be_bytes(r);
+    let s = BigUint::from_be_bytes(s);
+    if r.is_zero() || s.is_zero() {
+        return None;
+    }
+    Some((r, s))
+}
+
+fn ecdsa_p256_verify(signature: &[u8], digest: &[u8], public_key: &[u8]) -> Option<bool> {
+    let (public_x, public_y) = p256_point_from_coordinates(public_key)?;
+    let (r, s) = ecdsa_signature_components(signature)?;
+    let curve = p256_curve();
+    if r.compare(&curve.n) != std::cmp::Ordering::Less
+        || s.compare(&curve.n) != std::cmp::Ordering::Less
+    {
+        return Some(false);
+    }
+    let mut digest_bytes = [0u8; 32];
+    if digest.len() >= 32 {
+        digest_bytes.copy_from_slice(&digest[..32]);
+    } else {
+        digest_bytes[32 - digest.len()..].copy_from_slice(digest);
+    }
+    let z = BigUint::from_be_bytes(&digest_bytes);
+    let z = if z.compare(&curve.n) == std::cmp::Ordering::Less {
+        z
+    } else {
+        z.subtract(&curve.n)
+    };
+    let two = BigUint::from_be_bytes(&[2]);
+    let w = pow_mod(&s, &curve.n.subtract(&two), &curve.n)?;
+    let u1 = multiply_mod(&z, &w, &curve.n);
+    let u2 = multiply_mod(&r, &w, &curve.n);
+    let public_point = P256Jacobian {
+        x: public_x,
+        y: public_y,
+        z: p256_one(),
+    };
+    let sum = p256_double_scalar_mul(&u1, &curve.g, &u2, &public_point, &curve);
+    if sum.z.is_zero() {
+        return Some(false);
+    }
+    let z_inv = pow_mod(&sum.z, &curve.p.subtract(&two), &curve.p)?;
+    let z_inv2 = multiply_mod(&z_inv, &z_inv, &curve.p);
+    let affine_x = multiply_mod(&sum.x, &z_inv2, &curve.p);
+    let affine_x = if affine_x.compare(&curve.n) == std::cmp::Ordering::Less {
+        affine_x
+    } else {
+        affine_x.subtract(&curve.n)
+    };
+    Some(affine_x.compare(&r) == std::cmp::Ordering::Equal)
 }
 
 fn signature_byte_ranges(
@@ -9428,12 +9827,11 @@ fn digest_byte_ranges_with(
     }
 }
 
-fn cms_signature_valid(
+fn cms_signature_valid_with_key(
     contents: &[u8],
     raw: &[u8],
     byte_range: Option<[i64; 4]>,
-    modulus: &[u8],
-    exponent: &[u8],
+    key: &SignatureKey,
 ) -> Option<bool> {
     let mut position = 0usize;
     let (tag, content) = der_tlv(contents, &mut position)?;
@@ -9485,9 +9883,15 @@ fn cms_signature_valid(
         .skip(3)
         .find(|(_, (tag, _))| *tag == 0x30)?;
     let signature_algorithm = der_algorithm_oid(signature_algorithm)?;
-    if !rsa_signature_algorithm(&signature_algorithm) {
-        return None;
-    }
+    let scheme = if signature_algorithm == "1.2.840.113549.1.1.1" {
+        SignatureScheme::RsaPkcs1(algorithm)
+    } else {
+        let scheme = signature_scheme(&signature_algorithm)?;
+        if scheme.digest_algorithm() != algorithm {
+            return None;
+        }
+        scheme
+    };
     let (signature_tag, signature) = signer_fields
         .iter()
         .skip(signature_algorithm_index + 1)
@@ -9502,8 +9906,26 @@ fn cms_signature_valid(
         let (first, second) = signature_byte_ranges(raw, byte_range)?;
         digest_byte_ranges_with(algorithm, raw, first, second)
     };
-    let digest_info = digest_info(algorithm, &digest);
-    rsa_pkcs1_verify(signature, modulus, exponent, &digest_info)
+    verify_signature_digest_with_key(signature, &digest, scheme, key)
+}
+
+#[cfg(test)]
+fn cms_signature_valid(
+    contents: &[u8],
+    raw: &[u8],
+    byte_range: Option<[i64; 4]>,
+    modulus: &[u8],
+    exponent: &[u8],
+) -> Option<bool> {
+    cms_signature_valid_with_key(
+        contents,
+        raw,
+        byte_range,
+        &SignatureKey::Rsa {
+            modulus: modulus.to_vec(),
+            exponent: exponent.to_vec(),
+        },
+    )
 }
 
 struct ParsedCrl {
@@ -9600,14 +10022,16 @@ fn parse_crl_streams(streams: &[Vec<u8>]) -> Vec<ParsedCrl> {
 }
 
 fn verify_crl_signature(crl: &ParsedCrl, issuer: &ParsedCertificate) -> Option<bool> {
-    let algorithm = certificate_signature_digest(crl.signature_algorithm.as_deref()?)?;
-    let digest = digest_bytes(algorithm, &crl.tbs_der);
-    let digest_info = digest_info(algorithm, &digest);
-    rsa_pkcs1_verify(
+    let key = signature_public_key(
+        issuer.rsa_modulus.as_deref(),
+        issuer.rsa_exponent.as_deref(),
+        issuer.p256_public_key.as_deref(),
+    )?;
+    verify_signature_with_key(
         crl.signature.as_deref()?,
-        issuer.rsa_modulus.as_deref()?,
-        issuer.rsa_exponent.as_deref()?,
-        &digest_info,
+        &crl.tbs_der,
+        crl.signature_algorithm.as_deref()?,
+        &key,
     )
 }
 
@@ -9866,14 +10290,16 @@ fn parse_ocsp_streams(streams: &[Vec<u8>]) -> Vec<ParsedOcsp> {
 }
 
 fn verify_ocsp_signature(ocsp: &ParsedOcsp, certificate: &ParsedCertificate) -> Option<bool> {
-    let algorithm = certificate_signature_digest(ocsp.signature_algorithm.as_deref()?)?;
-    let digest = digest_bytes(algorithm, &ocsp.tbs_der);
-    let digest_info = digest_info(algorithm, &digest);
-    rsa_pkcs1_verify(
+    let key = signature_public_key(
+        certificate.rsa_modulus.as_deref(),
+        certificate.rsa_exponent.as_deref(),
+        certificate.p256_public_key.as_deref(),
+    )?;
+    verify_signature_with_key(
         ocsp.signature.as_deref()?,
-        certificate.rsa_modulus.as_deref()?,
-        certificate.rsa_exponent.as_deref()?,
-        &digest_info,
+        &ocsp.tbs_der,
+        ocsp.signature_algorithm.as_deref()?,
+        &key,
     )
 }
 
@@ -10005,6 +10431,7 @@ struct ParsedCertificate {
     subject_key_identifier: Option<Vec<u8>>,
     rsa_modulus: Option<Vec<u8>>,
     rsa_exponent: Option<Vec<u8>>,
+    p256_public_key: Option<Vec<u8>>,
     tbs_der: Vec<u8>,
     signature_algorithm: Option<String>,
     signature: Option<Vec<u8>>,
@@ -10067,30 +10494,25 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
         if *serial_tag != 0x02 || *issuer_tag != 0x30 || *subject_tag != 0x30 {
             continue;
         }
-        let rsa_key = tbs_fields
+        let key_info = tbs_fields
             .get(base + 5)
             .filter(|(tag, _)| *tag == 0x30)
-            .and_then(|(_, key_info)| rsa_public_key_from_spki(key_info));
+            .map(|(_, key_info)| *key_info);
+        let rsa_key = key_info.and_then(rsa_public_key_from_spki);
+        let p256_public_key = key_info.and_then(ecdsa_p256_public_key_from_spki);
         let (rsa_modulus, rsa_exponent) = match rsa_key {
             Some((modulus, exponent)) => (Some(modulus), Some(exponent)),
             None => (None, None),
         };
-        let public_key_algorithm = tbs_fields
-            .get(base + 5)
-            .filter(|(tag, _)| *tag == 0x30)
-            .and_then(|(_, key_info)| {
-                let mut key_position = 0usize;
-                let (tag, algorithm) = der_tlv(key_info, &mut key_position)?;
-                if tag != 0x30 {
-                    return None;
-                }
-                der_algorithm_oid(algorithm)
-            });
-        let public_key_bits = tbs_fields
-            .get(base + 5)
-            .filter(|(tag, _)| *tag == 0x30)
-            .and_then(|(_, key_info)| spki_public_key_bits(key_info))
-            .unwrap_or_default();
+        let public_key_algorithm = key_info.and_then(|key_info| {
+            let mut key_position = 0usize;
+            let (tag, algorithm) = der_tlv(key_info, &mut key_position)?;
+            if tag != 0x30 {
+                return None;
+            }
+            der_algorithm_oid(algorithm)
+        });
+        let public_key_bits = key_info.and_then(spki_public_key_bits).unwrap_or_default();
         let mut not_before = None;
         let mut not_after = None;
         if let Some((validity_tag, validity)) = tbs_fields.get(base + 3)
@@ -10124,6 +10546,7 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
             subject_key_identifier: certificate_subject_key_identifier(&tbs_fields),
             rsa_modulus,
             rsa_exponent,
+            p256_public_key,
             tbs_der: der_encode(0x30, tbs_certificate),
             signature_algorithm,
             signature,
@@ -10152,30 +10575,25 @@ fn parse_certificate_content(certificate: &[u8]) -> Option<ParsedCertificate> {
     if *serial_tag != 0x02 || *issuer_tag != 0x30 || *subject_tag != 0x30 {
         return None;
     }
-    let rsa_key = tbs_fields
+    let key_info = tbs_fields
         .get(base + 5)
         .filter(|(tag, _)| *tag == 0x30)
-        .and_then(|(_, key_info)| rsa_public_key_from_spki(key_info));
+        .map(|(_, key_info)| *key_info);
+    let rsa_key = key_info.and_then(rsa_public_key_from_spki);
+    let p256_public_key = key_info.and_then(ecdsa_p256_public_key_from_spki);
     let (rsa_modulus, rsa_exponent) = match rsa_key {
         Some((modulus, exponent)) => (Some(modulus), Some(exponent)),
         None => (None, None),
     };
-    let public_key_algorithm = tbs_fields
-        .get(base + 5)
-        .filter(|(tag, _)| *tag == 0x30)
-        .and_then(|(_, key_info)| {
-            let mut key_position = 0usize;
-            let (tag, algorithm) = der_tlv(key_info, &mut key_position)?;
-            if tag != 0x30 {
-                return None;
-            }
-            der_algorithm_oid(algorithm)
-        });
-    let public_key_bits = tbs_fields
-        .get(base + 5)
-        .filter(|(tag, _)| *tag == 0x30)
-        .and_then(|(_, key_info)| spki_public_key_bits(key_info))
-        .unwrap_or_default();
+    let public_key_algorithm = key_info.and_then(|key_info| {
+        let mut key_position = 0usize;
+        let (tag, algorithm) = der_tlv(key_info, &mut key_position)?;
+        if tag != 0x30 {
+            return None;
+        }
+        der_algorithm_oid(algorithm)
+    });
+    let public_key_bits = key_info.and_then(spki_public_key_bits).unwrap_or_default();
     let mut not_before = None;
     let mut not_after = None;
     if let Some((validity_tag, validity)) = tbs_fields.get(base + 3)
@@ -10209,6 +10627,7 @@ fn parse_certificate_content(certificate: &[u8]) -> Option<ParsedCertificate> {
         subject_key_identifier: certificate_subject_key_identifier(&tbs_fields),
         rsa_modulus,
         rsa_exponent,
+        p256_public_key,
         tbs_der: der_encode(0x30, tbs_certificate),
         signature_algorithm,
         signature,
@@ -10235,29 +10654,20 @@ fn parse_certificate_streams(streams: &[Vec<u8>]) -> Vec<ParsedCertificate> {
     parsed
 }
 
-fn certificate_signature_digest(oid: &str) -> Option<SignatureDigestAlgorithm> {
-    match oid {
-        "1.2.840.113549.1.1.5" => Some(SignatureDigestAlgorithm::Sha1),
-        "1.2.840.113549.1.1.14" => Some(SignatureDigestAlgorithm::Sha224),
-        "1.2.840.113549.1.1.11" => Some(SignatureDigestAlgorithm::Sha256),
-        "1.2.840.113549.1.1.12" => Some(SignatureDigestAlgorithm::Sha384),
-        "1.2.840.113549.1.1.13" => Some(SignatureDigestAlgorithm::Sha512),
-        _ => None,
-    }
-}
-
 fn verify_certificate_signature(
     certificate: &ParsedCertificate,
     issuer: &ParsedCertificate,
 ) -> Option<bool> {
-    let algorithm = certificate_signature_digest(certificate.signature_algorithm.as_deref()?)?;
-    let digest = digest_bytes(algorithm, &certificate.tbs_der);
-    let digest_info = digest_info(algorithm, &digest);
-    rsa_pkcs1_verify(
+    let key = signature_public_key(
+        issuer.rsa_modulus.as_deref(),
+        issuer.rsa_exponent.as_deref(),
+        issuer.p256_public_key.as_deref(),
+    )?;
+    verify_signature_with_key(
         certificate.signature.as_deref()?,
-        issuer.rsa_modulus.as_deref()?,
-        issuer.rsa_exponent.as_deref()?,
-        &digest_info,
+        &certificate.tbs_der,
+        certificate.signature_algorithm.as_deref()?,
+        &key,
     )
 }
 
@@ -10442,6 +10852,7 @@ fn signer_details_from_parsed(certificate: &ParsedCertificate) -> CmsSignerCerti
         public_key_algorithm: certificate.public_key_algorithm.clone(),
         rsa_modulus: certificate.rsa_modulus.clone(),
         rsa_exponent: certificate.rsa_exponent.clone(),
+        p256_public_key: certificate.p256_public_key.clone(),
     }
 }
 
@@ -10829,6 +11240,120 @@ mod signature_digest_tests {
             rsa_pkcs1_verify(&tampered, &modulus, &exponent, &info),
             Some(false)
         );
+    }
+
+    #[test]
+    fn verifies_ecdsa_p256_signatures() {
+        let spki = hex_bytes(
+            "3059301306072a8648ce3d020106082a8648ce3d03010703420004f5bea72658a1c510575013bbd64ef5200862e93550cf2bb21bddb7d4e2cac4b9c539c404a82d3aeaedffee4efa4d29941fb430cc61a045670bbc244e71171047",
+        );
+        let mut position = 0usize;
+        let (_, spki) = der_tlv(&spki, &mut position).expect("SPKI content");
+        let coordinates = ecdsa_p256_public_key_from_spki(spki).expect("P-256 SPKI");
+        assert_eq!(
+            coordinates,
+            hex_bytes(
+                "f5bea72658a1c510575013bbd64ef5200862e93550cf2bb21bddb7d4e2cac4b9c539c404a82d3aeaedffee4efa4d29941fb430cc61a045670bbc244e71171047"
+            )
+        );
+        let mut signature = hex_bytes(
+            "3045022100f5aa452558819c8d8a5d7345d1cf4160c51aa7d4a8e69e7f219da5312cdeabd102201fbbfc9fcd972c56fdba620c61660315d09defde0ff38209605b0627f8e1b4f1",
+        );
+        let digest = hash_bytes::<sha2::Sha256>(b"payload");
+        assert_eq!(
+            ecdsa_p256_verify(&signature, &digest, &coordinates),
+            Some(true)
+        );
+        assert_eq!(
+            ecdsa_p256_verify(
+                &signature,
+                &hash_bytes::<sha2::Sha256>(b"tampered"),
+                &coordinates
+            ),
+            Some(false)
+        );
+        let last = signature.len() - 1;
+        signature[last] ^= 1;
+        assert_eq!(
+            ecdsa_p256_verify(&signature, &digest, &coordinates),
+            Some(false)
+        );
+        let mut invalid_key = coordinates;
+        invalid_key[0] ^= 1;
+        assert_eq!(ecdsa_p256_verify(&signature, &digest, &invalid_key), None);
+        assert_eq!(
+            ecdsa_p256_verify(b"not a signature", &digest, &invalid_key),
+            None
+        );
+    }
+
+    #[test]
+    fn verifies_ecdsa_p256_cms_chain_crl_and_ocsp() {
+        let ca = hex_bytes(
+            "3082017f30820125a00302010202142fd47bf569bbe1d4f41737f2f9eb217056351ea4300a06082a8648ce3d04030230153113301106035504030c0a45432054657374204341301e170d3236313231383038303432335a170d3336313231353038303432335a30153113301106035504030c0a454320546573742043413059301306072a8648ce3d020106082a8648ce3d03010703420004f573c18ba2776de7eb0acf21e0e804bdfb57cb1f1c3a9d4dafd77f38699927e338710e0cb46f2c41398977409690273f783af9bd5a66a78cf248d37aa025dd16a3533051301d0603551d0e04160414ac9281d39bc162b9bc79668ac553d567351a93f0301f0603551d23041830168014ac9281d39bc162b9bc79668ac553d567351a93f0300f0603551d130101ff040530030101ff300a06082a8648ce3d04030203480030450220043a7e46d160b3aff38c1115d99496e473e70f6e2620c5ccadfd0cbbe9da0ce80221008afee8e0608d8dc45fec41b79218dbfc1e1a2f3a7d69a7ac05908ed6d1d26376",
+        );
+        let signer = hex_bytes(
+            "3082017330820118a00302010202143a7161c7dd39ba1bc988fcc5bbb305c680dcb356300a06082a8648ce3d04030230153113301106035504030c0a45432054657374204341301e170d3236313231383038303432335a170d3336313231353038303432335a30193117301506035504030c0e45432054657374205369676e65723059301306072a8648ce3d020106082a8648ce3d03010703420004fdb7484c6a49057a4330aa5d56333cc3cfc46692394ad988e204511d4b9d4478d2416753f286e51f86524b2558b4e433a1726844375addc8ead4ec8a851956f7a3423040301d0603551d0e04160414a486520086eb6e85410ea3464ac65009e5538733301f0603551d23041830168014ac9281d39bc162b9bc79668ac553d567351a93f0300a06082a8648ce3d0403020349003046022100d52e99b5965658a4790a7ee85ae0b00c7c1af4a5c9c32cb7a638ce4740685961022100ab5f0b152735c6dca61e0106f85f6e91ceeef20ab230cd4257bd7d26302ed356",
+        );
+        let cms = hex_bytes(
+            "308204b306092a864886f70d010702a08204a4308204a0020101310d300b0609608648016503040201300b06092a864886f70d010701a08202fa3082017330820118a00302010202143a7161c7dd39ba1bc988fcc5bbb305c680dcb356300a06082a8648ce3d04030230153113301106035504030c0a45432054657374204341301e170d3236313231383038303432335a170d3336313231353038303432335a30193117301506035504030c0e45432054657374205369676e65723059301306072a8648ce3d020106082a8648ce3d03010703420004fdb7484c6a49057a4330aa5d56333cc3cfc46692394ad988e204511d4b9d4478d2416753f286e51f86524b2558b4e433a1726844375addc8ead4ec8a851956f7a3423040301d0603551d0e04160414a486520086eb6e85410ea3464ac65009e5538733301f0603551d23041830168014ac9281d39bc162b9bc79668ac553d567351a93f0300a06082a8648ce3d0403020349003046022100d52e99b5965658a4790a7ee85ae0b00c7c1af4a5c9c32cb7a638ce4740685961022100ab5f0b152735c6dca61e0106f85f6e91ceeef20ab230cd4257bd7d26302ed3563082017f30820125a00302010202142fd47bf569bbe1d4f41737f2f9eb217056351ea4300a06082a8648ce3d04030230153113301106035504030c0a45432054657374204341301e170d3236313231383038303432335a170d3336313231353038303432335a30153113301106035504030c0a454320546573742043413059301306072a8648ce3d020106082a8648ce3d03010703420004f573c18ba2776de7eb0acf21e0e804bdfb57cb1f1c3a9d4dafd77f38699927e338710e0cb46f2c41398977409690273f783af9bd5a66a78cf248d37aa025dd16a3533051301d0603551d0e04160414ac9281d39bc162b9bc79668ac553d567351a93f0301f0603551d23041830168014ac9281d39bc162b9bc79668ac553d567351a93f0300f0603551d130101ff040530030101ff300a06082a8648ce3d04030203480030450220043a7e46d160b3aff38c1115d99496e473e70f6e2620c5ccadfd0cbbe9da0ce80221008afee8e0608d8dc45fec41b79218dbfc1e1a2f3a7d69a7ac05908ed6d1d263763182017f3082017b020101302d30153113301106035504030c0a4543205465737420434102143a7161c7dd39ba1bc988fcc5bbb305c680dcb356300b0609608648016503040201a081e4301806092a864886f70d010903310b06092a864886f70d010701301c06092a864886f70d010905310f170d3236313231383038303432335a302f06092a864886f70d01090431220420acfb0e3212960df19ca4d80767ca6404249ef7715b589958afd6314079ce7ca5307906092a864886f70d01090f316c306a300b060960864801650304012a300b0609608648016503040116300b0609608648016503040102300a06082a864886f70d0307300e06082a864886f70d030202020080300d06082a864886f70d0302020140300706052b0e030207300d06082a864886f70d0302020128300a06082a8648ce3d040302044730450221008acae57500d2eebf4c28b204eb4cdd7df1604eb377bc807072438a15dcb38ac902206b0af601f866a2d9b378a4deb026882e42bf4ad8d7a654d3d3bae2ce0b424a29",
+        );
+        let certificates = parse_certificate_streams(&[ca, signer]);
+        let ca_certificate = &certificates[0];
+        let signer_certificate = &certificates[1];
+        assert!(signer_certificate.p256_public_key.is_some());
+        assert_eq!(
+            verify_certificate_signature(signer_certificate, ca_certificate),
+            Some(true)
+        );
+        assert_eq!(
+            verify_certificate_signature(ca_certificate, signer_certificate),
+            Some(false)
+        );
+        let details = cms_signer_certificate(&cms).expect("CMS signer");
+        assert_eq!(details.common_name.as_deref(), Some("EC Test Signer"));
+        let key = signature_public_key(
+            details.rsa_modulus.as_deref(),
+            details.rsa_exponent.as_deref(),
+            details.p256_public_key.as_deref(),
+        )
+        .expect("CMS key");
+        assert_eq!(
+            cms_signature_valid_with_key(&cms, b"", None, &key),
+            Some(true)
+        );
+        assert_eq!(cms_certificate_chain_valid(&cms, None, &[]), Some(true));
+        let mut tampered = cms.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(
+            cms_signature_valid_with_key(&tampered, b"", None, &key),
+            Some(false)
+        );
+        let payload_signature = hex_bytes(
+            "304402202eff80dde37c4a9cc01f7ff05dc914da0b3e473ee382a0d6b55727912af7db8e0220732e9f28b1aa19419f129ec77841e89db17d5b555b86729d279ebb13d0b464d7",
+        );
+        let mut crl = ParsedCrl {
+            issuer: ca_certificate.issuer.clone(),
+            this_update: None,
+            next_update: None,
+            revoked_serials: Vec::new(),
+            tbs_der: b"payload".to_vec(),
+            signature_algorithm: Some("1.2.840.10045.4.3.2".to_owned()),
+            signature: Some(payload_signature.clone()),
+        };
+        assert_eq!(verify_crl_signature(&crl, ca_certificate), Some(true));
+        crl.tbs_der.push(0);
+        assert_eq!(verify_crl_signature(&crl, ca_certificate), Some(false));
+        let ocsp = ParsedOcsp {
+            produced_at: None,
+            statuses: Vec::new(),
+            tbs_der: b"payload".to_vec(),
+            signature_algorithm: Some("1.2.840.10045.4.3.2".to_owned()),
+            signature: Some(payload_signature),
+            certificates: Vec::new(),
+        };
+        assert_eq!(verify_ocsp_signature(&ocsp, ca_certificate), Some(true));
     }
 
     #[test]
