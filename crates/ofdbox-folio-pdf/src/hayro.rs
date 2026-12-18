@@ -1030,11 +1030,37 @@ impl DocumentSource for HayroPdfDocument {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CidWidthRange {
+    start: u32,
+    end: u32,
+    width: f64,
+}
+
+#[derive(Clone, Copy)]
+struct CidVerticalRange {
+    start: u32,
+    end: u32,
+    w1y: f64,
+    v_x: Option<f64>,
+    v_y: Option<f64>,
+}
+
 struct LoadedFont {
     asset: Arc<FontAsset>,
     face: FaceCell,
     identity: bool,
     cid_to_gid: Option<Vec<u16>>,
+    /// Default `/DW` width for CID fonts, in thousandths of an em.
+    cid_default_width: f64,
+    /// `/W` horizontal width ranges for CID fonts.
+    cid_width_ranges: Vec<CidWidthRange>,
+    /// `true` for vertical Type0 writing (`Identity-V` or CMap `/WMode 1`).
+    vertical: bool,
+    /// Default `/DW2` metrics: `(v_y, w1y)`, in thousandths of an em.
+    default_vertical: (f64, f64),
+    /// `/W2` vertical metric ranges.
+    vertical_ranges: Vec<CidVerticalRange>,
     /// Text for a character code. A code can stand for more than one character: a ligature
     /// such as "ff" is a single glyph whose ToUnicode entry is the expanded spelling.
     to_unicode: HashMap<u32, String>,
@@ -1063,7 +1089,14 @@ impl LoadedFont {
     /// layout of the original document even when the glyph shapes differ.
     fn declared_width(&self, code: u32) -> Option<f64> {
         if self.identity {
-            return None;
+            return Some(
+                self.cid_width_ranges
+                    .iter()
+                    .rev()
+                    .find(|range| code >= range.start && code <= range.end)
+                    .map(|range| range.width)
+                    .unwrap_or(self.cid_default_width),
+            );
         }
         let index = code.checked_sub(self.first_char)? as usize;
         self.widths
@@ -1071,6 +1104,25 @@ impl LoadedFont {
             .get(index)
             .copied()
             .filter(|width| *width > 0.0)
+    }
+
+    /// Returns `(w1y, v_x, v_y)` vertical metrics in thousandths of an em.
+    fn vertical_metrics(&self, code: u32, horizontal_width: f64) -> (f64, f64, f64) {
+        let (default_v_y, default_w1y) = self.default_vertical;
+        let range = self
+            .vertical_ranges
+            .iter()
+            .rev()
+            .find(|range| code >= range.start && code <= range.end)
+            .copied();
+        match range {
+            Some(range) => (
+                range.w1y,
+                range.v_x.unwrap_or(horizontal_width / 2.0),
+                range.v_y.unwrap_or(default_v_y),
+            ),
+            None => (default_w1y, horizontal_width / 2.0, default_v_y),
+        }
     }
 
     fn glyph_id(&self, code: u32) -> u32 {
@@ -5135,6 +5187,198 @@ fn load_type3_font(fonts: &Dict<'_>, name: &Name<'_>) -> Option<Arc<Type3Font>> 
     }))
 }
 
+fn is_cmap_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn cmap_wmode_is_vertical(data: &[u8]) -> bool {
+    let mut index = 0usize;
+    while index < data.len() {
+        if data[index] == b'%' {
+            while index < data.len() && data[index] != b'\n' && data[index] != b'\r' {
+                index += 1;
+            }
+            continue;
+        }
+        if data[index..].starts_with(b"WMode")
+            && index
+                .checked_sub(1)
+                .is_none_or(|previous| !is_cmap_ident(data[previous]))
+            && data.get(index + 5).is_none_or(|next| !is_cmap_ident(*next))
+        {
+            let mut cursor = index + 5;
+            while cursor < data.len() && data[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            let start = cursor;
+            let mut value = 0_u32;
+            while cursor < data.len() && data[cursor].is_ascii_digit() {
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(data[cursor] - b'0'));
+                cursor += 1;
+            }
+            if cursor > start && value == 1 {
+                return true;
+            }
+            index = cursor;
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn type0_vertical(font: &Dict<'_>) -> bool {
+    match font.get::<Object<'_>>(b"Encoding") {
+        Some(Object::Name(name)) => name.as_ref().ends_with(b"-V"),
+        Some(Object::Stream(stream)) => stream
+            .decoded_data()
+            .is_ok_and(|data| cmap_wmode_is_vertical(&data)),
+        Some(Object::Dict(dict)) => {
+            dict.get::<Name<'_>>(b"CMapName")
+                .is_some_and(|name| name.as_ref().ends_with(b"-V"))
+                || dict
+                    .get::<Object<'_>>(b"WMode")
+                    .and_then(|object| number_of(&object))
+                    .is_some_and(|value| (value - 1.0).abs() < 1.0e-9)
+        }
+        _ => false,
+    }
+}
+
+fn parse_dw(object: Option<Object<'_>>) -> f64 {
+    object.as_ref().and_then(number_of).unwrap_or(1000.0)
+}
+
+fn parse_cid_widths(object: Option<Object<'_>>) -> Vec<CidWidthRange> {
+    let Some(Object::Array(array)) = object else {
+        return Vec::new();
+    };
+    let items: Vec<Object<'_>> = array.iter::<Object<'_>>().collect();
+    let mut ranges = Vec::new();
+    let mut index = 0usize;
+    while index < items.len() {
+        let Some(first) = number_of(&items[index]) else {
+            break;
+        };
+        let start = first.round().max(0.0) as u32;
+        index += 1;
+        match items.get(index) {
+            Some(Object::Number(number)) => {
+                let end = number.as_f64().round().max(0.0) as u32;
+                index += 1;
+                let Some(width) = items.get(index).and_then(|item| number_of(item)) else {
+                    break;
+                };
+                index += 1;
+                if end >= start {
+                    ranges.push(CidWidthRange { start, end, width });
+                }
+            }
+            Some(Object::Array(array)) => {
+                index += 1;
+                for (offset, width) in array
+                    .iter::<Object<'_>>()
+                    .filter_map(|item| number_of(&item))
+                    .enumerate()
+                {
+                    let cid = start.saturating_add(offset as u32);
+                    ranges.push(CidWidthRange {
+                        start: cid,
+                        end: cid,
+                        width,
+                    });
+                }
+            }
+            _ => break,
+        }
+    }
+    ranges
+}
+
+fn parse_dw2(object: Option<Object<'_>>) -> (f64, f64) {
+    let default = (880.0, -1000.0);
+    let Some(Object::Array(array)) = object else {
+        return default;
+    };
+    let values: Vec<f64> = array
+        .iter::<Object<'_>>()
+        .filter_map(|item| number_of(&item))
+        .collect();
+    if values.len() >= 2 {
+        (values[0], values[1])
+    } else {
+        default
+    }
+}
+
+fn parse_vertical_metrics(object: Option<Object<'_>>) -> Vec<CidVerticalRange> {
+    let Some(Object::Array(array)) = object else {
+        return Vec::new();
+    };
+    let items: Vec<Object<'_>> = array.iter::<Object<'_>>().collect();
+    let mut ranges = Vec::new();
+    let mut index = 0usize;
+    while index < items.len() {
+        let Some(first) = number_of(&items[index]) else {
+            break;
+        };
+        let start = first.round().max(0.0) as u32;
+        index += 1;
+        match items.get(index) {
+            Some(Object::Number(number)) => {
+                let end = number.as_f64().round().max(0.0) as u32;
+                index += 1;
+                let Some(w1y) = items.get(index).and_then(|item| number_of(item)) else {
+                    break;
+                };
+                index += 1;
+                let Some(v_x) = items.get(index).and_then(|item| number_of(item)) else {
+                    break;
+                };
+                index += 1;
+                let Some(v_y) = items.get(index).and_then(|item| number_of(item)) else {
+                    break;
+                };
+                index += 1;
+                if end >= start {
+                    ranges.push(CidVerticalRange {
+                        start,
+                        end,
+                        w1y,
+                        v_x: Some(v_x),
+                        v_y: Some(v_y),
+                    });
+                }
+            }
+            Some(Object::Array(array)) => {
+                index += 1;
+                for (offset, chunk) in array
+                    .iter::<Object<'_>>()
+                    .filter_map(|item| number_of(&item))
+                    .collect::<Vec<_>>()
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    let cid = start.saturating_add(offset as u32);
+                    ranges.push(CidVerticalRange {
+                        start: cid,
+                        end: cid,
+                        w1y: chunk[0],
+                        v_x: Some(chunk[1]),
+                        v_y: Some(chunk[2]),
+                    });
+                }
+            }
+            _ => break,
+        }
+    }
+    ranges
+}
+
 fn load_font(
     fonts: &Dict<'_>,
     name: &Name<'_>,
@@ -5288,6 +5532,27 @@ fn load_font(
             .entry(code)
             .or_insert_with(|| character.to_string());
     }
+    let vertical = identity && type0_vertical(&font);
+    let cid_default_width = if identity {
+        parse_dw(descendant.get::<Object<'_>>(b"DW"))
+    } else {
+        1000.0
+    };
+    let cid_width_ranges = if identity {
+        parse_cid_widths(descendant.get::<Object<'_>>(b"W"))
+    } else {
+        Vec::new()
+    };
+    let default_vertical = if identity {
+        parse_dw2(descendant.get::<Object<'_>>(b"DW2"))
+    } else {
+        (880.0, -1000.0)
+    };
+    let vertical_ranges = if identity {
+        parse_vertical_metrics(descendant.get::<Object<'_>>(b"W2"))
+    } else {
+        Vec::new()
+    };
     let mut asset = FontAsset::new(Arc::clone(&data), 0);
     let _ = &wrapped_code_to_gid;
     if let Some(base_font) = base_font {
@@ -5306,6 +5571,11 @@ fn load_font(
         face,
         identity,
         cid_to_gid,
+        cid_default_width,
+        cid_width_ranges,
+        vertical,
+        default_vertical,
+        vertical_ranges,
         to_unicode,
         code_to_gid: wrapped_code_to_gid,
         widths,
@@ -5604,6 +5874,8 @@ fn show_text(
     let mut text = String::new();
     let mut clusters = Vec::new();
     let mut x = 0.0;
+    let mut pen_y = 0.0;
+    let vertical = font.vertical;
     let codes: Vec<u32> = if font.identity {
         bytes
             .as_chunks::<2>()
@@ -5664,24 +5936,36 @@ fn show_text(
             glyph_id = cmap_glyph.unwrap_or(0);
         }
         let units = f64::from(face.units_per_em());
-        let advance = font
-            .declared_width(code)
-            .map(|width| width * state.font_size / 1000.0)
-            .unwrap_or_else(|| {
-                f64::from(
-                    face.glyph_hor_advance(ttf_parser::GlyphId(
-                        u16::try_from(glyph_id).unwrap_or(0),
-                    ))
+        let horizontal_width = font.declared_width(code).unwrap_or_else(|| {
+            f64::from(
+                face.glyph_hor_advance(ttf_parser::GlyphId(u16::try_from(glyph_id).unwrap_or(0)))
                     .unwrap_or(0),
-                ) * state.font_size
-                    / units
-            })
-            + state.char_spacing
+            ) * 1000.0
+                / units
+        });
+        let spacing = state.char_spacing
             + if segment == " " {
                 state.word_spacing
             } else {
                 0.0
             };
+        let advance = horizontal_width * state.font_size / 1000.0 + spacing;
+        let (glyph_x, glyph_y) = if vertical {
+            let (w1y, v_x, v_y) = font.vertical_metrics(code, horizontal_width);
+            let size = state.font_size;
+            let glyph_x = if state.horizontal_scale.abs() > 1.0e-12 {
+                -v_x * size / 1000.0 / state.horizontal_scale
+            } else {
+                0.0
+            };
+            let glyph_y = -pen_y + v_y * size / 1000.0 - state.rise;
+            pen_y += w1y * size / 1000.0 + spacing;
+            (glyph_x, glyph_y)
+        } else {
+            let glyph_x = x;
+            x += advance;
+            (glyph_x, state.rise)
+        };
         let index = text.chars().count() as u32;
         text.push_str(&segment);
         clusters.push(Cluster {
@@ -5692,11 +5976,14 @@ fn show_text(
         });
         glyphs.push(Glyph {
             id: glyph_id,
-            x,
-            y: state.rise,
-            advance,
+            x: glyph_x,
+            y: glyph_y,
+            advance: if vertical {
+                horizontal_width * state.font_size / 1000.0
+            } else {
+                advance
+            },
         });
-        x += advance;
     }
     if glyphs.is_empty() {
         return;
@@ -5752,7 +6039,11 @@ fn show_text(
             }));
         }
     }
-    state.text_matrix = Matrix::translate(x, 0.0).then(state.text_matrix);
+    state.text_matrix = if vertical {
+        Matrix::translate(0.0, pen_y).then(state.text_matrix)
+    } else {
+        Matrix::translate(x, 0.0).then(state.text_matrix)
+    };
 }
 
 fn collect_glyph_clips(element: &Element, transform: Matrix, clips: &mut Vec<Arc<Clip>>) {
@@ -8076,11 +8367,20 @@ fn execute(
                     while let Some(object) = iter.next::<Object<'_>>() {
                         match object {
                             Object::Number(adjust) => {
+                                let vertical =
+                                    state.font.as_ref().is_some_and(|font| font.vertical);
                                 let amount = -adjust.as_f64() / 1000.0
                                     * state.font_size
-                                    * state.horizontal_scale;
-                                state.text_matrix =
-                                    Matrix::translate(amount, 0.0).then(state.text_matrix);
+                                    * if vertical {
+                                        1.0
+                                    } else {
+                                        state.horizontal_scale
+                                    };
+                                state.text_matrix = if vertical {
+                                    Matrix::translate(0.0, amount).then(state.text_matrix)
+                                } else {
+                                    Matrix::translate(amount, 0.0).then(state.text_matrix)
+                                };
                             }
                             Object::String(string) => {
                                 show_text(

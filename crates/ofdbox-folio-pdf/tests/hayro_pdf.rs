@@ -350,6 +350,18 @@ fn find_text(element: &Element) -> Option<&TextElement> {
     }
 }
 
+fn collect_texts<'a>(element: &'a Element, texts: &mut Vec<&'a TextElement>) {
+    match element {
+        Element::Text(text) => texts.push(text),
+        Element::Group(group) => {
+            for child in &group.children {
+                collect_texts(child, texts);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn path_clip_depth(element: &Element, clips: usize) -> Option<usize> {
     match element {
         Element::Path(_) => Some(clips),
@@ -416,6 +428,66 @@ fn first_clip_bounds(element: &Element) -> Option<Rect> {
         }
         _ => None,
     }
+}
+
+fn vertical_type0_fixture(content: &str) -> Vec<u8> {
+    let mut document =
+        Document::load_mem(include_bytes!("fixtures/hayro-simple-text.pdf")).expect("fixture");
+    let type0_id = document
+        .objects
+        .iter()
+        .find_map(|(id, object)| {
+            let dict = object.as_dict().ok()?;
+            match dict.get(b"Subtype") {
+                Ok(Object::Name(name)) if name.as_slice() == b"Type0" => Some(*id),
+                _ => None,
+            }
+        })
+        .expect("Type0 font");
+    let descendant_id = match document.objects.get_mut(&type0_id).expect("font") {
+        lopdf::Object::Dictionary(dict) => {
+            dict.set("Encoding", Object::Name(b"Identity-V".to_vec()));
+            match dict.get(b"DescendantFonts").expect("descendants") {
+                Object::Array(array) => match array.first().expect("descendant") {
+                    Object::Reference(id) => *id,
+                    _ => panic!("descendant must be a reference"),
+                },
+                _ => panic!("DescendantFonts must be an array"),
+            }
+        }
+        _ => panic!("font dictionary"),
+    };
+    let descendant = document
+        .objects
+        .get_mut(&descendant_id)
+        .expect("descendant")
+        .as_dict_mut()
+        .expect("descendant dict");
+    descendant.set("DW2", Object::Array(vec![880.into(), (-1000).into()]));
+    descendant.set(
+        "W2",
+        Object::Array(vec![
+            43.into(),
+            Object::Array(vec![(-500).into(), 400.into(), 880.into()]),
+            44.into(),
+            44.into(),
+            (-700).into(),
+            450.into(),
+            850.into(),
+        ]),
+    );
+    let page_id = *document.get_pages().values().next().expect("page");
+    let content_id = document.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+    let page = document
+        .objects
+        .get_mut(&page_id)
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("save");
+    bytes
 }
 
 fn fixture_page_with_content(content: &str) -> Vec<u8> {
@@ -593,6 +665,133 @@ fn reads_text_render_modes_and_rise() {
         .expect("invisible text still in the text layer");
     assert!(text.fill.is_none());
     assert!(text.stroke.is_none());
+}
+
+#[test]
+fn lays_out_vertical_type0_text_with_w2_and_dw2_metrics() {
+    let bytes =
+        vertical_type0_fixture("q BT /Arial 10 Tf 1 0 0 1 100 150 Tm [<002b002c002d>] TJ ET Q");
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let text = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_text)
+        .expect("text");
+    assert_eq!(text.run.glyphs.len(), 3);
+    assert!(!page.text.plain_text().is_empty());
+    let expected = [(-4.0, 8.8), (-4.5, 13.5), (-2.5, 20.8)];
+    for (glyph, (x, y)) in text.run.glyphs.iter().zip(expected) {
+        assert!((glyph.x - x).abs() < 1.0e-9, "glyph x: {glyph:?}");
+        assert!((glyph.y - y).abs() < 1.0e-9, "glyph y: {glyph:?}");
+    }
+
+    let bytes =
+        vertical_type0_fixture("q BT /Arial 10 Tf 1 0 0 1 100 150 Tm [<002b> 500 <002c>] TJ ET Q");
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut texts = Vec::new();
+    let root = Element::Group(page.content.root.clone());
+    collect_texts(&root, &mut texts);
+    assert_eq!(texts.len(), 2);
+    assert!((texts[0].transform.f - 150.0).abs() < 1.0e-9);
+    assert!((texts[1].transform.f - 140.0).abs() < 1.0e-9);
+    assert!((texts[1].run.glyphs[0].y - 8.5).abs() < 1.0e-9);
+}
+
+#[test]
+fn renders_vertical_type0_text_downward() {
+    let bytes = vertical_type0_fixture(
+        "q BT /Arial 20 Tf 1 0 0 rg 1 0 0 1 100 150 Tm [<002b002c002d>] TJ ET Q",
+    );
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let width = target.width() as usize;
+    let data = target.data();
+    let mut rows = Vec::new();
+    let mut red = 0usize;
+    for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80 {
+            red += 1;
+            rows.push(index / width);
+        }
+    }
+    assert!(red > 40, "vertical glyphs should paint red: {red}");
+    let min_row = *rows.iter().min().unwrap();
+    let max_row = *rows.iter().max().unwrap();
+    assert!(
+        min_row > 55 && min_row < 100,
+        "first vertical glyph should sit below the top of the column: {min_row}..{max_row}"
+    );
+    assert!(
+        max_row > 90 && max_row < 150,
+        "vertical glyphs should paint down the column: {min_row}..{max_row}"
+    );
+    assert!(
+        max_row - min_row > 25,
+        "vertical pen should move downward: {}",
+        max_row - min_row
+    );
+}
+
+#[test]
+fn resolves_vertical_type0_writing_from_a_cmap_stream() {
+    let mut document =
+        Document::load_mem(include_bytes!("fixtures/hayro-simple-text.pdf")).expect("fixture");
+    let type0_id = document
+        .objects
+        .iter()
+        .find_map(|(id, object)| {
+            let dict = object.as_dict().ok()?;
+            match dict.get(b"Subtype") {
+                Ok(Object::Name(name)) if name.as_slice() == b"Type0" => Some(*id),
+                _ => None,
+            }
+        })
+        .expect("Type0 font");
+    let cmap_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /WMode 1 def endcmap end end".to_vec(),
+    ));
+    match document.objects.get_mut(&type0_id).expect("font") {
+        lopdf::Object::Dictionary(dict) => {
+            dict.set("Encoding", cmap_id);
+        }
+        _ => panic!("font dictionary"),
+    }
+    let page_id = *document.get_pages().values().next().expect("page");
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"BT /Arial 10 Tf 1 0 0 1 100 150 Tm [<002c>] TJ ET".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&page_id)
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("save");
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let text = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_text)
+        .expect("text");
+    assert_eq!(text.run.glyphs.len(), 1);
+    assert!((text.run.glyphs[0].x + 1.385).abs() < 1.0e-9);
+    assert!((text.run.glyphs[0].y - 8.8).abs() < 1.0e-9);
 }
 
 #[test]

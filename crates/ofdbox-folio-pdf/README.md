@@ -124,8 +124,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   other JPEG pixel layouts do not apply them.
 - Type 3 fonts with a named base encoding and/or `/Encoding /Differences` are rendered by executing their glyph
   procedures as vector paths with the font `/Resources` when present (without text-layer entries); widths come from `/Widths` or, when absent, the leading `d0`/`d1` procedure operands; leading `d1` bounding boxes clip glyph painting; glyph clipping modes 4-7 add glyph paths to the
-  clipping path (modes 4 and 7 skip painting), and vertical Type0 writing
-  is not read. For other fonts, text rendering modes 4-7 add glyph outlines to the
+  clipping path (modes 4 and 7 skip painting). Type0 CID fonts in vertical writing mode
+  (`Identity-V` or CMap `/WMode 1`) use `/DW2`/`/W2` vertical metrics and `/DW`/`/W`
+  horizontal widths, advancing the text matrix along the vertical axis with `TJ`
+  adjustments unscaled by horizontal scaling. For other fonts, text rendering modes 4-7 add glyph outlines to the
   clipping path when the font program can be outlined, otherwise the clip is skipped and
   one approximation diagnostic is recorded per page.
 - URI and internal GoTo link annotations are read into `Page::links` using one area
