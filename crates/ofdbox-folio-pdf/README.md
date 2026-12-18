@@ -66,7 +66,7 @@ and resource tables.
 
 ### Writing Coverage
 
-Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines on failure), metadata and bookmarks. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP are decoded and embedded with `FlateDecode`.
+Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines on failure), metadata and bookmarks. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
 
 ## Known Limitations
 
@@ -134,7 +134,7 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   per `/QuadPoints` quadrilateral or the `/Rect` fallback, `/AP /N` appearance streams are rendered with `/AS` state
   selection (including Widget appearances, falling back to the inherited field `/V` or
   `Off`, and rotating widgets by `/MK /R`), annotation `/CA` constant opacity and
-  appearance `/BBox` clipping, while Hidden/NoView/Invisible and optional-content-hidden annotations are skipped. AcroForm field metadata (including inherited values, default values, tooltips, mapping names, rich-text values,
+  appearance `/BBox` clipping, while Hidden/NoView/Invisible and optional-content-hidden annotations are skipped. Widget text, choice and button fields without a normal appearance, or when `/NeedAppearances` is true, are drawn from their inherited `/V` (falling back to `/DV`), `/DA` font/color, `/Q` alignment and `/MK` background/border using `/DR` or page fonts, with `/Ff` password masking and button state markers. AcroForm field metadata (including inherited values, default values, tooltips, mapping names, rich-text values,
   default styles, additional-action keys, widget background/border colors, captions/icons and annotation flags) and signature
   dictionaries are exposed on `DocumentInfo` (including byte-range coverage and
   `contents` bytes); detached CMS `messageDigest` values are checked against `/ByteRange`
@@ -162,8 +162,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   CertID hashes and serial are matched to the signer, and the signer's single-response
   thisUpdate/nextUpdate window is checked before exposing the good/revoked result as
   `signer_ocsp_valid`. Current-time checks without a signing time, public-key algorithms
-  other than RSA and ECDSA P-256, external revocation sources, interactive form editing
-  and filling are not implemented. Optional content groups honor the default
+  other than RSA and ECDSA P-256, external revocation sources, and AcroForm
+  appearances beyond simple text/choice/button widgets are not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
   metadata on `DocumentInfo` and selectable through the hayro document API; optional-content

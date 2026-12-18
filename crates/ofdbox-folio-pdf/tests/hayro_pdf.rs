@@ -795,6 +795,166 @@ fn resolves_vertical_type0_writing_from_a_cmap_stream() {
 }
 
 #[test]
+fn renders_acroform_field_value_without_appearance_stream() {
+    let mut document =
+        Document::load_mem(include_bytes!("fixtures/hayro-simple-text.pdf")).expect("fixture");
+    let font_id = document
+        .objects
+        .iter()
+        .find_map(|(id, object)| {
+            let dict = object.as_dict().ok()?;
+            match dict.get(b"Subtype") {
+                Ok(Object::Name(name)) if name.as_slice() == b"Type0" => Some(*id),
+                _ => None,
+            }
+        })
+        .expect("Type0 font");
+    let page_id = *document.get_pages().values().next().expect("page");
+    let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let field_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
+        "V" => Object::String(b"H".to_vec(), StringFormat::Literal),
+        "DA" => Object::String(b"/Arial 12 Tf 1 0 0 rg".to_vec(), StringFormat::Literal),
+        "Rect" => vec![40.into(), 60.into(), 240.into(), 100.into()],
+        "F" => 4
+    });
+    let page = document
+        .objects
+        .get_mut(&page_id)
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set("Annots", Object::Array(vec![Object::Reference(field_id)]));
+    let root_id = match document.trailer.get(b"Root").expect("root") {
+        Object::Reference(id) => *id,
+        _ => panic!("root reference"),
+    };
+    document.get_dictionary_mut(root_id).expect("catalog").set(
+        "AcroForm",
+        dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+            "DR" => dictionary! {
+                "Font" => dictionary! { "Arial" => Object::Reference(font_id) }
+            },
+            "NeedAppearances" => false
+        },
+    );
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("save");
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let text = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_text)
+        .expect("fallback text");
+    assert_eq!(text.run.text, "H");
+    assert!(
+        matches!(text.fill, Some(Paint::Color(color)) if color.r > 200 && color.g < 50 && color.b < 50),
+        "fallback fill: {:?}",
+        text.fill
+    );
+    assert_eq!(text.run.glyphs.len(), 1);
+    assert_ne!(text.run.glyphs[0].id, 0);
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let red = target
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80)
+        .count();
+    assert!(red > 10, "fallback field value should render red: {red}");
+}
+
+#[cfg(feature = "lopdf-pdf")]
+#[test]
+fn fills_acroform_with_embedded_type0_font_and_renders() {
+    let mut document =
+        Document::load_mem(include_bytes!("fixtures/hayro-simple-text.pdf")).expect("fixture");
+    let font_id = document
+        .objects
+        .iter()
+        .find_map(|(id, object)| {
+            let dict = object.as_dict().ok()?;
+            match dict.get(b"Subtype") {
+                Ok(Object::Name(name)) if name.as_slice() == b"Type0" => Some(*id),
+                _ => None,
+            }
+        })
+        .expect("Type0 font");
+    let page_id = *document.get_pages().values().next().expect("page");
+    let content_id = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let field_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
+        "DA" => Object::String(b"/Arial 12 Tf 1 0 0 rg".to_vec(), StringFormat::Literal),
+        "Rect" => vec![40.into(), 60.into(), 240.into(), 100.into()],
+        "F" => 4
+    });
+    let page = document
+        .objects
+        .get_mut(&page_id)
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set("Annots", Object::Array(vec![Object::Reference(field_id)]));
+    let root_id = match document.trailer.get(b"Root").expect("root") {
+        Object::Reference(id) => *id,
+        _ => panic!("root reference"),
+    };
+    document.get_dictionary_mut(root_id).expect("catalog").set(
+        "AcroForm",
+        dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+            "DR" => dictionary! {
+                "Font" => dictionary! { "Arial" => Object::Reference(font_id) }
+            },
+            "NeedAppearances" => true
+        },
+    );
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("save");
+    let filled = ofdbox_folio_pdf::fill_acroform(&bytes, &[("name", "H")]).expect("fill");
+    let mut reader = HayroPdfDocument::open_bytes(filled).expect("open filled");
+    let page = reader.load_page(0).expect("page");
+    let text = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_text)
+        .expect("filled appearance text");
+    assert_eq!(text.run.text, "H");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let red = target
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80)
+        .count();
+    assert!(red > 10, "filled Type0 appearance should render red: {red}");
+}
+
+#[test]
 fn converts_lab_and_indexed_fill_colors() {
     let resources = dictionary! {
         "ColorSpace" => dictionary! {
