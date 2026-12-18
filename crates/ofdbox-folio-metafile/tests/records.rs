@@ -656,6 +656,58 @@ fn emf_plus_draw_image_points_draws_a_compressed_bitmap() {
 }
 
 #[test]
+fn emf_plus_draw_image_scales_a_compressed_bitmap_into_a_rectangle() {
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&13_u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&2_u32.to_be_bytes());
+    png.extend_from_slice(&3_u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let mut object = Vec::new();
+    object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    object.extend_from_slice(&1_u32.to_le_bytes());
+    object.extend_from_slice(&[0_u8; 16]);
+    object.extend_from_slice(&1_u32.to_le_bytes());
+    object.extend_from_slice(&png);
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    data.extend_from_slice(&2_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 2.0, 3.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in [10.0_f32, 20.0, 40.0, 60.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0505, &object),
+        plus_record(0x401A, 0x0005, &data),
+    ]);
+    let (picture, store) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.skipped, 0);
+    let ComposedItem::Image(image) = &picture.items[0] else {
+        panic!("expected an image");
+    };
+    assert_eq!((image.rect.width, image.rect.height), (2.0, 3.0));
+    assert_eq!(
+        (
+            image.transform.a,
+            image.transform.b,
+            image.transform.c,
+            image.transform.d
+        ),
+        (20.0, 0.0, 0.0, 20.0)
+    );
+    assert_eq!((image.transform.e, image.transform.f), (9.5, 19.5));
+    let asset = store.image(image.asset).expect("the image is registered");
+    assert_eq!((asset.pixel_width, asset.pixel_height), (2, 3));
+}
+
+#[test]
 fn emf_plus_draw_image_points_places_an_embedded_metafile() {
     let nested = emf(&[stretch_dibits(0, 0), eof()]);
     let mut object = Vec::new();
@@ -765,11 +817,11 @@ fn emf_plus_reports_legacy_fallback_and_skipped_records() {
     assert_eq!(picture.diagnostics.legacy_fallback_records, 1);
     assert_eq!(picture.diagnostics.legacy_fallback_kinds.get(&43), Some(&1));
 
-    let draw_image = plus_comment(&[header, plus_record(0x401A, 0, &[])]);
-    let (picture, _) = read(&emf(&[draw_image, eof()]));
+    let draw_string = plus_comment(&[header, plus_record(0x401C, 0, &[])]);
+    let (picture, _) = read(&emf(&[draw_string, eof()]));
     assert_eq!(picture.skipped, 1);
     assert_eq!(
-        picture.diagnostics.emf_plus_skipped_records.get(&0x401A),
+        picture.diagnostics.emf_plus_skipped_records.get(&0x401C),
         Some(&1)
     );
 
