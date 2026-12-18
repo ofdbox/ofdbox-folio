@@ -15,7 +15,7 @@
 //! - a baseline shift is reduced to superscript/subscript, and small caps and
 //!   highlight are not drawn; a text outline that is not a solid colour and
 //!   text effects are not drawn;
-//! - bullet pictures and fields are skipped.
+//! - fields use their cached `a:t` text, and bullet pictures are skipped.
 
 use ofdbox_folio_ir::{
     Align, Autofit, Block, BoxWrap, DiagnosticCode, FontFamily, Inline, Insets, LineSpacing,

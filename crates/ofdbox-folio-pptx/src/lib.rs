@@ -16,11 +16,13 @@
 //! master's `p:txStyles`. Layout and master placeholder prompt text is never
 //! drawn. The presets decks actually use (polygons, arrows, stars, chevrons, the
 //! flowchart shapes, a plus, a minus and a donut) are drawn as their real
-//! outline; the rest fall back to their box. Tables (including PowerPoint's
-//! built-in `Medium Style 2 - Accent 1` style) and charts (column and bar,
-//! line and pie, with date axes and manual layouts) are read; other chart
-//! kinds, diagrams and the per-placeholder `a:lstStyle` layers are recognised
-//! and reported rather than invented.
+//! outline, custom geometry is evaluated from its guide formulas, and the rest
+//! fall back to their box. Tables (including PowerPoint's built-in
+//! `Medium Style 2 - Accent 1` style), charts (column/bar, line, scatter and
+//! pie, with date axes and manual layouts), SmartArt stored drawings, OLE
+//! preview pictures and WMF/EMF pictures with native EMF+ playback are read;
+//! other chart kinds and the remaining approximations are recorded as
+//! diagnostics.
 //!
 //! # Units
 //!

@@ -1,9 +1,9 @@
-//! Presentation part parsing: slide size, slide order, and the composed pages.
+//! Presentation part parsing: slide size, slide order, package resources, and
+//! the composed pages.
 //!
-//! This is the first slice of the adapter: it locates the presentation part,
-//! reads the slide size and the slide list, and produces one [`ComposedPage`] per
-//! slide. Shape trees, masters, themes and slide content land in later steps, so
-//! every page currently carries only its geometry and label.
+//! This module resolves the master, layout and theme, then walks each slide
+//! shape tree into composed items, including placeholders, tables, charts,
+//! SmartArt drawings, OLE previews and picture resources.
 
 use std::collections::HashMap;
 use std::sync::Arc;

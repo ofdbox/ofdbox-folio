@@ -7,10 +7,11 @@
 //! Approximations, all recorded through [`ParseCtx`] instead of being dropped
 //! silently:
 //!
-//! - a preset geometry this slice does not implement yet falls back to its
+//! - a preset geometry this slice does not implement falls back to its
 //!   bounding rectangle;
-//! - theme colours (`a:schemeClr`) need the theme part, which is not read yet;
-//! - line gradients, pattern fills and effect lists are ignored.
+//! - line gradients and pattern fills are ignored;
+//! - outer shadows are read, while inner shadows, glows, reflections and soft
+//!   edges are not drawn.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
