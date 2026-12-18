@@ -1297,18 +1297,20 @@ impl WgpuBackend {
         origin_px: (f64, f64),
     ) -> Result<(), RenderError> {
         let needs_cpu = prepared.commands.iter().any(|command| {
-            matches!(command, PreparedCommand::DrawKnockoutGroup { .. })
-                || matches!(
-                    command,
-                    PreparedCommand::PushLayer {
-                        blend,
-                        isolated,
-                        mask,
-                        ..
-                    } if *blend != ofdbox_folio_ir::BlendMode::Normal
-                        || *isolated
-                        || mask.is_some()
-                )
+            matches!(
+                command,
+                PreparedCommand::DrawKnockoutGroup { .. } | PreparedCommand::DrawTiling { .. }
+            ) || matches!(
+                command,
+                PreparedCommand::PushLayer {
+                    blend,
+                    isolated,
+                    mask,
+                    ..
+                } if *blend != ofdbox_folio_ir::BlendMode::Normal
+                    || *isolated
+                    || mask.is_some()
+            )
         });
         if needs_cpu {
             return self.render_prepared_cpu_to_target(&prepared, target, origin_px);
@@ -2121,7 +2123,9 @@ fn collect_paths(
             continue;
         }
         match command {
-            PreparedCommand::DrawKnockoutGroup { .. } => continue,
+            PreparedCommand::DrawKnockoutGroup { .. } | PreparedCommand::DrawTiling { .. } => {
+                continue;
+            }
             PreparedCommand::PushLayer {
                 clip,
                 opacity,
@@ -2371,7 +2375,9 @@ fn collect_decorations(
             continue;
         }
         match command {
-            PreparedCommand::DrawKnockoutGroup { .. } => continue,
+            PreparedCommand::DrawKnockoutGroup { .. } | PreparedCommand::DrawTiling { .. } => {
+                continue;
+            }
             PreparedCommand::PushLayer {
                 clip,
                 opacity,

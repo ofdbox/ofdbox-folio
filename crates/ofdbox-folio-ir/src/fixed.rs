@@ -190,6 +190,8 @@ pub struct Group {
     pub mask: Option<Arc<SoftMask>>,
     /// Whether each top-level element composites against the group's initial backdrop.
     pub knockout: bool,
+    /// Optional tiling pattern whose cells are expanded against the device pixel grid.
+    pub tiling: Option<Arc<TilingElement>>,
     /// Child elements.
     pub children: Vec<Element>,
 }
@@ -205,6 +207,7 @@ impl Group {
             isolated: false,
             mask: None,
             knockout: false,
+            tiling: None,
             children: Vec::new(),
         }
     }
@@ -233,6 +236,31 @@ pub struct SoftMask {
     pub group: Arc<Group>,
     /// Conversion applied to the rendered group.
     pub mode: SoftMaskMode,
+}
+
+/// A PatternType 1 tiling pattern cell and its replication parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TilingElement {
+    /// Pattern cell content in pattern space.
+    pub children: Vec<Element>,
+    /// Transform from pattern space to page space.
+    pub transform: Matrix,
+    /// Pattern bounding box in pattern space, used to limit cell expansion.
+    pub bbox: Option<Rect>,
+    /// Clipping region for one pattern cell in pattern space.
+    pub bbox_clip: Option<Arc<Clip>>,
+    /// Horizontal cell spacing in pattern space.
+    pub cell_width: f64,
+    /// Vertical cell spacing in pattern space.
+    pub cell_height: f64,
+    /// PDF `/TilingType` value (`1`, `2` or `3`).
+    pub tiling_type: u8,
+    /// Whether pattern cells form an isolated transparency group.
+    pub isolated: bool,
+    /// Page-space bounds of the painted area, if known.
+    pub paint_bounds: Option<Rect>,
+    /// Page scene size used to derive the visible region when bounds are unknown.
+    pub scene_size: Size,
 }
 
 /// A clipping path.

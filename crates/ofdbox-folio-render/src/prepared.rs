@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, Element, FillRule, FontAsset, GlyphRun, Group, ImageAsset, LinkArea,
-    Matrix, Page, PageInfo, Paint, Path, Rect, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
-    TextLayer,
+    Matrix, Page, PageInfo, Paint, Path, Point, Rect, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
+    TextLayer, TilingElement,
 };
 
 /// A clip path resolved into page space.
@@ -34,6 +34,131 @@ pub struct RenderMask {
     pub commands: Vec<RenderCommand>,
     /// How rendered pixels are converted into coverage.
     pub mode: SoftMaskMode,
+}
+
+/// A tiling pattern cell flattened in pattern space for device-aware expansion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderTiling {
+    /// Commands for one pattern cell in pattern space.
+    pub commands: Vec<RenderCommand>,
+    /// Transform from pattern space to page space.
+    pub transform: Matrix,
+    /// Pattern bounding box in pattern space.
+    pub bbox: Option<Rect>,
+    /// Horizontal cell spacing in pattern space.
+    pub cell_width: f64,
+    /// Vertical cell spacing in pattern space.
+    pub cell_height: f64,
+    /// PDF tiling type (`1`, `2` or `3`).
+    pub tiling_type: u8,
+    /// Page-space bounds of the painted area, if known.
+    pub paint_bounds: Option<Rect>,
+    /// Page scene size.
+    pub scene_size: Size,
+    /// Conservative page-space bounds of the expanded pattern.
+    pub bounds: Option<Rect>,
+}
+
+impl RenderTiling {
+    /// Returns one pattern-space-to-device transform per visible tile.
+    pub fn tile_device_transforms(&self, device: Matrix, _width: u32, _height: u32) -> Vec<Matrix> {
+        let Some(bbox) = self.bbox else {
+            return vec![self.transform.then(device)];
+        };
+        let Some(inverse) = self.transform.invert() else {
+            return vec![self.transform.then(device)];
+        };
+        let area = match self.paint_bounds {
+            Some(bounds) if bounds.width > 0.0 && bounds.height > 0.0 => {
+                inverse.transform_rect(bounds)
+            }
+            _ => inverse.transform_rect(Rect::new(
+                0.0,
+                0.0,
+                self.scene_size.width,
+                self.scene_size.height,
+            )),
+        };
+        if !(area.width > 0.0 && area.height > 0.0)
+            || !(self.cell_width > 1.0e-6 && self.cell_height > 1.0e-6)
+        {
+            return vec![self.transform.then(device)];
+        }
+        let columns_start = ((area.x - bbox.right()) / self.cell_width).floor() as i64;
+        let columns_end = ((area.x + area.width - bbox.x) / self.cell_width).ceil() as i64;
+        let rows_start = ((area.y - bbox.bottom()) / self.cell_height).floor() as i64;
+        let rows_end = ((area.y + area.height - bbox.y) / self.cell_height).ceil() as i64;
+        let columns = columns_end - columns_start;
+        let rows = rows_end - rows_start;
+        let (columns_start, columns_end, rows_start, rows_end) =
+            if columns <= 0 || rows <= 0 || columns.saturating_mul(rows) > 4096 {
+                (columns_start, columns_start + 1, rows_start, rows_start + 1)
+            } else {
+                (columns_start, columns_end, rows_start, rows_end)
+            };
+        let full = self.transform.then(device);
+        let mut transforms = Vec::with_capacity(
+            (columns_end - columns_start) as usize * (rows_end - rows_start) as usize,
+        );
+        let base_origin = full.transform_point(Point::new(0.0, 0.0));
+        let base_origin_x = base_origin.x.round();
+        let base_origin_y = base_origin.y.round();
+        let step_x = (full.a * self.cell_width, full.b * self.cell_width);
+        let step_y = (full.c * self.cell_height, full.d * self.cell_height);
+        let snapped_step_x = (step_x.0.round(), step_x.1.round());
+        let snapped_step_y = (step_y.0.round(), step_y.1.round());
+        let type3 = if self.tiling_type == 3 {
+            Some(Matrix::new(
+                snapped_step_x.0 / self.cell_width,
+                snapped_step_x.1 / self.cell_width,
+                snapped_step_y.0 / self.cell_height,
+                snapped_step_y.1 / self.cell_height,
+                0.0,
+                0.0,
+            ))
+        } else {
+            None
+        };
+        for row in rows_start..rows_end {
+            for column in columns_start..columns_end {
+                let transform = match self.tiling_type {
+                    2 => {
+                        let origin = full.transform_point(Point::new(
+                            column as f64 * self.cell_width,
+                            row as f64 * self.cell_height,
+                        ));
+                        Matrix::new(
+                            full.a,
+                            full.b,
+                            full.c,
+                            full.d,
+                            origin.x.round(),
+                            origin.y.round(),
+                        )
+                    }
+                    3 => {
+                        let linear = type3.as_ref().expect("type 3 linear transform");
+                        let origin_x = base_origin_x
+                            + column as f64 * snapped_step_x.0
+                            + row as f64 * snapped_step_y.0;
+                        let origin_y = base_origin_y
+                            + column as f64 * snapped_step_x.1
+                            + row as f64 * snapped_step_y.1;
+                        Matrix::new(linear.a, linear.b, linear.c, linear.d, origin_x, origin_y)
+                    }
+                    _ => {
+                        let origin = full.transform_point(Point::new(
+                            column as f64 * self.cell_width,
+                            row as f64 * self.cell_height,
+                        ));
+                        Matrix::new(full.a, full.b, full.c, full.d, origin.x, origin.y)
+                    }
+                };
+                transforms.push(transform);
+            }
+        }
+        transforms
+    }
 }
 
 /// One command in a prepared scene.
@@ -69,6 +194,11 @@ pub enum RenderCommand {
         mask: Option<RenderMask>,
         /// Flattened command lists for each top-level group element.
         children: Vec<Vec<RenderCommand>>,
+    },
+    /// Draw a tiling pattern expanded against the device pixel grid.
+    DrawTiling {
+        /// Pattern cell template and replication parameters.
+        tiling: Arc<RenderTiling>,
     },
     /// Fill a path.
     FillPath {
@@ -237,6 +367,7 @@ impl RenderCommand {
                 .iter()
                 .filter_map(|child| commands_bounds(child))
                 .reduce(rect_union),
+            Self::DrawTiling { tiling } => tiling.bounds,
             Self::PushLayer { .. } | Self::PopLayer => None,
         }
     }
@@ -271,6 +402,12 @@ pub(crate) fn coverage_commands(commands: &[RenderCommand]) -> Vec<RenderCommand
                     .iter()
                     .map(|child| coverage_commands(child))
                     .collect(),
+            },
+            RenderCommand::DrawTiling { tiling } => RenderCommand::DrawTiling {
+                tiling: Arc::new(RenderTiling {
+                    commands: coverage_commands(&tiling.commands),
+                    ..tiling.as_ref().clone()
+                }),
             },
             RenderCommand::FillPath {
                 path,
@@ -731,8 +868,46 @@ impl PageSnapshot {
     }
 }
 
+fn tiling_bounds(tiling: &TilingElement) -> Option<Rect> {
+    tiling.paint_bounds.or_else(|| {
+        Some(Rect::new(
+            0.0,
+            0.0,
+            tiling.scene_size.width,
+            tiling.scene_size.height,
+        ))
+    })
+}
+
 fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) {
     let transform = group.transform.then(parent);
+    if let Some(tiling) = &group.tiling {
+        let cell_group = Group {
+            transform: Matrix::IDENTITY,
+            clip: tiling.bbox_clip.clone(),
+            isolated: tiling.isolated,
+            children: tiling.children.clone(),
+            ..Group::default()
+        };
+        let mut cell_commands = Vec::new();
+        walk_group(&cell_group, Matrix::IDENTITY, &mut cell_commands);
+        if !cell_commands.is_empty() {
+            commands.push(RenderCommand::DrawTiling {
+                tiling: Arc::new(RenderTiling {
+                    commands: cell_commands,
+                    transform: tiling.transform.then(transform),
+                    bbox: tiling.bbox,
+                    cell_width: tiling.cell_width,
+                    cell_height: tiling.cell_height,
+                    tiling_type: tiling.tiling_type,
+                    paint_bounds: tiling.paint_bounds,
+                    scene_size: tiling.scene_size,
+                    bounds: tiling_bounds(tiling),
+                }),
+            });
+        }
+        return;
+    }
     let mask = group.mask.as_ref().map(|mask| {
         let mut mask_commands = Vec::new();
         walk_group(&mask.group, transform, &mut mask_commands);
@@ -862,6 +1037,11 @@ fn hash_group(group: &Group, hasher: &mut impl Hasher) {
         .map(|mask| (Arc::as_ptr(&mask.group) as usize, mask.mode))
         .hash(hasher);
     group
+        .tiling
+        .as_ref()
+        .map(|tiling| Arc::as_ptr(tiling) as usize)
+        .hash(hasher);
+    group
         .clip
         .as_ref()
         .map(|clip| Arc::as_ptr(&clip.path) as usize)
@@ -947,6 +1127,42 @@ mod tests {
             },
             diagnostics: Vec::new(),
         }
+    }
+
+    #[test]
+    fn tiling_types_align_tile_origins_to_device_pixels() {
+        let base = RenderTiling {
+            commands: Vec::new(),
+            transform: Matrix::IDENTITY,
+            bbox: Some(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            cell_width: 10.0,
+            cell_height: 10.0,
+            tiling_type: 2,
+            paint_bounds: Some(Rect::new(0.0, 0.0, 30.0, 30.0)),
+            scene_size: Size::new(30.0, 30.0),
+            bounds: None,
+        };
+        let device = Matrix::scale(1.25, 1.25);
+        let type2 = base.tile_device_transforms(device, 100, 100);
+        assert_eq!(type2.len(), 16);
+        let type2_x: Vec<f64> = type2.iter().take(4).map(|transform| transform.e).collect();
+        assert_eq!(type2_x, vec![-13.0, 0.0, 13.0, 25.0]);
+        assert_eq!(type2[0].a, 1.25);
+        let type3 = RenderTiling {
+            tiling_type: 3,
+            ..base.clone()
+        };
+        let type3 = type3.tile_device_transforms(device, 100, 100);
+        let type3_x: Vec<f64> = type3.iter().take(4).map(|transform| transform.e).collect();
+        assert_eq!(type3_x, vec![-13.0, 0.0, 13.0, 26.0]);
+        assert_eq!(type3[0].a, 1.3);
+        let type1 = RenderTiling {
+            tiling_type: 1,
+            ..base
+        };
+        let type1 = type1.tile_device_transforms(device, 100, 100);
+        let type1_x: Vec<f64> = type1.iter().take(4).map(|transform| transform.e).collect();
+        assert_eq!(type1_x, vec![-12.5, 0.0, 12.5, 25.0]);
     }
 
     #[test]

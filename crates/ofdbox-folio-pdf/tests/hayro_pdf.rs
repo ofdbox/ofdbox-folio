@@ -7,7 +7,7 @@ use std::io::Write as _;
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
     BlendMode, DateTime, DiagnosticCode, DocumentSource, Element, ImageElement, LineCap, LineJoin,
-    LinkTarget, Paint, PathElement, Rect, Rgba, TextElement,
+    LinkTarget, Matrix, Paint, PathElement, Rect, Rgba, TextElement, TilingElement,
 };
 use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
@@ -369,6 +369,32 @@ fn count_paths(element: &Element) -> usize {
         Element::Path(_) => 1,
         Element::Group(group) => group.children.iter().map(count_paths).sum(),
         _ => 0,
+    }
+}
+
+fn find_tiling(element: &Element) -> Option<&TilingElement> {
+    match element {
+        Element::Group(group) => group
+            .tiling
+            .as_deref()
+            .or_else(|| group.children.iter().find_map(find_tiling)),
+        _ => None,
+    }
+}
+
+fn tiling_clip_depth(element: &Element, clips: usize) -> Option<usize> {
+    match element {
+        Element::Group(group) => {
+            let clips = clips + usize::from(group.clip.is_some());
+            if group.tiling.is_some() {
+                return Some(clips);
+            }
+            group
+                .children
+                .iter()
+                .find_map(|child| tiling_clip_depth(child, clips))
+        }
+        _ => None,
     }
 }
 
@@ -823,7 +849,7 @@ fn expands_tiling_patterns_with_step_and_matrix() {
         dictionary! {
             "PatternType" => 1,
             "PaintType" => 1,
-            "TilingType" => 1,
+            "TilingType" => 3,
             "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
             "XStep" => 20,
             "YStep" => 15,
@@ -852,15 +878,26 @@ fn expands_tiling_patterns_with_step_and_matrix() {
     let bytes = finish(&mut document, pages_id, dictionary! {});
     let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
     let page = reader.load_page(0).expect("page");
-    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
-    assert!(paths > 10, "tiling pattern produced only {paths} tiles");
+    let tiling = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_tiling)
+        .expect("tiling pattern");
+    assert_eq!(tiling.cell_width, 20.0);
+    assert_eq!(tiling.cell_height, 15.0);
+    assert_eq!(tiling.transform, Matrix::new(1.0, 0.0, 0.0, 1.0, 5.0, 5.0));
+    assert_eq!(tiling.bbox, Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+    assert_eq!(tiling.tiling_type, 3);
+    assert!(tiling.bbox_clip.is_some());
     assert_eq!(
         page.content
             .root
             .children
             .iter()
-            .find_map(|child| path_clip_depth(child, 0)),
-        Some(2),
+            .find_map(|child| tiling_clip_depth(child, 0)),
+        Some(1),
         "tiled pattern fill must be clipped to the fill path and pattern BBox"
     );
 }
@@ -3732,7 +3769,9 @@ fn isolates_transparency_tiling_pattern_groups() {
     fn has_isolated_group(element: &Element) -> bool {
         match element {
             Element::Group(group) => {
-                group.isolated || group.children.iter().any(has_isolated_group)
+                group.isolated
+                    || group.tiling.as_ref().is_some_and(|tiling| tiling.isolated)
+                    || group.children.iter().any(has_isolated_group)
             }
             _ => false,
         }
@@ -3857,10 +3896,17 @@ fn expands_tiling_patterns_with_user_unit() {
     let bytes = finish(&mut document, pages_id, dictionary! {});
     let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
     let page = reader.load_page(0).expect("page");
-    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    let tiling = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_tiling)
+        .expect("UserUnit tiling pattern");
+    let bounds = tiling.paint_bounds.expect("painted bounds");
     assert!(
-        paths > 10,
-        "UserUnit page pattern expansion should emit tiles: {paths}"
+        bounds.width > 100.0 * PT_TO_MM && bounds.height > 200.0 * PT_TO_MM,
+        "UserUnit page pattern bounds should cover the painted region: {bounds:?}"
     );
 }
 
@@ -4392,10 +4438,18 @@ fn expands_tiling_patterns_only_for_painted_region() {
     let bytes = finish(&mut document, pages_id, dictionary! {});
     let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
     let page = reader.load_page(0).expect("page");
-    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    let tiling = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_tiling)
+        .expect("tiling pattern");
+    let bounds = tiling.paint_bounds.expect("painted bounds");
     assert!(
-        paths > 1 && paths <= 20,
-        "pattern expansion should follow the painted bounds: {paths}"
+        (bounds.width - 2.0 * PT_TO_MM).abs() < 1.0e-4
+            && (bounds.height - 2.0 * PT_TO_MM).abs() < 1.0e-4,
+        "pattern expansion should follow the painted bounds: {bounds:?}"
     );
 }
 
