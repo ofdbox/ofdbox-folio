@@ -63,6 +63,7 @@ pub struct HayroPdfDocument {
     next_asset_id: Cell<u64>,
     font_cache: FontCache,
     font_provider: Option<Box<dyn FontProvider>>,
+    dss_chain_certificates: Vec<ParsedCertificate>,
 }
 
 type FontCache = RefCell<HashMap<(u32, i32, bool), Arc<LoadedFont>>>;
@@ -394,6 +395,8 @@ impl HayroPdfDocument {
             metadata.language = Some(language);
         }
         let dss_chain_certificates = parse_certificate_streams(&catalog.dss_certificate_ders);
+        let dss_crls = parse_crl_streams(&catalog.dss_crl_ders);
+        let dss_ocsps = parse_ocsp_streams(&catalog.dss_ocsp_ders);
         let mut signatures = catalog.signatures;
         for signature in &mut signatures {
             signature.digest_matches = verify_signature_digest(pdf.data().as_ref(), signature);
@@ -434,6 +437,18 @@ impl HayroPdfDocument {
             );
             signature.signer_chain_subjects =
                 cms_chain_subjects(&signature.contents, &dss_chain_certificates);
+            signature.signer_crl_valid = signature_crl_valid(
+                &signature.contents,
+                &dss_chain_certificates,
+                &dss_crls,
+                signing_time,
+            );
+            signature.signer_ocsp_valid = signature_ocsp_valid(
+                &signature.contents,
+                &dss_chain_certificates,
+                &dss_ocsps,
+                signing_time,
+            );
         }
         let dss_certificate_details = catalog
             .dss_certificate_ders
@@ -477,7 +492,37 @@ impl HayroPdfDocument {
             next_asset_id: Cell::new(0),
             font_cache: RefCell::new(HashMap::new()),
             font_provider: None,
+            dss_chain_certificates,
         })
+    }
+
+    /// Verifies each signature's certificate chain against caller-supplied trust anchors.
+    ///
+    /// Each anchor entry may hold one or more concatenated DER X.509 certificates. Returns
+    /// `None` for signatures whose CMS is malformed, has no matching signer certificate,
+    /// uses an unsupported algorithm, or lacks a checkable validation time; an empty
+    /// anchor list yields `None` entries.
+    pub fn signature_chain_valid_with_trust_anchors(
+        &self,
+        trust_anchors: &[Vec<u8>],
+    ) -> Vec<Option<bool>> {
+        let anchors = parse_certificate_streams(trust_anchors);
+        if anchors.is_empty() {
+            return vec![None; self.info.signatures.len()];
+        }
+        self.info
+            .signatures
+            .iter()
+            .map(|signature| {
+                let at = signature.cms_signing_time.or(signature.signed_at_datetime);
+                cms_certificate_chain_valid_with_anchors(
+                    &signature.contents,
+                    at,
+                    &self.dss_chain_certificates,
+                    &anchors,
+                )
+            })
+            .collect()
     }
 
     /// Selects the default OCG configuration (`None`) or one named `/Configs`
@@ -8688,6 +8733,19 @@ fn cms_signer_identifier(contents: &[u8]) -> Option<SignerIdentifier> {
     ))
 }
 
+fn spki_public_key_bits(key_info: &[u8]) -> Option<Vec<u8>> {
+    let mut position = 0usize;
+    let (algorithm_tag, _) = der_tlv(key_info, &mut position)?;
+    if algorithm_tag != 0x30 {
+        return None;
+    }
+    let (bit_string_tag, bit_string) = der_tlv(key_info, &mut position)?;
+    if bit_string_tag != 0x03 || bit_string.is_empty() {
+        return None;
+    }
+    Some(bit_string[1..].to_vec())
+}
+
 fn rsa_public_key_from_spki(key_info: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut position = 0usize;
     let (algorithm_tag, _) = der_tlv(key_info, &mut position)?;
@@ -9300,6 +9358,446 @@ fn cms_signature_valid(
     rsa_pkcs1_verify(signature, modulus, exponent, &digest_info)
 }
 
+struct ParsedCrl {
+    issuer: Vec<u8>,
+    this_update: Option<DateTime>,
+    next_update: Option<DateTime>,
+    revoked_serials: Vec<Vec<u8>>,
+    tbs_der: Vec<u8>,
+    signature_algorithm: Option<String>,
+    signature: Option<Vec<u8>>,
+}
+
+fn parse_crl_content(content: &[u8]) -> Option<ParsedCrl> {
+    let fields = der_children(content)?;
+    let (tbs_tag, tbs_certificate_list) = fields.first()?;
+    if *tbs_tag != 0x30 {
+        return None;
+    }
+    let tbs_fields = der_children(tbs_certificate_list)?;
+    let base = if tbs_fields.first().is_some_and(|(tag, _)| *tag == 0xa0) {
+        1
+    } else {
+        0
+    };
+    let (issuer_tag, issuer) = tbs_fields.get(base + 1)?;
+    if *issuer_tag != 0x30 {
+        return None;
+    }
+    let mut index = base + 2;
+    let mut this_update = None;
+    let mut next_update = None;
+    let mut revoked_serials = Vec::new();
+    if let Some((tag, value)) = tbs_fields.get(index) {
+        this_update = certificate_time(*tag, value);
+        index += 1;
+    }
+    if let Some((tag, value)) = tbs_fields.get(index)
+        && matches!(*tag, 0x17 | 0x18)
+    {
+        next_update = certificate_time(*tag, value);
+        index += 1;
+    }
+    if let Some((tag, list)) = tbs_fields.get(index)
+        && *tag == 0x30
+        && let Some(entries) = der_children(list)
+    {
+        for (entry_tag, entry) in entries {
+            if entry_tag != 0x30 {
+                continue;
+            }
+            if let Some(entry_fields) = der_children(entry)
+                && let Some((serial_tag, serial)) = entry_fields.first()
+                && *serial_tag == 0x02
+            {
+                revoked_serials.push(trim_integer(serial).to_vec());
+            }
+        }
+    }
+    let signature_algorithm = fields
+        .get(1)
+        .filter(|(tag, _)| *tag == 0x30)
+        .and_then(|(_, algorithm)| der_algorithm_oid(algorithm));
+    let signature = fields
+        .get(2)
+        .filter(|(tag, _)| *tag == 0x03)
+        .and_then(|(_, bit_string)| bit_string.get(1..).map(|value| value.to_vec()));
+    Some(ParsedCrl {
+        issuer: issuer.to_vec(),
+        this_update,
+        next_update,
+        revoked_serials,
+        tbs_der: der_encode(0x30, tbs_certificate_list),
+        signature_algorithm,
+        signature,
+    })
+}
+
+fn parse_crl_streams(streams: &[Vec<u8>]) -> Vec<ParsedCrl> {
+    let mut parsed = Vec::new();
+    for stream in streams {
+        let mut position = 0usize;
+        while position < stream.len() {
+            let Some((tag, crl)) = der_tlv(stream, &mut position) else {
+                break;
+            };
+            if tag == 0x30
+                && let Some(crl) = parse_crl_content(crl)
+            {
+                parsed.push(crl);
+            }
+        }
+    }
+    parsed
+}
+
+fn verify_crl_signature(crl: &ParsedCrl, issuer: &ParsedCertificate) -> Option<bool> {
+    let algorithm = certificate_signature_digest(crl.signature_algorithm.as_deref()?)?;
+    let digest = digest_bytes(algorithm, &crl.tbs_der);
+    let digest_info = digest_info(algorithm, &digest);
+    rsa_pkcs1_verify(
+        crl.signature.as_deref()?,
+        issuer.rsa_modulus.as_deref()?,
+        issuer.rsa_exponent.as_deref()?,
+        &digest_info,
+    )
+}
+
+fn signature_crl_valid(
+    contents: &[u8],
+    extra_certificates: &[ParsedCertificate],
+    crls: &[ParsedCrl],
+    at: Option<DateTime>,
+) -> Option<bool> {
+    let mut certificates = cms_certificates(contents)?;
+    certificates.extend(extra_certificates.iter().cloned());
+    let sid = cms_signer_identifier(contents);
+    let mut current = signer_certificate_index(&certificates, &sid)?;
+    let at = at?;
+    let stamp = datetime_to_utc_seconds(at);
+    let mut valid_crl = false;
+    for _ in 0..=certificates.len() {
+        let certificate = certificates.get(current)?;
+        if certificate.issuer == certificate.subject {
+            break;
+        }
+        for crl in crls {
+            if crl.issuer != certificate.issuer {
+                continue;
+            }
+            let signature_valid = certificates
+                .iter()
+                .filter(|candidate| candidate.subject == crl.issuer)
+                .any(|issuer| verify_crl_signature(crl, issuer) == Some(true));
+            if !signature_valid {
+                continue;
+            }
+            if crl
+                .this_update
+                .is_some_and(|start| stamp < datetime_to_utc_seconds(start))
+                || crl
+                    .next_update
+                    .is_some_and(|end| stamp > datetime_to_utc_seconds(end))
+            {
+                continue;
+            }
+            valid_crl = true;
+            if crl.revoked_serials.contains(&certificate.serial) {
+                return Some(false);
+            }
+        }
+        let issuer_index = certificates
+            .iter()
+            .position(|candidate| candidate.subject == certificate.issuer)?;
+        if issuer_index == current {
+            break;
+        }
+        current = issuer_index;
+    }
+    valid_crl.then_some(true)
+}
+
+struct ParsedOcsp {
+    produced_at: Option<DateTime>,
+    statuses: Vec<OcspStatus>,
+    tbs_der: Vec<u8>,
+    signature_algorithm: Option<String>,
+    signature: Option<Vec<u8>>,
+    certificates: Vec<Vec<u8>>,
+}
+
+struct OcspStatus {
+    serial: Vec<u8>,
+    status: u8,
+    this_update: Option<DateTime>,
+    next_update: Option<DateTime>,
+    hash_algorithm: Option<SignatureDigestAlgorithm>,
+    issuer_name_hash: Vec<u8>,
+    issuer_key_hash: Vec<u8>,
+}
+
+fn parse_ocsp_content(content: &[u8]) -> Option<ParsedOcsp> {
+    let fields = der_children(content)?;
+    let (status_tag, status) = fields.first()?;
+    if *status_tag != 0x0a || *status != &[0u8][..] {
+        return None;
+    }
+    let response_bytes_field = fields
+        .iter()
+        .find(|(tag, _)| *tag == 0xa0)
+        .map(|(_, value)| *value)?;
+    let mut response_position = 0usize;
+    let (response_tag, response_bytes) = der_tlv(response_bytes_field, &mut response_position)?;
+    if response_tag != 0x30 {
+        return None;
+    }
+    let response_fields = der_children(response_bytes)?;
+    let (type_tag, response_type) = response_fields.first()?;
+    let (octet_tag, basic_bytes) = response_fields.get(1)?;
+    if *type_tag != 0x06
+        || *octet_tag != 0x04
+        || *response_type != [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01]
+    {
+        return None;
+    }
+    let mut basic_position = 0usize;
+    let (basic_tag, basic) = der_tlv(basic_bytes, &mut basic_position)?;
+    if basic_tag != 0x30 {
+        return None;
+    }
+    let basic_fields = der_children(basic)?;
+    let (tbs_tag, tbs) = basic_fields.first()?;
+    if *tbs_tag != 0x30 {
+        return None;
+    }
+    let signature_algorithm = basic_fields
+        .get(1)
+        .filter(|(tag, _)| *tag == 0x30)
+        .and_then(|(_, algorithm)| der_algorithm_oid(algorithm));
+    let signature = basic_fields
+        .get(2)
+        .filter(|(tag, _)| *tag == 0x03)
+        .and_then(|(_, bit_string)| bit_string.get(1..).map(|value| value.to_vec()));
+    let certificates = basic_fields
+        .get(3)
+        .filter(|(tag, _)| *tag == 0xa0)
+        .and_then(|(_, explicit)| {
+            let mut position = 0usize;
+            let (tag, sequence) = der_tlv(explicit, &mut position)?;
+            if tag != 0x30 {
+                return None;
+            }
+            let mut certificates = Vec::new();
+            for (tag, certificate) in der_children(sequence)? {
+                if tag == 0x30 {
+                    certificates.push(der_encode(0x30, certificate));
+                }
+            }
+            Some(certificates)
+        })
+        .unwrap_or_default();
+    let tbs_fields = der_children(tbs)?;
+    let mut index = 0usize;
+    if tbs_fields.first().is_some_and(|(tag, _)| *tag == 0xa0) {
+        index += 1;
+    }
+    if !tbs_fields
+        .get(index)
+        .is_some_and(|(tag, _)| matches!(*tag, 0xa1 | 0xa2))
+    {
+        return None;
+    }
+    index += 1;
+    let produced_at = tbs_fields
+        .get(index)
+        .and_then(|(tag, value)| certificate_time(*tag, value));
+    index += 1;
+    let (responses_tag, responses) = tbs_fields.get(index)?;
+    if *responses_tag != 0x30 {
+        return None;
+    }
+    let mut statuses = Vec::new();
+    for (entry_tag, entry) in der_children(responses)? {
+        if entry_tag != 0x30 {
+            continue;
+        }
+        let entry_fields = der_children(entry)?;
+        let Some((cert_id_tag, cert_id)) = entry_fields.first() else {
+            continue;
+        };
+        if *cert_id_tag != 0x30 {
+            continue;
+        }
+        let Some(cert_id_fields) = der_children(cert_id) else {
+            continue;
+        };
+        let Some(serial) = cert_id_fields
+            .get(3)
+            .filter(|(tag, _)| *tag == 0x02)
+            .map(|(_, serial)| trim_integer(serial).to_vec())
+        else {
+            continue;
+        };
+        let hash_algorithm = cert_id_fields
+            .first()
+            .filter(|(tag, _)| *tag == 0x30)
+            .and_then(|(_, algorithm)| {
+                let mut algorithm_position = 0usize;
+                let (tag, oid) = der_tlv(algorithm, &mut algorithm_position)?;
+                if tag != 0x06 {
+                    return None;
+                }
+                digest_algorithm_from_oid(oid)
+            });
+        let issuer_name_hash = cert_id_fields
+            .get(1)
+            .filter(|(tag, _)| *tag == 0x04)
+            .map(|(_, value)| value.to_vec())
+            .unwrap_or_default();
+        let issuer_key_hash = cert_id_fields
+            .get(2)
+            .filter(|(tag, _)| *tag == 0x04)
+            .map(|(_, value)| value.to_vec())
+            .unwrap_or_default();
+        let Some((status_tag, _)) = entry_fields.get(1) else {
+            continue;
+        };
+        let status = match *status_tag {
+            0x80 => 0u8,
+            0xa1 => 1u8,
+            0x82 => 2u8,
+            _ => continue,
+        };
+        let this_update = entry_fields
+            .get(2)
+            .and_then(|(tag, value)| certificate_time(*tag, value));
+        let next_update = entry_fields
+            .get(3)
+            .filter(|(tag, _)| *tag == 0xa0)
+            .and_then(|(_, explicit)| {
+                let mut position = 0usize;
+                let (tag, value) = der_tlv(explicit, &mut position)?;
+                certificate_time(tag, value)
+            });
+        statuses.push(OcspStatus {
+            serial,
+            status,
+            this_update,
+            next_update,
+            hash_algorithm,
+            issuer_name_hash,
+            issuer_key_hash,
+        });
+    }
+    Some(ParsedOcsp {
+        produced_at,
+        statuses,
+        tbs_der: der_encode(0x30, tbs),
+        signature_algorithm,
+        signature,
+        certificates,
+    })
+}
+
+fn parse_ocsp_streams(streams: &[Vec<u8>]) -> Vec<ParsedOcsp> {
+    let mut parsed = Vec::new();
+    for stream in streams {
+        let mut position = 0usize;
+        while position < stream.len() {
+            let Some((tag, ocsp)) = der_tlv(stream, &mut position) else {
+                break;
+            };
+            if tag == 0x30
+                && let Some(ocsp) = parse_ocsp_content(ocsp)
+            {
+                parsed.push(ocsp);
+            }
+        }
+    }
+    parsed
+}
+
+fn verify_ocsp_signature(ocsp: &ParsedOcsp, certificate: &ParsedCertificate) -> Option<bool> {
+    let algorithm = certificate_signature_digest(ocsp.signature_algorithm.as_deref()?)?;
+    let digest = digest_bytes(algorithm, &ocsp.tbs_der);
+    let digest_info = digest_info(algorithm, &digest);
+    rsa_pkcs1_verify(
+        ocsp.signature.as_deref()?,
+        certificate.rsa_modulus.as_deref()?,
+        certificate.rsa_exponent.as_deref()?,
+        &digest_info,
+    )
+}
+
+fn signature_ocsp_valid(
+    contents: &[u8],
+    extra_certificates: &[ParsedCertificate],
+    ocsps: &[ParsedOcsp],
+    at: Option<DateTime>,
+) -> Option<bool> {
+    let mut certificates = cms_certificates(contents)?;
+    certificates.extend(extra_certificates.iter().cloned());
+    let sid = cms_signer_identifier(contents);
+    let signer = certificates.get(signer_certificate_index(&certificates, &sid)?)?;
+    let at = at?;
+    let stamp = datetime_to_utc_seconds(at);
+    let issuer = certificates
+        .iter()
+        .find(|candidate| candidate.subject == signer.issuer)?;
+    for ocsp in ocsps {
+        let responders = parse_certificate_streams(&ocsp.certificates);
+        let signature_valid = responders
+            .iter()
+            .chain(certificates.iter())
+            .any(|candidate| {
+                if candidate.der == signer.der {
+                    return false;
+                }
+                let authorized = candidate.der == issuer.der
+                    || verify_certificate_signature(candidate, issuer) == Some(true);
+                authorized && verify_ocsp_signature(ocsp, candidate) == Some(true)
+            });
+        if !signature_valid {
+            continue;
+        }
+        if ocsp.produced_at.is_some_and(|produced| {
+            datetime_to_utc_seconds(produced) > datetime_to_utc_seconds(at) + 86_400
+        }) {
+            continue;
+        }
+        for status in &ocsp.statuses {
+            if status.serial != signer.serial {
+                continue;
+            }
+            let Some(algorithm) = status.hash_algorithm else {
+                continue;
+            };
+            if digest_bytes(algorithm, &der_encode(0x30, &signer.issuer)) != status.issuer_name_hash
+            {
+                continue;
+            }
+            if digest_bytes(algorithm, &issuer.public_key_bits) != status.issuer_key_hash {
+                continue;
+            }
+            if status
+                .this_update
+                .is_some_and(|start| stamp < datetime_to_utc_seconds(start))
+                || status
+                    .next_update
+                    .is_some_and(|end| stamp > datetime_to_utc_seconds(end))
+            {
+                continue;
+            }
+            return match status.status {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 fn parse_certificate_summary(der: &[u8]) -> Option<DssCertificateInfo> {
     let mut position = 0usize;
     let (tag, content) = der_tlv(der, &mut position)?;
@@ -9354,6 +9852,7 @@ struct ParsedCertificate {
     subject: Vec<u8>,
     subject_common_name: Option<String>,
     public_key_algorithm: Option<String>,
+    public_key_bits: Vec<u8>,
     serial: Vec<u8>,
     subject_key_identifier: Option<Vec<u8>>,
     rsa_modulus: Option<Vec<u8>>,
@@ -9439,6 +9938,11 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
                 }
                 der_algorithm_oid(algorithm)
             });
+        let public_key_bits = tbs_fields
+            .get(base + 5)
+            .filter(|(tag, _)| *tag == 0x30)
+            .and_then(|(_, key_info)| spki_public_key_bits(key_info))
+            .unwrap_or_default();
         let mut not_before = None;
         let mut not_after = None;
         if let Some((validity_tag, validity)) = tbs_fields.get(base + 3)
@@ -9467,6 +9971,7 @@ fn cms_certificates(contents: &[u8]) -> Option<Vec<ParsedCertificate>> {
             subject: subject.to_vec(),
             subject_common_name: der_common_name(subject),
             public_key_algorithm,
+            public_key_bits,
             serial: trim_integer(serial).to_vec(),
             subject_key_identifier: certificate_subject_key_identifier(&tbs_fields),
             rsa_modulus,
@@ -9518,6 +10023,11 @@ fn parse_certificate_content(certificate: &[u8]) -> Option<ParsedCertificate> {
             }
             der_algorithm_oid(algorithm)
         });
+    let public_key_bits = tbs_fields
+        .get(base + 5)
+        .filter(|(tag, _)| *tag == 0x30)
+        .and_then(|(_, key_info)| spki_public_key_bits(key_info))
+        .unwrap_or_default();
     let mut not_before = None;
     let mut not_after = None;
     if let Some((validity_tag, validity)) = tbs_fields.get(base + 3)
@@ -9546,6 +10056,7 @@ fn parse_certificate_content(certificate: &[u8]) -> Option<ParsedCertificate> {
         subject: subject.to_vec(),
         subject_common_name: der_common_name(subject),
         public_key_algorithm,
+        public_key_bits,
         serial: trim_integer(serial).to_vec(),
         subject_key_identifier: certificate_subject_key_identifier(&tbs_fields),
         rsa_modulus,
@@ -9685,6 +10196,56 @@ fn cms_certificate_chain_valid(
         }
         if issuer_index == current {
             return Some(true);
+        }
+        current = issuer_index;
+    }
+}
+
+fn cms_certificate_chain_valid_with_anchors(
+    contents: &[u8],
+    at: Option<DateTime>,
+    extra_certificates: &[ParsedCertificate],
+    anchors: &[ParsedCertificate],
+) -> Option<bool> {
+    let mut certificates = cms_certificates(contents)?;
+    certificates.extend(extra_certificates.iter().cloned());
+    certificates.extend(anchors.iter().cloned());
+    let sid = cms_signer_identifier(contents);
+    let mut current = signer_certificate_index(&certificates, &sid)?;
+    let mut visited = 0usize;
+    loop {
+        visited += 1;
+        if visited > certificates.len() + 1 {
+            return Some(false);
+        }
+        let certificate = &certificates[current];
+        if let Some(time) = at {
+            let stamp = datetime_to_utc_seconds(time);
+            if certificate
+                .not_before
+                .is_some_and(|start| stamp < datetime_to_utc_seconds(start))
+                || certificate
+                    .not_after
+                    .is_some_and(|end| stamp > datetime_to_utc_seconds(end))
+            {
+                return Some(false);
+            }
+        }
+        if anchors.iter().any(|anchor| anchor.der == certificate.der) {
+            return Some(true);
+        }
+        let issuer_index = if certificate.issuer == certificate.subject {
+            current
+        } else {
+            certificates
+                .iter()
+                .position(|candidate| candidate.subject == certificate.issuer)?
+        };
+        if !verify_certificate_signature(certificate, &certificates[issuer_index])? {
+            return Some(false);
+        }
+        if issuer_index == current {
+            return Some(false);
         }
         current = issuer_index;
     }
@@ -10062,6 +10623,29 @@ mod signature_digest_tests {
             .collect()
     }
 
+    fn test_rsa_sign(data: &[u8]) -> Vec<u8> {
+        let modulus = hex_bytes(
+            "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
+        );
+        let private = hex_bytes(
+            "254f319ee16b0007854265bba79716f8a47419f59e710afbcc2f14419968390d8d5acbee0093c668fdaf96ab139b07aad80d0fac6336abe72471f58a146da4b1",
+        );
+        let digest = hash_bytes::<sha2::Sha256>(data);
+        let info = digest_info(SignatureDigestAlgorithm::Sha256, &digest);
+        let padding = modulus.len() - info.len() - 3;
+        let mut encoded = vec![0, 1];
+        encoded.extend(vec![0xff; padding]);
+        encoded.push(0);
+        encoded.extend_from_slice(&info);
+        pow_mod(
+            &BigUint::from_be_bytes(&encoded),
+            &BigUint::from_be_bytes(&private),
+            &BigUint::from_be_bytes(&modulus),
+        )
+        .expect("signature")
+        .to_be_bytes_len(modulus.len())
+    }
+
     #[test]
     fn verifies_rsa_pkcs1_v1_5_signatures() {
         let modulus = hex_bytes(
@@ -10173,6 +10757,19 @@ mod signature_digest_tests {
             cms_certificate_chain_valid(&without_ca, chain_time, &extra_certificates),
             Some(true)
         );
+        assert_eq!(
+            cms_certificate_chain_valid_with_anchors(
+                &without_ca,
+                chain_time,
+                &[],
+                &extra_certificates
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            cms_certificate_chain_valid_with_anchors(&without_ca, chain_time, &[], &[]),
+            None
+        );
         let modulus = hex_bytes(
             "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
         );
@@ -10278,5 +10875,185 @@ mod signature_digest_tests {
         let mut unsupported = signature;
         unsupported.sub_filter = Some("adbe.x509.rsa_sha1".to_owned());
         assert_eq!(verify_signature_digest(raw, &unsupported), None);
+    }
+
+    #[test]
+    fn checks_embedded_crl_revocation_for_signer() {
+        let digest = hash_bytes::<sha2::Sha256>(b"payload");
+        let contents = test_cms(&digest, false, true, b"abcdefg", true, true);
+        let sha256_rsa_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+        let signature_algorithm = der_value(0x30, &der_value(0x06, &sha256_rsa_oid));
+        let issuer = der_value(
+            0x30,
+            &der_value(
+                0x31,
+                &der_value(
+                    0x30,
+                    &[
+                        der_value(0x06, &[0x55_u8, 0x04, 0x03]),
+                        der_value(0x0c, b"Test CA"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        let build_crl = |revoked: Option<&[u8]>| -> Vec<u8> {
+            let mut fields = vec![
+                signature_algorithm.clone(),
+                issuer.clone(),
+                der_value(0x17, b"260101000000Z"),
+                der_value(0x17, b"270101000000Z"),
+            ];
+            if let Some(serial) = revoked {
+                let entry = der_value(
+                    0x30,
+                    &[der_value(0x02, serial), der_value(0x17, b"260601000000Z")].concat(),
+                );
+                fields.push(der_value(0x30, &entry));
+            }
+            let tbs = der_value(0x30, &fields.concat());
+            let signature = test_rsa_sign(&tbs);
+            der_value(
+                0x30,
+                &[
+                    tbs,
+                    signature_algorithm.clone(),
+                    der_value(0x03, &[vec![0], signature].concat()),
+                ]
+                .concat(),
+            )
+        };
+        let at = Some(DateTime {
+            year: 2026,
+            month: 6,
+            day: 2,
+            hour: 3,
+            minute: 4,
+            second: 5,
+            utc_offset_minutes: 0,
+        });
+        let revoked = parse_crl_streams(&[build_crl(Some(&[0x01, 0x02, 0xab]))]);
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(
+            signature_crl_valid(&contents, &[], &revoked, at),
+            Some(false)
+        );
+        let clean = parse_crl_streams(&[build_crl(Some(&[0x09]))]);
+        assert_eq!(signature_crl_valid(&contents, &[], &clean, at), Some(true));
+        let after_expiry = Some(DateTime {
+            year: 2028,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            utc_offset_minutes: 0,
+        });
+        assert_eq!(
+            signature_crl_valid(&contents, &[], &clean, after_expiry),
+            None
+        );
+    }
+
+    #[test]
+    fn checks_embedded_ocsp_basic_responses_for_signer() {
+        let digest = hash_bytes::<sha2::Sha256>(b"payload");
+        let contents = test_cms(&digest, false, true, b"abcdefg", true, true);
+        let sha256_oid = [0x60_u8, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+        let sha256_algorithm = der_value(0x30, &der_value(0x06, &sha256_oid));
+        let sha256_rsa_oid = [0x2a_u8, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+        let sha256_rsa_algorithm = der_value(0x30, &der_value(0x06, &sha256_rsa_oid));
+        let basic_ocsp_oid = [0x2b_u8, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
+        let issuer_name = der_value(
+            0x30,
+            &der_value(
+                0x31,
+                &der_value(
+                    0x30,
+                    &[
+                        der_value(0x06, &[0x55_u8, 0x04, 0x03]),
+                        der_value(0x0c, b"Test CA"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        let modulus = hex_bytes(
+            "f0c22a80208383d834ae1a5e1ae3a19e7c56abda4cff882344bc5b2a300a250e4d358ece7824164661ed6f8212f8d9849f4256b4a1858ddd6e7162708ae016c9",
+        );
+        let exponent = hex_bytes("010001");
+        let issuer_public_key = der_value(
+            0x30,
+            &[der_value(0x02, &modulus), der_value(0x02, &exponent)].concat(),
+        );
+        let issuer_name_hash = digest_bytes(SignatureDigestAlgorithm::Sha256, &issuer_name);
+        let issuer_key_hash = digest_bytes(SignatureDigestAlgorithm::Sha256, &issuer_public_key);
+        let build_ocsp = |status_tag: u8| -> Vec<u8> {
+            let cert_id = der_value(
+                0x30,
+                &[
+                    sha256_algorithm.clone(),
+                    der_value(0x04, &issuer_name_hash),
+                    der_value(0x04, &issuer_key_hash),
+                    der_value(0x02, &[0x01, 0x02, 0xab]),
+                ]
+                .concat(),
+            );
+            let single_response = der_value(
+                0x30,
+                &[
+                    cert_id,
+                    der_value(status_tag, &[]),
+                    der_value(0x18, b"20260601000000Z"),
+                ]
+                .concat(),
+            );
+            let tbs = der_value(
+                0x30,
+                &[
+                    der_value(0xa2, &der_value(0x04, b"key-1")),
+                    der_value(0x18, b"20260601000000Z"),
+                    der_value(0x30, &single_response),
+                ]
+                .concat(),
+            );
+            let signature = test_rsa_sign(&tbs);
+            let basic = der_value(
+                0x30,
+                &[
+                    tbs,
+                    sha256_rsa_algorithm.clone(),
+                    der_value(0x03, &[vec![0], signature].concat()),
+                ]
+                .concat(),
+            );
+            let response_bytes = der_value(
+                0x30,
+                &[der_value(0x06, &basic_ocsp_oid), der_value(0x04, &basic)].concat(),
+            );
+            der_value(
+                0x30,
+                &[der_value(0x0a, &[0]), der_value(0xa0, &response_bytes)].concat(),
+            )
+        };
+        let at = Some(DateTime {
+            year: 2026,
+            month: 6,
+            day: 2,
+            hour: 3,
+            minute: 4,
+            second: 5,
+            utc_offset_minutes: 0,
+        });
+        let good = parse_ocsp_streams(&[build_ocsp(0x80)]);
+        assert_eq!(good.len(), 1);
+        assert_eq!(signature_ocsp_valid(&contents, &[], &good, at), Some(true));
+        let revoked = parse_ocsp_streams(&[build_ocsp(0xa1)]);
+        assert_eq!(
+            signature_ocsp_valid(&contents, &[], &revoked, at),
+            Some(false)
+        );
+        let unknown = parse_ocsp_streams(&[build_ocsp(0x82)]);
+        assert_eq!(signature_ocsp_valid(&contents, &[], &unknown, at), None);
     }
 }

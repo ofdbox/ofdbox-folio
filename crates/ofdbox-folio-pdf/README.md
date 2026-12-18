@@ -142,9 +142,17 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   and exposed as `cms_signature_valid`; RSA certificate chains using CMS certificates plus `/DSS /Certs` are verified to a
   self-signed root and checked against the CMS `signingTime` or PDF `/M` when available,
   exposed as `signer_chain_valid`, with `signer_chain_subjects` listing chain
-  common names signer-first; external trust anchors, current-time checks without
-  a signing time, non-RSA public-key algorithms, revocation checks, interactive form
-  editing and filling are not implemented. Optional content groups honor the default
+  common names signer-first; caller-supplied trust anchors can be checked with
+  `signature_chain_valid_with_trust_anchors`; embedded `/DSS /CRLs` are
+  signature-verified, checked against the signing time window and each non-root
+  certificate serial in the matched chain, and exposed as `signer_crl_valid`;
+  embedded `/DSS /OCSPs` basic responses are signature-verified only when signed by
+  the signer issuer certificate or a responder certificate issued by it, their
+  CertID hashes and serial are matched to the signer, and the signer's single-response
+  thisUpdate/nextUpdate window is checked before exposing the good/revoked result as
+  `signer_ocsp_valid`. Current-time checks without a signing time, non-RSA public-key
+  algorithms, external revocation sources, interactive form editing and filling are
+  not implemented. Optional content groups honor the default
   configuration's flat `/ON`, `/OFF` and `/BaseState` visibility and expose group names
   and default visibility on `DocumentInfo`; alternate configurations are exposed as
   metadata on `DocumentInfo` and selectable through the hayro document API; optional-content
