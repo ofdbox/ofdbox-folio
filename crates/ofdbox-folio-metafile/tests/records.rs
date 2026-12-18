@@ -601,6 +601,103 @@ fn emf_plus_continued_path_objects_are_reassembled() {
 }
 
 #[test]
+fn emf_plus_draw_string_emits_text_in_its_layout_rectangle() {
+    let mut font = Vec::new();
+    font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    font.extend_from_slice(&4.0_f32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&1_i32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&5_u32.to_le_bytes());
+    for unit in "ARIAL".encode_utf16() {
+        font.extend_from_slice(&unit.to_le_bytes());
+    }
+    font.extend_from_slice(&[0, 0]);
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    data.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    data.extend_from_slice(&2_u32.to_le_bytes());
+    for value in [10.0_f32, 20.0, 100.0, 30.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    for unit in "Hi".encode_utf16() {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.skipped, 0);
+    assert_eq!(picture.items.len(), 1);
+    let text = shape(&picture.items[0]);
+    assert_eq!((text.transform.e, text.transform.f), (9.5, 19.5));
+    let paragraph = paragraph(text);
+    assert_eq!(paragraph.style.align, ofdbox_folio_ir::Align::Left);
+    let Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a text run");
+    };
+    assert_eq!(run.text, "Hi");
+    assert_eq!(run.style.family.name, "ARIAL");
+    assert!(run.style.bold);
+    assert_eq!(run.style.color, Rgba::new(255, 0, 0, 255));
+    assert_eq!(run.style.size, Twips::from_mm(4.0));
+}
+
+#[test]
+fn emf_plus_draw_string_uses_string_format_alignment() {
+    let mut font = Vec::new();
+    font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    font.extend_from_slice(&4.0_f32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&0_i32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&5_u32.to_le_bytes());
+    for unit in "ARIAL".encode_utf16() {
+        font.extend_from_slice(&unit.to_le_bytes());
+    }
+    font.extend_from_slice(&[0, 0]);
+    let mut format = vec![0x02, 0x10, 0xC0, 0xDB];
+    format.extend_from_slice(&[0_u8; 8]);
+    format.extend_from_slice(&1_u32.to_le_bytes());
+    format.extend_from_slice(&1_u32.to_le_bytes());
+    format.extend_from_slice(&[0_u8; 40]);
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xFF00_0000_u32.to_le_bytes());
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [10.0_f32, 20.0, 100.0, 30.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    for unit in "Hi".encode_utf16() {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4008, 0x0701, &format),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.skipped, 0);
+    let text = shape(&picture.items[0]);
+    let paragraph = paragraph(text);
+    assert_eq!(paragraph.style.align, ofdbox_folio_ir::Align::Center);
+    // Center alignment shifts the reference left by half the generated box
+    // width; vertical center places the baseline near the rectangle center.
+    assert!((text.transform.f - 32.1).abs() < 1e-9);
+}
+
+#[test]
 fn emf_plus_draw_image_points_draws_a_compressed_bitmap() {
     let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     png.extend_from_slice(&13_u32.to_be_bytes());
@@ -817,11 +914,11 @@ fn emf_plus_reports_legacy_fallback_and_skipped_records() {
     assert_eq!(picture.diagnostics.legacy_fallback_records, 1);
     assert_eq!(picture.diagnostics.legacy_fallback_kinds.get(&43), Some(&1));
 
-    let draw_string = plus_comment(&[header, plus_record(0x401C, 0, &[])]);
-    let (picture, _) = read(&emf(&[draw_string, eof()]));
+    let unsupported = plus_comment(&[header, plus_record(0x4037, 0, &[])]);
+    let (picture, _) = read(&emf(&[unsupported, eof()]));
     assert_eq!(picture.skipped, 1);
     assert_eq!(
-        picture.diagnostics.emf_plus_skipped_records.get(&0x401C),
+        picture.diagnostics.emf_plus_skipped_records.get(&0x4037),
         Some(&1)
     );
 

@@ -66,6 +66,13 @@ enum Object {
     /// A compressed bitmap image; `None` is an image encoding that is not
     /// reproduced yet (for example an embedded metafile).
     Image(Option<PlusImage>),
+    StringFormat(PlusFormat),
+}
+
+#[derive(Clone, Copy, Default)]
+struct PlusFormat {
+    alignment: u32,
+    line_alignment: u32,
 }
 
 enum PlusImageData {
@@ -95,6 +102,7 @@ struct PlusImage {
     data: PlusImageData,
 }
 
+#[derive(Clone)]
 struct PlusFont {
     face: String,
     em: f64,
@@ -796,7 +804,8 @@ impl EmfPlus {
             0x4001 | 0x4002 | 0x4003 | 0x4009 | 0x401D..=0x4024 | 0x402D..=0x4030 | 0x4035 => {}
             0x401A => self.draw_image(flags, data, canvas),
             0x401B => self.draw_image_points(flags, data, canvas),
-            0x401C | 0x4037 => canvas.skip_emf_plus(kind),
+            0x401C => self.draw_string(flags, data, canvas),
+            0x4037 => canvas.skip_emf_plus(kind),
             0x4033 => self.set_clip_path(flags, canvas),
             0x4004 => {
                 // GDI fallback records draw text and other content that does
@@ -1112,6 +1121,95 @@ impl EmfPlus {
         }
     }
 
+    fn draw_string(&mut self, flags: u16, data: &[u8], canvas: &mut Canvas) {
+        if data.len() < 28 {
+            canvas.skip_emf_plus(0x401C);
+            return;
+        }
+        let Some(Object::Font(font)) = self.objects.get(&((flags & 0xFF) as u8)) else {
+            canvas.skip_emf_plus(0x401C);
+            return;
+        };
+        let font = font.clone();
+        let brush_id = u32_at(data, 0);
+        let format_id = u32_at(data, 4);
+        let length = u32_at(data, 8) as usize;
+        let Some(text_end) = length
+            .checked_mul(2)
+            .and_then(|bytes| 28usize.checked_add(bytes))
+        else {
+            canvas.skip_emf_plus(0x401C);
+            return;
+        };
+        if text_end > data.len() {
+            canvas.skip_emf_plus(0x401C);
+            return;
+        }
+        let Some((rect, _)) = rect_at(data, 12, false) else {
+            canvas.skip_emf_plus(0x401C);
+            return;
+        };
+        let units: Vec<u16> = data[28..text_end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let text = String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let color = if flags & 0x8000 != 0 {
+            Some(argb(brush_id))
+        } else {
+            self.brush(brush_id)
+        };
+        let Some(color) = color else {
+            canvas.skip_emf_plus(0x401C);
+            return;
+        };
+        let format = if format_id == u32::MAX {
+            PlusFormat::default()
+        } else {
+            match self.objects.get(&(format_id as u8)) {
+                Some(Object::StringFormat(format)) => *format,
+                _ => PlusFormat::default(),
+            }
+        };
+        let em = font.em;
+        if !(em.is_finite() && em > 0.0) {
+            canvas.skip_emf_plus(0x401C);
+            return;
+        }
+        let (align_x, x) = match format.alignment {
+            1 => (TextAlignX::Center, rect.x + rect.width / 2.0),
+            2 => (TextAlignX::Right, rect.right()),
+            _ => (TextAlignX::Left, rect.x),
+        };
+        let (align_y, y) = match format.line_alignment {
+            1 => (TextAlignY::Baseline, rect.y + rect.height / 2.0 + em * 0.2),
+            2 => (TextAlignY::Bottom, rect.bottom()),
+            _ => (TextAlignY::Top, rect.y),
+        };
+        let line = TextLine {
+            text,
+            face: font.face,
+            em,
+            color,
+            bold: font.style & 1 != 0,
+            italic: font.style & 2 != 0,
+            underline: font.style & 4 != 0,
+            strike: font.style & 8 != 0,
+            align_x,
+            align_y,
+            rotation: 0.0,
+            reference: Point::new(x, y),
+        };
+        canvas.text(&line, self.transform());
+    }
+
     fn object(&mut self, flags: u16, data: &[u8]) {
         let id = (flags & 0xFF) as u8;
         let kind = ((flags >> 8) & 0x7F) as u8;
@@ -1178,6 +1276,7 @@ impl EmfPlus {
             },
             4 => Object::Region(parse_region(data)),
             5 => Object::Image(parse_plus_image(data)),
+            7 => Object::StringFormat(parse_string_format(data)),
             6 => {
                 let count = u32_at(data, 20) as usize;
                 let bytes = count
@@ -1221,6 +1320,16 @@ fn parse_region(data: &[u8]) -> Option<Rect> {
         )),
         // Infinite and any non-rectangular tree are left unclipped.
         _ => None,
+    }
+}
+
+fn parse_string_format(data: &[u8]) -> PlusFormat {
+    if data.len() < 20 {
+        return PlusFormat::default();
+    }
+    PlusFormat {
+        alignment: u32_at(data, 12),
+        line_alignment: u32_at(data, 16),
     }
 }
 
