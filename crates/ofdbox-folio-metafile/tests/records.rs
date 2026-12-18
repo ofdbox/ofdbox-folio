@@ -609,6 +609,64 @@ fn emf_plus_draw_image_points_draws_a_compressed_bitmap() {
 }
 
 #[test]
+fn emf_plus_draw_image_points_places_an_embedded_metafile() {
+    let nested = emf(&[stretch_dibits(0, 0), eof()]);
+    let mut object = Vec::new();
+    object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    object.extend_from_slice(&2_u32.to_le_bytes());
+    object.extend_from_slice(&4_u32.to_le_bytes());
+    object.extend_from_slice(&(nested.len() as u32).to_le_bytes());
+    object.extend_from_slice(&nested);
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    data.extend_from_slice(&2_u32.to_le_bytes());
+    for value in [10.0_f32, 20.0, 50.0, 50.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    data.extend_from_slice(&3_u32.to_le_bytes());
+    for (x, y) in [(100.0_f32, 200.0_f32), (300.0, 200.0), (100.0, 400.0)] {
+        data.extend_from_slice(&x.to_le_bytes());
+        data.extend_from_slice(&y.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0505, &object),
+        plus_record(0x401B, 0x0005, &data),
+    ]);
+    let (picture, store) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.skipped, 0);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the cropped metafile in a group");
+    };
+    assert!(
+        group.clip.is_some(),
+        "the source rectangle defines the clip"
+    );
+    assert_eq!(
+        (
+            group.transform.a,
+            group.transform.b,
+            group.transform.c,
+            group.transform.d
+        ),
+        (4.0, 0.0, 0.0, 4.0)
+    );
+    assert_eq!((group.transform.e, group.transform.f), (59.5, 119.5));
+    assert!(!group.children.is_empty());
+    let clip = group.clip.as_ref().expect("clip");
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (99.5, 199.5, 200.0, 200.0)
+    );
+    assert!(!store.images().collect::<Vec<_>>().is_empty());
+}
+
+#[test]
 fn emf_plus_reports_legacy_fallback_and_skipped_records() {
     let header = plus_record(
         0x4001,
