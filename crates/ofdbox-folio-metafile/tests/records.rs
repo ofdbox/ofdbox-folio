@@ -2247,6 +2247,35 @@ fn emf_plus_set_clip_path_excludes_the_path() {
 }
 
 #[test]
+fn emf_plus_unsupported_records_do_not_discard_a_pure_stream() {
+    let header = plus_record(
+        0x4001,
+        1,
+        &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+    );
+    let mut fill = Vec::new();
+    fill.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    fill.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 10.0, 10.0] {
+        fill.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        header,
+        plus_record(0x4027, 0, &[]),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert!(!picture.diagnostics.emf_plus_fallback);
+    assert_eq!(picture.items.len(), 1);
+    let filled = shape(&picture.items[0]);
+    assert_eq!(filled.fill, Some(Paint::Color(Rgba::new(255, 0, 0, 255))));
+    assert_eq!(
+        picture.diagnostics.emf_plus_skipped_records.get(&0x4027),
+        Some(&1)
+    );
+}
+
+#[test]
 fn emf_plus_reports_legacy_fallback_and_skipped_records() {
     let header = plus_record(
         0x4001,
