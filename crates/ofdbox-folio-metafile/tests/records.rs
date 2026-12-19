@@ -1567,6 +1567,129 @@ fn emf_plus_offset_clip_shifts_the_active_clip() {
 }
 
 #[test]
+fn emf_plus_clip_union_xor_and_complement_use_clipped_terms() {
+    fn shape_count(items: &[ComposedItem]) -> usize {
+        items
+            .iter()
+            .map(|item| match item {
+                ComposedItem::Group(group) => shape_count(&group.children),
+                ComposedItem::Shape(_) => 1,
+                _ => 0,
+            })
+            .sum()
+    }
+    let header = plus_record(
+        0x4001,
+        1,
+        &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+    );
+    let mut first = Vec::new();
+    for value in [0.0_f32, 0.0, 10.0, 10.0] {
+        first.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut second = Vec::new();
+    for value in [5.0_f32, 5.0, 10.0, 10.0] {
+        second.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut fill = Vec::new();
+    fill.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    fill.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 20.0, 20.0] {
+        fill.extend_from_slice(&value.to_le_bytes());
+    }
+
+    let stream = plus_comment(&[
+        header.clone(),
+        plus_record(0x4032, 0x0000, &first),
+        plus_record(0x4032, 2 << 8, &second),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(shape_count(&picture.items), 2);
+    let groups: Vec<&ofdbox_folio_ir::ComposedGroup> = picture
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ComposedItem::Group(group) if !group.children.is_empty() => Some(group),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(groups.len(), 2);
+    for (group, expected) in groups.iter().zip([&first, &second]) {
+        let bounds = group
+            .clip
+            .as_ref()
+            .and_then(|clip| clip.path.bounds())
+            .expect("union clip bounds");
+        let x = f32::from_le_bytes(expected[0..4].try_into().unwrap());
+        let y = f32::from_le_bytes(expected[4..8].try_into().unwrap());
+        assert_eq!(
+            (bounds.x + 0.5, bounds.y + 0.5),
+            (f64::from(x), f64::from(y))
+        );
+    }
+
+    let stream = plus_comment(&[
+        header.clone(),
+        plus_record(0x4032, 0x0000, &first),
+        plus_record(0x4032, 3 << 8, &second),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(shape_count(&picture.items), 2);
+    let groups: Vec<&ofdbox_folio_ir::ComposedGroup> = picture
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ComposedItem::Group(group) if !group.children.is_empty() => Some(group),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(groups.len(), 2);
+    for group in groups {
+        assert!(group.clip.is_some());
+        assert_eq!(group.children.len(), 1);
+        let ComposedItem::Group(complement) = &group.children[0] else {
+            panic!("expected the complement clip");
+        };
+        assert_eq!(
+            complement.clip.as_ref().map(|clip| clip.rule),
+            Some(FillRule::EvenOdd)
+        );
+    }
+
+    let stream = plus_comment(&[
+        header,
+        plus_record(0x4032, 0x0000, &first),
+        plus_record(0x4032, 5 << 8, &second),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(shape_count(&picture.items), 1);
+    let group = picture
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ComposedItem::Group(group) if !group.children.is_empty() => Some(group),
+            _ => None,
+        })
+        .expect("expected a complement clip group");
+    let bounds = group
+        .clip
+        .as_ref()
+        .and_then(|clip| clip.path.bounds())
+        .expect("complement clip bounds");
+    assert_eq!((bounds.x + 0.5, bounds.y + 0.5), (5.0, 5.0));
+    let ComposedItem::Group(complement) = &group.children[0] else {
+        panic!("expected the excluded complement clip");
+    };
+    assert_eq!(
+        complement.clip.as_ref().map(|clip| clip.rule),
+        Some(FillRule::EvenOdd)
+    );
+}
+
+#[test]
 fn emf_plus_clip_rect_nests_following_draws_and_reset_ends_it() {
     let mut red = Vec::new();
     red.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());

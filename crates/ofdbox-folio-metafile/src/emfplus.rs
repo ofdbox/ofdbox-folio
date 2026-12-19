@@ -40,13 +40,19 @@ pub(crate) struct EmfPlus {
     world: Matrix,
     saved: Vec<Saved>,
     clips: Vec<Arc<Clip>>,
+    /// A disjunctive clip expression made of intersection terms; `Some`
+    /// means each draw is replayed once per term with that term clipped.
+    clip_terms: Option<Vec<ClipTerm>>,
     objects: HashMap<u8, Object>,
     pending: HashMap<u8, PendingObject>,
 }
 
+type ClipTerm = Vec<Arc<Clip>>;
+
 struct Saved {
     world: Matrix,
     clips: Vec<Arc<Clip>>,
+    clip_terms: Option<Vec<ClipTerm>>,
     page_scale: f64,
     page_unit: u8,
 }
@@ -155,6 +161,7 @@ impl EmfPlus {
             world: Matrix::IDENTITY,
             saved: Vec::new(),
             clips: Vec::new(),
+            clip_terms: None,
             objects: HashMap::new(),
             pending: HashMap::new(),
         }
@@ -301,8 +308,8 @@ impl EmfPlus {
     pub(crate) fn playback(&mut self, payload: &[u8], canvas: &mut Canvas) -> bool {
         let mut state = State::default();
         canvas.suppress = false;
-        if !self.clips.is_empty() {
-            canvas.reset_clip();
+        canvas.reset_clip();
+        if self.clip_terms.is_none() {
             for clip in &self.clips {
                 canvas.begin_clip(Arc::clone(clip));
             }
@@ -317,7 +324,21 @@ impl EmfPlus {
                 break;
             }
             let data = &payload[position + 12..position + size];
-            self.record(kind, flags, data, canvas, &mut state);
+            let branches = self.clip_terms.clone();
+            if let Some(terms) = branches
+                && matches!(kind, 0x400A..=0x401C | 0x4037)
+            {
+                for term in terms {
+                    canvas.reset_clip();
+                    for clip in &term {
+                        canvas.begin_clip(Arc::clone(clip));
+                    }
+                    self.record(kind, flags, data, canvas, &mut state);
+                }
+                canvas.reset_clip();
+            } else {
+                self.record(kind, flags, data, canvas, &mut state);
+            }
             position += size;
         }
         state.gdi
@@ -474,24 +495,7 @@ impl EmfPlus {
             canvas.skip_emf_plus(0x4033);
             return;
         };
-        match (flags >> 8) & 0x0F {
-            0 => {
-                self.clips.clear();
-                canvas.reset_clip();
-                self.clips.push(Arc::clone(&clip));
-                canvas.begin_clip(clip);
-            }
-            1 => {
-                self.clips.push(Arc::clone(&clip));
-                canvas.begin_clip(clip);
-            }
-            4 => {
-                let clip = self.complement_clip(&clip);
-                self.clips.push(Arc::clone(&clip));
-                canvas.begin_clip(clip);
-            }
-            _ => canvas.skip_emf_plus(0x4033),
-        }
+        self.apply_clip(Some(clip), (flags >> 8) & 0x0F, 0x4033, canvas);
     }
 
     /// Fill one path with a hatch pattern. Returns false when the style is
@@ -825,27 +829,168 @@ impl EmfPlus {
         true
     }
 
-    fn apply_clip(&mut self, clip: Option<Arc<Clip>>, mode: u16, canvas: &mut Canvas) {
-        match mode {
-            1 => {
-                // Intersect: nesting the group inside the current one keeps
-                // the intersection without computing a boolean path.
-                if let Some(clip) = clip {
-                    self.clips.push(Arc::clone(&clip));
-                    canvas.begin_clip(clip);
+    fn clip_region_terms(&self) -> Vec<ClipTerm> {
+        if let Some(terms) = &self.clip_terms {
+            return terms.clone();
+        }
+        if self.clips.is_empty() {
+            vec![Vec::new()]
+        } else {
+            vec![self.clips.clone()]
+        }
+    }
+
+    fn canonical_clip_terms(terms: Vec<ClipTerm>) -> Option<Vec<ClipTerm>> {
+        // An empty conjunction is the whole page; it absorbs every other
+        // disjunct in a union.
+        if terms.iter().any(ClipTerm::is_empty) {
+            return Some(vec![Vec::new()]);
+        }
+        (terms.len() <= 256).then_some(terms)
+    }
+
+    /// The terms for `new \ current`, where `current` is a disjunction of
+    /// conjunctions. `new` is intersected with the complement of each
+    /// existing conjunction and distributed over the complements of its
+    /// clips.
+    fn clip_difference_terms(
+        &self,
+        current: &[ClipTerm],
+        clip: &Arc<Clip>,
+    ) -> Option<Vec<ClipTerm>> {
+        if current.is_empty() {
+            return Some(vec![vec![clip.clone()]]);
+        }
+        if current.len() == 1 && current[0].is_empty() {
+            return Some(Vec::new());
+        }
+        let mut result: Vec<ClipTerm> = vec![vec![clip.clone()]];
+        for term in current {
+            let mut next = Vec::new();
+            for base in &result {
+                for existing in term {
+                    if next.len() >= 256 {
+                        return None;
+                    }
+                    let mut combined = base.clone();
+                    combined.push(self.complement_clip(existing));
+                    next.push(combined);
                 }
             }
-            _ => {
-                // Replace (and the unsupported combine modes) reset the clip
-                // to the new region.
-                self.clips.clear();
-                canvas.reset_clip();
-                if let Some(clip) = clip {
-                    self.clips.push(Arc::clone(&clip));
-                    canvas.begin_clip(clip);
-                }
+            result = next;
+        }
+        Some(result)
+    }
+
+    fn install_clip_terms(&mut self, terms: Vec<ClipTerm>, canvas: &mut Canvas) {
+        if terms.len() == 1 {
+            self.clips = terms.into_iter().next().unwrap_or_default();
+            self.clip_terms = None;
+        } else {
+            self.clips.clear();
+            self.clip_terms = Some(terms);
+        }
+        self.reopen_emf_clips(canvas);
+    }
+
+    fn reopen_emf_clips(&mut self, canvas: &mut Canvas) {
+        canvas.reset_clip();
+        if self.clip_terms.is_none() {
+            for clip in &self.clips {
+                canvas.begin_clip(Arc::clone(clip));
             }
         }
+    }
+
+    fn apply_clip(&mut self, clip: Option<Arc<Clip>>, mode: u16, kind: u16, canvas: &mut Canvas) {
+        let Some(clip) = clip else {
+            if mode == 0 {
+                self.clips.clear();
+                self.clip_terms = None;
+                canvas.reset_clip();
+            }
+            return;
+        };
+        if self.clip_terms.is_none() && matches!(mode, 0 | 1 | 4) {
+            match mode {
+                0 => {
+                    self.clips.clear();
+                    canvas.reset_clip();
+                    self.clips.push(Arc::clone(&clip));
+                    canvas.begin_clip(clip);
+                }
+                1 => {
+                    self.clips.push(Arc::clone(&clip));
+                    canvas.begin_clip(clip);
+                }
+                4 => {
+                    let clip = self.complement_clip(&clip);
+                    self.clips.push(Arc::clone(&clip));
+                    canvas.begin_clip(clip);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let current = self.clip_region_terms();
+        let terms = match mode {
+            0 => vec![vec![clip]],
+            1 => current
+                .into_iter()
+                .map(|mut term| {
+                    term.push(clip.clone());
+                    term
+                })
+                .collect(),
+            2 => {
+                let mut terms = current;
+                terms.push(vec![clip]);
+                terms
+            }
+            3 => {
+                let complement = self.complement_clip(&clip);
+                let mut terms: Vec<ClipTerm> = current
+                    .iter()
+                    .map(|term| {
+                        let mut term = term.clone();
+                        term.push(complement.clone());
+                        term
+                    })
+                    .collect();
+                let Some(difference) = self.clip_difference_terms(&current, &clip) else {
+                    canvas.skip_emf_plus(kind);
+                    return;
+                };
+                terms.extend(difference);
+                terms
+            }
+            4 => {
+                let complement = self.complement_clip(&clip);
+                current
+                    .into_iter()
+                    .map(|mut term| {
+                        term.push(complement.clone());
+                        term
+                    })
+                    .collect()
+            }
+            5 => {
+                let Some(terms) = self.clip_difference_terms(&current, &clip) else {
+                    canvas.skip_emf_plus(kind);
+                    return;
+                };
+                terms
+            }
+            _ => {
+                canvas.skip_emf_plus(kind);
+                return;
+            }
+        };
+        let Some(terms) = Self::canonical_clip_terms(terms) else {
+            canvas.skip_emf_plus(kind);
+            return;
+        };
+        self.install_clip_terms(terms, canvas);
     }
 
     fn brush(&self, value: u32) -> Option<Rgba> {
@@ -1262,6 +1407,7 @@ impl EmfPlus {
                 self.saved.push(Saved {
                     world: self.world,
                     clips: self.clips.clone(),
+                    clip_terms: self.clip_terms.clone(),
                     page_scale: self.page_scale,
                     page_unit: self.page_unit,
                 });
@@ -1270,23 +1416,22 @@ impl EmfPlus {
                 if let Some(saved) = self.saved.pop() {
                     self.world = saved.world;
                     self.clips = saved.clips;
+                    self.clip_terms = saved.clip_terms;
                     self.page_scale = saved.page_scale;
                     self.page_unit = saved.page_unit;
-                    canvas.reset_clip();
-                    for clip in &self.clips {
-                        canvas.begin_clip(Arc::clone(clip));
-                    }
+                    self.reopen_emf_clips(canvas);
                 }
             }
             0x4031 => {
                 self.clips.clear();
+                self.clip_terms = None;
                 canvas.reset_clip();
             }
             0x4032 => {
                 // SetClipRect: rectangle in the current world coordinates.
                 if let Some((rect, _)) = rect_at(data, 0, false) {
                     let clip = self.clip_for_rect(rect);
-                    self.apply_clip(Some(clip), (flags >> 8) & 0x0F, canvas);
+                    self.apply_clip(Some(clip), (flags >> 8) & 0x0F, 0x4032, canvas);
                 }
             }
             0x4034 => {
@@ -1301,9 +1446,10 @@ impl EmfPlus {
                 let mode = (flags >> 8) & 0x0F;
                 if clip.is_none() && mode == 0 {
                     self.clips.clear();
+                    self.clip_terms = None;
                     canvas.reset_clip();
                 } else {
-                    self.apply_clip(clip, mode, canvas);
+                    self.apply_clip(clip, mode, 0x4034, canvas);
                 }
             }
             0x402A => {
@@ -1361,25 +1507,31 @@ impl EmfPlus {
                     let origin = self.transform().transform_point(Point::new(0.0, 0.0));
                     let moved = self.transform().transform_point(Point::new(dx, dy));
                     let (shift_x, shift_y) = (moved.x - origin.x, moved.y - origin.y);
-                    if dx.is_finite()
-                        && dy.is_finite()
-                        && self
-                            .clips
-                            .iter()
-                            .all(|clip| shift_path(&clip.path, shift_x, shift_y).is_some())
-                    {
-                        for clip in &mut self.clips {
-                            if let Some(path) = shift_path(&clip.path, shift_x, shift_y) {
+                    let shifted = if let Some(terms) = &mut self.clip_terms {
+                        terms.iter_mut().all(|term| {
+                            term.iter_mut().all(|clip| {
+                                shift_path(&clip.path, shift_x, shift_y).is_some_and(|path| {
+                                    *clip = Arc::new(Clip {
+                                        path: Arc::new(path),
+                                        rule: clip.rule,
+                                    });
+                                    true
+                                })
+                            })
+                        })
+                    } else {
+                        self.clips.iter_mut().all(|clip| {
+                            shift_path(&clip.path, shift_x, shift_y).is_some_and(|path| {
                                 *clip = Arc::new(Clip {
                                     path: Arc::new(path),
                                     rule: clip.rule,
                                 });
-                            }
-                        }
-                        canvas.reset_clip();
-                        for clip in &self.clips {
-                            canvas.begin_clip(Arc::clone(clip));
-                        }
+                                true
+                            })
+                        })
+                    };
+                    if dx.is_finite() && dy.is_finite() && shifted {
+                        self.reopen_emf_clips(canvas);
                     } else {
                         canvas.skip_emf_plus(0x4035);
                     }
