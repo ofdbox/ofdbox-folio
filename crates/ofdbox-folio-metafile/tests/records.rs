@@ -1166,6 +1166,52 @@ fn emf_plus_region_trees_combine_rectangles_with_boolean_operations() {
 }
 
 #[test]
+fn emf_plus_set_clip_region_uses_boolean_region_trees() {
+    fn rect_node(x: f32, y: f32, width: f32, height: f32, out: &mut Vec<u8>) {
+        out.extend_from_slice(&0x1000_0000_u32.to_le_bytes());
+        for value in [x, y, width, height] {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let mut union = Vec::new();
+    union.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    union.extend_from_slice(&2_u32.to_le_bytes());
+    union.extend_from_slice(&2_u32.to_le_bytes());
+    rect_node(10.0, 20.0, 30.0, 40.0, &mut union);
+    rect_node(50.0, 20.0, 10.0, 10.0, &mut union);
+    let mut fill = Vec::new();
+    fill.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    fill.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 100.0, 100.0] {
+        fill.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0401, &union),
+        plus_record(0x4034, 0x0001, &[]),
+        plus_record(0x400A, 0x8000, &fill),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert!(!picture.diagnostics.emf_plus_fallback);
+    assert_eq!(picture.items.len(), 2);
+    for item in &picture.items {
+        let ComposedItem::Group(group) = item else {
+            panic!("expected a boolean region clip group");
+        };
+        assert!(group.clip.is_some());
+        assert_eq!(group.children.len(), 1);
+        assert_eq!(
+            shape(&group.children[0]).fill,
+            Some(Paint::Color(Rgba::new(255, 0, 0, 255)))
+        );
+    }
+}
+
+#[test]
 fn emf_plus_relative_point_arrays_are_decoded() {
     let header = plus_record(
         0x4001,

@@ -133,6 +133,7 @@ struct PlusPen {
     dash: Vec<f64>,
 }
 
+#[derive(Clone)]
 enum PlusRegion {
     Empty,
     Infinite,
@@ -944,6 +945,112 @@ impl EmfPlus {
         }
     }
 
+    fn clip_terms_intersect(&self, left: &[ClipTerm], right: &[ClipTerm]) -> Option<Vec<ClipTerm>> {
+        if left.is_empty() || right.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut result = Vec::new();
+        for first in left {
+            for second in right {
+                let mut term = first.clone();
+                term.extend(second.iter().cloned());
+                result.push(term);
+                if result.len() > 256 {
+                    return Self::canonical_clip_terms(result);
+                }
+            }
+        }
+        Self::canonical_clip_terms(result)
+    }
+
+    fn clip_terms_complement(&self, terms: &[ClipTerm]) -> Option<Vec<ClipTerm>> {
+        if terms.is_empty() {
+            return Some(vec![Vec::new()]);
+        }
+        let mut result = vec![Vec::new()];
+        for term in terms {
+            if term.is_empty() {
+                return Some(Vec::new());
+            }
+            let complement: Vec<ClipTerm> = term
+                .iter()
+                .map(|clip| vec![self.complement_clip(clip)])
+                .collect();
+            result = self.clip_terms_intersect(&result, &complement)?;
+        }
+        Self::canonical_clip_terms(result)
+    }
+
+    fn region_clip_terms(&self, region: &PlusRegion) -> Option<Vec<ClipTerm>> {
+        let terms = region_terms(region, false);
+        let mut result = Vec::with_capacity(terms.len());
+        for term in terms {
+            let mut clips = Vec::with_capacity(term.len());
+            for (path, positive) in term {
+                let transformed = self.transformed_path(&path)?;
+                let clip = Arc::new(Clip {
+                    path: Arc::new(transformed),
+                    rule: FillRule::NonZero,
+                });
+                clips.push(if positive {
+                    clip
+                } else {
+                    self.complement_clip(&clip)
+                });
+            }
+            result.push(clips);
+        }
+        Self::canonical_clip_terms(result)
+    }
+
+    fn apply_region_clip(
+        &mut self,
+        region: &PlusRegion,
+        mode: u16,
+        kind: u16,
+        canvas: &mut Canvas,
+    ) {
+        let Some(new_terms) = self.region_clip_terms(region) else {
+            canvas.skip_emf_plus(kind);
+            return;
+        };
+        let current = self.clip_region_terms();
+        let combined = (|| -> Option<Vec<ClipTerm>> {
+            match mode {
+                0 => Some(new_terms),
+                1 => self.clip_terms_intersect(&current, &new_terms),
+                2 => {
+                    let mut terms = current;
+                    terms.extend(new_terms);
+                    Self::canonical_clip_terms(terms)
+                }
+                3 => {
+                    let not_new = self.clip_terms_complement(&new_terms)?;
+                    let not_current = self.clip_terms_complement(&current)?;
+                    let existing_minus_new = self.clip_terms_intersect(&current, &not_new)?;
+                    let new_minus_existing = self.clip_terms_intersect(&new_terms, &not_current)?;
+                    let mut terms = existing_minus_new;
+                    terms.extend(new_minus_existing);
+                    Self::canonical_clip_terms(terms)
+                }
+                4 => {
+                    let not_new = self.clip_terms_complement(&new_terms)?;
+                    self.clip_terms_intersect(&current, &not_new)
+                }
+                5 => {
+                    let not_current = self.clip_terms_complement(&current)?;
+                    self.clip_terms_intersect(&new_terms, &not_current)
+                }
+                _ => None,
+            }
+        })();
+        let Some(combined) = combined else {
+            canvas.skip_emf_plus(kind);
+            return;
+        };
+        self.install_clip_terms(combined, canvas);
+    }
+
     fn apply_clip(&mut self, clip: Option<Arc<Clip>>, mode: u16, kind: u16, canvas: &mut Canvas) {
         let Some(clip) = clip else {
             if mode == 0 {
@@ -1477,21 +1584,30 @@ impl EmfPlus {
                 }
             }
             0x4034 => {
-                // SetClipRegion: regions are page-space rectangles or the
-                // infinite region that resets clipping.
+                // SetClipRegion: rectangle and boolean region trees are
+                // supported; the infinite/unknown region still resets on
+                // Replace and is a no-op for the other combine modes.
                 let object = flags & 0xFF;
-                let rect = match self.objects.get(&(object as u8)) {
-                    Some(Object::Region(Some(PlusRegion::Rect(rect)))) => Some(*rect),
+                let mode = (flags >> 8) & 0x0F;
+                let region = match self.objects.get(&(object as u8)) {
+                    Some(Object::Region(Some(region))) => Some(region.clone()),
                     _ => None,
                 };
-                let clip = rect.map(|rect| self.clip_for_rect(rect));
-                let mode = (flags >> 8) & 0x0F;
-                if clip.is_none() && mode == 0 {
-                    self.clips.clear();
-                    self.clip_terms = None;
-                    canvas.reset_clip();
-                } else {
-                    self.apply_clip(clip, mode, 0x4034, canvas);
+                match region {
+                    Some(PlusRegion::Rect(rect)) => {
+                        let clip = self.clip_for_rect(rect);
+                        self.apply_clip(Some(clip), mode, 0x4034, canvas);
+                    }
+                    Some(region) => {
+                        self.apply_region_clip(&region, mode, 0x4034, canvas);
+                    }
+                    None => {
+                        if mode == 0 {
+                            self.clips.clear();
+                            self.clip_terms = None;
+                            canvas.reset_clip();
+                        }
+                    }
                 }
             }
             0x402A => {
