@@ -1735,6 +1735,34 @@ fn emf_plus_clip_rect_nests_following_draws_and_reset_ends_it() {
 }
 
 #[test]
+fn emf_plus_large_path_objects_do_not_panic() {
+    let count = 5000_u32;
+    let mut object = vec![0x02, 0x10, 0xC0, 0xDB];
+    object.extend_from_slice(&count.to_le_bytes());
+    object.extend_from_slice(&0x4000_u32.to_le_bytes());
+    for index in 0..count {
+        let x = (index % 100) as i16;
+        let y = (index / 100) as i16;
+        object.extend_from_slice(&x.to_le_bytes());
+        object.extend_from_slice(&y.to_le_bytes());
+    }
+    object.extend(std::iter::repeat_n(1_u8, count as usize));
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0303, &object),
+        plus_record(0x4014, 0x8003, &0xFF00_00FF_u32.to_le_bytes()),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let filled = shape(&picture.items[0]);
+    assert_eq!(filled.fill, Some(Paint::Color(Rgba::new(0, 0, 255, 255))));
+}
+
+#[test]
 fn emf_plus_continued_path_objects_are_reassembled() {
     let mut object = Vec::new();
     object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);

@@ -62,6 +62,13 @@ fn main() {
                 }
             }
             println!("resources: {} images", store.images().count());
+            println!(
+                "diagnostics: emf+ fallback={} legacy records={} legacy kinds={:?} emf+ skipped={:?}",
+                picture.diagnostics.emf_plus_fallback,
+                picture.diagnostics.legacy_fallback_records,
+                picture.diagnostics.legacy_fallback_kinds,
+                picture.diagnostics.emf_plus_skipped_records,
+            );
         }
         Err(error) => println!("{path}: {error}"),
     }

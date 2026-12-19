@@ -2758,9 +2758,14 @@ fn points_at_flags(
 fn points_at(data: &[u8], offset: usize, count: usize, compressed: bool) -> Vec<Point> {
     let mut points = Vec::with_capacity(count.min(4096));
     let step = if compressed { 4 } else { 8 };
-    for index in 0..count.min(4096) {
-        let at = offset + index * step;
-        if at + step > data.len() {
+    for index in 0..count {
+        let Some(at) = index
+            .checked_mul(step)
+            .and_then(|start| offset.checked_add(start))
+        else {
+            break;
+        };
+        if at.checked_add(step).is_none_or(|end| end > data.len()) {
             break;
         }
         let point = if compressed {
