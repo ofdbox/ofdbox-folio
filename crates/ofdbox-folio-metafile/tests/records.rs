@@ -673,6 +673,46 @@ fn emf_plus_pen_line_styles_and_custom_dashes_reach_strokes() {
 }
 
 #[test]
+fn emf_plus_pen_caps_joins_and_miter_limits_reach_strokes() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    data.extend_from_slice(&0_u32.to_le_bytes());
+    data.extend_from_slice(&0x1E_u32.to_le_bytes());
+    data.extend_from_slice(&2_u32.to_le_bytes());
+    data.extend_from_slice(&2.0_f32.to_le_bytes());
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    data.extend_from_slice(&2_u32.to_le_bytes());
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    data.extend_from_slice(&4.0_f32.to_le_bytes());
+    data.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    data.extend_from_slice(&0_u32.to_le_bytes());
+    data.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    let mut lines = Vec::new();
+    lines.extend_from_slice(&2_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 20.0, 0.0] {
+        lines.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0201, &data),
+        plus_record(0x400D, 0x0001, &lines),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let stroke = shape(&picture.items[0])
+        .stroke
+        .as_ref()
+        .expect("the pen draws a line");
+    assert_eq!(stroke.style.cap, ofdbox_folio_ir::LineCap::Round);
+    assert_eq!(stroke.style.join, ofdbox_folio_ir::LineJoin::Bevel);
+    assert_eq!(stroke.style.miter_limit, 4.0);
+}
+
+#[test]
 fn emf_plus_hatch_brushes_fill_polygons_ellipses_and_paths() {
     let mut brush = Vec::new();
     brush.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
