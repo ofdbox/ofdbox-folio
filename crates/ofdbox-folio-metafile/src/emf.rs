@@ -444,8 +444,8 @@ impl Emf<'_> {
             58 => self.dc.miter_limit = f64::from(f32_at(record, 8)),
             // GDICOMMENT, the palette records and the drawing mode settings
             // carry nothing this reader needs to draw with.
-            13 | 16 | 18 | 20 | 21 | 23 | 26 | 48 | 49 | 50 | 51 | 52 | 57 | 65 | 66 | 70 | 75
-            | 98 | 115 => {}
+            13 | 16 | 18 | 20 | 21 | 23 | 26 | 48 | 49 | 50 | 51 | 52 | 57 | 65 | 66 | 70 | 98
+            | 115 => {}
             67 => self.select_clip_path(u32_at(record, 8)),
             68 => {
                 // AbortPath
@@ -634,6 +634,7 @@ impl Emf<'_> {
                     }),
                 );
             }
+            75 => self.ext_select_clip_region(record),
             76 | 77 => {
                 // BitBlt / StretchBlt: writers often emit these with no source
                 // bits as markers; with bits they are not read yet.
@@ -1041,7 +1042,7 @@ impl Emf<'_> {
                 self.dc.clips.clear();
                 self.dc.clips.push(clip);
             }
-            2 if self.dc.clips.is_empty() => self.dc.clips.push(clip),
+            2 if self.dc.clips.is_empty() => {}
             3 if self.dc.clips.is_empty() => {
                 self.dc.clips.push(self.legacy_complement_clip(&clip));
             }
@@ -1052,6 +1053,108 @@ impl Emf<'_> {
                 return;
             }
             _ => return,
+        }
+        self.reopen_clips();
+    }
+
+    fn ext_select_clip_region(&mut self, record: &[u8]) {
+        if record.len() < 16 {
+            self.canvas.skip();
+            return;
+        }
+        let data_size = u32_at(record, 8) as usize;
+        let mode = u32_at(record, 12);
+        if data_size == 0 {
+            if mode == 5 {
+                self.dc.clips.clear();
+                self.reopen_clips();
+            } else {
+                self.canvas.skip();
+            }
+            return;
+        }
+        let Some(end) = 16usize.checked_add(data_size) else {
+            self.canvas.skip();
+            return;
+        };
+        if data_size < 32 || end > record.len() {
+            self.canvas.skip();
+            return;
+        }
+        let data = &record[16..end];
+        if u32_at(data, 0) != 32 || u32_at(data, 4) != 1 {
+            self.canvas.skip();
+            return;
+        }
+        let count = u32_at(data, 8) as usize;
+        let Some(rect_bytes) = count.checked_mul(16) else {
+            self.canvas.skip();
+            return;
+        };
+        let Some(rect_end) = 32usize.checked_add(rect_bytes) else {
+            self.canvas.skip();
+            return;
+        };
+        if rect_end > data_size {
+            self.canvas.skip();
+            return;
+        }
+        let mapping = self.transform();
+        let mut builder = PathBuilder::new();
+        for index in 0..count {
+            let at = 32 + index * 16;
+            let left = f64::from(i32_at(data, at));
+            let top = f64::from(i32_at(data, at + 4));
+            let right = f64::from(i32_at(data, at + 8));
+            let bottom = f64::from(i32_at(data, at + 12));
+            if right <= left || bottom <= top {
+                continue;
+            }
+            let corners = [
+                Point::new(left, top),
+                Point::new(right, top),
+                Point::new(right, bottom),
+                Point::new(left, bottom),
+            ]
+            .map(|point| mapping.transform_point(point));
+            builder.move_to(corners[0]);
+            for corner in &corners[1..] {
+                builder.line_to(*corner);
+            }
+            builder.close();
+        }
+        let path = builder.into_path();
+        if path.is_empty() {
+            self.canvas.skip();
+            return;
+        }
+        let clip = Arc::new(Clip {
+            path: Arc::new(path),
+            rule: FillRule::NonZero,
+        });
+        match mode {
+            1 => self.dc.clips.push(clip),
+            2 if self.dc.clips.is_empty() => {}
+            2 => {
+                self.canvas.skip();
+                return;
+            }
+            3 if self.dc.clips.is_empty() => {
+                self.dc.clips.push(self.legacy_complement_clip(&clip));
+            }
+            3 => {
+                self.canvas.skip();
+                return;
+            }
+            4 => self.dc.clips.push(self.legacy_complement_clip(&clip)),
+            5 => {
+                self.dc.clips.clear();
+                self.dc.clips.push(clip);
+            }
+            _ => {
+                self.canvas.skip();
+                return;
+            }
         }
         self.reopen_clips();
     }
