@@ -1249,8 +1249,9 @@ impl EmfPlus {
                     self.hatch(u32_at(data, 0))
                 };
                 let count = u32_at(data, 4) as usize;
-                let compressed = flags & 0x4000 != 0;
-                let points = points_at(data, 8, count.min(1_000_000), compressed);
+                let points = points_at_flags(data, 8, count.min(1_000_000), u32::from(flags))
+                    .map(|(points, _)| points)
+                    .unwrap_or_default();
                 let path = polygon_path(&points, true);
                 let transform = self.transform();
                 let hatched = hatch.is_some_and(|(style, foreground, background)| {
@@ -1271,8 +1272,9 @@ impl EmfPlus {
                 // DrawLines
                 let pen = self.pen(u32::from(flags & 0xFF));
                 let count = u32_at(data, 0) as usize;
-                let compressed = flags & 0x4000 != 0;
-                let points = points_at(data, 4, count.min(1_000_000), compressed);
+                let points = points_at_flags(data, 4, count.min(1_000_000), u32::from(flags))
+                    .map(|(points, _)| points)
+                    .unwrap_or_default();
                 if let Some(stroke) = pen {
                     let path = polyline_path(&points);
                     canvas.path(
@@ -1401,10 +1403,10 @@ impl EmfPlus {
                 };
                 let tension = f64::from(f32_at(data, 4));
                 let count = u32_at(data, 8) as usize;
-                if flags & 0x0800 != 0 {
-                    canvas.skip_emf_plus(0x4016);
-                } else if count >= 3 {
-                    let points = points_at(data, 12, count, flags & 0x4000 != 0);
+                if count >= 3 {
+                    let points = points_at_flags(data, 12, count, u32::from(flags))
+                        .map(|(points, _)| points)
+                        .unwrap_or_default();
                     let path = closed_curve_path(&points, tension);
                     let rule = if flags & 0x2000 != 0 {
                         FillRule::NonZero
@@ -1430,13 +1432,13 @@ impl EmfPlus {
             0x4017 => {
                 // DrawClosedCurve
                 let pen = self.pen(u32::from(flags & 0xFF));
-                if flags & 0x0800 != 0 {
-                    canvas.skip_emf_plus(0x4017);
-                } else if let Some(stroke) = pen {
+                if let Some(stroke) = pen {
                     let tension = f64::from(f32_at(data, 0));
                     let count = u32_at(data, 4) as usize;
                     if count >= 3 {
-                        let points = points_at(data, 8, count, flags & 0x4000 != 0);
+                        let points = points_at_flags(data, 8, count, u32::from(flags))
+                            .map(|(points, _)| points)
+                            .unwrap_or_default();
                         let path = closed_curve_path(&points, tension);
                         canvas.path(
                             path,
@@ -1456,7 +1458,9 @@ impl EmfPlus {
                     let offset = u32_at(data, 4) as usize;
                     let segments = u32_at(data, 8) as usize;
                     let count = u32_at(data, 12) as usize;
-                    let points = points_at(data, 16, count, flags & 0x4000 != 0);
+                    let points = points_at_flags(data, 16, count, u32::from(flags))
+                        .map(|(points, _)| points)
+                        .unwrap_or_default();
                     let path = open_curve_path(&points, offset, segments, tension);
                     if !path.is_empty() {
                         canvas.path(
@@ -1472,12 +1476,12 @@ impl EmfPlus {
             0x4019 => {
                 // DrawBeziers
                 let pen = self.pen(u32::from(flags & 0xFF));
-                if flags & 0x0800 != 0 {
-                    canvas.skip_emf_plus(0x4019);
-                } else if let Some(stroke) = pen {
+                if let Some(stroke) = pen {
                     let count = u32_at(data, 0) as usize;
                     if count >= 4 {
-                        let points = points_at(data, 4, count, flags & 0x4000 != 0);
+                        let points = points_at_flags(data, 4, count, u32::from(flags))
+                            .map(|(points, _)| points)
+                            .unwrap_or_default();
                         let path = bezier_path(&points);
                         if !path.is_empty() {
                             canvas.path(
@@ -2136,6 +2140,48 @@ fn rect_at(data: &[u8], offset: usize, compressed: bool) -> Option<(ofdbox_folio
     }
 }
 
+fn read_plus_integer(data: &[u8], position: usize) -> Option<(i16, usize)> {
+    let first = *data.get(position)?;
+    let negative = first & 0x40 != 0;
+    let mut high = first & 0x7F;
+    if negative {
+        high |= 0x80;
+    }
+    if first & 0x80 == 0 {
+        return Some((i16::from(high as i8), position + 1));
+    }
+    let low = *data.get(position + 1)?;
+    Some((i16::from_le_bytes([low, high]), position + 2))
+}
+
+fn points_at_flags(
+    data: &[u8],
+    offset: usize,
+    count: usize,
+    flags: u32,
+) -> Option<(Vec<Point>, usize)> {
+    if flags & 0x0800 != 0 {
+        let mut points = Vec::with_capacity(count.min(4096));
+        let mut position = offset;
+        let (mut x, mut y) = (0_i64, 0_i64);
+        for _ in 0..count {
+            let (dx, next) = read_plus_integer(data, position)?;
+            let (dy, end) = read_plus_integer(data, next)?;
+            position = end;
+            x += i64::from(dx);
+            y += i64::from(dy);
+            points.push(Point::new(x as f64, y as f64));
+        }
+        return Some((points, position));
+    }
+    let step = if flags & 0x4000 != 0 { 4 } else { 8 };
+    let end = offset.checked_add(count.checked_mul(step)?)?;
+    if end > data.len() {
+        return None;
+    }
+    Some((points_at(data, offset, count, flags & 0x4000 != 0), end))
+}
+
 fn points_at(data: &[u8], offset: usize, count: usize, compressed: bool) -> Vec<Point> {
     let mut points = Vec::with_capacity(count.min(4096));
     let step = if compressed { 4 } else { 8 };
@@ -2342,22 +2388,10 @@ fn parse_path(data: &[u8]) -> Option<Path> {
     }
     let count = u32_at(data, 4) as usize;
     let flags = u32_at(data, 8);
-    let compressed = flags & 0x4000 != 0;
-    let step = if compressed { 4 } else { 8 };
-    let points_end = 12usize.checked_add(count.checked_mul(step)?)?;
+    let (points, points_end) = points_at_flags(data, 12, count, flags)?;
     if points_end.checked_add(count)? > data.len() {
         return None;
     }
-    let points: Vec<Point> = (0..count)
-        .map(|index| {
-            let at = 12 + index * step;
-            if compressed {
-                Point::new(f64::from(i16_at(data, at)), f64::from(i16_at(data, at + 2)))
-            } else {
-                Point::new(f64::from(f32_at(data, at)), f64::from(f32_at(data, at + 4)))
-            }
-        })
-        .collect();
     let types = &data[points_end..points_end + count];
     let mut builder = PathBuilder::new();
     let mut index = 0;
