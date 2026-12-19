@@ -214,8 +214,7 @@ impl EmfPlus {
                 | 0x4026
                 | 0x402A..=0x4036
                 | 0x400A..=0x4012
-                | 0x4014
-                | 0x4015 => {}
+                | 0x4014..=0x4019 => {}
                 0x401A..=0x401C | 0x4037 => {}
                 0x4008 => {
                     let object_type = (flags >> 8) & 0x7F;
@@ -1387,6 +1386,111 @@ impl EmfPlus {
                     );
                 }
             }
+            0x4016 => {
+                // FillClosedCurve
+                let inline = flags & 0x8000 != 0;
+                let brush = if inline {
+                    Some(argb(u32_at(data, 0)))
+                } else {
+                    self.brush(u32_at(data, 0))
+                };
+                let hatch = if inline {
+                    None
+                } else {
+                    self.hatch(u32_at(data, 0))
+                };
+                let tension = f64::from(f32_at(data, 4));
+                let count = u32_at(data, 8) as usize;
+                if flags & 0x0800 != 0 {
+                    canvas.skip_emf_plus(0x4016);
+                } else if count >= 3 {
+                    let points = points_at(data, 12, count, flags & 0x4000 != 0);
+                    let path = closed_curve_path(&points, tension);
+                    let rule = if flags & 0x2000 != 0 {
+                        FillRule::NonZero
+                    } else {
+                        FillRule::EvenOdd
+                    };
+                    let transform = self.transform();
+                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
+                        self.fill_hatch_path(
+                            path.clone(),
+                            style,
+                            foreground,
+                            background,
+                            transform,
+                            canvas,
+                        )
+                    });
+                    if !hatched && let Some(fill) = brush {
+                        canvas.path(path, transform, Some(fill), None, rule);
+                    }
+                }
+            }
+            0x4017 => {
+                // DrawClosedCurve
+                let pen = self.pen(u32::from(flags & 0xFF));
+                if flags & 0x0800 != 0 {
+                    canvas.skip_emf_plus(0x4017);
+                } else if let Some(stroke) = pen {
+                    let tension = f64::from(f32_at(data, 0));
+                    let count = u32_at(data, 4) as usize;
+                    if count >= 3 {
+                        let points = points_at(data, 8, count, flags & 0x4000 != 0);
+                        let path = closed_curve_path(&points, tension);
+                        canvas.path(
+                            path,
+                            self.transform(),
+                            None,
+                            Some(stroke),
+                            FillRule::NonZero,
+                        );
+                    }
+                }
+            }
+            0x4018 => {
+                // DrawCurve
+                let pen = self.pen(u32::from(flags & 0xFF));
+                if let Some(stroke) = pen {
+                    let tension = f64::from(f32_at(data, 0));
+                    let offset = u32_at(data, 4) as usize;
+                    let segments = u32_at(data, 8) as usize;
+                    let count = u32_at(data, 12) as usize;
+                    let points = points_at(data, 16, count, flags & 0x4000 != 0);
+                    let path = open_curve_path(&points, offset, segments, tension);
+                    if !path.is_empty() {
+                        canvas.path(
+                            path,
+                            self.transform(),
+                            None,
+                            Some(stroke),
+                            FillRule::NonZero,
+                        );
+                    }
+                }
+            }
+            0x4019 => {
+                // DrawBeziers
+                let pen = self.pen(u32::from(flags & 0xFF));
+                if flags & 0x0800 != 0 {
+                    canvas.skip_emf_plus(0x4019);
+                } else if let Some(stroke) = pen {
+                    let count = u32_at(data, 0) as usize;
+                    if count >= 4 {
+                        let points = points_at(data, 4, count, flags & 0x4000 != 0);
+                        let path = bezier_path(&points);
+                        if !path.is_empty() {
+                            canvas.path(
+                                path,
+                                self.transform(),
+                                None,
+                                Some(stroke),
+                                FillRule::NonZero,
+                            );
+                        }
+                    }
+                }
+            }
             0x4014 => {
                 // FillPath: path id in flags low byte; brush id or ARGB color
                 // in the data.
@@ -2144,6 +2248,90 @@ fn pie_arc_path(rect: Rect, start_degrees: f64, sweep_degrees: f64, pie: bool) -
     }
     if pie {
         builder.close();
+    }
+    builder.into_path()
+}
+
+fn closed_curve_path(points: &[Point], tension: f64) -> Path {
+    let mut builder = PathBuilder::new();
+    if points.len() < 3 {
+        return builder.into_path();
+    }
+    builder.move_to(points[0]);
+    let count = points.len();
+    for index in 0..count {
+        let current = points[index];
+        let next = points[(index + 1) % count];
+        if tension == 0.0 {
+            builder.line_to(next);
+            continue;
+        }
+        let previous = points[(index + count - 1) % count];
+        let after = points[(index + 2) % count];
+        let factor = tension / 6.0;
+        builder.cubic_to(
+            Point::new(
+                current.x + (next.x - previous.x) * factor,
+                current.y + (next.y - previous.y) * factor,
+            ),
+            Point::new(
+                next.x - (after.x - current.x) * factor,
+                next.y - (after.y - current.y) * factor,
+            ),
+            next,
+        );
+    }
+    builder.close();
+    builder.into_path()
+}
+
+fn open_curve_path(points: &[Point], offset: usize, segments: usize, tension: f64) -> Path {
+    let mut builder = PathBuilder::new();
+    if offset >= points.len() {
+        return builder.into_path();
+    }
+    let available = points.len() - offset - 1;
+    let segments = segments.min(available);
+    builder.move_to(points[offset]);
+    for index in 0..segments {
+        let current = points[offset + index];
+        let next = points[offset + index + 1];
+        if tension == 0.0 {
+            builder.line_to(next);
+            continue;
+        }
+        let previous = if index == 0 {
+            current
+        } else {
+            points[offset + index - 1]
+        };
+        let after = points.get(offset + index + 2).copied().unwrap_or(next);
+        let factor = tension / 6.0;
+        builder.cubic_to(
+            Point::new(
+                current.x + (next.x - previous.x) * factor,
+                current.y + (next.y - previous.y) * factor,
+            ),
+            Point::new(
+                next.x - (after.x - current.x) * factor,
+                next.y - (after.y - current.y) * factor,
+            ),
+            next,
+        );
+    }
+    builder.into_path()
+}
+
+fn bezier_path(points: &[Point]) -> Path {
+    let mut builder = PathBuilder::new();
+    if points.len() < 4 {
+        return builder.into_path();
+    }
+    builder.move_to(points[0]);
+    let mut index = 1;
+    while index + 2 < points.len() {
+        builder.cubic_to(points[index], points[index + 1], points[index + 2]);
+        index += 3;
     }
     builder.into_path()
 }

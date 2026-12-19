@@ -700,6 +700,93 @@ fn emf_plus_pie_and_arc_records_draw_their_wedges() {
 }
 
 #[test]
+fn emf_plus_curve_and_bezier_records_render_paths() {
+    let header = plus_record(
+        0x4001,
+        1,
+        &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+    );
+    let mut pen = Vec::new();
+    pen.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&2_u32.to_le_bytes());
+    pen.extend_from_slice(&1.0_f32.to_le_bytes());
+    pen.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    let points = [10.0_f32, 10.0, 20.0, 30.0, 40.0, 10.0, 0.0, 40.0];
+    let mut fill = Vec::new();
+    fill.extend_from_slice(&0xFF00_8000_u32.to_le_bytes());
+    fill.extend_from_slice(&0.5_f32.to_le_bytes());
+    fill.extend_from_slice(&4_u32.to_le_bytes());
+    for value in points {
+        fill.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut closed = Vec::new();
+    closed.extend_from_slice(&0.5_f32.to_le_bytes());
+    closed.extend_from_slice(&4_u32.to_le_bytes());
+    for value in points {
+        closed.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut curve = Vec::new();
+    curve.extend_from_slice(&0.5_f32.to_le_bytes());
+    curve.extend_from_slice(&0_u32.to_le_bytes());
+    curve.extend_from_slice(&3_u32.to_le_bytes());
+    curve.extend_from_slice(&4_u32.to_le_bytes());
+    for value in points {
+        curve.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut bezier = Vec::new();
+    bezier.extend_from_slice(&4_u32.to_le_bytes());
+    for value in points {
+        bezier.extend_from_slice(&value.to_le_bytes());
+    }
+    for (label, record) in [
+        (
+            "fill-closed-curve",
+            plus_comment(&[header.clone(), plus_record(0x4016, 0x8000, &fill)]),
+        ),
+        (
+            "draw-closed-curve",
+            plus_comment(&[
+                header.clone(),
+                plus_record(0x4008, 0x0201, &pen),
+                plus_record(0x4017, 0x0001, &closed),
+            ]),
+        ),
+        (
+            "draw-curve",
+            plus_comment(&[
+                header.clone(),
+                plus_record(0x4008, 0x0201, &pen),
+                plus_record(0x4018, 0x0001, &curve),
+            ]),
+        ),
+        (
+            "draw-beziers",
+            plus_comment(&[
+                header,
+                plus_record(0x4008, 0x0201, &pen),
+                plus_record(0x4019, 0x0001, &bezier),
+            ]),
+        ),
+    ] {
+        let (picture, _) = read(&emf(&[record, eof()]));
+        assert_eq!(picture.items.len(), 1, "{label}");
+        let shape = shape(&picture.items[0]);
+        if label == "fill-closed-curve" {
+            assert_eq!(shape.fill, Some(Paint::Color(Rgba::new(0, 128, 0, 255))));
+        } else {
+            assert!(shape.fill.is_none(), "{label}");
+            assert!(shape.stroke.is_some(), "{label}");
+        }
+        let bounds = path(shape).bounds().expect("the curve has bounds");
+        assert!(bounds.width > 0.0 && bounds.height > 0.0, "{label}");
+    }
+}
+
+#[test]
 fn emf_plus_pen_line_styles_and_custom_dashes_reach_strokes() {
     fn pen(flags: u32, width: f32, line_style: u32, offset: Option<f32>, dash: &[f32]) -> Vec<u8> {
         let mut data = Vec::new();
