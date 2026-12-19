@@ -379,6 +379,65 @@ fn item_transform(item: &ComposedItem) -> &ofdbox_folio_ir::Matrix {
     }
 }
 
+fn small_text(reference: Point, content: &str, options: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = if options & 0x200 != 0 {
+        content.bytes().collect()
+    } else {
+        content
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect()
+    };
+    let text_at = if options & 0x100 == 0 { 52 } else { 36 };
+    let size = text_at + bytes.len();
+    let mut record = vec![0_u8; size];
+    record[0..4].copy_from_slice(&108_u32.to_le_bytes());
+    record[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    record[8..12].copy_from_slice(&(reference.x as i32).to_le_bytes());
+    record[12..16].copy_from_slice(&(reference.y as i32).to_le_bytes());
+    record[16..20].copy_from_slice(&(content.len() as u32).to_le_bytes());
+    record[20..24].copy_from_slice(&options.to_le_bytes());
+    record[24..28].copy_from_slice(&1_u32.to_le_bytes());
+    record[28..32].copy_from_slice(&1.0_f32.to_le_bytes());
+    record[32..36].copy_from_slice(&1.0_f32.to_le_bytes());
+    record[text_at..].copy_from_slice(&bytes);
+    record
+}
+
+#[test]
+fn small_text_records_support_unicode_small_chars_and_missing_bounds() {
+    let select = record(37, &[0]);
+    let colour = record(24, &[0x00FF_0000_i32]);
+    let (picture, _) = read(&emf(&[
+        font("Calibri"),
+        select.clone(),
+        colour.clone(),
+        small_text(Point::new(5.0, 15.0), "Hi", 0),
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 1);
+    let first_paragraph = paragraph(shape(&picture.items[0]));
+    let Inline::Text(run) = &first_paragraph.runs[0] else {
+        panic!("expected a text run");
+    };
+    assert_eq!(run.text, "Hi");
+    assert_eq!(run.style.size, Twips::from_mm(20.0));
+
+    let (picture, _) = read(&emf(&[
+        font("Calibri"),
+        select,
+        colour,
+        small_text(Point::new(5.0, 15.0), "Hi", 0x300),
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 1);
+    let second_paragraph = paragraph(shape(&picture.items[0]));
+    let Inline::Text(run) = &second_paragraph.runs[0] else {
+        panic!("expected a text run");
+    };
+    assert_eq!(run.text, "Hi");
+}
+
 #[test]
 fn bytes_that_are_neither_emf_nor_wmf_are_rejected() {
     assert!(!ofdbox_folio_metafile::is_metafile(b"not a metafile"));
