@@ -26,7 +26,7 @@ field is not a sufficient reason.
 
 ## Current baseline
 
-- Baseline: post-PR #37, `main` at `16d5da2b04b75da4a502ec3aee2ca0e7a2b703ca`.
+- Baseline: post-PR #38, `main` at `f2aa62721e6ee3e5d99d62d7b7d9414f78b4d13f`.
 - Sample corpus: 13 presentations containing 27 EMF metafiles.
 - Reference comparisons are made with
   `scripts/pptx-compare.ps1`; HOU4 page 2 and VI5M page 26 are the current
@@ -40,6 +40,38 @@ field is not a sufficient reason.
 - VI5M image19 combines EMF+ with legacy `GetDC` fallback and texture-brush
   data. Its texture brush deliberately stays on the legacy path so that the
   output keeps matching PowerPoint's legacy marker drawing.
+
+## Real-sample diagnostics inventory
+
+The inventory was run on 2026-12-20 over the 13 deliverable decks using
+`dump` with diagnostic output enabled. The corpus contains 39 EMF and 20 WMF
+media files; five decks contain EMF media and three of those also contain WMF
+media.
+
+### Results
+
+| Area | Result |
+| --- | --- |
+| EMF+ whole-stream fallback | 38 of 39 EMFs play natively; only VI5M image19 reports `emf_plus_fallback=true`, and it still produces 1,346 items from its legacy application records |
+| EMF+ skipped records | Empty map for all 39 EMFs |
+| Legacy skipped records | 3 in HOU4 image1 and 3 in VI5M image37; all six are zero-count or zero-offset `ExtTextOut` records, so no text content is lost |
+| Legacy glyph-index text | No `ETO_GLYPH_INDEX` hit in the corpus (ExtTextOut/PolyTextOut/SmallTextOut) |
+| EMF+ DrawDriverString | 170 Unicode records; no glyph-index record hit |
+| EMF+ DrawString | No record hit in the current EMF set |
+| EMF+ containers | No BeginContainer/EndContainer record hit |
+| Texture brushes | 242 texture-brush object records are present; the one forced fallback (VI5M image19) still renders content through its legacy records |
+| WMF | All 20 files parse; three files report one skipped legacy record each, not yet classified |
+
+The inventory found one real P0 crash in the deliverable corpus: GMK image18
+contained a path with more than 4,096 decoded points and panicked in
+`parse_path` because the point buffer was capped while the type-array index was
+not. This change removes the cap after the existing size validation, adds a
+5,000-point path fixture, and the file now reads benignly with one item.
+
+The absence of a blank-picture hit or glyph-index hit in the current 13 decks
+does not remove P0.1/P0.2 from the plan: they remain latent content-loss risks
+for future decks. It does mean that further broad spec coverage should not be
+driven by assumptions beyond this corpus.
 
 ## P0 — content loss or whole-picture failure
 
@@ -208,7 +240,7 @@ prioritized above decoration if they occur in the target decks:
 ## Status
 
 - [x] Prioritized plan documented.
-- [ ] Real-sample diagnostics inventory recorded.
+- [x] Real-sample diagnostics inventory recorded.
 - [ ] Whole-stream EMF+ fallback containment implemented.
 - [ ] Glyph-index text preserved.
 - [ ] Clipping and legacy pen-width correctness items resolved.
