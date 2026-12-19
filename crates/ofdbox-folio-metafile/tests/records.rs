@@ -230,6 +230,56 @@ fn legacy_select_clip_path_uses_the_current_path_bracket() {
 }
 
 #[test]
+fn legacy_ext_select_clip_region_copies_and_resets_the_clip() {
+    let region = record(75, &[48, 5, 32, 1, 1, 16, 0, 0, 10, 10, 0, 0, 10, 10]);
+    let rectangle = record(43, &[0, 0, 50, 50]);
+    let (picture, _) = read(&emf(&[region.clone(), rectangle.clone(), eof()]));
+    assert_eq!(picture.skipped, 0);
+    let ComposedItem::Group(group) = picture.items.last().expect("clipped draw") else {
+        panic!("expected the region clip group");
+    };
+    let clip = group.clip.as_ref().expect("the group carries a clip");
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, 0.0, 10.0, 10.0)
+    );
+
+    let reset = record(75, &[0, 5]);
+    let (picture, _) = read(&emf(&[region, reset, rectangle, eof()]));
+    assert_eq!(picture.skipped, 0);
+    assert!(matches!(picture.items.last(), Some(ComposedItem::Shape(_))));
+}
+
+#[test]
+fn legacy_select_clip_path_or_without_an_existing_clip_is_a_noop() {
+    let point = |x: i32, y: i32| ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+    let (picture, _) = read(&emf(&[
+        record(59, &[]),
+        record(
+            86,
+            &[
+                0,
+                0,
+                0,
+                0,
+                4,
+                point(10, 10),
+                point(30, 10),
+                point(30, 30),
+                point(10, 30),
+            ],
+        ),
+        record(60, &[]),
+        record(67, &[2]),
+        record(43, &[0, 0, 50, 50]),
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 1);
+    assert!(matches!(picture.items[0], ComposedItem::Shape(_)));
+}
+
+#[test]
 fn legacy_clip_records_intersect_exclude_offset_and_restore() {
     let rectangle = record(43, &[10, 20, 30, 40]);
     let (picture, _) = read(&emf(&[

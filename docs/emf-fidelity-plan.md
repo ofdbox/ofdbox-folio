@@ -56,6 +56,7 @@ media.
 | EMF+ skipped records | Empty map for all 39 EMFs |
 | Legacy skipped records | 3 in HOU4 image1 and 3 in VI5M image37; all six are zero-count or zero-offset `ExtTextOut` records, so no text content is lost |
 | Legacy glyph-index text | No `ETO_GLYPH_INDEX` hit in the corpus (ExtTextOut/PolyTextOut/SmallTextOut) |
+| Legacy clipping records | 1,065 `ExtSelectClipRgn` records in 30 EMFs, all `RGN_COPY` (980 one-rectangle regions, 85 zero-size resets); 261 `SelectClipPath` records in 4 EMFs, all `RGN_AND` |
 | EMF+ DrawDriverString | 170 Unicode records; no glyph-index record hit |
 | EMF+ DrawString | No record hit in the current EMF set |
 | EMF+ containers | No BeginContainer/EndContainer record hit |
@@ -187,8 +188,12 @@ Do these when the diagnostics inventory shows a hit or when a fixture proves
 that content is being hidden or exposed incorrectly.
 
 Status: EMF+ `SetClipRegion` now accepts complex boolean region trees and
-combines them with the existing clip terms; legacy `SelectClipPath` OR/XOR over
-an existing clip and `EMR_EXTSELECTCLIPRGN` remain.
+combines them with the existing clip terms; legacy `ExtSelectClipRgn` decodes
+RegionData rectangle lists and supports COPY, AND and DIFF (and OR/XOR when no
+clip is active), and `SelectClipPath` OR without an existing clip is a no-op.
+Legacy `SelectClipPath` OR/XOR over an existing clip remains skipped. This is a
+real-sample item: all 1,065 observed `ExtSelectClipRgn` records are `RGN_COPY`,
+and all observed `SelectClipPath` records are `RGN_AND`.
 
 ### P1.2 — Resolve legacy pen width scaling
 
