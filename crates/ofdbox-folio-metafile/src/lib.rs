@@ -491,6 +491,25 @@ impl<'a> Canvas<'a> {
         }));
     }
 
+    /// Draw one image asset at several rectangles/transforms without
+    /// registering the same encoded image repeatedly.
+    pub(crate) fn image_tiles(&mut self, asset: ImageAsset, placements: Vec<(Rect, Matrix)>) {
+        if self.suppress || placements.is_empty() {
+            return;
+        }
+        let id = (self.register)(asset);
+        for (rect, transform) in placements {
+            self.push_item(ComposedItem::Image(ComposedImage {
+                asset: id,
+                rect,
+                transform,
+                alpha: 1.0,
+                link: None,
+                shadow: None,
+            }));
+        }
+    }
+
     /// A single line of text. `mapping` carries the metafile's logical space to
     /// millimetres, so the reference point and the rotation come from it.
     pub fn text(&mut self, line: &TextLine, mapping: Matrix) {
