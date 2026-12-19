@@ -612,6 +612,82 @@ fn emf_plus_hatch_brushes_draw_diagonal_zigzag_and_wave_patterns() {
 }
 
 #[test]
+fn emf_plus_hatch_brushes_fill_polygons_ellipses_and_paths() {
+    let mut brush = Vec::new();
+    brush.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    brush.extend_from_slice(&1_u32.to_le_bytes());
+    brush.extend_from_slice(&0_u32.to_le_bytes());
+    brush.extend_from_slice(&0xFF00_8000_u32.to_le_bytes());
+    brush.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    let header = plus_record(
+        0x4001,
+        1,
+        &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+    );
+    let mut polygon = Vec::new();
+    polygon.extend_from_slice(&1_u32.to_le_bytes());
+    polygon.extend_from_slice(&3_u32.to_le_bytes());
+    for value in [10.0_f32, 10.0, 20.0, 10.0, 15.0, 20.0] {
+        polygon.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut ellipse = Vec::new();
+    ellipse.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [10.0_f32, 10.0, 20.0, 20.0] {
+        ellipse.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut path_data = Vec::new();
+    path_data.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    path_data.extend_from_slice(&4_u32.to_le_bytes());
+    path_data.extend_from_slice(&0_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0] {
+        path_data.extend_from_slice(&value.to_le_bytes());
+    }
+    path_data.extend_from_slice(&[0, 1, 1, 1]);
+    for (label, record) in [
+        (
+            "polygon",
+            plus_comment(&[
+                header.clone(),
+                plus_record(0x4008, 0x0101, &brush),
+                plus_record(0x400C, 0x0000, &polygon),
+            ]),
+        ),
+        (
+            "ellipse",
+            plus_comment(&[
+                header.clone(),
+                plus_record(0x4008, 0x0101, &brush),
+                plus_record(0x400E, 0x0000, &ellipse),
+            ]),
+        ),
+        (
+            "path",
+            plus_comment(&[
+                header,
+                plus_record(0x4008, 0x0101, &brush),
+                plus_record(0x4008, 0x0302, &path_data),
+                plus_record(0x4014, 0x0002, &1_u32.to_le_bytes()),
+            ]),
+        ),
+    ] {
+        let (picture, _) = read(&emf(&[record, eof()]));
+        assert_eq!(picture.items.len(), 2, "{label}");
+        let ComposedItem::Group(pattern) = &picture.items[1] else {
+            panic!("{label}: expected a pattern group");
+        };
+        assert!(pattern.clip.is_some(), "{label}: pattern is clipped");
+        let lines = shape(&pattern.children[0]);
+        assert!(lines.fill.is_none(), "{label}: pattern has no fill");
+        assert_eq!(
+            lines.stroke.as_ref().map(|stroke| &stroke.paint),
+            Some(&Paint::Color(Rgba::new(0x00, 0x80, 0x00, 255))),
+            "{label}: pattern stroke"
+        );
+        assert!(!path(lines).is_empty(), "{label}: pattern draws lines");
+    }
+}
+
+#[test]
 fn emf_plus_page_scale_and_world_transforms_affect_later_draws() {
     let mut fill = Vec::new();
     fill.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());

@@ -428,11 +428,11 @@ impl EmfPlus {
         }
     }
 
-    /// Fill one rectangle with a hatch pattern. Returns false when the style is
+    /// Fill one path with a hatch pattern. Returns false when the style is
     /// not reproduced and the caller should fall back to a solid fill.
-    fn fill_hatch_rect(
+    fn fill_hatch_path(
         &self,
-        rect: Rect,
+        local: Path,
         style: u32,
         foreground: Rgba,
         background: Rgba,
@@ -442,15 +442,17 @@ impl EmfPlus {
         if !matches!(style, 0..=5 | 18 | 19 | 36 | 37) {
             return false;
         }
-        let local = rect_path(rect);
+        let Some(local_bounds) = local.bounds() else {
+            return true;
+        };
         let Some(page_path) = self.transformed_path(&local) else {
             return false;
         };
         let corners = [
-            Point::new(rect.x, rect.y),
-            Point::new(rect.right(), rect.y),
-            Point::new(rect.right(), rect.bottom()),
-            Point::new(rect.x, rect.bottom()),
+            Point::new(local_bounds.x, local_bounds.y),
+            Point::new(local_bounds.right(), local_bounds.y),
+            Point::new(local_bounds.right(), local_bounds.bottom()),
+            Point::new(local_bounds.x, local_bounds.bottom()),
         ]
         .map(|point| transform.transform_point(point));
         let x0 = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
@@ -1010,7 +1012,14 @@ impl EmfPlus {
                     };
                     offset = next;
                     let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                        self.fill_hatch_rect(rect, style, foreground, background, transform, canvas)
+                        self.fill_hatch_path(
+                            rect_path(rect),
+                            style,
+                            foreground,
+                            background,
+                            transform,
+                            canvas,
+                        )
                     });
                     if !hatched && let Some(fill) = brush {
                         let path = rect_path(rect);
@@ -1038,17 +1047,34 @@ impl EmfPlus {
             }
             0x400C => {
                 // FillPolygon
-                let brush = if flags & 0x8000 != 0 {
+                let inline = flags & 0x8000 != 0;
+                let brush = if inline {
                     Some(argb(u32_at(data, 0)))
                 } else {
                     self.brush(u32_at(data, 0))
                 };
+                let hatch = if inline {
+                    None
+                } else {
+                    self.hatch(u32_at(data, 0))
+                };
                 let count = u32_at(data, 4) as usize;
                 let compressed = flags & 0x4000 != 0;
                 let points = points_at(data, 8, count.min(1_000_000), compressed);
-                if let Some(fill) = brush {
-                    let path = polygon_path(&points, true);
-                    canvas.path(path, self.transform(), Some(fill), None, FillRule::NonZero);
+                let path = polygon_path(&points, true);
+                let transform = self.transform();
+                let hatched = hatch.is_some_and(|(style, foreground, background)| {
+                    self.fill_hatch_path(
+                        path.clone(),
+                        style,
+                        foreground,
+                        background,
+                        transform,
+                        canvas,
+                    )
+                });
+                if !hatched && let Some(fill) = brush {
+                    canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
                 }
             }
             0x400D => {
@@ -1070,17 +1096,34 @@ impl EmfPlus {
             }
             0x400E => {
                 // FillEllipse
-                let brush = if flags & 0x8000 != 0 {
+                let inline = flags & 0x8000 != 0;
+                let brush = if inline {
                     Some(argb(u32_at(data, 0)))
                 } else {
                     self.brush(u32_at(data, 0))
                 };
+                let hatch = if inline {
+                    None
+                } else {
+                    self.hatch(u32_at(data, 0))
+                };
                 let compressed = flags & 0x4000 != 0;
-                if let Some((rect, _)) = rect_at(data, 4, compressed)
-                    && let Some(fill) = brush
-                {
+                if let Some((rect, _)) = rect_at(data, 4, compressed) {
                     let path = ellipse_path(rect);
-                    canvas.path(path, self.transform(), Some(fill), None, FillRule::NonZero);
+                    let transform = self.transform();
+                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
+                        self.fill_hatch_path(
+                            path.clone(),
+                            style,
+                            foreground,
+                            background,
+                            transform,
+                            canvas,
+                        )
+                    });
+                    if !hatched && let Some(fill) = brush {
+                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
+                    }
                 }
             }
             0x400F => {
@@ -1104,21 +1147,33 @@ impl EmfPlus {
                 // FillPath: path id in flags low byte; brush id or ARGB color
                 // in the data.
                 let path_id = flags & 0xFF;
-                let fill = if flags & 0x8000 != 0 {
+                let inline = flags & 0x8000 != 0;
+                let fill = if inline {
                     color(u32_at(data, 0))
                 } else {
                     self.brush(u32_at(data, 0))
                 };
-                if let Some(fill) = fill
-                    && let Some(path) = self.path(u32::from(path_id))
-                {
-                    canvas.path(
-                        path.clone(),
-                        self.transform(),
-                        Some(fill),
-                        None,
-                        FillRule::NonZero,
-                    );
+                let hatch = if inline {
+                    None
+                } else {
+                    self.hatch(u32_at(data, 0))
+                };
+                if let Some(path) = self.path(u32::from(path_id)) {
+                    let path = path.clone();
+                    let transform = self.transform();
+                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
+                        self.fill_hatch_path(
+                            path.clone(),
+                            style,
+                            foreground,
+                            background,
+                            transform,
+                            canvas,
+                        )
+                    });
+                    if !hatched && let Some(fill) = fill {
+                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
+                    }
                 }
             }
             0x4015 => {
