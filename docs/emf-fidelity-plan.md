@@ -186,6 +186,10 @@ Remaining gaps:
 Do these when the diagnostics inventory shows a hit or when a fixture proves
 that content is being hidden or exposed incorrectly.
 
+Status: EMF+ `SetClipRegion` now accepts complex boolean region trees and
+combines them with the existing clip terms; legacy `SelectClipPath` OR/XOR over
+an existing clip and `EMR_EXTSELECTCLIPRGN` remain.
+
 ### P1.2 — Resolve legacy pen width scaling
 
 A previous width-scaling correction improved HOU4 but regressed VI5M, so it was
