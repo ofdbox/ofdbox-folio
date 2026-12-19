@@ -218,17 +218,19 @@ reverted. The current line width can be mathematically inaccurate. Resolve it
 with a case-by-case investigation of transform, device scale and the reference
 renders; do not reapply the old one-line change.
 
-Status: partially implemented. The renderer already applies the shape transform
-scale to stroke widths, so passing a mapping-scaled legacy pen width to
-`stroke_of` is a real double scale. A global logical-width change on current
-main gave HOU4 page 2 MAE 10.37 -> 9.47 but VI5M page 26 MAE 4.01 -> 6.80 and
-was rejected. Class-by-class analysis showed that the affected HOU4 lines use
+Status: P1 scope closed. The renderer already applies the shape transform scale
+to stroke widths, so passing a mapping-scaled legacy pen width to `stroke_of`
+was a real double scale. A global logical-width change on current main gave
+HOU4 page 2 MAE 10.37 -> 9.47 but VI5M page 26 MAE 4.01 -> 6.80 and was
+rejected. Class-by-class analysis showed that the affected HOU4 lines use
 cosmetic pens (without `PS_GEOMETRIC`): their pen-width unit is fixed and must
 not be multiplied by the mapping scale. Applying the logical width only to
 cosmetic pens gives the same HOU4 improvement (9.47) while leaving VI5M at 4.01;
-that class is now implemented. Geometric `ExtCreatePen` widths (for example the
-width-16 pens in VI5M image19) still need separate treatment, so the global
-unscale remains rejected.
+that class is implemented. The geometric `ExtCreatePen` widths in VI5M image19
+were re-tested and the existing behavior matches the reference better than the
+unscaled alternative, so no replacement rule is justified by the corpus.
+Geometric width classification is moved to the P2 follow-up below; keep the
+current behavior until a fixture shows a better class rule.
 
 ### P1.3 — Content-missing drawing records
 
@@ -249,6 +251,8 @@ than a setting.
 - EMF+ custom start/end caps;
 - exact complex hatch patterns;
 - remaining legacy/WMF coverage not represented in the sample inventory;
+- geometric `ExtCreatePen` width classification and any per-width scaling rule
+  (the cosmetic pen class is fixed in P1.2);
 - font-aware recovery of glyph-index text using a caller-provided font/cmap
   source when the metafile is parsed with font access.
 
@@ -298,5 +302,9 @@ prioritized above decoration if they occur in the target decks:
 - [x] Glyph-index text paths diagnosed instead of silent.
 - [x] Clipping correctness resolved for observed sample hits; legacy OR/XOR
       over an existing clip remains explicit backlog.
-- [ ] Legacy pen-width scaling resolved.
+- [x] Legacy cosmetic pen-width scaling resolved; geometric `ExtCreatePen`
+      width classification is explicit P2 follow-up.
 - [x] Final deliverables refreshed and validated.
+
+All P0/P1 work is complete for the current corpus. The remaining items are the
+explicit P2/P3 backlog above.
