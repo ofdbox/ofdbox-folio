@@ -213,7 +213,7 @@ impl EmfPlus {
                 | 0x4025
                 | 0x4026
                 | 0x402A..=0x4036
-                | 0x400A..=0x400F
+                | 0x400A..=0x4012
                 | 0x4014
                 | 0x4015 => {}
                 0x401A..=0x401C | 0x4037 => {}
@@ -1334,6 +1334,59 @@ impl EmfPlus {
                     );
                 }
             }
+            0x4010 => {
+                // FillPie
+                let inline = flags & 0x8000 != 0;
+                let brush = if inline {
+                    Some(argb(u32_at(data, 0)))
+                } else {
+                    self.brush(u32_at(data, 0))
+                };
+                let hatch = if inline {
+                    None
+                } else {
+                    self.hatch(u32_at(data, 0))
+                };
+                let compressed = flags & 0x4000 != 0;
+                if let Some((rect, _)) = rect_at(data, 12, compressed) {
+                    let start = f64::from(f32_at(data, 4));
+                    let sweep = f64::from(f32_at(data, 8));
+                    let path = pie_arc_path(rect, start, sweep, true);
+                    let transform = self.transform();
+                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
+                        self.fill_hatch_path(
+                            path.clone(),
+                            style,
+                            foreground,
+                            background,
+                            transform,
+                            canvas,
+                        )
+                    });
+                    if !hatched && let Some(fill) = brush {
+                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
+                    }
+                }
+            }
+            0x4011 | 0x4012 => {
+                // DrawPie / DrawArc
+                let pen = self.pen(u32::from(flags & 0xFF));
+                let compressed = flags & 0x4000 != 0;
+                if let Some((rect, _)) = rect_at(data, 8, compressed)
+                    && let Some(stroke) = pen
+                {
+                    let start = f64::from(f32_at(data, 0));
+                    let sweep = f64::from(f32_at(data, 4));
+                    let path = pie_arc_path(rect, start, sweep, kind == 0x4011);
+                    canvas.path(
+                        path,
+                        self.transform(),
+                        None,
+                        Some(stroke),
+                        FillRule::NonZero,
+                    );
+                }
+            }
             0x4014 => {
                 // FillPath: path id in flags low byte; brush id or ARGB color
                 // in the data.
@@ -2055,6 +2108,43 @@ fn ellipse_path(rect: ofdbox_folio_ir::Rect) -> Path {
         Point::new(cx + rx, cy),
     );
     builder.close();
+    builder.into_path()
+}
+
+fn pie_arc_path(rect: Rect, start_degrees: f64, sweep_degrees: f64, pie: bool) -> Path {
+    let cx = rect.x + rect.width / 2.0;
+    let cy = rect.y + rect.height / 2.0;
+    let rx = rect.width / 2.0;
+    let ry = rect.height / 2.0;
+    let sweep = sweep_degrees.clamp(-360.0, 360.0);
+    if !(cx.is_finite()
+        && cy.is_finite()
+        && rx.is_finite()
+        && ry.is_finite()
+        && start_degrees.is_finite()
+        && sweep.is_finite())
+    {
+        return PathBuilder::new().into_path();
+    }
+    let start = start_degrees.to_radians();
+    let sweep_radians = sweep.to_radians();
+    let steps = ((sweep.abs() / 12.0).ceil() as usize).clamp(1, 64);
+    let point_at = |angle: f64| Point::new(cx + rx * angle.cos(), cy + ry * angle.sin());
+    let first = point_at(start);
+    let mut builder = PathBuilder::new();
+    if pie {
+        builder.move_to(Point::new(cx, cy));
+        builder.line_to(first);
+    } else {
+        builder.move_to(first);
+    }
+    for index in 1..=steps {
+        let angle = start + sweep_radians * index as f64 / steps as f64;
+        builder.line_to(point_at(angle));
+    }
+    if pie {
+        builder.close();
+    }
     builder.into_path()
 }
 

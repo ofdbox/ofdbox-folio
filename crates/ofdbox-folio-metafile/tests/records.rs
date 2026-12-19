@@ -647,6 +647,59 @@ fn emf_plus_all_hatch_styles_draw_pattern_lines() {
 }
 
 #[test]
+fn emf_plus_pie_and_arc_records_draw_their_wedges() {
+    let header = plus_record(
+        0x4001,
+        1,
+        &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+    );
+    let mut fill = Vec::new();
+    fill.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    for value in [0.0_f32, 90.0, 10.0, 20.0, 40.0, 30.0] {
+        fill.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[header.clone(), plus_record(0x4010, 0x8000, &fill)]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let filled = shape(&picture.items[0]);
+    assert_eq!(filled.fill, Some(Paint::Color(Rgba::new(255, 0, 0, 255))));
+    let bounds = path(filled).bounds().expect("the pie has bounds");
+    assert!(bounds.x >= 10.0 && bounds.y >= 20.0);
+    assert!(bounds.x + bounds.width <= 50.001 && bounds.y + bounds.height <= 50.001);
+
+    let mut pen = Vec::new();
+    pen.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&2_u32.to_le_bytes());
+    pen.extend_from_slice(&1.0_f32.to_le_bytes());
+    pen.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    let mut shape_data = Vec::new();
+    for value in [0.0_f32, 90.0, 10.0, 20.0, 40.0, 30.0] {
+        shape_data.extend_from_slice(&value.to_le_bytes());
+    }
+    for (label, kind) in [("draw-pie", 0x4011_u16), ("draw-arc", 0x4012_u16)] {
+        let stream = plus_comment(&[
+            header.clone(),
+            plus_record(0x4008, 0x0201, &pen),
+            plus_record(kind, 0x0001, &shape_data),
+        ]);
+        let (picture, _) = read(&emf(&[stream, eof()]));
+        assert_eq!(picture.items.len(), 1, "{label}");
+        let outlined = shape(&picture.items[0]);
+        assert!(outlined.fill.is_none(), "{label}");
+        assert!(outlined.stroke.is_some(), "{label}");
+        let bounds = path(outlined).bounds().expect("the shape has bounds");
+        assert!(
+            bounds.width > 0.0 && bounds.height > 0.0,
+            "{label}: {bounds:?}"
+        );
+    }
+}
+
+#[test]
 fn emf_plus_pen_line_styles_and_custom_dashes_reach_strokes() {
     fn pen(flags: u32, width: f32, line_style: u32, offset: Option<f32>, dash: &[f32]) -> Vec<u8> {
         let mut data = Vec::new();
