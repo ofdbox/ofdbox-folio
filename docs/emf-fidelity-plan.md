@@ -1,0 +1,215 @@
+# EMF and EMF+ Fidelity Plan
+
+This document is the working plan for remaining metafile fidelity work.
+It intentionally prioritizes correctness over visual polish.
+
+## Decision rule
+
+Work is ordered by the user-visible consequence of leaving it unfinished:
+
+1. **P0 — content loss or whole-picture failure.** A feature that can make
+   text or an entire EMF+ picture disappear, or can turn a mixed EMF/EMF+
+   drawing into the wrong fallback, comes first.
+2. **P1 — clearly wrong structure, visibility, geometry or clipping.** The
+   content is present, but it is clipped incorrectly, positioned incorrectly
+   or drawn with the wrong geometry.
+3. **P2 — visual mismatch with the content present.** For example an
+   approximate hatch pattern, a texture detail, or a duplicated translucent
+   fill.
+4. **P3 — optional decoration.** Shadows, glows, reflections, soft edges,
+   pattern fills, table-style decoration and similar effects. A missing
+   shadow leaves the content correct, so these do not block correctness work.
+
+A feature only moves up this list when a real sample or a concrete diagnostic
+shows that it is needed. Adding coverage merely because a specification has a
+field is not a sufficient reason.
+
+## Current baseline
+
+- Baseline: post-PR #37, `main` at `16d5da2b04b75da4a502ec3aee2ca0e7a2b703ca`.
+- Sample corpus: 13 presentations containing 27 EMF metafiles.
+- Reference comparisons are made with
+  `scripts/pptx-compare.ps1`; HOU4 page 2 and VI5M page 26 are the current
+  EMF-focused regression pages.
+- Current known EMF-focused MAE baselines:
+  - HOU4 page 2: about 10.25
+  - VI5M page 26: about 4.05
+- Many recent EMF+ readers have synthetic fixtures but no matching record in
+  the current sample corpus. They must not be treated as sample-validated until
+  a real page exercises them.
+- VI5M image19 combines EMF+ with legacy `GetDC` fallback and texture-brush
+  data. Its texture brush deliberately stays on the legacy path so that the
+  output keeps matching PowerPoint's legacy marker drawing.
+
+## P0 — content loss or whole-picture failure
+
+### P0.1 — Audit whole-stream EMF+ fallback
+
+The reader currently rejects a stream in `EmfPlus::supported` when a feature is
+outside the native set. Some unsupported records or object variants, including
+container records and some texture-brush variants, can therefore force the
+entire EMF+ stream onto the legacy interpreter. A pure EMF+ picture with no
+legacy fallback drawing can become empty or lose most of its content.
+
+The goal is containment, not necessarily full specification coverage:
+
+- an unsupported object or state record must not invalidate unrelated draw
+  records by default;
+- a per-object or per-record degradation must preserve the rest of the native
+  EMF+ stream where possible;
+- any remaining whole-stream fallback must be diagnosed and covered by a
+  fixture;
+- `BeginContainer`, `BeginContainerNoParams` and `EndContainer` need a native
+  state implementation or an explicit, safe degradation;
+- transformed texture, `BrushDataDoNotTransform`, Clamp wrapping and non-bitmap
+  textures need either native handling or a per-brush fallback that keeps the
+  other EMF+ records.
+
+Acceptance:
+
+- a fixture with a supported draw followed by an unsupported object/state
+  record still emits the supported draw;
+- a pure EMF+ fixture does not silently become an empty picture because of a
+  single unsupported feature;
+- existing mixed-EMF+ `GetDC` compatibility, including VI5M image19, does not
+  regress.
+
+### P0.2 — Preserve glyph-index text
+
+Currently two text paths can silently drop text:
+
+- legacy `ETO_GLYPH_INDEX` in `ExtTextOut`, `PolyTextOut` and `SmallTextOut`;
+- EMF+ `DrawDriverString` when its glyph-index mode is used.
+
+A glyph-index string needs a font-mapping path, a safe fallback, or an explicit
+diagnostic instead of an empty string. Missing text is a content failure, not
+a typographic approximation.
+
+Acceptance:
+
+- glyph-index fixtures produce either the mapped text or a visible diagnostic
+  and do not silently return no drawing;
+- UTF-16 text paths keep their current output.
+
+### P0.3 — Run a real-sample diagnostics inventory
+
+Before adding more specification coverage, inventory the actual corpus:
+
+- which EMFs trigger whole-stream fallback;
+- which fallback record kinds occur and how often;
+- which EMF+ records are skipped;
+- whether any pure EMF+ file becomes blank after fallback;
+- whether glyph-index text appears;
+- which pages rely on the legacy fallback alone.
+
+The resulting table should drive the next work items. Do not expand generic
+legacy or EMF+ coverage without a hit in this inventory or a specific
+correctness fixture.
+
+Acceptance:
+
+- the inventory is recorded in this document or a linked report;
+- each P0/P1/P2 candidate has a sample hit, a concrete correctness reason, or a
+  clear "backlog only" status.
+
+### P0.4 — Refresh final deliverables and regression baselines
+
+After the priority work:
+
+- regenerate the 13 OFD files, CSV and zip under
+  `D:\OFDBox-Workspace\OFD文件\pptx\`;
+- verify OFD readability;
+- render OFD to PNG and PDF;
+- rerun the PowerPoint comparisons and record the HOU4/VI5M metrics;
+- report any changed page and the reason for the change.
+
+This is a release gate, not an optional polish task.
+
+## P1 — clearly wrong structure, clipping or geometry
+
+### P1.1 — Complete clipping correctness
+
+Remaining gaps:
+
+- `SetClipRegion` complex Region trees in EMF+;
+- legacy `SelectClipPath` OR/XOR combined with an existing clip;
+- `EMR_EXTSELECTCLIPRGN`;
+- explicit interaction between complex EMF+ clips and mixed legacy `GetDC`
+  drawing.
+
+Do these when the diagnostics inventory shows a hit or when a fixture proves
+that content is being hidden or exposed incorrectly.
+
+### P1.2 — Resolve legacy pen width scaling
+
+A previous width-scaling correction improved HOU4 but regressed VI5M, so it was
+reverted. The current line width can be mathematically inaccurate. Resolve it
+with a case-by-case investigation of transform, device scale and the reference
+renders; do not reapply the old one-line change.
+
+### P1.3 — Content-missing drawing records
+
+`0x4037 StrokeFillPath` is currently skipped. Promote it to P1 if the
+diagnostics inventory finds it; otherwise keep it in the backlog. Apply the same
+rule to any other skipped record that represents a whole shape or text rather
+than a setting.
+
+## P2 — visual approximation with content present
+
+- `DrawString` trimming, tracking, leading/trailing margins and advanced
+  StringFormat behavior;
+- RTL and vertical text when a real sample needs it;
+- translucent overlap in union/XOR/complement clip terms and boolean Region
+  fills;
+- transformed texture, Clamp texture and non-bitmap texture details once
+  whole-stream fallback containment is complete;
+- EMF+ custom start/end caps;
+- exact complex hatch patterns;
+- remaining legacy/WMF coverage not represented in the sample inventory.
+
+These items should be scheduled only when they produce a real visual regression
+or when the remaining implementation is small and well isolated.
+
+## P3 — decoration and deferred coverage
+
+Do not prioritize these ahead of P0 or P1:
+
+- inner shadows, glows, reflections and soft edges;
+- pattern fills and some text effects;
+- table-style decoration;
+- tiny-skia outer-shadow support;
+- GPU-only visual differences that the CPU renderer already paints correctly;
+- rare legacy/WMF records and advanced StringFormat decoration flags;
+- cosmetic hatch-pattern refinements.
+
+## Out-of-scope content gaps to track separately
+
+The following are not part of the EMF/EMF+ implementation checklist, but they
+are content-visible gaps in the wider presentation reader and should be
+prioritized above decoration if they occur in the target decks:
+
+- bubble, radar, area, stock, surface and pie-of-pie charts that are currently
+  reported rather than drawn;
+- preset geometries that fall back to a bounding box;
+- OFD pattern/mesh fills that are not written;
+- PDF mesh shadings that are not read.
+
+## Definition of done for each item
+
+- one focused branch and PR from `origin/main`;
+- focused fixture coverage plus regression tests;
+- README or plan documentation updated when behavior or limits change;
+- `cargo fmt --all -- --check`;
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`;
+- `cargo test --workspace --locked -j 1`;
+- `cargo doc --workspace --no-deps --locked`;
+- CI `CI required` green, then squash merge and report the merge commit.
+
+## Status
+
+- [x] Prioritized plan documented.
+- [ ] Real-sample diagnostics inventory recorded.
+- [ ] Whole-stream EMF+ fallback containment implemented.
+- [ ] Glyph-index text preserved.
+- [ ] Clipping and legacy pen-width correctness items resolved.
+- [ ] Final deliverables refreshed and validated.
