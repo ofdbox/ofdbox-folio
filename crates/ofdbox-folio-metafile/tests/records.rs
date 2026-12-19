@@ -1808,7 +1808,11 @@ fn emf_plus_draw_string_emits_text_in_its_layout_rectangle() {
     let (picture, _) = read(&emf(&[stream, eof()]));
     assert_eq!(picture.skipped, 0);
     assert_eq!(picture.items.len(), 1);
-    let text = shape(&picture.items[0]);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the layout clip group");
+    };
+    assert!(group.clip.is_some());
+    let text = shape(&group.children[0]);
     assert_eq!((text.transform.e, text.transform.f), (9.5, 19.5));
     let paragraph = paragraph(text);
     assert_eq!(paragraph.style.align, ofdbox_folio_ir::Align::Left);
@@ -1862,12 +1866,83 @@ fn emf_plus_draw_string_uses_string_format_alignment() {
     ]);
     let (picture, _) = read(&emf(&[stream, eof()]));
     assert_eq!(picture.skipped, 0);
-    let text = shape(&picture.items[0]);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the layout clip group");
+    };
+    let text = shape(&group.children[0]);
     let paragraph = paragraph(text);
     assert_eq!(paragraph.style.align, ofdbox_folio_ir::Align::Center);
-    // Center alignment shifts the reference left by half the generated box
-    // width; vertical center places the baseline near the rectangle center.
-    assert!((text.transform.f - 32.1).abs() < 1e-9);
+    assert_eq!(
+        text.text.as_ref().expect("text flow").anchor,
+        ofdbox_folio_ir::VerticalAlign::Center
+    );
+    assert_eq!((text.transform.e, text.transform.f), (9.5, 19.5));
+}
+
+#[test]
+fn emf_plus_draw_string_wraps_and_honours_no_clip() {
+    let mut font = Vec::new();
+    font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    font.extend_from_slice(&4.0_f32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&0_i32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&5_u32.to_le_bytes());
+    for unit in "ARIAL".encode_utf16() {
+        font.extend_from_slice(&unit.to_le_bytes());
+    }
+    font.extend_from_slice(&[0, 0]);
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    data.extend_from_slice(&7_u32.to_le_bytes());
+    for value in [10.0_f32, 20.0, 100.0, 30.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    for unit in "one two".encode_utf16() {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut format = vec![0x02, 0x10, 0xC0, 0xDB];
+    format.extend_from_slice(&[0_u8; 8]);
+    format.extend_from_slice(&[0_u8; 48]);
+    let mut stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4008, 0x0701, &format),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the layout clip group");
+    };
+    let text = shape(&group.children[0]);
+    assert_eq!(
+        text.text.as_ref().expect("text flow").wrap,
+        ofdbox_folio_ir::BoxWrap::Wrap
+    );
+
+    format[4..8].copy_from_slice(&0x5000_u32.to_le_bytes());
+    stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4008, 0x0701, &format),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let text = shape(&picture.items[0]);
+    assert_eq!(
+        text.text.as_ref().expect("text flow").wrap,
+        ofdbox_folio_ir::BoxWrap::NoWrap
+    );
 }
 
 #[test]
