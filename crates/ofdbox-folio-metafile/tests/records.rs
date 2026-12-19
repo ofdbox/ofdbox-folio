@@ -700,6 +700,35 @@ fn emf_plus_pie_and_arc_records_draw_their_wedges() {
 }
 
 #[test]
+fn emf_plus_fill_region_uses_its_rectangular_region_object() {
+    let mut region = Vec::new();
+    region.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    region.extend_from_slice(&0_u32.to_le_bytes());
+    region.extend_from_slice(&0x1000_0000_u32.to_le_bytes());
+    for value in [10.0_f32, 20.0, 30.0, 40.0] {
+        region.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0401, &region),
+        plus_record(0x4013, 0x8001, &0xFF00_FF00_u32.to_le_bytes()),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let filled = shape(&picture.items[0]);
+    assert_eq!(filled.fill, Some(Paint::Color(Rgba::new(0, 255, 0, 255))));
+    let bounds = path(filled).bounds().expect("the region has bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (10.0, 20.0, 30.0, 40.0)
+    );
+}
+
+#[test]
 fn emf_plus_relative_point_arrays_are_decoded() {
     let header = plus_record(
         0x4001,

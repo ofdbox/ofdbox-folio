@@ -213,8 +213,7 @@ impl EmfPlus {
                 | 0x4025
                 | 0x4026
                 | 0x402A..=0x4036
-                | 0x400A..=0x4012
-                | 0x4014..=0x4019 => {}
+                | 0x400A..=0x4019 => {}
                 0x401A..=0x401C | 0x4037 => {}
                 0x4008 => {
                     let object_type = (flags >> 8) & 0x7F;
@@ -1493,6 +1492,41 @@ impl EmfPlus {
                             );
                         }
                     }
+                }
+            }
+            0x4013 => {
+                // FillRegion: the region object id is in flags; BrushId or
+                // inline ARGB colour is in the data.
+                let region_id = (flags & 0xFF) as u8;
+                let inline = flags & 0x8000 != 0;
+                let brush = if inline {
+                    Some(argb(u32_at(data, 0)))
+                } else {
+                    self.brush(u32_at(data, 0))
+                };
+                let hatch = if inline {
+                    None
+                } else {
+                    self.hatch(u32_at(data, 0))
+                };
+                if let Some(Object::Region(Some(rect))) = self.objects.get(&region_id) {
+                    let path = rect_path(*rect);
+                    let transform = self.transform();
+                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
+                        self.fill_hatch_path(
+                            path.clone(),
+                            style,
+                            foreground,
+                            background,
+                            transform,
+                            canvas,
+                        )
+                    });
+                    if !hatched && let Some(fill) = brush {
+                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
+                    }
+                } else {
+                    canvas.skip_emf_plus(0x4013);
                 }
             }
             0x4014 => {
