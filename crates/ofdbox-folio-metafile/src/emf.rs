@@ -271,7 +271,14 @@ impl Emf<'_> {
         let transform = self.transform();
         let fill_color = if fill { self.dc.brush.fill } else { None };
         let stroke_paint = if stroke {
-            stroke_of(&self.dc.pen, self.scale(), self.dc.miter_limit)
+            // Cosmetic pens (without PS_GEOMETRIC) keep their fixed pen-width
+            // unit; only geometric pens follow the logical transform scale.
+            let width_scale = if self.dc.pen.style & 0x1_0000 == 0 {
+                1.0
+            } else {
+                self.scale()
+            };
+            stroke_of(&self.dc.pen, width_scale, self.dc.miter_limit)
         } else {
             None
         };

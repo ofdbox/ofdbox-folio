@@ -219,16 +219,17 @@ reverted. The current line width can be mathematically inaccurate. Resolve it
 with a case-by-case investigation of transform, device scale and the reference
 renders; do not reapply the old one-line change.
 
-Status: investigated, not changed. The renderer already applies the shape
-transform scale to stroke widths, so passing a mapping-scaled legacy pen width
-to `stroke_of` is a real double scale. Re-testing a logical-width-only change on
-the current main gave HOU4 page 2 MAE 10.37 -> 9.47 but VI5M page 26 MAE
-4.01 -> 6.80, matching the earlier regression; the change was reverted. The
-HOU4 gain coincides with missing table borders and visibly thicker grey chart
-grid lines, so it is not a clean width win. Resolving this needs separate
-handling for the observed pen classes (default width-0 pens, geometric
-ExtCreatePen widths and non-uniform/world transforms) and reference render
-measurements, not another global scale change.
+Status: partially implemented. The renderer already applies the shape transform
+scale to stroke widths, so passing a mapping-scaled legacy pen width to
+`stroke_of` is a real double scale. A global logical-width change on current
+main gave HOU4 page 2 MAE 10.37 -> 9.47 but VI5M page 26 MAE 4.01 -> 6.80 and
+was rejected. Class-by-class analysis showed that the affected HOU4 lines use
+cosmetic pens (without `PS_GEOMETRIC`): their pen-width unit is fixed and must
+not be multiplied by the mapping scale. Applying the logical width only to
+cosmetic pens gives the same HOU4 improvement (9.47) while leaving VI5M at 4.01;
+that class is now implemented. Geometric `ExtCreatePen` widths (for example the
+width-16 pens in VI5M image19) still need separate treatment, so the global
+unscale remains rejected.
 
 ### P1.3 — Content-missing drawing records
 
