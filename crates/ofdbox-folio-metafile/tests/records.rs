@@ -368,6 +368,44 @@ fn legacy_clip_records_intersect_exclude_offset_and_restore() {
 }
 
 #[test]
+fn only_geometric_legacy_pen_widths_follow_the_transform_scale() {
+    let mut records = vec![
+        record(17, &[8]),
+        record(9, &[100, 100]),
+        record(11, &[200, 200]),
+    ];
+    let cosmetic = record(38, &[0, 0, 1, 0, 0x0000_00FF]);
+    let rectangle = record(43, &[10, 20, 30, 40]);
+    let mut input = records.clone();
+    input.extend([cosmetic, record(37, &[0]), rectangle.clone(), eof()]);
+    let (picture, _) = read(&emf(&input));
+    let cosmetic_shape = shape(&picture.items[0]);
+    let stroke = cosmetic_shape
+        .stroke
+        .as_ref()
+        .expect("the cosmetic pen draws");
+    assert_eq!(stroke.style.width, 1.0);
+    assert_eq!(
+        (cosmetic_shape.transform.a, cosmetic_shape.transform.d),
+        (2.0, 2.0)
+    );
+
+    records.push(record(38, &[0, 0x1_0000, 1, 0, 0x0000_00FF]));
+    records.extend([record(37, &[0]), rectangle, eof()]);
+    let (picture, _) = read(&emf(&records));
+    let geometric_shape = shape(&picture.items[0]);
+    let stroke = geometric_shape
+        .stroke
+        .as_ref()
+        .expect("the geometric pen draws");
+    assert_eq!(stroke.style.width, 2.0);
+    assert_eq!(
+        (geometric_shape.transform.a, geometric_shape.transform.d),
+        (2.0, 2.0)
+    );
+}
+
+#[test]
 fn the_world_transform_scales_and_moves_the_drawing() {
     // EMR_SETWORLDTRANSFORM: x' = 2x + 5, y' = 2y + 7.
     let mut transform = vec![0_u8; 32];
