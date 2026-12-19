@@ -78,6 +78,7 @@ enum Object {
 
 #[derive(Clone, Copy, Default)]
 struct PlusFormat {
+    flags: u32,
     alignment: u32,
     line_alignment: u32,
 }
@@ -2091,16 +2092,18 @@ impl EmfPlus {
             canvas.skip_emf_plus(0x401C);
             return;
         }
-        let (align_x, x) = match format.alignment {
-            1 => (TextAlignX::Center, rect.x + rect.width / 2.0),
-            2 => (TextAlignX::Right, rect.right()),
-            _ => (TextAlignX::Left, rect.x),
+        let align_x = match format.alignment {
+            1 => TextAlignX::Center,
+            2 => TextAlignX::Right,
+            _ => TextAlignX::Left,
         };
-        let (align_y, y) = match format.line_alignment {
-            1 => (TextAlignY::Baseline, rect.y + rect.height / 2.0 + em * 0.2),
-            2 => (TextAlignY::Bottom, rect.bottom()),
-            _ => (TextAlignY::Top, rect.y),
+        let align_y = match format.line_alignment {
+            1 => TextAlignY::Baseline,
+            2 => TextAlignY::Bottom,
+            _ => TextAlignY::Top,
         };
+        let wrap = format.flags & 0x1000 == 0 && rect.width > 0.0 && rect.height > 0.0;
+        let clip = format.flags & 0x6000 == 0;
         let line = TextLine {
             text,
             face: font.face,
@@ -2113,9 +2116,16 @@ impl EmfPlus {
             align_x,
             align_y,
             rotation: 0.0,
-            reference: Point::new(x, y),
+            reference: Point::new(rect.x, rect.y),
         };
-        canvas.text(&line, self.transform());
+        let transform = self.transform();
+        if clip {
+            canvas.begin_clip(self.clip_for_rect(rect));
+            canvas.text_box(&line, rect, wrap, transform);
+            canvas.end_clip();
+        } else {
+            canvas.text_box(&line, rect, wrap, transform);
+        }
     }
 
     fn object(&mut self, flags: u16, data: &[u8]) {
@@ -2396,6 +2406,7 @@ fn parse_string_format(data: &[u8]) -> PlusFormat {
         return PlusFormat::default();
     }
     PlusFormat {
+        flags: u32_at(data, 4),
         alignment: u32_at(data, 12),
         line_alignment: u32_at(data, 16),
     }

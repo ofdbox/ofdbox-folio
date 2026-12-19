@@ -608,4 +608,109 @@ impl<'a> Canvas<'a> {
             text_shadow: None,
         })));
     }
+
+    /// Draw text inside a layout rectangle. Unlike [`Self::text`], the flow
+    /// box has the layout rectangle's size so the layout engine can wrap,
+    /// align and vertically anchor the text.
+    pub(crate) fn text_box(&mut self, line: &TextLine, layout: Rect, wrap: bool, mapping: Matrix) {
+        if self.suppress {
+            return;
+        }
+        let text = line.text.trim_end_matches('\0');
+        if text.is_empty() {
+            return;
+        }
+        let reference = mapping.transform_point(Point::new(layout.x, layout.y));
+        let determinant = mapping.a * mapping.d - mapping.b * mapping.c;
+        let scale = determinant.abs().sqrt();
+        if !(scale.is_finite() && scale > 0.0)
+            || !reference.x.is_finite()
+            || !reference.y.is_finite()
+        {
+            return;
+        }
+        let em = if line.em > 0.0 { line.em } else { -line.em };
+        let em_mm = em * scale;
+        if !(em_mm.is_finite() && em_mm > 0.0) {
+            return;
+        }
+        let rotation = if mapping.a == 0.0 && mapping.b == 0.0 {
+            0.0
+        } else {
+            mapping.b.atan2(mapping.a)
+        } + line.rotation;
+        let width = layout.width.abs() * scale;
+        let height = layout.height.abs() * scale;
+        let align = match line.align_x {
+            TextAlignX::Left => Align::Left,
+            TextAlignX::Center => Align::Center,
+            TextAlignX::Right => Align::Right,
+        };
+        let anchor = match line.align_y {
+            TextAlignY::Top => VerticalAlign::Top,
+            TextAlignY::Baseline => VerticalAlign::Center,
+            TextAlignY::Bottom => VerticalAlign::Bottom,
+        };
+        let style = TextStyle {
+            family: FontFamily::new(if line.face.is_empty() {
+                "Arial".to_owned()
+            } else {
+                line.face.clone()
+            }),
+            size: Twips::from_mm(em_mm),
+            bold: line.bold,
+            italic: line.italic,
+            underline: line.underline,
+            strike: line.strike,
+            color: line.color,
+            ..TextStyle::default()
+        };
+        let mut blocks = Vec::new();
+        for paragraph_text in text.split('\n') {
+            let paragraph_text = paragraph_text.trim_end_matches('\r');
+            if paragraph_text.is_empty() {
+                continue;
+            }
+            blocks.push(Block::Paragraph(Paragraph {
+                style: ParaStyle {
+                    align,
+                    ..ParaStyle::default()
+                },
+                runs: vec![Inline::Text(TextRun::new(
+                    paragraph_text.to_owned(),
+                    style.clone(),
+                ))],
+                heading_level: None,
+                anchor: None,
+                mark: None,
+            }));
+        }
+        if blocks.is_empty() {
+            return;
+        }
+        let mut flow = FlowBox::new(Size::new(width, height), blocks);
+        flow.insets = Insets {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        flow.wrap = if wrap { BoxWrap::Wrap } else { BoxWrap::NoWrap };
+        flow.autofit = Autofit::None;
+        flow.writing_mode = WritingMode::Horizontal;
+        flow.columns = 1;
+        flow.anchor = anchor;
+        let transform = Matrix::rotate(rotation).then(Matrix::translate(reference.x, reference.y));
+        self.push_item(ComposedItem::Shape(Box::new(ComposedShape {
+            geometry: Geometry::Rect(Rect::new(0.0, 0.0, width, height)),
+            transform,
+            fill: None,
+            stroke: None,
+            rule: FillRule::NonZero,
+            text: Some(flow),
+            link: None,
+            shadow: None,
+            text_shadow: None,
+        })));
+    }
 }
