@@ -612,6 +612,41 @@ fn emf_plus_hatch_brushes_draw_diagonal_zigzag_and_wave_patterns() {
 }
 
 #[test]
+fn emf_plus_all_hatch_styles_draw_pattern_lines() {
+    for style in 0..=52_u32 {
+        let mut object = Vec::new();
+        object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+        object.extend_from_slice(&1_u32.to_le_bytes());
+        object.extend_from_slice(&style.to_le_bytes());
+        object.extend_from_slice(&0xFF00_8000_u32.to_le_bytes());
+        object.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        let mut rects = Vec::new();
+        rects.extend_from_slice(&1_u32.to_le_bytes());
+        rects.extend_from_slice(&1_u32.to_le_bytes());
+        for value in [10.0_f32, 20.0, 30.0, 40.0] {
+            rects.extend_from_slice(&value.to_le_bytes());
+        }
+        let stream = plus_comment(&[
+            plus_record(
+                0x4001,
+                1,
+                &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+            ),
+            plus_record(0x4008, 0x0101, &object),
+            plus_record(0x400A, 0x0000, &rects),
+        ]);
+        let (picture, _) = read(&emf(&[stream, eof()]));
+        assert_eq!(picture.items.len(), 2, "style {style}");
+        let ComposedItem::Group(pattern) = &picture.items[1] else {
+            panic!("style {style}: expected a pattern group");
+        };
+        assert!(pattern.clip.is_some(), "style {style} is clipped");
+        let lines = shape(&pattern.children[0]);
+        assert!(!path(lines).is_empty(), "style {style} draws lines");
+    }
+}
+
+#[test]
 fn emf_plus_pen_line_styles_and_custom_dashes_reach_strokes() {
     fn pen(flags: u32, width: f32, line_style: u32, offset: Option<f32>, dash: &[f32]) -> Vec<u8> {
         let mut data = Vec::new();

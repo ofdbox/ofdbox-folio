@@ -448,7 +448,7 @@ impl EmfPlus {
         transform: Matrix,
         canvas: &mut Canvas,
     ) -> bool {
-        if !matches!(style, 0..=5 | 18 | 19 | 36 | 37) {
+        if style > 52 {
             return false;
         }
         let Some(local_bounds) = local.bounds() else {
@@ -487,7 +487,18 @@ impl EmfPlus {
         canvas.begin_clip(clip);
         let unit_x = self.mm_per_px.0.max(1e-6);
         let unit_y = self.mm_per_px.1.max(1e-6);
-        let width = 1.25 * unit_x;
+        let width_factor = match style {
+            20 | 21 => 2.0,
+            22 | 23 => 3.0,
+            52 => 2.0,
+            _ => 1.0,
+        };
+        let width = 1.25 * unit_x * width_factor;
+        let dash = match style {
+            30..=33 | 42 => vec![2.0 * unit_x, 2.0 * unit_x],
+            43 | 44 => vec![unit_x, 3.0 * unit_x],
+            _ => Vec::new(),
+        };
         let mut builder = PathBuilder::new();
         let diagonal = |builder: &mut PathBuilder, spacing: f64, downward: bool| {
             let (c_min, c_max) = if downward {
@@ -514,6 +525,28 @@ impl EmfPlus {
                         builder.move_to(Point::new(c - from, from));
                         builder.line_to(Point::new(c - to, to));
                     }
+                }
+            }
+        };
+        let horizontal = |builder: &mut PathBuilder, spacing: f64| {
+            let start = (y0 / spacing).floor() as i32;
+            let end = (y1 / spacing).ceil() as i32;
+            for k in start..=end {
+                let y = f64::from(k) * spacing;
+                if y >= y0 && y <= y1 {
+                    builder.move_to(Point::new(x0, y));
+                    builder.line_to(Point::new(x1, y));
+                }
+            }
+        };
+        let vertical = |builder: &mut PathBuilder, spacing: f64| {
+            let start = (x0 / spacing).floor() as i32;
+            let end = (x1 / spacing).ceil() as i32;
+            for k in start..=end {
+                let x = f64::from(k) * spacing;
+                if x >= x0 && x <= x1 {
+                    builder.move_to(Point::new(x, y0));
+                    builder.line_to(Point::new(x, y1));
                 }
             }
         };
@@ -599,6 +632,118 @@ impl EmfPlus {
                     }
                 }
             }
+            6..=17 => {
+                let percent = match style {
+                    6 => 5.0,
+                    7 => 10.0,
+                    8 => 20.0,
+                    9 => 25.0,
+                    10 => 30.0,
+                    11 => 40.0,
+                    12 => 50.0,
+                    13 => 60.0,
+                    14 => 70.0,
+                    15 => 75.0,
+                    16 => 80.0,
+                    _ => 90.0,
+                };
+                horizontal(&mut builder, 100.0 / percent * unit_y);
+            }
+            20 => diagonal(&mut builder, 2.666_666_666_666_667 * unit_x, true),
+            21 => diagonal(&mut builder, 2.666_666_666_666_667 * unit_x, false),
+            22 => diagonal(&mut builder, 4.0 * unit_x, true),
+            23 => diagonal(&mut builder, 4.0 * unit_x, false),
+            24 | 28 => vertical(&mut builder, 2.0 * unit_x),
+            25 | 29 => horizontal(&mut builder, 2.0 * unit_y),
+            26 => vertical(&mut builder, unit_x),
+            27 => horizontal(&mut builder, unit_y),
+            30 | 42 => diagonal(&mut builder, 4.0 * unit_x, true),
+            31 => diagonal(&mut builder, 4.0 * unit_x, false),
+            32 => horizontal(&mut builder, 4.0 * unit_y),
+            33 => vertical(&mut builder, 4.0 * unit_x),
+            34 | 35 => {
+                let step = if style == 34 { 4.0 } else { 8.0 };
+                let length = if style == 34 { 2.0 } else { 4.0 };
+                let rows = ((y0 / (step * unit_y)).floor() as i32)
+                    ..=((y1 / (step * unit_y)).ceil() as i32);
+                let columns = ((x0 / (step * unit_x)).floor() as i32)
+                    ..=((x1 / (step * unit_x)).ceil() as i32);
+                for row in rows {
+                    let y = f64::from(row) * step * unit_y;
+                    let shift = if row.rem_euclid(2) == 0 {
+                        0.0
+                    } else {
+                        step * unit_x / 2.0
+                    };
+                    for column in columns.clone() {
+                        let x = f64::from(column) * step * unit_x + shift;
+                        builder.move_to(Point::new(x, y));
+                        builder.line_to(Point::new(x + length * unit_x, y));
+                    }
+                }
+            }
+            38 => {
+                horizontal(&mut builder, 4.0 * unit_y);
+                vertical(&mut builder, 8.0 * unit_x);
+            }
+            39 => {
+                horizontal(&mut builder, 4.0 * unit_y);
+                vertical(&mut builder, 8.0 * unit_x);
+            }
+            40 => {
+                horizontal(&mut builder, 4.0 * unit_y);
+                vertical(&mut builder, 4.0 * unit_x);
+            }
+            41 => {
+                horizontal(&mut builder, 8.0 * unit_y);
+                vertical(&mut builder, 8.0 * unit_x);
+            }
+            43 => {
+                horizontal(&mut builder, 4.0 * unit_y);
+                vertical(&mut builder, 4.0 * unit_x);
+            }
+            44 => {
+                diagonal(&mut builder, 4.0 * unit_x, true);
+                diagonal(&mut builder, 4.0 * unit_x, false);
+            }
+            45 => {
+                horizontal(&mut builder, 4.0 * unit_y);
+                diagonal(&mut builder, 8.0 * unit_x, true);
+            }
+            46 => {
+                diagonal(&mut builder, 4.0 * unit_x, true);
+                diagonal(&mut builder, 4.0 * unit_x, false);
+            }
+            47 => {
+                horizontal(&mut builder, 6.0 * unit_y);
+                vertical(&mut builder, 6.0 * unit_x);
+            }
+            48 => {
+                horizontal(&mut builder, 2.0 * unit_y);
+                vertical(&mut builder, 2.0 * unit_x);
+            }
+            49 | 50 => {
+                let step = if style == 49 { 2.0 } else { 4.0 };
+                let rows = ((y0 / (step * unit_y)).floor() as i32)
+                    ..=((y1 / (step * unit_y)).ceil() as i32);
+                let columns = ((x0 / (step * unit_x)).floor() as i32)
+                    ..=((x1 / (step * unit_x)).ceil() as i32);
+                for row in rows {
+                    let y = f64::from(row) * step * unit_y;
+                    for column in columns.clone() {
+                        if (row + column).rem_euclid(2) != 0 {
+                            continue;
+                        }
+                        let x = f64::from(column) * step * unit_x;
+                        builder.move_to(Point::new(x, y));
+                        builder.line_to(Point::new(x + step * unit_x, y));
+                    }
+                }
+            }
+            51 | 52 => {
+                diagonal(&mut builder, 4.0 * unit_x, true);
+                diagonal(&mut builder, 4.0 * unit_x, false);
+            }
             _ => unreachable!(),
         }
         let path = builder.into_path();
@@ -607,6 +752,7 @@ impl EmfPlus {
                 paint: Paint::Color(foreground),
                 style: StrokeStyle {
                     width,
+                    dash,
                     ..StrokeStyle::default()
                 },
             };
