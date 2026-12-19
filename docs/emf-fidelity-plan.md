@@ -62,7 +62,7 @@ media.
 | EMF+ DrawString | No record hit in the current EMF set |
 | EMF+ containers | No BeginContainer/EndContainer record hit |
 | Texture brushes | 242 texture-brush object records are present; the one forced fallback (VI5M image19) still renders content through its legacy records |
-| WMF | All 20 files parse; three files report one skipped legacy record each, not yet classified |
+| WMF | All 20 files parse; three files (GMK image6, IXZ image6, VRX image32) contain `SetMapMode(MM_ANISOTROPIC)` records, now recognised without a skip; no other WMF records are skipped |
 
 The inventory found one real P0 crash in the deliverable corpus: GMK image18
 contained a path with more than 4,096 decoded points and panicked in
@@ -250,7 +250,9 @@ than a setting.
   whole-stream fallback containment is complete;
 - EMF+ custom start/end caps;
 - exact complex hatch patterns;
-- remaining legacy/WMF coverage not represented in the sample inventory;
+- remaining legacy/WMF coverage not represented in the sample inventory
+  (`SetMapMode(MM_ANISOTROPIC)` is now recognised; other WMF map modes remain
+  explicit skips);
 - geometric `ExtCreatePen` width classification and any per-width scaling rule
   (the cosmetic pen class is fixed in P1.2);
 - font-aware recovery of glyph-index text using a caller-provided font/cmap
