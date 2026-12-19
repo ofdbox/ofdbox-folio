@@ -26,14 +26,15 @@ field is not a sufficient reason.
 
 ## Current baseline
 
-- Baseline: post-PR #38, `main` at `f2aa62721e6ee3e5d99d62d7b7d9414f78b4d13f`.
-- Sample corpus: 13 presentations containing 27 EMF metafiles.
+- Final deliverable baseline: `main` at
+  `fbf546c6bf32ae9662b581c349df0a496ee948ca`, refreshed on 2026-12-20.
+- Sample corpus: 13 presentations containing 39 EMF and 20 WMF media files.
 - Reference comparisons are made with
   `scripts/pptx-compare.ps1`; HOU4 page 2 and VI5M page 26 are the current
   EMF-focused regression pages.
 - Current known EMF-focused MAE baselines:
-  - HOU4 page 2: about 10.25
-  - VI5M page 26: about 4.05
+  - HOU4 page 2: about 10.37
+  - VI5M page 26: about 4.01
 - Many recent EMF+ readers have synthetic fixtures but no matching record in
   the current sample corpus. They must not be treated as sample-validated until
   a real page exercises them.
@@ -172,6 +173,21 @@ After the priority work:
 
 This is a release gate, not an optional polish task.
 
+Status: refreshed and validated on 2026-12-20 from `main`
+`fbf546c6bf32ae9662b581c349df0a496ee948ca`.
+
+- 13 OFD files, the CSV and the 14-entry zip were published under
+  `D:\OFDBox-Workspace\OFD文件\`.
+- Every conversion succeeded; 13 OFDs opened for PDF conversion, all page
+  counts matched, and 309 of 309 pages rendered to PNG without error.
+- All 13 decks were diffed against the Office reference renders. HOU4 page 2
+  MAE is 10.37 and VI5M page 26 is 4.01.
+- Compared with the previous package, IXZ, HOU4 and VI5M changed in size
+  (1,361,145 -> 1,369,246; 2,137,271 -> 2,176,816; 3,127,341 -> 3,284,390
+  bytes); the other ten OFDs are byte-identical. These three decks contain the
+  metafile records affected by the cumulative EMF+ fallback and legacy clipping
+  fixes.
+
 ## P1 — clearly wrong structure, clipping or geometry
 
 ### P1.1 — Complete clipping correctness
@@ -283,4 +299,4 @@ prioritized above decoration if they occur in the target decks:
 - [x] Clipping correctness resolved for observed sample hits; legacy OR/XOR
       over an existing clip remains explicit backlog.
 - [ ] Legacy pen-width scaling resolved.
-- [ ] Final deliverables refreshed and validated.
+- [x] Final deliverables refreshed and validated.
