@@ -700,6 +700,49 @@ fn emf_plus_pie_and_arc_records_draw_their_wedges() {
 }
 
 #[test]
+fn emf_plus_relative_point_arrays_are_decoded() {
+    let header = plus_record(
+        0x4001,
+        1,
+        &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+    );
+    let mut polygon = Vec::new();
+    polygon.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    polygon.extend_from_slice(&3_u32.to_le_bytes());
+    polygon.extend_from_slice(&[0x0A, 0x14, 0x7F, 0x7E, 0x05, 0x05]);
+    let stream = plus_comment(&[header.clone(), plus_record(0x400C, 0x8800, &polygon)]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let polygon_shape = shape(&picture.items[0]);
+    let bounds = path(polygon_shape)
+        .bounds()
+        .expect("the polygon has bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (9.0, 18.0, 5.0, 5.0)
+    );
+
+    let mut closed = Vec::new();
+    closed.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    closed.extend_from_slice(&0.0_f32.to_le_bytes());
+    closed.extend_from_slice(&4_u32.to_le_bytes());
+    closed.extend_from_slice(&[0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x0A, 0x00, 0x76]);
+    let stream = plus_comment(&[header, plus_record(0x4016, 0x8800, &closed)]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let closed_shape = shape(&picture.items[0]);
+    assert_eq!(
+        closed_shape.fill,
+        Some(Paint::Color(Rgba::new(255, 0, 0, 255)))
+    );
+    let bounds = path(closed_shape)
+        .bounds()
+        .expect("the closed curve has bounds");
+    assert!(bounds.x >= 10.0 && bounds.y >= 10.0);
+    assert!(bounds.x + bounds.width <= 20.001 && bounds.y + bounds.height <= 20.001);
+}
+
+#[test]
 fn emf_plus_curve_and_bezier_records_render_paths() {
     let header = plus_record(
         0x4001,
