@@ -586,6 +586,8 @@ impl Emf<'_> {
             }
             83 => self.text_record(record, false),
             84 => self.text_record(record, true),
+            96 => self.poly_text_record(record, false),
+            97 => self.poly_text_record(record, true),
             108 => self.small_text_record(record),
             2 => {
                 // PolyBezier (32-bit points)
@@ -786,11 +788,15 @@ impl Emf<'_> {
     }
 
     fn text_record(&mut self, record: &[u8], wide: bool) {
-        // EmrText: reference point at +36, character count at +44, string at
-        // +48, options at +52, Dx offsets at +72.
-        let count = u32_at(record, 44) as usize;
-        let string_at = u32_at(record, 48) as usize;
-        let options = u32_at(record, 52);
+        self.text_record_at(record, 36, wide);
+    }
+
+    fn text_record_at(&mut self, record: &[u8], base: usize, wide: bool) {
+        // EmrText: reference point at +0, character count at +8, string at
+        // +12, options at +16, rectangle at +20, Dx offsets at +36.
+        let count = u32_at(record, base + 8) as usize;
+        let string_at = u32_at(record, base + 12) as usize;
+        let options = u32_at(record, base + 16);
         // ETO_GLYPH_INDEX: the string holds glyph indices, not characters.
         if options & 0x10 != 0 || count == 0 || string_at == 0 {
             self.canvas.skip();
@@ -813,7 +819,10 @@ impl Emf<'_> {
                 .map(|bytes| bytes.iter().map(|byte| char::from(*byte)).collect())
                 .unwrap_or_default()
         };
-        let reference = Point::new(f64::from(i32_at(record, 36)), f64::from(i32_at(record, 40)));
+        let reference = Point::new(
+            f64::from(i32_at(record, base)),
+            f64::from(i32_at(record, base + 4)),
+        );
         let height = self.dc.font.height;
         let em = if height < 0.0 {
             -height
@@ -837,10 +846,10 @@ impl Emf<'_> {
         let rotation = -(self.dc.font.escapement * 0.1).to_radians();
         let mapping = self.transform();
         let bounds = Rect::new(
-            f64::from(i32_at(record, 56)),
-            f64::from(i32_at(record, 60)),
-            f64::from(i32_at(record, 64) - i32_at(record, 56)),
-            f64::from(i32_at(record, 68) - i32_at(record, 60)),
+            f64::from(i32_at(record, base + 20)),
+            f64::from(i32_at(record, base + 24)),
+            f64::from(i32_at(record, base + 28) - i32_at(record, base + 20)),
+            f64::from(i32_at(record, base + 32) - i32_at(record, base + 24)),
         );
         let bounded = bounds.width > 0.0 && bounds.height > 0.0;
         if options & 0x2 != 0 && bounded {
@@ -863,7 +872,7 @@ impl Emf<'_> {
         if let Some(clip) = &clip {
             self.canvas.begin_clip(Arc::clone(clip));
         }
-        let dx_at = u32_at(record, 72) as usize;
+        let dx_at = u32_at(record, base + 36) as usize;
         let mut advances = Vec::new();
         if dx_at > 0
             && count > 0
@@ -935,6 +944,20 @@ impl Emf<'_> {
         self.canvas.text(&line, mapping);
         if clip.is_some() {
             self.canvas.end_clip();
+        }
+    }
+
+    fn poly_text_record(&mut self, record: &[u8], wide: bool) {
+        // Header: bounds (16), graphics mode, ex/ey scale and cStrings at +36.
+        // Each EmrText is 40 bytes and its string/Dx offsets are relative to
+        // the record start.
+        let count = u32_at(record, 36) as usize;
+        for index in 0..count.min(4096) {
+            let base = 40 + index * 40;
+            if base + 40 > record.len() {
+                break;
+            }
+            self.text_record_at(record, base, wide);
         }
     }
 

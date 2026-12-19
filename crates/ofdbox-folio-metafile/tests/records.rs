@@ -438,6 +438,79 @@ fn small_text_records_support_unicode_small_chars_and_missing_bounds() {
     assert_eq!(run.text, "Hi");
 }
 
+fn poly_text(first: (Point, &str), second: (Point, &str)) -> Vec<u8> {
+    let first_units: Vec<u16> = first.1.encode_utf16().collect();
+    let second_units: Vec<u16> = second.1.encode_utf16().collect();
+    let first_at = 120_usize;
+    let second_at = (first_at + first_units.len() * 2 + 3) & !3;
+    let size = second_at + second_units.len() * 2;
+    let mut record = vec![0_u8; size];
+    record[0..4].copy_from_slice(&97_u32.to_le_bytes());
+    record[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    record[24..28].copy_from_slice(&1_u32.to_le_bytes());
+    record[28..32].copy_from_slice(&1.0_f32.to_le_bytes());
+    record[32..36].copy_from_slice(&1.0_f32.to_le_bytes());
+    record[36..40].copy_from_slice(&2_u32.to_le_bytes());
+    for (index, (reference, units, string_at)) in [
+        (first.0, &first_units, first_at),
+        (second.0, &second_units, second_at),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = 40 + index * 40;
+        record[base..base + 4].copy_from_slice(&(reference.x as i32).to_le_bytes());
+        record[base + 4..base + 8].copy_from_slice(&(reference.y as i32).to_le_bytes());
+        record[base + 8..base + 12].copy_from_slice(&(units.len() as u32).to_le_bytes());
+        record[base + 12..base + 16].copy_from_slice(&(string_at as u32).to_le_bytes());
+        for (offset, unit) in units.iter().enumerate() {
+            record[string_at + offset * 2..string_at + offset * 2 + 2]
+                .copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    record
+}
+
+#[test]
+fn poly_text_records_emit_each_emr_text() {
+    let select = record(37, &[0]);
+    let colour = record(24, &[0x00FF_0000_i32]);
+    let (picture, _) = read(&emf(&[
+        font("Calibri"),
+        select,
+        colour,
+        poly_text(
+            (Point::new(5.0, 15.0), "One"),
+            (Point::new(5.0, 30.0), "Two"),
+        ),
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 2);
+    let mut texts = Vec::new();
+    for item in &picture.items {
+        let paragraph = paragraph(shape(item));
+        let Inline::Text(run) = &paragraph.runs[0] else {
+            panic!("expected a text run");
+        };
+        texts.push(run.text.clone());
+    }
+    assert_eq!(texts, ["One", "Two"]);
+    assert_eq!(
+        (
+            item_transform(&picture.items[0]).e,
+            item_transform(&picture.items[0]).f
+        ),
+        (5.0, 15.0)
+    );
+    assert_eq!(
+        (
+            item_transform(&picture.items[1]).e,
+            item_transform(&picture.items[1]).f
+        ),
+        (5.0, 30.0)
+    );
+}
+
 #[test]
 fn bytes_that_are_neither_emf_nor_wmf_are_rejected() {
     assert!(!ofdbox_folio_metafile::is_metafile(b"not a metafile"));
