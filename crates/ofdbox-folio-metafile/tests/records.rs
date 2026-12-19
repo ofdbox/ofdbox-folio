@@ -175,6 +175,61 @@ fn a_rectangle_uses_the_selected_brush_and_pen() {
 }
 
 #[test]
+fn legacy_select_clip_path_uses_the_current_path_bracket() {
+    let point = |x: i32, y: i32| ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+    let path = [
+        record(59, &[]),
+        record(
+            86,
+            &[
+                0,
+                0,
+                0,
+                0,
+                4,
+                point(10, 10),
+                point(30, 10),
+                point(30, 30),
+                point(10, 30),
+            ],
+        ),
+        record(60, &[]),
+    ];
+    let mut records = path.to_vec();
+    records.push(record(67, &[5]));
+    records.push(record(43, &[0, 0, 50, 50]));
+    records.push(eof());
+    let (picture, _) = read(&emf(&records));
+    assert_eq!(picture.items.len(), 1);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the selected path clip group");
+    };
+    let clip = group.clip.as_ref().expect("the path is the clip");
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (10.0, 10.0, 20.0, 20.0)
+    );
+
+    let mut records = path.to_vec();
+    records.push(record(67, &[4]));
+    records.push(record(43, &[0, 0, 50, 50]));
+    records.push(eof());
+    let (picture, _) = read(&emf(&records));
+    assert_eq!(picture.items.len(), 1);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the excluded path clip group");
+    };
+    let clip = group.clip.as_ref().expect("the path is excluded");
+    assert_eq!(clip.rule, FillRule::EvenOdd);
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, 0.0, 100.0, 100.0)
+    );
+}
+
+#[test]
 fn legacy_clip_records_intersect_exclude_offset_and_restore() {
     let rectangle = record(43, &[10, 20, 30, 40]);
     let (picture, _) = read(&emf(&[

@@ -443,8 +443,9 @@ impl Emf<'_> {
             58 => self.dc.miter_limit = f64::from(f32_at(record, 8)),
             // GDICOMMENT, the palette records and the drawing mode settings
             // carry nothing this reader needs to draw with.
-            13 | 16 | 18 | 20 | 21 | 23 | 26 | 48 | 49 | 50 | 51 | 52 | 57 | 65 | 66 | 67 | 70
-            | 75 | 98 | 115 => {}
+            13 | 16 | 18 | 20 | 21 | 23 | 26 | 48 | 49 | 50 | 51 | 52 | 57 | 65 | 66 | 70 | 75
+            | 98 | 115 => {}
+            67 => self.select_clip_path(u32_at(record, 8)),
             68 => {
                 // AbortPath
                 self.in_path = false;
@@ -1017,6 +1018,38 @@ impl Emf<'_> {
         }
     }
 
+    fn select_clip_path(&mut self, mode: u32) {
+        let path = std::mem::replace(&mut self.path, PathBuilder::new()).into_path();
+        if path.is_empty() {
+            return;
+        }
+        let page_path = map_path(&path, self.transform());
+        let clip = Arc::new(Clip {
+            path: Arc::new(page_path),
+            rule: self.rule(),
+        });
+        match mode {
+            1 => self.dc.clips.push(clip),
+            4 => self.dc.clips.push(self.legacy_complement_clip(&clip)),
+            5 => {
+                self.dc.clips.clear();
+                self.dc.clips.push(clip);
+            }
+            2 if self.dc.clips.is_empty() => self.dc.clips.push(clip),
+            3 if self.dc.clips.is_empty() => {
+                self.dc.clips.push(self.legacy_complement_clip(&clip));
+            }
+            2 | 3 => {
+                // Union/XOR with an existing clip cannot be represented as a
+                // stack of intersection clips.
+                self.canvas.skip();
+                return;
+            }
+            _ => return,
+        }
+        self.reopen_clips();
+    }
+
     fn reopen_clips(&mut self) {
         let clips = self.dc.clips.clone();
         self.canvas.reset_clip();
@@ -1247,6 +1280,38 @@ fn legacy_rect(record: &[u8]) -> Rect {
     let right = f64::from(i32_at(record, 16));
     let bottom = f64::from(i32_at(record, 20));
     Rect::new(left, top, right - left, bottom - top)
+}
+
+fn map_path(path: &Path, mapping: Matrix) -> Path {
+    let mut builder = PathBuilder::new();
+    for segment in path.segments() {
+        match *segment {
+            PathSegment::MoveTo(point) => {
+                builder.move_to(mapping.transform_point(point));
+            }
+            PathSegment::LineTo(point) => {
+                builder.line_to(mapping.transform_point(point));
+            }
+            PathSegment::QuadTo(control, end) => {
+                builder.quad_to(
+                    mapping.transform_point(control),
+                    mapping.transform_point(end),
+                );
+            }
+            PathSegment::CubicTo(control_a, control_b, end) => {
+                builder.cubic_to(
+                    mapping.transform_point(control_a),
+                    mapping.transform_point(control_b),
+                    mapping.transform_point(end),
+                );
+            }
+            PathSegment::Close => {
+                builder.close();
+            }
+            _ => {}
+        }
+    }
+    builder.into_path()
 }
 
 fn offset_path(path: &Path, dx: f64, dy: f64) -> Path {
