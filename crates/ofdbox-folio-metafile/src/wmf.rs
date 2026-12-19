@@ -243,6 +243,13 @@ impl Wmf<'_> {
 
     fn record(&mut self, function: u16, params: &[u8]) {
         match function {
+            0x0103 => {
+                // MM_ANISOTROPIC is the mapping implemented by the
+                // window/viewport extents; other modes stay explicit skips.
+                if u16_at(params, 0) != 8 {
+                    self.canvas.skip();
+                }
+            }
             0x020B => {
                 // SetWindowOrg: Y then X
                 self.dc.win_org = (f64::from(i16_at(params, 2)), f64::from(i16_at(params, 0)));

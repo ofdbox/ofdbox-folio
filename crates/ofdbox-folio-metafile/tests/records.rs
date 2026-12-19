@@ -823,6 +823,7 @@ fn a_wmf_polygon_uses_its_brush_and_the_placeable_frame() {
         wmf_words(0x0000, &[]),
     ]));
     assert_eq!((picture.width, picture.height), (5.08, 2.54));
+    assert_eq!(picture.skipped, 0);
     assert_eq!(picture.items.len(), 1);
     let shape = shape(&picture.items[0]);
     assert_eq!(shape.fill, Some(Paint::Color(Rgba::new(0, 0, 255, 255))));
@@ -833,6 +834,16 @@ fn a_wmf_polygon_uses_its_brush_and_the_placeable_frame() {
         (bounds.x, bounds.y, bounds.width, bounds.height),
         (0.0, 0.0, 200.0, 100.0)
     );
+}
+
+#[test]
+fn a_wmf_unsupported_map_mode_is_an_explicit_skip() {
+    let (picture, _) = read(&wmf(&[
+        wmf_words(0x0103, &[1]), // SetMapMode(MM_TEXT)
+        wmf_words(0x0000, &[]),
+    ]));
+    assert!(picture.items.is_empty());
+    assert_eq!(picture.skipped, 1);
 }
 
 #[test]
