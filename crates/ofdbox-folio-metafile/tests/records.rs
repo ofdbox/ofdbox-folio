@@ -802,6 +802,115 @@ fn plus_comment(records: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[test]
+fn emf_plus_texture_brush_tiles_a_bitmap() {
+    let mut image = vec![0x02, 0x10, 0xC0, 0xDB];
+    image.extend_from_slice(&1_u32.to_le_bytes());
+    image.extend_from_slice(&[0_u8; 16]);
+    image.extend_from_slice(&1_u32.to_le_bytes());
+    image.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    image.extend_from_slice(&13_u32.to_be_bytes());
+    image.extend_from_slice(b"IHDR");
+    image.extend_from_slice(&2_u32.to_be_bytes());
+    image.extend_from_slice(&2_u32.to_be_bytes());
+    image.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let mut object = vec![0x02, 0x10, 0xC0, 0xDB];
+    object.extend_from_slice(&2_u32.to_le_bytes());
+    object.extend_from_slice(&0_u32.to_le_bytes());
+    object.extend_from_slice(&0_u32.to_le_bytes());
+    object.extend_from_slice(&image);
+    let mut rects = Vec::new();
+    rects.extend_from_slice(&1_u32.to_le_bytes());
+    rects.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 5.0, 5.0] {
+        rects.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0101, &object),
+        plus_record(0x400A, 0x0000, &rects),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let ComposedItem::Group(clip) = &picture.items[0] else {
+        panic!("expected the texture clip group");
+    };
+    let bounds = clip
+        .clip
+        .as_ref()
+        .and_then(|clip| clip.path.bounds())
+        .expect("texture clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (-0.5, -0.5, 5.0, 5.0)
+    );
+    assert_eq!(clip.children.len(), 9);
+    let mut asset = None;
+    for item in &clip.children {
+        let ComposedItem::Image(image) = item else {
+            panic!("expected a texture tile");
+        };
+        assert_eq!((image.rect.width, image.rect.height), (2.0, 2.0));
+        asset = Some(asset.unwrap_or(image.asset));
+        assert_eq!(Some(image.asset), asset);
+    }
+    let ComposedItem::Image(first) = &clip.children[0] else {
+        panic!("expected a texture tile");
+    };
+    assert_eq!(
+        (first.transform.a, first.transform.e, first.transform.f),
+        (1.0, -0.5, -0.5)
+    );
+    let ComposedItem::Image(second) = &clip.children[1] else {
+        panic!("expected a texture tile");
+    };
+    assert_eq!(
+        (second.transform.a, second.transform.e, second.transform.f),
+        (1.0, 1.5, -0.5)
+    );
+}
+
+#[test]
+fn emf_plus_texture_brush_falls_back_when_the_stream_uses_get_dc() {
+    let mut image = vec![0x02, 0x10, 0xC0, 0xDB];
+    image.extend_from_slice(&1_u32.to_le_bytes());
+    image.extend_from_slice(&[0_u8; 16]);
+    image.extend_from_slice(&1_u32.to_le_bytes());
+    image.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    image.extend_from_slice(&13_u32.to_be_bytes());
+    image.extend_from_slice(b"IHDR");
+    image.extend_from_slice(&2_u32.to_be_bytes());
+    image.extend_from_slice(&2_u32.to_be_bytes());
+    image.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let mut object = vec![0x02, 0x10, 0xC0, 0xDB];
+    object.extend_from_slice(&2_u32.to_le_bytes());
+    object.extend_from_slice(&0_u32.to_le_bytes());
+    object.extend_from_slice(&0_u32.to_le_bytes());
+    object.extend_from_slice(&image);
+    let mut rects = Vec::new();
+    rects.extend_from_slice(&1_u32.to_le_bytes());
+    rects.extend_from_slice(&1_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 5.0, 5.0] {
+        rects.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4004, 0, &[]),
+        plus_record(0x4008, 0x0101, &object),
+        plus_record(0x400A, 0x0000, &rects),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert!(picture.diagnostics.emf_plus_fallback);
+}
+
+#[test]
 fn emf_plus_hatch_brush_fills_its_rectangles() {
     let mut object = Vec::new();
     object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);

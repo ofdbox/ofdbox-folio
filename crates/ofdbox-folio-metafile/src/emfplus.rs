@@ -89,7 +89,6 @@ enum PlusImageData {
     },
 }
 
-#[derive(Clone, Copy)]
 enum BrushStyle {
     Solid(Rgba),
     Hatch {
@@ -97,6 +96,12 @@ enum BrushStyle {
         foreground: Rgba,
         background: Rgba,
     },
+    Texture(PlusTexture),
+}
+
+struct PlusTexture {
+    image: PlusImage,
+    wrap: u32,
 }
 
 struct PlusImage {
@@ -178,6 +183,7 @@ impl EmfPlus {
 
     /// Whether the EMF+ stream only uses records this renderer reproduces.
     pub(crate) fn supported(data: &[u8]) -> bool {
+        let fallback_texture = Self::has_getdc_fallback(data);
         let mut found = false;
         let mut position = (u32_at(data, 4) as usize).clamp(88, data.len());
         while position + 8 <= data.len() {
@@ -193,7 +199,7 @@ impl EmfPlus {
                 let record = &data[position..position + size];
                 if let Some(payload) = comment_payload(record) {
                     found = true;
-                    if !Self::comment_supported(payload) {
+                    if !Self::comment_supported(payload, fallback_texture) {
                         return false;
                     }
                 }
@@ -203,7 +209,43 @@ impl EmfPlus {
         found
     }
 
-    fn comment_supported(payload: &[u8]) -> bool {
+    /// An EMF+ stream with `GetDC` records switches to legacy GDI drawing
+    /// for its fallback segments. Texture brushes in such streams stay on
+    /// the legacy playback path for compatibility with PowerPoint's output.
+    fn has_getdc_fallback(data: &[u8]) -> bool {
+        let mut position = (u32_at(data, 4) as usize).clamp(88, data.len());
+        while position + 8 <= data.len() {
+            let kind = u32_at(data, position);
+            let size = u32_at(data, position + 4) as usize;
+            if size < 8 || position + size > data.len() {
+                break;
+            }
+            if kind == 14 {
+                break;
+            }
+            if kind == 70 {
+                let record = &data[position..position + size];
+                if let Some(payload) = comment_payload(record) {
+                    let mut inner = 0;
+                    while inner + 12 <= payload.len() {
+                        let record_kind = u16::from_le_bytes([payload[inner], payload[inner + 1]]);
+                        let record_size = u32_at(payload, inner + 4) as usize;
+                        if record_size < 12 || inner + record_size > payload.len() {
+                            break;
+                        }
+                        if record_kind == 0x4004 {
+                            return true;
+                        }
+                        inner += record_size;
+                    }
+                }
+            }
+            position += size;
+        }
+        false
+    }
+
+    fn comment_supported(payload: &[u8], fallback_texture: bool) -> bool {
         let mut position = 0;
         while position + 12 <= payload.len() {
             let kind = u16::from_le_bytes([payload[position], payload[position + 1]]);
@@ -232,9 +274,15 @@ impl EmfPlus {
                         return false;
                     }
                     if object_type == 1 {
-                        // Only solid and hatch brushes are reproduced.
+                        // Solid, hatch and simple bitmap texture brushes are
+                        // reproduced; transformed textures stay on legacy.
                         let brush_type = u32_at(data, 4);
-                        if brush_type > 1 {
+                        if brush_type > 2 {
+                            return false;
+                        }
+                        if brush_type == 2
+                            && (fallback_texture || parse_texture_brush(data).is_none())
+                        {
                             return false;
                         }
                     }
@@ -808,6 +856,129 @@ impl EmfPlus {
         }
     }
 
+    fn texture(&self, value: u32) -> Option<&PlusTexture> {
+        match self.objects.get(&(value as u8)) {
+            Some(Object::Brush(Some(BrushStyle::Texture(texture)))) => Some(texture),
+            _ => None,
+        }
+    }
+
+    fn fill_path_style(
+        &self,
+        local: Path,
+        fill: Option<Rgba>,
+        hatch: Option<(u32, Rgba, Rgba)>,
+        texture: Option<&PlusTexture>,
+        rule: FillRule,
+        canvas: &mut Canvas,
+    ) {
+        let transform = self.transform();
+        if let Some(texture) = texture
+            && self.fill_texture_path(local.clone(), texture, rule, transform, canvas)
+        {
+            return;
+        }
+        if let Some((style, foreground, background)) = hatch
+            && self.fill_hatch_path(
+                local.clone(),
+                style,
+                foreground,
+                background,
+                transform,
+                canvas,
+            )
+        {
+            return;
+        }
+        if let Some(fill) = fill {
+            canvas.path(local, transform, Some(fill), None, rule);
+        }
+    }
+
+    /// Fill one path by tiling a bitmap texture. Only the immediate tiling
+    /// and four flip modes plus Clamp are reproduced.
+    fn fill_texture_path(
+        &self,
+        local: Path,
+        texture: &PlusTexture,
+        rule: FillRule,
+        transform: Matrix,
+        canvas: &mut Canvas,
+    ) -> bool {
+        let PlusImageData::Bitmap {
+            format,
+            encoded,
+            width,
+            height,
+        } = &texture.image.data
+        else {
+            return false;
+        };
+        if *width == 0 || *height == 0 {
+            return false;
+        }
+        let Some(bounds) = local.bounds() else {
+            return true;
+        };
+        let Some(page_path) = self.transformed_path(&local) else {
+            return false;
+        };
+        let tile_width = f64::from(*width);
+        let tile_height = f64::from(*height);
+        let mut placements = Vec::new();
+        let start_x = (bounds.x / tile_width).floor();
+        let end_x = (bounds.right() / tile_width).ceil();
+        let start_y = (bounds.y / tile_height).floor();
+        let end_y = (bounds.bottom() / tile_height).ceil();
+        let columns = (end_x - start_x).max(0.0) as usize;
+        let rows = (end_y - start_y).max(0.0) as usize;
+        if columns.saturating_mul(rows) > 4096 {
+            return false;
+        }
+        for row in 0..rows {
+            for column in 0..columns {
+                let tile_x = (start_x + column as f64) * tile_width;
+                let tile_y = (start_y + row as f64) * tile_height;
+                let column_index = start_x.floor() as i64 + column as i64;
+                let row_index = start_y.floor() as i64 + row as i64;
+                let flip_x =
+                    (texture.wrap == 1 || texture.wrap == 3) && column_index.rem_euclid(2) != 0;
+                let flip_y =
+                    (texture.wrap == 2 || texture.wrap == 3) && row_index.rem_euclid(2) != 0;
+                let (sx, origin_x) = if flip_x {
+                    (-1.0, tile_x + tile_width)
+                } else {
+                    (1.0, tile_x)
+                };
+                let (sy, origin_y) = if flip_y {
+                    (-1.0, tile_y + tile_height)
+                } else {
+                    (1.0, tile_y)
+                };
+                placements.push((
+                    Rect::new(0.0, 0.0, tile_width, tile_height),
+                    Matrix::new(
+                        transform.a * sx,
+                        transform.b * sx,
+                        transform.c * sy,
+                        transform.d * sy,
+                        transform.a * origin_x + transform.c * origin_y + transform.e,
+                        transform.b * origin_x + transform.d * origin_y + transform.f,
+                    ),
+                ));
+            }
+        }
+        let clip = Arc::new(Clip {
+            path: Arc::new(page_path),
+            rule,
+        });
+        canvas.begin_clip(clip);
+        let asset = ImageAsset::new(*format, Arc::clone(encoded), *width, *height);
+        canvas.image_tiles(asset, placements);
+        canvas.end_clip();
+        true
+    }
+
     fn hatch(&self, value: u32) -> Option<(u32, Rgba, Rgba)> {
         match self.objects.get(&(value as u8)) {
             Some(Object::Brush(Some(BrushStyle::Hatch {
@@ -1231,29 +1402,27 @@ impl EmfPlus {
                 } else {
                     self.hatch(u32_at(data, 0))
                 };
+                let texture = if inline {
+                    None
+                } else {
+                    self.texture(u32_at(data, 0))
+                };
                 let count = u32_at(data, 4) as usize;
                 let compressed = flags & 0x4000 != 0;
                 let mut offset = 8;
-                let transform = self.transform();
                 for _ in 0..count.min(4096) {
                     let Some((rect, next)) = rect_at(data, offset, compressed) else {
                         break;
                     };
                     offset = next;
-                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                        self.fill_hatch_path(
-                            rect_path(rect),
-                            style,
-                            foreground,
-                            background,
-                            transform,
-                            canvas,
-                        )
-                    });
-                    if !hatched && let Some(fill) = brush {
-                        let path = rect_path(rect);
-                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
-                    }
+                    self.fill_path_style(
+                        rect_path(rect),
+                        brush,
+                        hatch,
+                        texture,
+                        FillRule::NonZero,
+                        canvas,
+                    );
                 }
             }
             0x400B => {
@@ -1287,25 +1456,17 @@ impl EmfPlus {
                 } else {
                     self.hatch(u32_at(data, 0))
                 };
+                let texture = if inline {
+                    None
+                } else {
+                    self.texture(u32_at(data, 0))
+                };
                 let count = u32_at(data, 4) as usize;
                 let points = points_at_flags(data, 8, count.min(1_000_000), u32::from(flags))
                     .map(|(points, _)| points)
                     .unwrap_or_default();
                 let path = polygon_path(&points, true);
-                let transform = self.transform();
-                let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                    self.fill_hatch_path(
-                        path.clone(),
-                        style,
-                        foreground,
-                        background,
-                        transform,
-                        canvas,
-                    )
-                });
-                if !hatched && let Some(fill) = brush {
-                    canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
-                }
+                self.fill_path_style(path, brush, hatch, texture, FillRule::NonZero, canvas);
             }
             0x400D => {
                 // DrawLines
@@ -1338,23 +1499,15 @@ impl EmfPlus {
                 } else {
                     self.hatch(u32_at(data, 0))
                 };
+                let texture = if inline {
+                    None
+                } else {
+                    self.texture(u32_at(data, 0))
+                };
                 let compressed = flags & 0x4000 != 0;
                 if let Some((rect, _)) = rect_at(data, 4, compressed) {
                     let path = ellipse_path(rect);
-                    let transform = self.transform();
-                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                        self.fill_hatch_path(
-                            path.clone(),
-                            style,
-                            foreground,
-                            background,
-                            transform,
-                            canvas,
-                        )
-                    });
-                    if !hatched && let Some(fill) = brush {
-                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
-                    }
+                    self.fill_path_style(path, brush, hatch, texture, FillRule::NonZero, canvas);
                 }
             }
             0x400F => {
@@ -1387,25 +1540,17 @@ impl EmfPlus {
                 } else {
                     self.hatch(u32_at(data, 0))
                 };
+                let texture = if inline {
+                    None
+                } else {
+                    self.texture(u32_at(data, 0))
+                };
                 let compressed = flags & 0x4000 != 0;
                 if let Some((rect, _)) = rect_at(data, 12, compressed) {
                     let start = f64::from(f32_at(data, 4));
                     let sweep = f64::from(f32_at(data, 8));
                     let path = pie_arc_path(rect, start, sweep, true);
-                    let transform = self.transform();
-                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                        self.fill_hatch_path(
-                            path.clone(),
-                            style,
-                            foreground,
-                            background,
-                            transform,
-                            canvas,
-                        )
-                    });
-                    if !hatched && let Some(fill) = brush {
-                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
-                    }
+                    self.fill_path_style(path, brush, hatch, texture, FillRule::NonZero, canvas);
                 }
             }
             0x4011 | 0x4012 => {
@@ -1440,6 +1585,11 @@ impl EmfPlus {
                 } else {
                     self.hatch(u32_at(data, 0))
                 };
+                let texture = if inline {
+                    None
+                } else {
+                    self.texture(u32_at(data, 0))
+                };
                 let tension = f64::from(f32_at(data, 4));
                 let count = u32_at(data, 8) as usize;
                 if count >= 3 {
@@ -1452,20 +1602,7 @@ impl EmfPlus {
                     } else {
                         FillRule::EvenOdd
                     };
-                    let transform = self.transform();
-                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                        self.fill_hatch_path(
-                            path.clone(),
-                            style,
-                            foreground,
-                            background,
-                            transform,
-                            canvas,
-                        )
-                    });
-                    if !hatched && let Some(fill) = brush {
-                        canvas.path(path, transform, Some(fill), None, rule);
-                    }
+                    self.fill_path_style(path, brush, hatch, texture, rule, canvas);
                 }
             }
             0x4017 => {
@@ -1549,9 +1686,13 @@ impl EmfPlus {
                 } else {
                     self.hatch(u32_at(data, 0))
                 };
+                let texture = if inline {
+                    None
+                } else {
+                    self.texture(u32_at(data, 0))
+                };
                 if let Some(Object::Region(Some(region))) = self.objects.get(&region_id) {
                     let terms = region_terms(region, false);
-                    let transform = self.transform();
                     let (width, height) =
                         (self.page_extent.0.max(1.0), self.page_extent.1.max(1.0));
                     let page = rect_path(Rect::new(0.0, 0.0, width, height));
@@ -1581,19 +1722,14 @@ impl EmfPlus {
                         let base = base_index
                             .map(|index| term[index].0.clone())
                             .unwrap_or_else(|| page.clone());
-                        let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                            self.fill_hatch_path(
-                                base.clone(),
-                                style,
-                                foreground,
-                                background,
-                                transform,
-                                canvas,
-                            )
-                        });
-                        if !hatched && let Some(fill) = brush {
-                            canvas.path(base, transform, Some(fill), None, FillRule::NonZero);
-                        }
+                        self.fill_path_style(
+                            base,
+                            brush,
+                            hatch,
+                            texture,
+                            FillRule::NonZero,
+                            canvas,
+                        );
                         for _ in &clips {
                             canvas.end_clip();
                         }
@@ -1617,22 +1753,14 @@ impl EmfPlus {
                 } else {
                     self.hatch(u32_at(data, 0))
                 };
+                let texture = if inline {
+                    None
+                } else {
+                    self.texture(u32_at(data, 0))
+                };
                 if let Some(path) = self.path(u32::from(path_id)) {
                     let path = path.clone();
-                    let transform = self.transform();
-                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                        self.fill_hatch_path(
-                            path.clone(),
-                            style,
-                            foreground,
-                            background,
-                            transform,
-                            canvas,
-                        )
-                    });
-                    if !hatched && let Some(fill) = fill {
-                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
-                    }
+                    self.fill_path_style(path, fill, hatch, texture, FillRule::NonZero, canvas);
                 }
             }
             0x4015 => {
@@ -1878,6 +2006,10 @@ impl EmfPlus {
                         foreground: argb(u32_at(data, 12)),
                         background: argb(u32_at(data, 16)),
                     })),
+                    2 => match parse_texture_brush(data) {
+                        Some(texture) => Object::Brush(Some(BrushStyle::Texture(texture))),
+                        None => Object::Brush(None),
+                    },
                     _ => Object::Brush(None),
                 }
             }
@@ -2115,6 +2247,27 @@ fn parse_string_format(data: &[u8]) -> PlusFormat {
         alignment: u32_at(data, 12),
         line_alignment: u32_at(data, 16),
     }
+}
+
+fn parse_texture_brush(data: &[u8]) -> Option<PlusTexture> {
+    if data.len() < 16 || u32_at(data, 4) != 2 {
+        return None;
+    }
+    let flags = u32_at(data, 8);
+    // Transformed textures and device-space textures remain on the legacy
+    // path; their tiling coordinates need the full brush matrix semantics.
+    if flags & 0x2 != 0 || flags & 0x100 != 0 {
+        return None;
+    }
+    let wrap = u32_at(data, 12);
+    if wrap > 3 {
+        return None;
+    }
+    let image = parse_plus_image(data.get(16..)?)?;
+    if !matches!(image.data, PlusImageData::Bitmap { .. }) {
+        return None;
+    }
+    Some(PlusTexture { image, wrap })
 }
 
 fn parse_plus_image(data: &[u8]) -> Option<PlusImage> {
