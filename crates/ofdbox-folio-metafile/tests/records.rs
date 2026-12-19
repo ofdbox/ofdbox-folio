@@ -883,6 +883,22 @@ fn emf_plus_relative_point_arrays_are_decoded() {
         (9.0, 18.0, 5.0, 5.0)
     );
 
+    let mut extremes = Vec::new();
+    extremes.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    extremes.extend_from_slice(&3_u32.to_le_bytes());
+    extremes.extend_from_slice(&[0x3F, 0x3F, 0x40, 0x40, 0xBF, 0xFF, 0xC0, 0x00]);
+    let stream = plus_comment(&[header.clone(), plus_record(0x400C, 0x8800, &extremes)]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 1);
+    let extreme_shape = shape(&picture.items[0]);
+    let bounds = path(extreme_shape)
+        .bounds()
+        .expect("the polygon has bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (-1.0, -16385.0, 16383.0, 16448.0)
+    );
+
     let mut closed = Vec::new();
     closed.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
     closed.extend_from_slice(&0.0_f32.to_le_bytes());

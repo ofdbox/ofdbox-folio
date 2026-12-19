@@ -2174,18 +2174,25 @@ fn rect_at(data: &[u8], offset: usize, compressed: bool) -> Option<(ofdbox_folio
     }
 }
 
-fn read_plus_integer(data: &[u8], position: usize) -> Option<(i16, usize)> {
-    let first = *data.get(position)?;
-    let negative = first & 0x40 != 0;
-    let mut high = first & 0x7F;
-    if negative {
-        high |= 0x80;
-    }
-    if first & 0x80 == 0 {
-        return Some((i16::from(high as i8), position + 1));
-    }
-    let low = *data.get(position + 1)?;
-    Some((i16::from_le_bytes([low, high]), position + 2))
+/// Decode one EmfPlusPointR coordinate (MS-EMFPLUS 2.2.2.21/2.2.2.22).
+/// A clear top bit selects the one-byte 7-bit form, a set top bit selects the
+/// two-byte 15-bit form; bit 6 is the sign bit in both forms.
+fn decode_coordinate(data: &[u8], cursor: usize) -> Option<(i32, usize)> {
+    let lead = *data.get(cursor)?;
+    let narrow = lead & 0x80 == 0;
+    let negative = lead & 0x40 != 0;
+    let (raw, next) = if narrow {
+        (i32::from(lead & 0x7F), cursor + 1)
+    } else {
+        let tail = *data.get(cursor + 1)?;
+        (i32::from(lead & 0x7F) * 256 + i32::from(tail), cursor + 2)
+    };
+    let value = if negative {
+        raw - if narrow { 0x80 } else { 0x8000 }
+    } else {
+        raw
+    };
+    Some((value, next))
 }
 
 fn points_at_flags(
@@ -2196,17 +2203,17 @@ fn points_at_flags(
 ) -> Option<(Vec<Point>, usize)> {
     if flags & 0x0800 != 0 {
         let mut points = Vec::with_capacity(count.min(4096));
-        let mut position = offset;
+        let mut cursor = offset;
         let (mut x, mut y) = (0_i64, 0_i64);
         for _ in 0..count {
-            let (dx, next) = read_plus_integer(data, position)?;
-            let (dy, end) = read_plus_integer(data, next)?;
-            position = end;
+            let (dx, next) = decode_coordinate(data, cursor)?;
+            let (dy, end) = decode_coordinate(data, next)?;
+            cursor = end;
             x += i64::from(dx);
             y += i64::from(dy);
             points.push(Point::new(x as f64, y as f64));
         }
-        return Some((points, position));
+        return Some((points, cursor));
     }
     let step = if flags & 0x4000 != 0 { 4 } else { 8 };
     let end = offset.checked_add(count.checked_mul(step)?)?;
