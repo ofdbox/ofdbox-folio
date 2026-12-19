@@ -114,6 +114,9 @@ struct PlusFont {
 struct PlusPen {
     color: Rgba,
     width: f64,
+    end_cap: u32,
+    join: u32,
+    miter_limit: f64,
     line_style: u32,
     dash_offset: f64,
     dash: Vec<f64>,
@@ -678,15 +681,28 @@ impl EmfPlus {
         } else {
             multipliers.iter().map(|value| value * width).collect()
         };
+        let cap = match pen.end_cap {
+            0 => LineCap::Butt,
+            1 => LineCap::Square,
+            2 => LineCap::Round,
+            _ => LineCap::Round,
+        };
+        let join = match pen.join {
+            0 => LineJoin::Miter,
+            1 => LineJoin::Bevel,
+            2 => LineJoin::Round,
+            3 => LineJoin::Miter,
+            _ => LineJoin::Round,
+        };
         Some(StrokePaint {
             paint: Paint::Color(pen.color),
             style: StrokeStyle {
                 width,
-                cap: LineCap::Round,
-                join: LineJoin::Round,
+                cap,
+                join,
                 dash,
                 dash_offset: pen.dash_offset * width,
-                miter_limit: 10.0,
+                miter_limit: pen.miter_limit,
             },
         })
     }
@@ -1705,11 +1721,38 @@ fn parse_plus_pen(data: &[u8]) -> PlusPen {
     if flags & 0x1 != 0 {
         position += 24;
     }
-    for bit in [0x2, 0x4, 0x8, 0x10] {
-        if flags & bit != 0 {
-            position += 4;
+    let start_cap = if flags & 0x2 != 0 {
+        let value = u32_at(data, position);
+        position += 4;
+        value
+    } else {
+        0
+    };
+    let end_cap = if flags & 0x4 != 0 {
+        let value = u32_at(data, position);
+        position += 4;
+        value
+    } else {
+        start_cap
+    };
+    let join = if flags & 0x8 != 0 {
+        let value = u32_at(data, position);
+        position += 4;
+        value
+    } else {
+        0
+    };
+    let miter_limit = if flags & 0x10 != 0 {
+        let value = f64::from(f32_at(data, position));
+        position += 4;
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            10.0
         }
-    }
+    } else {
+        10.0
+    };
     let line_style = if flags & 0x20 != 0 {
         let value = u32_at(data, position);
         position += 4;
@@ -1742,6 +1785,9 @@ fn parse_plus_pen(data: &[u8]) -> PlusPen {
     PlusPen {
         color,
         width,
+        end_cap,
+        join,
+        miter_limit,
         line_style,
         dash_offset,
         dash,
