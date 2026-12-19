@@ -62,9 +62,8 @@ enum Object {
     Pen(PlusPen),
     Path(Path),
     Font(PlusFont),
-    /// `None` is an infinite region (no clipping); `Some` is its rectangle
-    /// in the coordinates the object was created in.
-    Region(Option<Rect>),
+    /// `None` is an invalid or unsupported region object.
+    Region(Option<PlusRegion>),
     /// A compressed bitmap image; `None` is an image encoding that is not
     /// reproduced yet (for example an embedded metafile).
     Image(Option<PlusImage>),
@@ -120,6 +119,18 @@ struct PlusPen {
     line_style: u32,
     dash_offset: f64,
     dash: Vec<f64>,
+}
+
+enum PlusRegion {
+    Empty,
+    Infinite,
+    Rect(Rect),
+    Path(Path),
+    And(Box<PlusRegion>, Box<PlusRegion>),
+    Or(Box<PlusRegion>, Box<PlusRegion>),
+    Xor(Box<PlusRegion>, Box<PlusRegion>),
+    Exclude(Box<PlusRegion>, Box<PlusRegion>),
+    Complement(Box<PlusRegion>, Box<PlusRegion>),
 }
 
 #[derive(Default)]
@@ -1083,7 +1094,7 @@ impl EmfPlus {
                 // infinite region that resets clipping.
                 let object = flags & 0xFF;
                 let rect = match self.objects.get(&(object as u8)) {
-                    Some(Object::Region(Some(rect))) => Some(*rect),
+                    Some(Object::Region(Some(PlusRegion::Rect(rect)))) => Some(*rect),
                     _ => None,
                 };
                 let clip = rect.map(|rect| self.clip_for_rect(rect));
@@ -1509,21 +1520,54 @@ impl EmfPlus {
                 } else {
                     self.hatch(u32_at(data, 0))
                 };
-                if let Some(Object::Region(Some(rect))) = self.objects.get(&region_id) {
-                    let path = rect_path(*rect);
+                if let Some(Object::Region(Some(region))) = self.objects.get(&region_id) {
+                    let terms = region_terms(region, false);
                     let transform = self.transform();
-                    let hatched = hatch.is_some_and(|(style, foreground, background)| {
-                        self.fill_hatch_path(
-                            path.clone(),
-                            style,
-                            foreground,
-                            background,
-                            transform,
-                            canvas,
-                        )
-                    });
-                    if !hatched && let Some(fill) = brush {
-                        canvas.path(path, transform, Some(fill), None, FillRule::NonZero);
+                    let (width, height) =
+                        (self.page_extent.0.max(1.0), self.page_extent.1.max(1.0));
+                    let page = rect_path(Rect::new(0.0, 0.0, width, height));
+                    for term in &terms {
+                        let base_index = term.iter().position(|(_, positive)| *positive);
+                        let mut clips = Vec::new();
+                        for (index, (path, positive)) in term.iter().enumerate() {
+                            if Some(index) == base_index {
+                                continue;
+                            }
+                            let Some(transformed) = self.transformed_path(path) else {
+                                continue;
+                            };
+                            let clip = Arc::new(Clip {
+                                path: Arc::new(transformed),
+                                rule: FillRule::NonZero,
+                            });
+                            clips.push(if *positive {
+                                clip
+                            } else {
+                                self.complement_clip(&clip)
+                            });
+                        }
+                        for clip in &clips {
+                            canvas.begin_clip(Arc::clone(clip));
+                        }
+                        let base = base_index
+                            .map(|index| term[index].0.clone())
+                            .unwrap_or_else(|| page.clone());
+                        let hatched = hatch.is_some_and(|(style, foreground, background)| {
+                            self.fill_hatch_path(
+                                base.clone(),
+                                style,
+                                foreground,
+                                background,
+                                transform,
+                                canvas,
+                            )
+                        });
+                        if !hatched && let Some(fill) = brush {
+                            canvas.path(base, transform, Some(fill), None, FillRule::NonZero);
+                        }
+                        for _ in &clips {
+                            canvas.end_clip();
+                        }
                     }
                 } else {
                     canvas.skip_emf_plus(0x4013);
@@ -1848,20 +1892,163 @@ impl EmfPlus {
     }
 }
 
-fn parse_region(data: &[u8]) -> Option<Rect> {
-    if data.len() < 12 || u32_at(data, 4) != 0 {
+fn parse_region(data: &[u8]) -> Option<PlusRegion> {
+    if data.len() < 12 {
         return None;
     }
-    match u32_at(data, 8) {
-        // RegionNodeDataTypeRect followed by EmfPlusRectF.
-        0x1000_0000 if data.len() >= 28 => Some(Rect::new(
-            f64::from(f32_at(data, 12)),
-            f64::from(f32_at(data, 16)),
-            f64::from(f32_at(data, 20)),
-            f64::from(f32_at(data, 24)),
-        )),
-        // Infinite and any non-rectangular tree are left unclipped.
+    parse_region_node(data, 8, 0).map(|(node, _)| node)
+}
+
+fn parse_region_node(
+    data: &[u8],
+    mut position: usize,
+    depth: usize,
+) -> Option<(PlusRegion, usize)> {
+    if depth >= 64 || position + 4 > data.len() {
+        return None;
+    }
+    let kind = u32_at(data, position);
+    position += 4;
+    match kind {
+        1..=5 => {
+            let (left, next) = parse_region_node(data, position, depth + 1)?;
+            let (right, end) = parse_region_node(data, next, depth + 1)?;
+            let node = match kind {
+                1 => PlusRegion::And(Box::new(left), Box::new(right)),
+                2 => PlusRegion::Or(Box::new(left), Box::new(right)),
+                3 => PlusRegion::Xor(Box::new(left), Box::new(right)),
+                4 => PlusRegion::Exclude(Box::new(left), Box::new(right)),
+                _ => PlusRegion::Complement(Box::new(left), Box::new(right)),
+            };
+            Some((node, end))
+        }
+        0x1000_0000 => {
+            if position + 16 > data.len() {
+                return None;
+            }
+            Some((
+                PlusRegion::Rect(Rect::new(
+                    f64::from(f32_at(data, position)),
+                    f64::from(f32_at(data, position + 4)),
+                    f64::from(f32_at(data, position + 8)),
+                    f64::from(f32_at(data, position + 12)),
+                )),
+                position + 16,
+            ))
+        }
+        0x1000_0001 => {
+            if position + 4 > data.len() {
+                return None;
+            }
+            let length = u32_at(data, position) as usize;
+            position += 4;
+            let end = position.checked_add(length)?;
+            if end > data.len() {
+                return None;
+            }
+            let path = parse_path(&data[position..end])?;
+            Some((PlusRegion::Path(path), end))
+        }
+        0x1000_0002 => Some((PlusRegion::Empty, position)),
+        0x1000_0003 => Some((PlusRegion::Infinite, position)),
         _ => None,
+    }
+}
+
+type RegionTerm = Vec<(Path, bool)>;
+
+fn region_or(mut left: Vec<RegionTerm>, right: Vec<RegionTerm>) -> Vec<RegionTerm> {
+    left.extend(right);
+    left.truncate(512);
+    left
+}
+
+fn region_and(left: Vec<RegionTerm>, right: Vec<RegionTerm>) -> Vec<RegionTerm> {
+    let mut result = Vec::new();
+    for first in &left {
+        for second in &right {
+            let mut term = first.clone();
+            term.extend(second.iter().cloned());
+            result.push(term);
+            if result.len() >= 512 {
+                return result;
+            }
+        }
+    }
+    result
+}
+
+fn region_terms(region: &PlusRegion, negate: bool) -> Vec<RegionTerm> {
+    match region {
+        PlusRegion::Empty => {
+            if negate {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            }
+        }
+        PlusRegion::Infinite => {
+            if negate {
+                Vec::new()
+            } else {
+                vec![Vec::new()]
+            }
+        }
+        PlusRegion::Rect(rect) => {
+            if negate {
+                vec![vec![(rect_path(*rect), false)]]
+            } else {
+                vec![vec![(rect_path(*rect), true)]]
+            }
+        }
+        PlusRegion::Path(path) => {
+            if negate {
+                vec![vec![(path.clone(), false)]]
+            } else {
+                vec![vec![(path.clone(), true)]]
+            }
+        }
+        PlusRegion::And(left, right) => {
+            if negate {
+                region_or(region_terms(left, true), region_terms(right, true))
+            } else {
+                region_and(region_terms(left, false), region_terms(right, false))
+            }
+        }
+        PlusRegion::Or(left, right) => {
+            if negate {
+                region_and(region_terms(left, true), region_terms(right, true))
+            } else {
+                region_or(region_terms(left, false), region_terms(right, false))
+            }
+        }
+        PlusRegion::Xor(left, right) => {
+            if negate {
+                region_or(
+                    region_and(region_terms(left, false), region_terms(right, false)),
+                    region_and(region_terms(left, true), region_terms(right, true)),
+                )
+            } else {
+                region_or(
+                    region_and(region_terms(left, false), region_terms(right, true)),
+                    region_and(region_terms(left, true), region_terms(right, false)),
+                )
+            }
+        }
+        PlusRegion::Exclude(left, right) => {
+            if negate {
+                region_or(region_terms(left, true), region_terms(right, false))
+            } else {
+                region_and(region_terms(left, false), region_terms(right, true))
+            }
+        }
+        PlusRegion::Complement(left, right) => {
+            if negate {
+                region_or(region_terms(right, true), region_terms(left, false))
+            } else {
+                region_and(region_terms(right, false), region_terms(left, true))
+            }
+        }
     }
 }
 
