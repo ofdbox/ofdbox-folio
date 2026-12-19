@@ -612,6 +612,67 @@ fn emf_plus_hatch_brushes_draw_diagonal_zigzag_and_wave_patterns() {
 }
 
 #[test]
+fn emf_plus_pen_line_styles_and_custom_dashes_reach_strokes() {
+    fn pen(flags: u32, width: f32, line_style: u32, offset: Option<f32>, dash: &[f32]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+        data.extend_from_slice(&0_u32.to_le_bytes());
+        data.extend_from_slice(&flags.to_le_bytes());
+        data.extend_from_slice(&2_u32.to_le_bytes());
+        data.extend_from_slice(&width.to_le_bytes());
+        data.extend_from_slice(&line_style.to_le_bytes());
+        if let Some(offset) = offset {
+            data.extend_from_slice(&offset.to_le_bytes());
+            data.extend_from_slice(&(dash.len() as u32).to_le_bytes());
+            for value in dash {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        data.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+        data.extend_from_slice(&0_u32.to_le_bytes());
+        data.extend_from_slice(&0xFF00_00FF_u32.to_le_bytes());
+        data
+    }
+    fn lines(count: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&count.to_le_bytes());
+        for value in [0.0_f32, 0.0, 20.0, 0.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data
+    }
+    let header = plus_record(
+        0x4001,
+        1,
+        &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+    );
+    for (label, pen_data, expected, expected_offset) in [
+        ("dash", pen(0x20, 2.0, 1, None, &[]), vec![6.0, 2.0], 0.0),
+        (
+            "custom",
+            pen(0x1A0, 2.0, 5, Some(1.5), &[2.0, 1.0, 3.0]),
+            vec![4.0, 2.0, 6.0],
+            3.0,
+        ),
+    ] {
+        let stream = plus_comment(&[
+            header.clone(),
+            plus_record(0x4008, 0x0201, &pen_data),
+            plus_record(0x400D, 0x0001, &lines(2)),
+        ]);
+        let (picture, _) = read(&emf(&[stream, eof()]));
+        assert_eq!(picture.items.len(), 1, "{label}");
+        let stroke = shape(&picture.items[0])
+            .stroke
+            .as_ref()
+            .expect("the pen draws a line");
+        assert_eq!(stroke.style.width, 2.0, "{label}");
+        assert_eq!(stroke.style.dash, expected, "{label}");
+        assert_eq!(stroke.style.dash_offset, expected_offset, "{label}");
+    }
+}
+
+#[test]
 fn emf_plus_hatch_brushes_fill_polygons_ellipses_and_paths() {
     let mut brush = Vec::new();
     brush.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);

@@ -9,13 +9,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Clip, FillRule, ImageAsset, ImageFormat, Matrix, Paint, Path, PathBuilder, PathSegment, Point,
-    Rect, Rgba, StrokePaint, StrokeStyle,
+    Clip, FillRule, ImageAsset, ImageFormat, LineCap, LineJoin, Matrix, Paint, Path, PathBuilder,
+    PathSegment, Point, Rect, Rgba, StrokePaint, StrokeStyle,
 };
 
-use crate::{
-    Canvas, Pen, TextAlignX, TextAlignY, TextLine, f32_at, i16_at, i32_at, stroke_of, u32_at,
-};
+use crate::{Canvas, TextAlignX, TextAlignY, TextLine, f32_at, i16_at, i32_at, u32_at};
 
 const MAGIC: [u8; 4] = [0x02, 0x10, 0xC0, 0xDB];
 
@@ -61,7 +59,7 @@ struct PendingObject {
 
 enum Object {
     Brush(Option<BrushStyle>),
-    Pen(Pen),
+    Pen(PlusPen),
     Path(Path),
     Font(PlusFont),
     /// `None` is an infinite region (no clipping); `Some` is its rectangle
@@ -111,6 +109,14 @@ struct PlusFont {
     face: String,
     em: f64,
     style: i32,
+}
+
+struct PlusPen {
+    color: Rgba,
+    width: f64,
+    line_style: u32,
+    dash_offset: f64,
+    dash: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -656,10 +662,33 @@ impl EmfPlus {
     }
 
     fn pen(&self, id: u32) -> Option<StrokePaint> {
-        match self.objects.get(&(id as u8)) {
-            Some(Object::Pen(pen)) => stroke_of(pen, 1.0, 10.0),
-            _ => None,
-        }
+        let Object::Pen(pen) = self.objects.get(&(id as u8))? else {
+            return None;
+        };
+        let width = (if pen.width > 0.0 { pen.width } else { 1.0 }).max(0.02);
+        let multipliers: &[f64] = match pen.line_style {
+            1 => &[3.0, 1.0],
+            2 => &[1.0, 1.0],
+            3 => &[3.0, 1.0, 1.0, 1.0],
+            4 => &[3.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            _ => &[],
+        };
+        let dash = if pen.line_style == 5 && !pen.dash.is_empty() {
+            pen.dash.iter().map(|value| value * width).collect()
+        } else {
+            multipliers.iter().map(|value| value * width).collect()
+        };
+        Some(StrokePaint {
+            paint: Paint::Color(pen.color),
+            style: StrokeStyle {
+                width,
+                cap: LineCap::Round,
+                join: LineJoin::Round,
+                dash,
+                dash_offset: pen.dash_offset * width,
+                miter_limit: 10.0,
+            },
+        })
     }
 
     fn path(&self, id: u32) -> Option<&Path> {
@@ -1423,21 +1452,8 @@ impl EmfPlus {
                 }
             }
             2 => {
-                // Pen: world-unit width and an embedded brush object at the
-                // end of the record.
-                let width = f64::from(f32_at(data, 16));
-                let color = embedded_brush_color(data).unwrap_or(Rgba::BLACK);
-                let pen = Pen {
-                    color,
-                    width: if width.is_finite() && width > 0.0 {
-                        width
-                    } else {
-                        1.0
-                    },
-                    style: 0x10000,
-                    none: false,
-                };
-                Object::Pen(pen)
+                // Pen: PenData followed by an embedded brush object.
+                Object::Pen(parse_plus_pen(data))
             }
             3 => match parse_path(data) {
                 Some(path) => Object::Path(path),
@@ -1679,6 +1695,57 @@ fn matrix_at(data: &[u8]) -> Matrix {
         f64::from(f32_at(data, 16)),
         f64::from(f32_at(data, 20)),
     )
+}
+
+fn parse_plus_pen(data: &[u8]) -> PlusPen {
+    let color = embedded_brush_color(data).unwrap_or(Rgba::BLACK);
+    let width = f64::from(f32_at(data, 16));
+    let flags = u32_at(data, 8);
+    let mut position = 20;
+    if flags & 0x1 != 0 {
+        position += 24;
+    }
+    for bit in [0x2, 0x4, 0x8, 0x10] {
+        if flags & bit != 0 {
+            position += 4;
+        }
+    }
+    let line_style = if flags & 0x20 != 0 {
+        let value = u32_at(data, position);
+        position += 4;
+        value
+    } else {
+        0
+    };
+    if flags & 0x40 != 0 {
+        position += 4;
+    }
+    let dash_offset = if flags & 0x80 != 0 {
+        let value = f64::from(f32_at(data, position));
+        position += 4;
+        if value.is_finite() { value } else { 0.0 }
+    } else {
+        0.0
+    };
+    let mut dash = Vec::new();
+    if flags & 0x100 != 0 {
+        let count = u32_at(data, position) as usize;
+        position += 4;
+        let available = data.len().saturating_sub(position) / 4;
+        for index in 0..count.min(available).min(4096) {
+            let value = f64::from(f32_at(data, position + index * 4));
+            if value.is_finite() && value >= 0.0 {
+                dash.push(value);
+            }
+        }
+    }
+    PlusPen {
+        color,
+        width,
+        line_style,
+        dash_offset,
+        dash,
+    }
 }
 
 fn embedded_brush_color(data: &[u8]) -> Option<Rgba> {
