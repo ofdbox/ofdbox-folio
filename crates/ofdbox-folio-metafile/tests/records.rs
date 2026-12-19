@@ -333,6 +333,45 @@ fn gdi_text_uses_its_character_advance_array() {
     }
 }
 
+#[test]
+fn gdi_text_honours_opaque_and_clipped_options() {
+    let select = record(37, &[0]);
+    let mut label = text(Point::new(5.0, 15.0), "Hi");
+    label[52..56].copy_from_slice(&0x6_u32.to_le_bytes());
+    label[56..60].copy_from_slice(&0_i32.to_le_bytes());
+    label[60..64].copy_from_slice(&0_i32.to_le_bytes());
+    label[64..68].copy_from_slice(&40_i32.to_le_bytes());
+    label[68..72].copy_from_slice(&20_i32.to_le_bytes());
+    let (picture, _) = read(&emf(&[
+        font("Calibri"),
+        select,
+        record(25, &[0x0000_FF00_i32]),
+        label,
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 2);
+    let background = shape(&picture.items[0]);
+    assert_eq!(
+        background.fill,
+        Some(Paint::Color(Rgba::new(0, 255, 0, 255)))
+    );
+    let ComposedItem::Group(group) = &picture.items[1] else {
+        panic!("expected a text clip group");
+    };
+    let clip = group.clip.as_ref().expect("clipped text has a clip");
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, 0.0, 40.0, 20.0)
+    );
+    assert_eq!(group.children.len(), 1);
+    let paragraph = paragraph(shape(&group.children[0]));
+    let Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a text run");
+    };
+    assert_eq!(run.text, "Hi");
+}
+
 fn item_transform(item: &ComposedItem) -> &ofdbox_folio_ir::Matrix {
     match item {
         ComposedItem::Shape(shape) => &shape.transform,
