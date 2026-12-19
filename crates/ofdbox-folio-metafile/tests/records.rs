@@ -2,8 +2,8 @@
 //! exercises one reading rule.
 
 use ofdbox_folio_ir::{
-    Block, ComposedItem, Geometry, Inline, Paint, Paragraph, Path, Point, ResourceStore, Rgba,
-    Twips,
+    Block, ComposedItem, FillRule, Geometry, Inline, Paint, Paragraph, Path, Point, ResourceStore,
+    Rgba, Twips,
 };
 
 /// A 100 by 100 pixel reference device that measures one millimetre per pixel,
@@ -171,6 +171,94 @@ fn a_rectangle_uses_the_selected_brush_and_pen() {
     assert_eq!(
         (bounds.x, bounds.y, bounds.width, bounds.height),
         (10.0, 20.0, 20.0, 20.0)
+    );
+}
+
+#[test]
+fn legacy_clip_records_intersect_exclude_offset_and_restore() {
+    let rectangle = record(43, &[10, 20, 30, 40]);
+    let (picture, _) = read(&emf(&[
+        record(30, &[0, 0, 20, 20]),
+        rectangle.clone(),
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 1);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the intersection clip group");
+    };
+    let clip = group.clip.as_ref().expect("the rectangle is clipped");
+    assert_eq!(clip.rule, FillRule::NonZero);
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, 0.0, 20.0, 20.0)
+    );
+
+    let (picture, _) = read(&emf(&[
+        record(29, &[0, 0, 20, 20]),
+        rectangle.clone(),
+        eof(),
+    ]));
+    assert_eq!(picture.items.len(), 1);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the exclusion clip group");
+    };
+    let clip = group.clip.as_ref().expect("the rectangle is excluded");
+    assert_eq!(clip.rule, FillRule::EvenOdd);
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, 0.0, 100.0, 100.0)
+    );
+
+    let (picture, _) = read(&emf(&[
+        record(30, &[0, 0, 20, 20]),
+        record(28, &[5, 0]),
+        rectangle.clone(),
+        eof(),
+    ]));
+    let group = picture
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ComposedItem::Group(group) if group.clip.is_some() => Some(group),
+            _ => None,
+        })
+        .expect("the offset clip group");
+    let bounds = group
+        .clip
+        .as_ref()
+        .and_then(|clip| clip.path.bounds())
+        .expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (5.0, 0.0, 20.0, 20.0)
+    );
+
+    let (picture, _) = read(&emf(&[
+        record(30, &[0, 0, 20, 20]),
+        record(33, &[]),
+        record(29, &[0, 0, 10, 10]),
+        record(34, &[-1]),
+        rectangle,
+        eof(),
+    ]));
+    let group = picture
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ComposedItem::Group(group) if group.clip.is_some() => Some(group),
+            _ => None,
+        })
+        .expect("the restored clip group");
+    let clip = group.clip.as_ref().expect("the restored clip");
+    assert_eq!(clip.rule, FillRule::NonZero);
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, 0.0, 20.0, 20.0)
     );
 }
 

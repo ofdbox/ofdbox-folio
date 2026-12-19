@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ofdbox_folio_ir::{FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, Point, Rect};
+use ofdbox_folio_ir::{
+    FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuilder, PathSegment, Point, Rect,
+};
 
 use crate::dib;
 use crate::emfplus::{EmfPlus, comment_payload};
@@ -40,6 +42,7 @@ struct Dc {
     bk_color: ofdbox_folio_ir::Rgba,
     poly_fill: i32,
     miter_limit: f64,
+    clips: Vec<Arc<Clip>>,
 }
 
 impl Default for Dc {
@@ -59,6 +62,7 @@ impl Default for Dc {
             bk_color: ofdbox_folio_ir::Rgba::WHITE,
             poly_fill: 1,
             miter_limit: 10.0,
+            clips: Vec::new(),
         }
     }
 }
@@ -67,6 +71,7 @@ impl Default for Dc {
 struct Mapping {
     mm_per_px: (f64, f64),
     frame: (f64, f64),
+    page: (f64, f64),
 }
 
 impl Mapping {
@@ -168,6 +173,7 @@ pub(crate) fn read(
         mapping: Mapping {
             mm_per_px,
             frame: (frame.0, frame.1),
+            page: (width, height),
         },
         plus,
         gdi_active,
@@ -435,10 +441,10 @@ impl Emf<'_> {
                 };
             }
             58 => self.dc.miter_limit = f64::from(f32_at(record, 8)),
-            // GDICOMMENT, the clip records, the palette records and the drawing
-            // mode settings carry nothing this reader needs to draw with.
-            13 | 16 | 18 | 20 | 21 | 23 | 26 | 28 | 29 | 30 | 48 | 49 | 50 | 51 | 52 | 57 | 65
-            | 66 | 67 | 70 | 75 | 98 | 115 => {}
+            // GDICOMMENT, the palette records and the drawing mode settings
+            // carry nothing this reader needs to draw with.
+            13 | 16 | 18 | 20 | 21 | 23 | 26 | 48 | 49 | 50 | 51 | 52 | 57 | 65 | 66 | 67 | 70
+            | 75 | 98 | 115 => {}
             68 => {
                 // AbortPath
                 self.in_path = false;
@@ -479,10 +485,60 @@ impl Emf<'_> {
                 } else {
                     self.saved.len().saturating_sub(level as usize)
                 };
+                let mut restored = false;
                 for _ in 0..count {
                     if let Some(dc) = self.saved.pop() {
                         self.dc = dc;
+                        restored = true;
                     }
+                }
+                if restored {
+                    self.reopen_clips();
+                }
+            }
+            28 => {
+                // OffsetClipRgn: move the current clip in logical units.
+                let dx = f64::from(i32_at(record, 8));
+                let dy = f64::from(i32_at(record, 12));
+                let transform = self.transform();
+                let origin = transform.transform_point(Point::new(0.0, 0.0));
+                let moved = transform.transform_point(Point::new(dx, dy));
+                let (ox, oy) = (moved.x - origin.x, moved.y - origin.y);
+                for clip in &mut self.dc.clips {
+                    let path = Arc::new(offset_path(&clip.path, ox, oy));
+                    *clip = Arc::new(Clip {
+                        path,
+                        rule: clip.rule,
+                    });
+                }
+                self.reopen_clips();
+            }
+            29 => {
+                // ExcludeClipRect: current clip minus the rectangle.
+                let rect = legacy_rect(record);
+                if rect.width > 0.0 && rect.height > 0.0 {
+                    let mapping = self.transform();
+                    let path = mapped_rect_path(rect, mapping);
+                    let clip = Arc::new(Clip {
+                        path: Arc::new(path),
+                        rule: FillRule::NonZero,
+                    });
+                    self.dc.clips.push(self.legacy_complement_clip(&clip));
+                    self.reopen_clips();
+                }
+            }
+            30 => {
+                // IntersectClipRect: current clip intersected with a rectangle.
+                let rect = legacy_rect(record);
+                if rect.width > 0.0 && rect.height > 0.0 {
+                    let mapping = self.transform();
+                    let path = mapped_rect_path(rect, mapping);
+                    let clip = Arc::new(Clip {
+                        path: Arc::new(path),
+                        rule: FillRule::NonZero,
+                    });
+                    self.dc.clips.push(clip);
+                    self.reopen_clips();
                 }
             }
             37 => self.select_object(u32_at(record, 8)),
@@ -961,6 +1017,49 @@ impl Emf<'_> {
         }
     }
 
+    fn reopen_clips(&mut self) {
+        let clips = self.dc.clips.clone();
+        self.canvas.reset_clip();
+        for clip in clips {
+            self.canvas.begin_clip(clip);
+        }
+    }
+
+    fn legacy_complement_clip(&self, clip: &Clip) -> Arc<Clip> {
+        let (width, height) = (self.mapping.page.0.max(1.0), self.mapping.page.1.max(1.0));
+        let (origin_x, origin_y) = self.mapping.frame;
+        let mut builder = PathBuilder::new();
+        builder.move_to(Point::new(origin_x, origin_y));
+        builder.line_to(Point::new(origin_x + width, origin_y));
+        builder.line_to(Point::new(origin_x + width, origin_y + height));
+        builder.line_to(Point::new(origin_x, origin_y + height));
+        builder.close();
+        for segment in clip.path.segments() {
+            match *segment {
+                PathSegment::MoveTo(point) => {
+                    builder.move_to(point);
+                }
+                PathSegment::LineTo(point) => {
+                    builder.line_to(point);
+                }
+                PathSegment::QuadTo(control, end) => {
+                    builder.quad_to(control, end);
+                }
+                PathSegment::CubicTo(control_a, control_b, end) => {
+                    builder.cubic_to(control_a, control_b, end);
+                }
+                PathSegment::Close => {
+                    builder.close();
+                }
+                _ => {}
+            }
+        }
+        Arc::new(Clip {
+            path: Arc::new(builder.into_path()),
+            rule: FillRule::EvenOdd,
+        })
+    }
+
     fn small_text_record(&mut self, record: &[u8]) {
         // EMR_SMALLTEXTOUT: x, y, cChars, fuOptions, iGraphicsMode, ex/ey scale,
         // optional Bounds and then the text bytes.
@@ -1140,6 +1239,46 @@ fn rect_path(rect: Rect) -> Path {
     path.line_to(Point::new(rect.x, rect.y + rect.height));
     path.close();
     path.into_path()
+}
+
+fn legacy_rect(record: &[u8]) -> Rect {
+    let left = f64::from(i32_at(record, 8));
+    let top = f64::from(i32_at(record, 12));
+    let right = f64::from(i32_at(record, 16));
+    let bottom = f64::from(i32_at(record, 20));
+    Rect::new(left, top, right - left, bottom - top)
+}
+
+fn offset_path(path: &Path, dx: f64, dy: f64) -> Path {
+    let mut builder = PathBuilder::new();
+    for segment in path.segments() {
+        match *segment {
+            PathSegment::MoveTo(point) => {
+                builder.move_to(Point::new(point.x + dx, point.y + dy));
+            }
+            PathSegment::LineTo(point) => {
+                builder.line_to(Point::new(point.x + dx, point.y + dy));
+            }
+            PathSegment::QuadTo(control, end) => {
+                builder.quad_to(
+                    Point::new(control.x + dx, control.y + dy),
+                    Point::new(end.x + dx, end.y + dy),
+                );
+            }
+            PathSegment::CubicTo(control_a, control_b, end) => {
+                builder.cubic_to(
+                    Point::new(control_a.x + dx, control_a.y + dy),
+                    Point::new(control_b.x + dx, control_b.y + dy),
+                    Point::new(end.x + dx, end.y + dy),
+                );
+            }
+            PathSegment::Close => {
+                builder.close();
+            }
+            _ => {}
+        }
+    }
+    builder.into_path()
 }
 
 fn mapped_rect_path(rect: Rect, mapping: Matrix) -> Path {
