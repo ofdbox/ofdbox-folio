@@ -586,6 +586,7 @@ impl Emf<'_> {
             }
             83 => self.text_record(record, false),
             84 => self.text_record(record, true),
+            108 => self.small_text_record(record),
             2 => {
                 // PolyBezier (32-bit points)
                 let points = Self::points(record, 28, u32_at(record, 24) as usize, true);
@@ -929,6 +930,103 @@ impl Emf<'_> {
             align_x,
             align_y,
             rotation,
+            reference,
+        };
+        self.canvas.text(&line, mapping);
+        if clip.is_some() {
+            self.canvas.end_clip();
+        }
+    }
+
+    fn small_text_record(&mut self, record: &[u8]) {
+        // EMR_SMALLTEXTOUT: x, y, cChars, fuOptions, iGraphicsMode, ex/ey scale,
+        // optional Bounds and then the text bytes.
+        let options = u32_at(record, 20);
+        if options & 0x10 != 0 {
+            self.canvas.skip();
+            return;
+        }
+        let count = u32_at(record, 16) as usize;
+        let small_chars = options & 0x200 != 0;
+        let has_bounds = options & 0x100 == 0;
+        let text_at = if has_bounds { 52 } else { 36 };
+        let text = if small_chars {
+            let end = (text_at + count).min(record.len());
+            record
+                .get(text_at..end)
+                .map(|bytes| bytes.iter().map(|byte| char::from(*byte)).collect())
+                .unwrap_or_default()
+        } else {
+            let mut units = Vec::with_capacity(count.min(record.len() / 2));
+            for index in 0..count {
+                let offset = text_at + index * 2;
+                if offset + 2 > record.len() {
+                    break;
+                }
+                units.push(u16_at(record, offset));
+            }
+            String::from_utf16_lossy(&units)
+        };
+        let reference = Point::new(f64::from(i32_at(record, 8)), f64::from(i32_at(record, 12)));
+        let height = self.dc.font.height;
+        let em = if height < 0.0 {
+            -height
+        } else if height > 0.0 {
+            height * 0.75
+        } else {
+            12.0
+        };
+        let align = self.dc.text_align;
+        let align_x = match align & 0x6 {
+            0x2 => TextAlignX::Right,
+            0x6 => TextAlignX::Center,
+            _ => TextAlignX::Left,
+        };
+        let align_y = match align & 0x18 {
+            0x8 => TextAlignY::Bottom,
+            0x18 => TextAlignY::Baseline,
+            _ => TextAlignY::Top,
+        };
+        let mapping = self.transform();
+        let bounds = Rect::new(
+            f64::from(i32_at(record, 36)),
+            f64::from(i32_at(record, 40)),
+            f64::from(i32_at(record, 44) - i32_at(record, 36)),
+            f64::from(i32_at(record, 48) - i32_at(record, 40)),
+        );
+        let bounded = has_bounds && bounds.width > 0.0 && bounds.height > 0.0;
+        if options & 0x2 != 0 && bounded {
+            self.canvas.path(
+                rect_path(bounds),
+                mapping,
+                Some(self.dc.bk_color),
+                None,
+                FillRule::NonZero,
+            );
+        }
+        let clip = if options & 0x4 != 0 && bounded {
+            Some(Arc::new(Clip {
+                path: Arc::new(mapped_rect_path(bounds, mapping)),
+                rule: FillRule::NonZero,
+            }))
+        } else {
+            None
+        };
+        if let Some(clip) = &clip {
+            self.canvas.begin_clip(Arc::clone(clip));
+        }
+        let line = TextLine {
+            text,
+            face: self.dc.font.face.clone(),
+            em,
+            color: self.dc.text_color,
+            bold: self.dc.font.weight >= 600,
+            italic: self.dc.font.italic,
+            underline: self.dc.font.underline,
+            strike: self.dc.font.strike,
+            align_x,
+            align_y,
+            rotation: -(self.dc.font.escapement * 0.1).to_radians(),
             reference,
         };
         self.canvas.text(&line, mapping);
