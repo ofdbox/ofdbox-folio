@@ -113,7 +113,7 @@ Acceptance:
 - existing mixed-EMF+ `GetDC` compatibility, including VI5M image19, does not
   regress.
 
-### P0.2 — Preserve glyph-index text
+### P0.2 — Diagnose glyph-index text instead of dropping it silently
 
 Currently two text paths can silently drop text:
 
@@ -123,6 +123,13 @@ Currently two text paths can silently drop text:
 A glyph-index string needs a font-mapping path, a safe fallback, or an explicit
 diagnostic instead of an empty string. Missing text is a content failure, not
 a typographic approximation.
+
+Status: explicit diagnostics implemented. Legacy `ETO_GLYPH_INDEX` and EMF+
+`DrawDriverString` glyph-index mode increment
+`PictureDiagnostics::glyph_index_text`; the EMF+ path also records 0x4036 in
+`emf_plus_skipped_records`. The characters are still not recovered because the
+metafile reader has no font cmap or font provider access while parsing; actual
+glyph recovery needs a font-aware reader/renderer path and remains tracked.
 
 Acceptance:
 
@@ -204,7 +211,9 @@ than a setting.
   whole-stream fallback containment is complete;
 - EMF+ custom start/end caps;
 - exact complex hatch patterns;
-- remaining legacy/WMF coverage not represented in the sample inventory.
+- remaining legacy/WMF coverage not represented in the sample inventory;
+- font-aware recovery of glyph-index text using a caller-provided font/cmap
+  source when the metafile is parsed with font access.
 
 These items should be scheduled only when they produce a real visual regression
 or when the remaining implementation is small and well isolated.
@@ -249,6 +258,6 @@ prioritized above decoration if they occur in the target decks:
 - [x] Prioritized plan documented.
 - [x] Real-sample diagnostics inventory recorded.
 - [x] Whole-stream EMF+ fallback containment implemented.
-- [ ] Glyph-index text preserved.
+- [x] Glyph-index text paths diagnosed instead of silent.
 - [ ] Clipping and legacy pen-width correctness items resolved.
 - [ ] Final deliverables refreshed and validated.

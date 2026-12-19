@@ -201,6 +201,7 @@ pub(crate) fn read(
             legacy_fallback_records,
             legacy_fallback_kinds: emf.legacy_fallback,
             emf_plus_skipped_records: emf.canvas.emf_plus_skipped,
+            glyph_index_text: emf.canvas.glyph_index_text,
         },
     })
 }
@@ -855,7 +856,12 @@ impl Emf<'_> {
         let string_at = u32_at(record, base + 12) as usize;
         let options = u32_at(record, base + 16);
         // ETO_GLYPH_INDEX: the string holds glyph indices, not characters.
-        if options & 0x10 != 0 || count == 0 || string_at == 0 {
+        if options & 0x10 != 0 {
+            self.canvas.skip_glyph_index_text();
+            self.canvas.skip();
+            return;
+        }
+        if count == 0 || string_at == 0 {
             self.canvas.skip();
             return;
         }
@@ -1098,6 +1104,7 @@ impl Emf<'_> {
         // optional Bounds and then the text bytes.
         let options = u32_at(record, 20);
         if options & 0x10 != 0 {
+            self.canvas.skip_glyph_index_text();
             self.canvas.skip();
             return;
         }
