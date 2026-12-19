@@ -1551,6 +1551,76 @@ fn emf_plus_draw_image_points_draws_a_compressed_bitmap() {
 }
 
 #[test]
+fn emf_plus_draw_image_points_crops_a_bitmap_source_rectangle() {
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&13_u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&4_u32.to_be_bytes());
+    png.extend_from_slice(&4_u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let mut object = Vec::new();
+    object.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    object.extend_from_slice(&1_u32.to_le_bytes());
+    object.extend_from_slice(&[0_u8; 16]);
+    object.extend_from_slice(&1_u32.to_le_bytes());
+    object.extend_from_slice(&png);
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    data.extend_from_slice(&2_u32.to_le_bytes());
+    for value in [1.0_f32, 1.0, 2.0, 1.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    data.extend_from_slice(&3_u32.to_le_bytes());
+    for (x, y) in [(10.0_f32, 20.0_f32), (30.0, 20.0), (10.0, 40.0)] {
+        data.extend_from_slice(&x.to_le_bytes());
+        data.extend_from_slice(&y.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0505, &object),
+        plus_record(0x401B, 0x0005, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.skipped, 0);
+    assert_eq!(picture.items.len(), 1);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the crop clip group");
+    };
+    let clip = group.clip.as_ref().expect("the crop is clipped");
+    let bounds = clip.path.bounds().expect("clip bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (9.5, 19.5, 20.0, 20.0)
+    );
+    let ComposedItem::Image(image) = &group.children[0] else {
+        panic!("expected the clipped image");
+    };
+    assert_eq!(
+        (
+            image.rect.x,
+            image.rect.y,
+            image.rect.width,
+            image.rect.height
+        ),
+        (0.0, 0.0, 4.0, 4.0)
+    );
+    assert_eq!(
+        (
+            image.transform.a,
+            image.transform.b,
+            image.transform.c,
+            image.transform.d
+        ),
+        (10.0, 0.0, 0.0, 20.0)
+    );
+    assert_eq!((image.transform.e, image.transform.f), (-0.5, -0.5));
+}
+
+#[test]
 fn emf_plus_draw_image_scales_a_compressed_bitmap_into_a_rectangle() {
     let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     png.extend_from_slice(&13_u32.to_be_bytes());

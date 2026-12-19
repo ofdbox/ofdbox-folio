@@ -941,31 +941,60 @@ impl EmfPlus {
                 width,
                 height,
             } => {
-                let sw = if src.width.abs() > f64::EPSILON {
-                    src.width
-                } else {
-                    f64::from(*width)
-                };
-                let sh = if src.height.abs() > f64::EPSILON {
+                let pixel_width = f64::from(*width);
+                let pixel_height = f64::from(*height);
+                let use_src_size =
+                    src.width.abs() > f64::EPSILON && src.height.abs() > f64::EPSILON;
+                let sw = if use_src_size { src.width } else { pixel_width };
+                let sh = if use_src_size {
                     src.height
                 } else {
-                    f64::from(*height)
+                    pixel_height
                 };
                 if sw.abs() <= f64::EPSILON || sh.abs() <= f64::EPSILON {
                     canvas.skip_emf_plus(kind);
                     return;
                 }
+                let (sx, sy) = if use_src_size {
+                    (src.x, src.y)
+                } else {
+                    (0.0, 0.0)
+                };
+                let cropped = use_src_size
+                    && (sx != 0.0 || sy != 0.0 || sw != pixel_width || sh != pixel_height);
                 let (qx, qy) = (q[1].x - q[0].x, q[1].y - q[0].y);
                 let (rx, ry) = (q[2].x - q[0].x, q[2].y - q[0].y);
                 let (a, b) = (qx / sw, qy / sw);
                 let (c, d) = (rx / sh, ry / sh);
-                let (e, f) = (
-                    q[0].x - a * src.x - c * src.y,
-                    q[0].y - b * src.x - d * src.y,
-                );
+                let (e, f) = (q[0].x - a * sx - c * sy, q[0].y - b * sx - d * sy);
                 let mapping = Matrix::new(a, b, c, d, e, f);
                 let asset = ImageAsset::new(*format, Arc::clone(encoded), *width, *height);
-                canvas.image(asset, src, mapping);
+                let clip = if cropped {
+                    let (cx, cy) = (q[1].x + q[2].x - q[0].x, q[1].y + q[2].y - q[0].y);
+                    let mut builder = PathBuilder::new();
+                    builder.move_to(q[0]);
+                    builder.line_to(q[1]);
+                    builder.line_to(Point::new(cx, cy));
+                    builder.line_to(q[2]);
+                    builder.close();
+                    Some(Arc::new(Clip {
+                        path: Arc::new(builder.into_path()),
+                        rule: FillRule::NonZero,
+                    }))
+                } else {
+                    None
+                };
+                if let Some(clip) = &clip {
+                    canvas.begin_clip(Arc::clone(clip));
+                }
+                canvas.image(
+                    asset,
+                    Rect::new(0.0, 0.0, pixel_width, pixel_height),
+                    mapping,
+                );
+                if clip.is_some() {
+                    canvas.end_clip();
+                }
             }
             PlusImageData::Metafile { data, mm_per_px } => {
                 // Source rectangles of metafile images are in reference-device
