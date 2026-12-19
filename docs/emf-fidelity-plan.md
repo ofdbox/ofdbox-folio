@@ -97,6 +97,13 @@ The goal is containment, not necessarily full specification coverage:
   textures need either native handling or a per-brush fallback that keeps the
   other EMF+ records.
 
+Status: implemented. A pure EMF+ stream now plays natively even when an
+individual record or object is unsupported, and the unsupported record is
+reported once in `emf_plus_skipped_records`. A stream with `GetDC` fallback or
+legacy drawing records still keeps the legacy-compatible whole-stream fallback
+when the EMF+ stream has unsupported features. Container records currently use
+the explicit per-record skip path rather than implementing their state.
+
 Acceptance:
 
 - a fixture with a supported draw followed by an unsupported object/state
@@ -241,7 +248,7 @@ prioritized above decoration if they occur in the target decks:
 
 - [x] Prioritized plan documented.
 - [x] Real-sample diagnostics inventory recorded.
-- [ ] Whole-stream EMF+ fallback containment implemented.
+- [x] Whole-stream EMF+ fallback containment implemented.
 - [ ] Glyph-index text preserved.
 - [ ] Clipping and legacy pen-width correctness items resolved.
 - [ ] Final deliverables refreshed and validated.

@@ -189,9 +189,14 @@ impl EmfPlus {
         false
     }
 
-    /// Whether the EMF+ stream only uses records this renderer reproduces.
+    /// Whether the EMF+ stream should be played natively. Supported streams
+    /// always play natively. A stream with `GetDC` fallback records keeps the
+    /// legacy-compatible whole-stream fallback when it contains unsupported
+    /// records, while a pure EMF+ stream keeps native playback and skips only
+    /// the individual unsupported records.
     pub(crate) fn supported(data: &[u8]) -> bool {
         let fallback_texture = Self::has_getdc_fallback(data);
+        let legacy_available = fallback_texture || Self::has_legacy_drawing(data);
         let mut found = false;
         let mut position = (u32_at(data, 4) as usize).clamp(88, data.len());
         while position + 8 <= data.len() {
@@ -207,7 +212,7 @@ impl EmfPlus {
                 let record = &data[position..position + size];
                 if let Some(payload) = comment_payload(record) {
                     found = true;
-                    if !Self::comment_supported(payload, fallback_texture) {
+                    if legacy_available && !Self::comment_supported(payload, fallback_texture) {
                         return false;
                     }
                 }
@@ -215,6 +220,42 @@ impl EmfPlus {
             position += size;
         }
         found
+    }
+
+    /// Whether the EMF also carries legacy drawing records that can replace
+    /// an unsupported EMF+ stream. Only records the legacy interpreter can
+    /// paint count; setup, comment and object records do not.
+    fn has_legacy_drawing(data: &[u8]) -> bool {
+        let mut position = (u32_at(data, 4) as usize).clamp(88, data.len());
+        while position + 8 <= data.len() {
+            let kind = u32_at(data, position);
+            let size = u32_at(data, position + 4) as usize;
+            if size < 8 || position + size > data.len() {
+                break;
+            }
+            if kind == 14 {
+                break;
+            }
+            if matches!(
+                kind,
+                2..=8
+                    | 42..=44
+                    | 62..=64
+                    | 76
+                    | 77
+                    | 81
+                    | 83
+                    | 84
+                    | 85..=91
+                    | 96
+                    | 97
+                    | 108
+            ) {
+                return true;
+            }
+            position += size;
+        }
+        false
     }
 
     /// An EMF+ stream with `GetDC` records switches to legacy GDI drawing
@@ -1932,7 +1973,7 @@ impl EmfPlus {
                     );
                 }
             }
-            _ => {}
+            _ => canvas.skip_emf_plus(kind),
         }
     }
 
