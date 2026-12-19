@@ -1988,6 +1988,8 @@ impl EmfPlus {
         // Only Unicode strings are mapped directly to text; glyph indices
         // would need the font's cmap.
         if options & 1 == 0 {
+            canvas.skip_glyph_index_text();
+            canvas.skip_emf_plus(0x4036);
             return;
         }
         let Some(position_bytes) = count.checked_mul(2) else {

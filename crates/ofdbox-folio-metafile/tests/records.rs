@@ -2312,6 +2312,38 @@ fn emf_plus_reports_legacy_fallback_and_skipped_records() {
 }
 
 #[test]
+fn glyph_index_text_paths_are_reported() {
+    let mut glyph = text(Point::new(5.0, 15.0), "Hi");
+    glyph[52..56].copy_from_slice(&0x10_u32.to_le_bytes());
+    let (picture, _) = read(&emf(&[glyph, eof()]));
+    assert!(picture.items.is_empty());
+    assert_eq!(picture.skipped, 1);
+    assert_eq!(picture.diagnostics.glyph_index_text, 1);
+
+    let mut driver = Vec::new();
+    driver.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    driver.extend_from_slice(&0_u32.to_le_bytes());
+    driver.extend_from_slice(&0_u32.to_le_bytes());
+    driver.extend_from_slice(&2_u32.to_le_bytes());
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4036, 0x8004, &driver),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert!(picture.items.is_empty());
+    assert_eq!(picture.skipped, 1);
+    assert_eq!(picture.diagnostics.glyph_index_text, 1);
+    assert_eq!(
+        picture.diagnostics.emf_plus_skipped_records.get(&0x4036),
+        Some(&1)
+    );
+}
+
+#[test]
 fn emf_plus_draw_driver_string_emits_positioned_text_runs() {
     let mut font = Vec::new();
     font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);

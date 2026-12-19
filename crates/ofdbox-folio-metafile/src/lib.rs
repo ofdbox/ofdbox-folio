@@ -69,6 +69,8 @@ pub struct PictureDiagnostics {
     pub legacy_fallback_kinds: BTreeMap<u32, usize>,
     /// EMF+ record types that were present but not reproduced, with counts.
     pub emf_plus_skipped_records: BTreeMap<u16, usize>,
+    /// Text records that used glyph indices instead of Unicode characters.
+    pub glyph_index_text: usize,
 }
 
 /// Why a metafile could not be read.
@@ -340,6 +342,8 @@ pub(crate) struct Canvas<'a> {
     pub skipped: usize,
     /// EMF+ records skipped by native playback, by record type.
     pub(crate) emf_plus_skipped: BTreeMap<u16, usize>,
+    /// Text records skipped because they used glyph indices.
+    pub(crate) glyph_index_text: usize,
     /// While set, playback state is updated without emitting drawing items.
     pub(crate) suppress: bool,
     /// Open clipping groups collecting the items that follow.
@@ -354,6 +358,7 @@ impl<'a> Canvas<'a> {
             items: Vec::new(),
             skipped: 0,
             emf_plus_skipped: BTreeMap::new(),
+            glyph_index_text: 0,
             suppress: false,
             clips: Vec::new(),
             register,
@@ -415,6 +420,13 @@ impl<'a> Canvas<'a> {
         if !self.suppress {
             self.skipped += 1;
             *self.emf_plus_skipped.entry(kind).or_default() += 1;
+        }
+    }
+
+    /// Count one glyph-index text record that was not reproduced.
+    pub(crate) fn skip_glyph_index_text(&mut self) {
+        if !self.suppress {
+            self.glyph_index_text += 1;
         }
     }
 

@@ -63,11 +63,12 @@ fn main() {
             }
             println!("resources: {} images", store.images().count());
             println!(
-                "diagnostics: emf+ fallback={} legacy records={} legacy kinds={:?} emf+ skipped={:?}",
+                "diagnostics: emf+ fallback={} legacy records={} legacy kinds={:?} emf+ skipped={:?} glyph-index text={}",
                 picture.diagnostics.emf_plus_fallback,
                 picture.diagnostics.legacy_fallback_records,
                 picture.diagnostics.legacy_fallback_kinds,
                 picture.diagnostics.emf_plus_skipped_records,
+                picture.diagnostics.glyph_index_text,
             );
         }
         Err(error) => println!("{path}: {error}"),
