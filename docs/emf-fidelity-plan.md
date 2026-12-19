@@ -193,7 +193,8 @@ RegionData rectangle lists and supports COPY, AND and DIFF (and OR/XOR when no
 clip is active), and `SelectClipPath` OR without an existing clip is a no-op.
 Legacy `SelectClipPath` OR/XOR over an existing clip remains skipped. This is a
 real-sample item: all 1,065 observed `ExtSelectClipRgn` records are `RGN_COPY`,
-and all observed `SelectClipPath` records are `RGN_AND`.
+and all observed `SelectClipPath` records are `RGN_AND`. The skipped OR/XOR
+combinations have no hit in the deliverable corpus and stay explicit backlog.
 
 ### P1.2 — Resolve legacy pen width scaling
 
@@ -201,6 +202,17 @@ A previous width-scaling correction improved HOU4 but regressed VI5M, so it was
 reverted. The current line width can be mathematically inaccurate. Resolve it
 with a case-by-case investigation of transform, device scale and the reference
 renders; do not reapply the old one-line change.
+
+Status: investigated, not changed. The renderer already applies the shape
+transform scale to stroke widths, so passing a mapping-scaled legacy pen width
+to `stroke_of` is a real double scale. Re-testing a logical-width-only change on
+the current main gave HOU4 page 2 MAE 10.37 -> 9.47 but VI5M page 26 MAE
+4.01 -> 6.80, matching the earlier regression; the change was reverted. The
+HOU4 gain coincides with missing table borders and visibly thicker grey chart
+grid lines, so it is not a clean width win. Resolving this needs separate
+handling for the observed pen classes (default width-0 pens, geometric
+ExtCreatePen widths and non-uniform/world transforms) and reference render
+measurements, not another global scale change.
 
 ### P1.3 — Content-missing drawing records
 
@@ -268,5 +280,7 @@ prioritized above decoration if they occur in the target decks:
 - [x] Real-sample diagnostics inventory recorded.
 - [x] Whole-stream EMF+ fallback containment implemented.
 - [x] Glyph-index text paths diagnosed instead of silent.
-- [ ] Clipping and legacy pen-width correctness items resolved.
+- [x] Clipping correctness resolved for observed sample hits; legacy OR/XOR
+      over an existing clip remains explicit backlog.
+- [ ] Legacy pen-width scaling resolved.
 - [ ] Final deliverables refreshed and validated.
