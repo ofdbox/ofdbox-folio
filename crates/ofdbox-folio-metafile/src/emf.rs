@@ -14,8 +14,8 @@ use ofdbox_folio_ir::{FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuild
 use crate::dib;
 use crate::emfplus::{EmfPlus, comment_payload};
 use crate::{
-    Brush, Canvas, Error, Font, Object, Pen, Picture, PictureDiagnostics, TextAlignX, TextAlignY,
-    TextLine, colorref, f32_at, i16_at, i32_at, stroke_of, u16_at, u32_at,
+    Brush, Canvas, Clip, Error, Font, Object, Pen, Picture, PictureDiagnostics, TextAlignX,
+    TextAlignY, TextLine, colorref, f32_at, i16_at, i32_at, stroke_of, u16_at, u32_at,
 };
 
 /// The signature EMFs carry at offset 40.
@@ -37,6 +37,7 @@ struct Dc {
     font: Font,
     text_color: ofdbox_folio_ir::Rgba,
     text_align: u32,
+    bk_color: ofdbox_folio_ir::Rgba,
     poly_fill: i32,
     miter_limit: f64,
 }
@@ -55,6 +56,7 @@ impl Default for Dc {
             font: Font::default(),
             text_color: ofdbox_folio_ir::Rgba::BLACK,
             text_align: 0,
+            bk_color: ofdbox_folio_ir::Rgba::WHITE,
             poly_fill: 1,
             miter_limit: 10.0,
         }
@@ -421,6 +423,7 @@ impl Emf<'_> {
             19 => self.dc.poly_fill = i32_at(record, 8),
             22 => self.dc.text_align = u32_at(record, 8),
             24 => self.dc.text_color = colorref(u32_at(record, 8)),
+            25 => self.dc.bk_color = colorref(u32_at(record, 8)),
             35 => self.dc.world = xform_at(record, 8),
             36 => {
                 let xform = xform_at(record, 8);
@@ -434,8 +437,8 @@ impl Emf<'_> {
             58 => self.dc.miter_limit = f64::from(f32_at(record, 8)),
             // GDICOMMENT, the clip records, the palette records and the drawing
             // mode settings carry nothing this reader needs to draw with.
-            13 | 16 | 18 | 20 | 21 | 23 | 25 | 26 | 28 | 29 | 30 | 48 | 49 | 50 | 51 | 52 | 57
-            | 65 | 66 | 67 | 70 | 75 | 98 | 115 => {}
+            13 | 16 | 18 | 20 | 21 | 23 | 26 | 28 | 29 | 30 | 48 | 49 | 50 | 51 | 52 | 57 | 65
+            | 66 | 67 | 70 | 75 | 98 | 115 => {}
             68 => {
                 // AbortPath
                 self.in_path = false;
@@ -832,6 +835,33 @@ impl Emf<'_> {
         // GDI's escapement is in tenths of a degree, counterclockwise.
         let rotation = -(self.dc.font.escapement * 0.1).to_radians();
         let mapping = self.transform();
+        let bounds = Rect::new(
+            f64::from(i32_at(record, 56)),
+            f64::from(i32_at(record, 60)),
+            f64::from(i32_at(record, 64) - i32_at(record, 56)),
+            f64::from(i32_at(record, 68) - i32_at(record, 60)),
+        );
+        let bounded = bounds.width > 0.0 && bounds.height > 0.0;
+        if options & 0x2 != 0 && bounded {
+            self.canvas.path(
+                rect_path(bounds),
+                mapping,
+                Some(self.dc.bk_color),
+                None,
+                FillRule::NonZero,
+            );
+        }
+        let clip = if options & 0x4 != 0 && bounded {
+            Some(Arc::new(Clip {
+                path: Arc::new(mapped_rect_path(bounds, mapping)),
+                rule: FillRule::NonZero,
+            }))
+        } else {
+            None
+        };
+        if let Some(clip) = &clip {
+            self.canvas.begin_clip(Arc::clone(clip));
+        }
         let dx_at = u32_at(record, 72) as usize;
         let mut advances = Vec::new();
         if dx_at > 0
@@ -881,6 +911,9 @@ impl Emf<'_> {
                     }
                     advance += width;
                 }
+                if clip.is_some() {
+                    self.canvas.end_clip();
+                }
                 return;
             }
         }
@@ -899,6 +932,9 @@ impl Emf<'_> {
             reference,
         };
         self.canvas.text(&line, mapping);
+        if clip.is_some() {
+            self.canvas.end_clip();
+        }
     }
 
     fn stretch_dibits(&mut self, record: &[u8]) {
@@ -981,6 +1017,23 @@ fn rect_path(rect: Rect) -> Path {
     path.line_to(Point::new(rect.x + rect.width, rect.y));
     path.line_to(Point::new(rect.x + rect.width, rect.y + rect.height));
     path.line_to(Point::new(rect.x, rect.y + rect.height));
+    path.close();
+    path.into_path()
+}
+
+fn mapped_rect_path(rect: Rect, mapping: Matrix) -> Path {
+    let corners = [
+        Point::new(rect.x, rect.y),
+        Point::new(rect.x + rect.width, rect.y),
+        Point::new(rect.x + rect.width, rect.y + rect.height),
+        Point::new(rect.x, rect.y + rect.height),
+    ]
+    .map(|point| mapping.transform_point(point));
+    let mut path = PathBuilder::new();
+    path.move_to(corners[0]);
+    for corner in &corners[1..] {
+        path.line_to(*corner);
+    }
     path.close();
     path.into_path()
 }
