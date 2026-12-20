@@ -2489,6 +2489,79 @@ fn glyph_index_text_paths_are_reported() {
 }
 
 #[test]
+fn emf_plus_custom_end_cap_draws_the_fill_path_at_a_path_end() {
+    let mut cap_path = Vec::new();
+    cap_path.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    cap_path.extend_from_slice(&3_u32.to_le_bytes());
+    cap_path.extend_from_slice(&0_u32.to_le_bytes());
+    for (x, y) in [(6.667_f32, -13.333_f32), (0.0, 0.0), (-6.667, -13.333)] {
+        cap_path.extend_from_slice(&x.to_le_bytes());
+        cap_path.extend_from_slice(&y.to_le_bytes());
+    }
+    cap_path.extend_from_slice(&[0, 1, 0x81, 0]);
+
+    let mut cap = Vec::new();
+    cap.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    cap.extend_from_slice(&0_u32.to_le_bytes());
+    cap.extend_from_slice(&1_u32.to_le_bytes());
+    cap.extend_from_slice(&0_u32.to_le_bytes());
+    cap.extend_from_slice(&0.0_f32.to_le_bytes());
+    for _ in 0..3 {
+        cap.extend_from_slice(&0_u32.to_le_bytes());
+    }
+    cap.extend_from_slice(&1.0_f32.to_le_bytes());
+    cap.extend_from_slice(&1.0_f32.to_le_bytes());
+    cap.extend_from_slice(&[0_u8; 16]);
+    cap.extend_from_slice(&(cap_path.len() as u32).to_le_bytes());
+    cap.extend_from_slice(&cap_path);
+
+    let mut pen = Vec::new();
+    pen.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&0x1004_u32.to_le_bytes());
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&1.0_f32.to_le_bytes());
+    pen.extend_from_slice(&255_u32.to_le_bytes());
+    pen.extend_from_slice(&(cap.len() as u32).to_le_bytes());
+    pen.extend_from_slice(&cap);
+    pen.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB, 0, 0, 0, 0, 0xFF, 0, 0, 0xFF]);
+
+    let mut line = Vec::new();
+    line.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    line.extend_from_slice(&2_u32.to_le_bytes());
+    line.extend_from_slice(&0_u32.to_le_bytes());
+    for (x, y) in [(0.0_f32, 0.0_f32), (100.0, 0.0)] {
+        line.extend_from_slice(&x.to_le_bytes());
+        line.extend_from_slice(&y.to_le_bytes());
+    }
+    line.extend_from_slice(&[0, 1]);
+
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0201, &pen),
+        plus_record(0x4008, 0x0303, &line),
+        plus_record(0x4015, 0x0003, &1_u32.to_le_bytes()),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 2);
+    let line_shape = shape(&picture.items[0]);
+    assert!(line_shape.stroke.is_some());
+    let cap_shape = shape(&picture.items[1]);
+    assert_eq!(
+        cap_shape.fill,
+        Some(Paint::Color(Rgba::new(0, 0, 255, 255)))
+    );
+    let bounds = path(cap_shape).bounds().expect("the arrow cap has bounds");
+    assert!((bounds.x - 86.667).abs() < 0.01);
+    assert!((bounds.width - 13.333).abs() < 0.01);
+    assert!((bounds.height - 13.334).abs() < 0.02);
+}
+
+#[test]
 fn emf_plus_draw_driver_string_emits_positioned_text_runs() {
     let mut font = Vec::new();
     font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
