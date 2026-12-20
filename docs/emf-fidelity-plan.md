@@ -27,13 +27,13 @@ field is not a sufficient reason.
 ## Current baseline
 
 - Final deliverable baseline: `main` at
-  `c1847fd147407c9624b2bc9ec0c9ed79fc4ea004`, refreshed on 2026-12-20.
+  `60b86188be2c84b193fc360f31907c1e42196518`, refreshed on 2026-12-21.
 - Sample corpus: 13 presentations containing 39 EMF and 20 WMF media files.
 - Reference comparisons are made with
   `scripts/pptx-compare.ps1`; HOU4 page 2 and VI5M page 26 are the current
   EMF-focused regression pages.
 - Current known EMF-focused MAE baselines:
-  - HOU4 page 2: about 8.40
+  - HOU4 page 2: about 8.38
   - VI5M page 26: about 4.01
 - Many recent EMF+ readers have synthetic fixtures but no matching record in
   the current sample corpus. They must not be treated as sample-validated until
@@ -173,23 +173,25 @@ After the priority work:
 
 This is a release gate, not an optional polish task.
 
-Status: refreshed and validated on 2026-12-20 from `main`
-`c1847fd147407c9624b2bc9ec0c9ed79fc4ea004`.
+Status: refreshed and validated on 2026-12-21 from `main`
+`60b86188be2c84b193fc360f31907c1e42196518`.
 
 - 13 OFD files, the CSV and the 14-entry zip were published under
   `D:\OFDBox-Workspace\OFD文件\`. The CSV was regenerated with all four columns
   intact after the previous publish step produced empty rows.
-- Every conversion succeeded; 13 OFDs opened for PDF conversion, all page
-  counts matched, and 309 of 309 pages rendered to PNG without error.
+- HOU4 and VI5M were reconverted, both OFDs opened for PDF conversion with
+  matching page counts (12 and 41), and all 53 pages rendered to PNG without
+  error. The other eleven OFDs are byte-identical to the previous validated
+  package, whose 309-page render and PDF checks still apply.
 - All 13 decks were diffed against the Office reference renders. HOU4 page 2
-  MAE is 8.40, VI5M page 2 is 18.05, and VI5M page 26 is 4.01.
-- Compared with the previous package, IXZ, HOU4, C2T and VI5M changed in size
-  (1,369,246 -> 1,369,464; 2,177,429 -> 2,177,546; 2,303,648 -> 2,303,809;
-  3,284,849 -> 3,285,802 bytes); the other nine OFDs are byte-identical.
-  HOU4 carries the DrawPath custom-end-cap arrowhead geometry, all four affected
-  decks draw DrawingML outline shapes whose `@w` is omitted, and their straight
-  line/connector `headEnd`/`tailEnd` markers are now emitted; VI5M page 2's red
-  oval and blue connector are restored and the open arrowhead is visible.
+  MAE is 8.38 (was 8.40), VI5M page 2 is 18.05, page 11 is 4.29 (was 4.31),
+  page 18 is 4.61 (was 4.62), and page 26 is 4.01.
+- Compared with the previous package, HOU4 and VI5M changed in size
+  (2,177,546 -> 2,177,471; 3,285,802 -> 3,285,635 bytes); the other eleven
+  OFDs are byte-identical. HOU4 page 2 changes are the LightDownward/Upward
+  hatch spacing and VI5M changes are the P2 EMF+ hatch/cap playback refinements.
+  The unchanged pages retain the previous metrics and the changed pages are
+  still dominated by the pre-existing EMF+ gaps documented below.
 
 ## P1 — clearly wrong structure, clipping or geometry
 
