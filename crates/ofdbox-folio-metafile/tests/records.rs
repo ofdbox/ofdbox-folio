@@ -1238,8 +1238,13 @@ fn emf_plus_region_trees_combine_rectangles_with_boolean_operations() {
     let (picture, _) = read(&emf(&[stream, eof()]));
     assert_eq!(picture.items.len(), 2);
     for item in &picture.items {
+        let mut current = item;
+        while let ComposedItem::Group(group) = current {
+            assert_eq!(group.children.len(), 1);
+            current = &group.children[0];
+        }
         assert_eq!(
-            shape(item).fill,
+            shape(current).fill,
             Some(Paint::Color(Rgba::new(0, 255, 0, 255)))
         );
     }
@@ -1302,9 +1307,13 @@ fn emf_plus_set_clip_region_uses_boolean_region_trees() {
             panic!("expected a boolean region clip group");
         };
         assert!(group.clip.is_some());
-        assert_eq!(group.children.len(), 1);
+        let mut current = item;
+        while let ComposedItem::Group(group) = current {
+            assert_eq!(group.children.len(), 1);
+            current = &group.children[0];
+        }
         assert_eq!(
-            shape(&group.children[0]).fill,
+            shape(current).fill,
             Some(Paint::Color(Rgba::new(255, 0, 0, 255)))
         );
     }
@@ -1760,6 +1769,13 @@ fn emf_plus_clip_union_xor_and_complement_use_clipped_terms() {
         })
         .collect();
     assert_eq!(groups.len(), 2);
+    let ComposedItem::Group(complement) = &groups[1].children[0] else {
+        panic!("the second union term must exclude the first one");
+    };
+    assert_eq!(
+        complement.clip.as_ref().map(|clip| clip.rule),
+        Some(FillRule::EvenOdd)
+    );
     for (group, expected) in groups.iter().zip([&first, &second]) {
         let bounds = group
             .clip
