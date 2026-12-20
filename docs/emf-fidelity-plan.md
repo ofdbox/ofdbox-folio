@@ -263,7 +263,11 @@ than a setting.
   cap data, fill and outline paths, start and end caps, and the stroked
   `DrawPath`/`DrawLines`/`DrawArc`/`DrawCurve`/`DrawBeziers` primitives are now
   emitted; closed primitives do not receive caps);
-- exact complex hatch patterns;
+- exact complex hatch patterns (LightDownward/UpwardDiagonal spacing, the
+  dashed diagonal/horizontal/vertical styles, Divot, DottedGrid and
+  DottedDiamond now follow their own definitions; the remaining decorative
+  checkerboard, brick, weave and outlined/solid diamond approximations are
+  tracked under P3.7);
 - remaining legacy/WMF coverage not represented in the sample inventory
   (`SetMapMode(MM_ANISOTROPIC)` is now recognised; other WMF map modes remain
   explicit skips);
