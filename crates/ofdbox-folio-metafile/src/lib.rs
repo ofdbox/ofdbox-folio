@@ -138,7 +138,7 @@ fn read_inner<'a>(
     if emf::looks(data) {
         emf::read(data, register, glyphs)
     } else if wmf::looks(data) {
-        wmf::read(data, register)
+        wmf::read(data, register, glyphs)
     } else {
         Err(Error::Format)
     }

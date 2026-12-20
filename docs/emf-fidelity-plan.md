@@ -310,7 +310,10 @@ Do not prioritize these ahead of P0 or P1:
   render in the tiny-skia backend; blur is approximated with a 3x3 weighted
   spread rather than the CPU backend's Gaussian layer filter);
 - GPU-only visual differences that the CPU renderer already paints correctly;
-- rare legacy/WMF records and advanced StringFormat decoration flags;
+- rare legacy/WMF records and advanced StringFormat decoration flags (WMF
+  `TextOut`/`ExtTextOut` with glyph-source recovery, `Arc`/`Pie`/`Chord` are
+  now drawn; DrawString clipping now separates `NoClip`/`FitBlackBox` from
+  `NoWrap`/`LineLimit`; remaining exotic legacy records stay explicit skips);
 - cosmetic hatch-pattern refinements.
 
 ## Out-of-scope content gaps to track separately

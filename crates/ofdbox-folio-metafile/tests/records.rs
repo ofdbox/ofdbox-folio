@@ -888,6 +888,71 @@ fn a_wmf_map_mode_is_supported_without_skipping() {
 }
 
 #[test]
+fn wmf_text_records_are_drawn() {
+    let (picture, _) = read(&wmf(&[
+        wmf_words(0x0521, &[2, 0x6948, 10, 20]),
+        wmf_words(0x0A32, &[10, 20, 2, 0, 0x6948]),
+        wmf_words(0x0000, &[]),
+    ]));
+    assert_eq!(picture.items.len(), 2);
+    let paragraph = paragraph(shape(&picture.items[0]));
+    let Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a WMF text run");
+    };
+    assert_eq!(run.text, "Hi");
+}
+
+#[test]
+fn wmf_exttextout_glyph_indices_use_a_font_source() {
+    struct MapGlyphs;
+    impl ofdbox_folio_metafile::GlyphTextSource for MapGlyphs {
+        fn glyph_text(
+            &mut self,
+            _face: &str,
+            _bold: bool,
+            _italic: bool,
+            glyph: u16,
+        ) -> Option<String> {
+            match glyph {
+                42 => Some("A".to_owned()),
+                43 => Some("B".to_owned()),
+                _ => None,
+            }
+        }
+    }
+    let bytes = wmf(&[
+        wmf_words(0x0A32, &[10, 20, 4, 0x10, 42, 43]),
+        wmf_words(0x0000, &[]),
+    ]);
+    let mut store = ResourceStore::default();
+    let mut mapper = MapGlyphs;
+    let picture = ofdbox_folio_metafile::read_with_glyphs(
+        &bytes,
+        &mut |image| store.add_image(image),
+        &mut mapper,
+    )
+    .expect("the fixture is a metafile");
+    assert_eq!(picture.diagnostics.glyph_index_text, 0);
+    let paragraph = paragraph(shape(&picture.items[0]));
+    let Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a WMF text run");
+    };
+    assert_eq!(run.text, "AB");
+}
+
+#[test]
+fn wmf_arc_pie_and_chord_records_emit_paths() {
+    for function in [0x0817_u16, 0x081A, 0x0830] {
+        let (picture, _) = read(&wmf(&[
+            wmf_words(function, &[0, 0, 100, 100, 100, 100, 0, 0]),
+            wmf_words(0x0000, &[]),
+        ]));
+        assert_eq!(picture.items.len(), 1, "function {function:#x}");
+        assert!(!path(shape(&picture.items[0])).is_empty());
+    }
+}
+
+#[test]
 fn a_wmf_metric_map_mode_uses_physical_units_and_y_up() {
     let (picture, _) = read(&wmf(&[
         wmf_words(0x0103, &[2]),                        // SetMapMode(MM_LOMETRIC)
@@ -2413,6 +2478,40 @@ fn emf_plus_draw_string_wraps_and_honours_no_clip() {
     assert_eq!(
         text.text.as_ref().expect("text flow").wrap,
         ofdbox_folio_ir::BoxWrap::NoWrap
+    );
+
+    format[4..8].copy_from_slice(&0x1000_u32.to_le_bytes());
+    stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4008, 0x0701, &format),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert!(
+        matches!(picture.items[0], ComposedItem::Group(_)),
+        "NoWrap without NoClip still clips the layout rectangle"
+    );
+
+    format[4..8].copy_from_slice(&0x1004_u32.to_le_bytes());
+    stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4008, 0x0701, &format),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert!(
+        matches!(picture.items[0], ComposedItem::Shape(_)),
+        "FitBlackBox allows glyphs to overhang without the clip group"
     );
 }
 
