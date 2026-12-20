@@ -973,6 +973,67 @@ fn emf_plus_texture_brush_tiles_a_bitmap() {
 }
 
 #[test]
+fn emf_plus_texture_brush_applies_transform_and_clamp() {
+    let mut image = vec![0x02, 0x10, 0xC0, 0xDB];
+    image.extend_from_slice(&1_u32.to_le_bytes());
+    image.extend_from_slice(&[0_u8; 16]);
+    image.extend_from_slice(&1_u32.to_le_bytes());
+    image.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    image.extend_from_slice(&13_u32.to_be_bytes());
+    image.extend_from_slice(b"IHDR");
+    image.extend_from_slice(&2_u32.to_be_bytes());
+    image.extend_from_slice(&2_u32.to_be_bytes());
+    image.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let make_stream = |flags: u32| {
+        let mut object = vec![0x02, 0x10, 0xC0, 0xDB];
+        object.extend_from_slice(&2_u32.to_le_bytes());
+        object.extend_from_slice(&flags.to_le_bytes());
+        object.extend_from_slice(&4_u32.to_le_bytes());
+        for value in [2.0_f32, 0.0, 0.0, 2.0, 0.0, 0.0] {
+            object.extend_from_slice(&value.to_le_bytes());
+        }
+        object.extend_from_slice(&image);
+        let mut rects = Vec::new();
+        rects.extend_from_slice(&1_u32.to_le_bytes());
+        rects.extend_from_slice(&1_u32.to_le_bytes());
+        for value in [0.0_f32, 0.0, 5.0, 5.0] {
+            rects.extend_from_slice(&value.to_le_bytes());
+        }
+        plus_comment(&[
+            plus_record(
+                0x4001,
+                1,
+                &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+            ),
+            plus_record(0x4008, 0x0101, &object),
+            plus_record(0x400A, 0x0000, &rects),
+        ])
+    };
+
+    let stream = make_stream(0x2);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    let ComposedItem::Group(clip) = &picture.items[0] else {
+        panic!("expected the texture clip group");
+    };
+    assert_eq!(clip.children.len(), 1);
+    let ComposedItem::Image(tile) = &clip.children[0] else {
+        panic!("expected one clamped tile");
+    };
+    assert_eq!((tile.transform.a, tile.transform.d), (2.0, 2.0));
+
+    let stream = make_stream(0x102);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    let ComposedItem::Group(clip) = &picture.items[0] else {
+        panic!("expected the texture clip group");
+    };
+    let ComposedItem::Image(tile) = &clip.children[0] else {
+        panic!("expected one clamped tile");
+    };
+    assert_eq!((tile.transform.a, tile.transform.d), (1.0, 1.0));
+    assert_eq!(clip.children.len(), 1);
+}
+
+#[test]
 fn emf_plus_texture_brush_falls_back_when_the_stream_uses_get_dc() {
     let mut image = vec![0x02, 0x10, 0xC0, 0xDB];
     image.extend_from_slice(&1_u32.to_le_bytes());

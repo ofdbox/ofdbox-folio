@@ -123,6 +123,7 @@ enum PlusImageData {
     Metafile {
         data: Arc<[u8]>,
         mm_per_px: (f64, f64),
+        frame: (f64, f64),
     },
 }
 
@@ -139,6 +140,8 @@ enum BrushStyle {
 struct PlusTexture {
     image: PlusImage,
     wrap: u32,
+    transform: Matrix,
+    do_not_transform: bool,
 }
 
 struct PlusImage {
@@ -1335,8 +1338,7 @@ impl EmfPlus {
         }
     }
 
-    /// Fill one path by tiling a bitmap texture. Only the immediate tiling
-    /// and four flip modes plus Clamp are reproduced.
+    /// Fill one path by tiling a bitmap or embedded-metafile texture.
     fn fill_texture_path(
         &self,
         local: Path,
@@ -1345,16 +1347,11 @@ impl EmfPlus {
         transform: Matrix,
         canvas: &mut Canvas,
     ) -> bool {
-        let PlusImageData::Bitmap {
-            format,
-            encoded,
-            width,
-            height,
-        } = &texture.image.data
-        else {
-            return false;
+        let (tile_width, tile_height) = match &texture.image.data {
+            PlusImageData::Bitmap { width, height, .. } => (f64::from(*width), f64::from(*height)),
+            PlusImageData::Metafile { frame, .. } => *frame,
         };
-        if *width == 0 || *height == 0 {
+        if tile_width <= 0.0 || tile_height <= 0.0 {
             return false;
         }
         let Some(bounds) = local.bounds() else {
@@ -1363,59 +1360,85 @@ impl EmfPlus {
         let Some(page_path) = self.transformed_path(&local) else {
             return false;
         };
-        let tile_width = f64::from(*width);
-        let tile_height = f64::from(*height);
-        let mut placements = Vec::new();
-        let start_x = (bounds.x / tile_width).floor();
-        let end_x = (bounds.right() / tile_width).ceil();
-        let start_y = (bounds.y / tile_height).floor();
-        let end_y = (bounds.bottom() / tile_height).ceil();
-        let columns = (end_x - start_x).max(0.0) as usize;
-        let rows = (end_y - start_y).max(0.0) as usize;
-        if columns.saturating_mul(rows) > 4096 {
+        let brush = if texture.do_not_transform {
+            Matrix::IDENTITY
+        } else {
+            texture.transform
+        };
+        let Some(inverse) = brush.invert() else {
             return false;
-        }
-        for row in 0..rows {
-            for column in 0..columns {
-                let tile_x = (start_x + column as f64) * tile_width;
-                let tile_y = (start_y + row as f64) * tile_height;
-                let column_index = start_x.floor() as i64 + column as i64;
-                let row_index = start_y.floor() as i64 + row as i64;
-                let flip_x =
-                    (texture.wrap == 1 || texture.wrap == 3) && column_index.rem_euclid(2) != 0;
-                let flip_y =
-                    (texture.wrap == 2 || texture.wrap == 3) && row_index.rem_euclid(2) != 0;
-                let (sx, origin_x) = if flip_x {
-                    (-1.0, tile_x + tile_width)
-                } else {
-                    (1.0, tile_x)
-                };
-                let (sy, origin_y) = if flip_y {
-                    (-1.0, tile_y + tile_height)
-                } else {
-                    (1.0, tile_y)
-                };
-                placements.push((
-                    Rect::new(0.0, 0.0, tile_width, tile_height),
-                    Matrix::new(
-                        transform.a * sx,
-                        transform.b * sx,
-                        transform.c * sy,
-                        transform.d * sy,
-                        transform.a * origin_x + transform.c * origin_y + transform.e,
-                        transform.b * origin_x + transform.d * origin_y + transform.f,
-                    ),
-                ));
+        };
+        let pattern_bounds = inverse.transform_rect(bounds);
+        let mut placements: Vec<(Rect, Matrix)> = Vec::new();
+        if texture.wrap == 4 {
+            // Clamp is approximated by drawing the texture once in its own
+            // coordinate space; edge extension is not synthesized per pixel.
+            placements.push((
+                Rect::new(0.0, 0.0, tile_width, tile_height),
+                Matrix::translate(0.0, 0.0).then(brush).then(transform),
+            ));
+        } else {
+            let start_x = (pattern_bounds.x / tile_width).floor();
+            let end_x = (pattern_bounds.right() / tile_width).ceil();
+            let start_y = (pattern_bounds.y / tile_height).floor();
+            let end_y = (pattern_bounds.bottom() / tile_height).ceil();
+            let columns = (end_x - start_x).max(0.0) as usize;
+            let rows = (end_y - start_y).max(0.0) as usize;
+            if columns.saturating_mul(rows) > 4096 {
+                return false;
+            }
+            for row in 0..rows {
+                for column in 0..columns {
+                    let tile_x = (start_x + column as f64) * tile_width;
+                    let tile_y = (start_y + row as f64) * tile_height;
+                    let column_index = start_x.floor() as i64 + column as i64;
+                    let row_index = start_y.floor() as i64 + row as i64;
+                    let flip_x =
+                        (texture.wrap == 1 || texture.wrap == 3) && column_index.rem_euclid(2) != 0;
+                    let flip_y =
+                        (texture.wrap == 2 || texture.wrap == 3) && row_index.rem_euclid(2) != 0;
+                    let (sx, origin_x) = if flip_x {
+                        (-1.0, tile_x + tile_width)
+                    } else {
+                        (1.0, tile_x)
+                    };
+                    let (sy, origin_y) = if flip_y {
+                        (-1.0, tile_y + tile_height)
+                    } else {
+                        (1.0, tile_y)
+                    };
+                    let tile = Matrix::new(sx, 0.0, 0.0, sy, origin_x, origin_y);
+                    placements.push((
+                        Rect::new(0.0, 0.0, tile_width, tile_height),
+                        tile.then(brush).then(transform),
+                    ));
+                }
             }
         }
-        let clip = Arc::new(Clip {
+        let page_clip = Arc::new(Clip {
             path: Arc::new(page_path),
             rule,
         });
-        canvas.begin_clip(clip);
-        let asset = ImageAsset::new(*format, Arc::clone(encoded), *width, *height);
-        canvas.image_tiles(asset, placements);
-        canvas.end_clip();
+        match &texture.image.data {
+            PlusImageData::Bitmap {
+                format,
+                encoded,
+                width,
+                height,
+            } => {
+                canvas.begin_clip(page_clip);
+                let asset = ImageAsset::new(*format, Arc::clone(encoded), *width, *height);
+                canvas.image_tiles(asset, placements);
+                canvas.end_clip();
+            }
+            PlusImageData::Metafile { data, .. } => {
+                for (_rect, placement) in placements {
+                    if !canvas.nested_metafile(data, placement, Arc::clone(&page_clip)) {
+                        return false;
+                    }
+                }
+            }
+        }
         true
     }
 
@@ -1713,7 +1736,9 @@ impl EmfPlus {
                     canvas.end_clip();
                 }
             }
-            PlusImageData::Metafile { data, mm_per_px } => {
+            PlusImageData::Metafile {
+                data, mm_per_px, ..
+            } => {
                 // Source rectangles of metafile images are in reference-device
                 // pixels; convert the crop to the nested picture's millimetres.
                 let (sx, sy) = (src.x * mm_per_px.0, src.y * mm_per_px.1);
@@ -2958,20 +2983,35 @@ fn parse_texture_brush(data: &[u8]) -> Option<PlusTexture> {
         return None;
     }
     let flags = u32_at(data, 8);
-    // Transformed textures and device-space textures remain on the legacy
-    // path; their tiling coordinates need the full brush matrix semantics.
-    if flags & 0x2 != 0 || flags & 0x100 != 0 {
-        return None;
-    }
     let wrap = u32_at(data, 12);
-    if wrap > 3 {
+    if wrap > 4 {
         return None;
     }
-    let image = parse_plus_image(data.get(16..)?)?;
-    if !matches!(image.data, PlusImageData::Bitmap { .. }) {
-        return None;
-    }
-    Some(PlusTexture { image, wrap })
+    let mut offset = 16usize;
+    let transform = if flags & 0x2 != 0 {
+        if data.len() < offset + 24 {
+            return None;
+        }
+        let matrix = Matrix::new(
+            f64::from(f32_at(data, offset)),
+            f64::from(f32_at(data, offset + 4)),
+            f64::from(f32_at(data, offset + 8)),
+            f64::from(f32_at(data, offset + 12)),
+            f64::from(f32_at(data, offset + 16)),
+            f64::from(f32_at(data, offset + 20)),
+        );
+        offset += 24;
+        matrix
+    } else {
+        Matrix::IDENTITY
+    };
+    let image = parse_plus_image(data.get(offset..)?)?;
+    Some(PlusTexture {
+        image,
+        wrap,
+        transform,
+        do_not_transform: flags & 0x100 != 0,
+    })
 }
 
 fn parse_plus_image(data: &[u8]) -> Option<PlusImage> {
@@ -3009,8 +3049,9 @@ fn parse_plus_image(data: &[u8]) -> Option<PlusImage> {
             }
             Some(PlusImage {
                 data: PlusImageData::Metafile {
-                    mm_per_px: embedded_mm_per_px(bytes)?,
                     data: Arc::from(bytes),
+                    mm_per_px: embedded_mm_per_px(bytes)?,
+                    frame: embedded_metafile_frame(bytes)?,
                 },
             })
         }
@@ -3019,6 +3060,16 @@ fn parse_plus_image(data: &[u8]) -> Option<PlusImage> {
 }
 
 /// Millimetres per reference-device pixel of an embedded EMF.
+/// Millimetres per reference-device pixel of an embedded EMF.
+fn embedded_metafile_frame(data: &[u8]) -> Option<(f64, f64)> {
+    if data.len() < 88 || data[..4] != [1, 0, 0, 0] || &data[40..44] != b" EMF" {
+        return None;
+    }
+    let width = f64::from(i32_at(data, 32) - i32_at(data, 24)) * 0.01;
+    let height = f64::from(i32_at(data, 36) - i32_at(data, 28)) * 0.01;
+    (width > 0.0 && height > 0.0).then_some((width, height))
+}
+
 fn embedded_mm_per_px(data: &[u8]) -> Option<(f64, f64)> {
     if data.len() < 88 || data[..4] != [1, 0, 0, 0] || &data[40..44] != b" EMF" {
         return None;
