@@ -705,8 +705,8 @@ impl EmfPlus {
         };
         let width = 1.25 * unit_x * width_factor;
         let dash = match style {
-            30..=33 | 42 => vec![2.0 * unit_x, 2.0 * unit_x],
-            43 | 44 => vec![unit_x, 3.0 * unit_x],
+            30..=33 => vec![2.0 * unit_x, 2.0 * unit_x],
+            42..=44 => vec![unit_x, 3.0 * unit_x],
             _ => Vec::new(),
         };
         let mut builder = PathBuilder::new();
@@ -785,8 +785,10 @@ impl EmfPlus {
                     }
                 }
             }
-            2 | 18 => diagonal(&mut builder, 4.0 * unit_x, true),
-            3 | 19 => diagonal(&mut builder, 4.0 * unit_x, false),
+            2 => diagonal(&mut builder, 4.0 * unit_x, true),
+            3 => diagonal(&mut builder, 4.0 * unit_x, false),
+            18 => diagonal(&mut builder, 6.0 * unit_x, true),
+            19 => diagonal(&mut builder, 6.0 * unit_x, false),
             4 => {
                 let spacing = 8.0 * unit_y;
                 let start = (y0 / spacing).floor() as i32;
@@ -867,7 +869,7 @@ impl EmfPlus {
             25 | 29 => horizontal(&mut builder, 2.0 * unit_y),
             26 => vertical(&mut builder, unit_x),
             27 => horizontal(&mut builder, unit_y),
-            30 | 42 => diagonal(&mut builder, 4.0 * unit_x, true),
+            30 => diagonal(&mut builder, 4.0 * unit_x, true),
             31 => diagonal(&mut builder, 4.0 * unit_x, false),
             32 => horizontal(&mut builder, 4.0 * unit_y),
             33 => vertical(&mut builder, 4.0 * unit_x),
@@ -908,6 +910,7 @@ impl EmfPlus {
                 horizontal(&mut builder, 8.0 * unit_y);
                 vertical(&mut builder, 8.0 * unit_x);
             }
+            42 => horizontal(&mut builder, 4.0 * unit_y),
             43 => {
                 horizontal(&mut builder, 4.0 * unit_y);
                 vertical(&mut builder, 4.0 * unit_x);
