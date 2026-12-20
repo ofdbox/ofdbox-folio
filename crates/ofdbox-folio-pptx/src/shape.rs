@@ -705,6 +705,25 @@ fn gradient_line(extent: Size, angle: f64) -> (Point, Point) {
     )
 }
 
+/// A line-end decoration parsed from `a:headEnd` or `a:tailEnd`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LineEnd {
+    pub kind: LineEndKind,
+    /// Arrow width as a multiple of the line width.
+    pub width: f64,
+    /// Arrow length as a multiple of the line width.
+    pub length: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LineEndKind {
+    Arrow,
+    Triangle,
+    Stealth,
+    Diamond,
+    Oval,
+}
+
 /// A parsed `p:spPr`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ShapeProperties {
@@ -716,6 +735,10 @@ pub(crate) struct ShapeProperties {
     pub fill: Option<FillSpec>,
     /// Stroke, already resolved.
     pub stroke: Option<StrokePaint>,
+    /// Start-of-line decoration.
+    pub head_end: Option<LineEnd>,
+    /// End-of-line decoration.
+    pub tail_end: Option<LineEnd>,
     /// Outer shadow of the shape, if any.
     pub shadow: Option<Shadow>,
 }
@@ -796,7 +819,10 @@ fn handle_property(
             properties.fill = parse_fill(reader, ctx, element, has_children)?;
         }
         "ln" => {
-            properties.stroke = parse_line(reader, ctx, element, has_children)?;
+            let line = parse_line_properties(reader, ctx, element, has_children)?;
+            properties.stroke = line.stroke;
+            properties.head_end = line.head_end;
+            properties.tail_end = line.tail_end;
         }
         "effectLst" => {
             if let Some(shadow) = parse_effect_list(reader, ctx, has_children)? {
@@ -2050,12 +2076,53 @@ pub(crate) fn preset_color(name: &str) -> Option<Rgba> {
     })
 }
 
+struct LineProperties {
+    stroke: Option<StrokePaint>,
+    head_end: Option<LineEnd>,
+    tail_end: Option<LineEnd>,
+}
+
+fn parse_line_end(element: &quick_xml::events::BytesStart<'_>) -> Option<LineEnd> {
+    let kind = match attr(element, "type").as_deref() {
+        Some("arrow") => LineEndKind::Arrow,
+        Some("triangle") => LineEndKind::Triangle,
+        Some("stealth") => LineEndKind::Stealth,
+        Some("diamond") => LineEndKind::Diamond,
+        Some("oval") => LineEndKind::Oval,
+        _ => return None,
+    };
+    let factor = |name: &str| match attr(element, name).as_deref() {
+        Some("sm") => 6.0,
+        Some("lg") => 15.0,
+        _ => 9.0,
+    };
+    Some(LineEnd {
+        kind,
+        width: factor("w"),
+        length: factor("len"),
+    })
+}
+
 pub(crate) fn parse_line(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
     element: &quick_xml::events::BytesStart<'_>,
     has_children: bool,
 ) -> Result<Option<StrokePaint>, PptxError> {
+    Ok(parse_line_properties(reader, ctx, element, has_children)?.stroke)
+}
+
+fn parse_line_properties(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<LineProperties, PptxError> {
+    let empty = LineProperties {
+        stroke: None,
+        head_end: None,
+        tail_end: None,
+    };
     // DrawingML's default outline width is 0.75 pt (9525 EMU) when a:ln omits w.
     let default_width = emu_to_mm(9525);
     let width = attr_u64(element, "w").map_or(default_width, |value| {
@@ -2066,13 +2133,15 @@ pub(crate) fn parse_line(
         if has_children {
             skip_element(reader, element)?;
         }
-        return Ok(None);
+        return Ok(empty);
     }
     let mut paint: Option<Paint> = None;
     let mut no_fill = false;
     let mut dash: Option<String> = None;
     let mut cap = ofdbox_folio_ir::LineCap::Butt;
     let mut join = ofdbox_folio_ir::LineJoin::Miter;
+    let mut head_end = None;
+    let mut tail_end = None;
     if let Some(value) = attr(element, "cap") {
         cap = match value.as_str() {
             "rnd" => ofdbox_folio_ir::LineCap::Round,
@@ -2081,7 +2150,7 @@ pub(crate) fn parse_line(
         };
     }
     if !has_children {
-        return Ok(None);
+        return Ok(empty);
     }
     loop {
         match reader.read_event().map_err(xml_error)? {
@@ -2096,6 +2165,14 @@ pub(crate) fn parse_line(
                 }
                 "prstDash" => {
                     dash = attr(&child, "val");
+                    skip_element(reader, &child)?;
+                }
+                "headEnd" => {
+                    head_end = parse_line_end(&child);
+                    skip_element(reader, &child)?;
+                }
+                "tailEnd" => {
+                    tail_end = parse_line_end(&child);
                     skip_element(reader, &child)?;
                 }
                 "round" => {
@@ -2115,6 +2192,8 @@ pub(crate) fn parse_line(
             quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
                 "noFill" => no_fill = true,
                 "prstDash" => dash = attr(&child, "val"),
+                "headEnd" => head_end = parse_line_end(&child),
+                "tailEnd" => tail_end = parse_line_end(&child),
                 "round" => join = ofdbox_folio_ir::LineJoin::Round,
                 "bevel" => join = ofdbox_folio_ir::LineJoin::Bevel,
                 _ => {}
@@ -2127,10 +2206,14 @@ pub(crate) fn parse_line(
         }
     }
     if no_fill {
-        return Ok(None);
+        return Ok(LineProperties {
+            stroke: None,
+            head_end: None,
+            tail_end: None,
+        });
     }
     let paint = paint.unwrap_or(Paint::Color(Rgba::BLACK));
-    Ok(Some(StrokePaint {
+    let stroke = StrokePaint {
         paint,
         style: StrokeStyle {
             width,
@@ -2140,7 +2223,12 @@ pub(crate) fn parse_line(
             dash_offset: 0.0,
             miter_limit: 4.0,
         },
-    }))
+    };
+    Ok(LineProperties {
+        stroke: Some(stroke),
+        head_end,
+        tail_end,
+    })
 }
 
 /// DrawingML dash presets are multiples of the line width.
@@ -2494,6 +2582,30 @@ mod tests {
         );
         let stroke = properties.stroke.expect("stroke");
         assert!((stroke.style.width - 0.75 * 25.4 / 72.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn line_end_markers_parse_type_and_size() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:ln w="9525"><a:headEnd type="triangle" w="sm" len="lg"/><a:tailEnd type="arrow"/></a:ln></p:spPr>"#,
+        );
+        let head = properties.head_end.expect("head marker");
+        assert_eq!(head.kind, LineEndKind::Triangle);
+        assert_eq!(head.width, 6.0);
+        assert_eq!(head.length, 15.0);
+        let tail = properties.tail_end.expect("tail marker");
+        assert_eq!(tail.kind, LineEndKind::Arrow);
+        assert_eq!(tail.width, 9.0);
+        assert_eq!(tail.length, 9.0);
+    }
+
+    #[test]
+    fn line_end_none_is_ignored() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:ln w="9525"><a:headEnd type="none"/><a:tailEnd type="none"/></a:ln></p:spPr>"#,
+        );
+        assert!(properties.head_end.is_none());
+        assert!(properties.tail_end.is_none());
     }
 
     #[test]
