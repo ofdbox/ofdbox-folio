@@ -294,7 +294,10 @@ or when the remaining implementation is small and well isolated.
 
 Do not prioritize these ahead of P0 or P1:
 
-- inner shadows, glows, reflections and soft edges;
+- inner shadows, glows, reflections and soft edges (now approximated as extra
+  composed layers: clipped inner-shadow overlay, soft-edge stroke rings, glow
+  stroke and flipped reflection; blur falloff and gradients remain
+  approximations);
 - pattern fills and some text effects;
 - table-style decoration;
 - tiny-skia outer-shadow support;
