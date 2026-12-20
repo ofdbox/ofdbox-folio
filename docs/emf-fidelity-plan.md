@@ -27,7 +27,7 @@ field is not a sufficient reason.
 ## Current baseline
 
 - Final deliverable baseline: `main` at
-  `fcf594dcddf360215c54f96c5ba833f891ae56ac`, refreshed on 2026-12-20.
+  `c1847fd147407c9624b2bc9ec0c9ed79fc4ea004`, refreshed on 2026-12-20.
 - Sample corpus: 13 presentations containing 39 EMF and 20 WMF media files.
 - Reference comparisons are made with
   `scripts/pptx-compare.ps1`; HOU4 page 2 and VI5M page 26 are the current
@@ -174,20 +174,22 @@ After the priority work:
 This is a release gate, not an optional polish task.
 
 Status: refreshed and validated on 2026-12-20 from `main`
-`fcf594dcddf360215c54f96c5ba833f891ae56ac`.
+`c1847fd147407c9624b2bc9ec0c9ed79fc4ea004`.
 
 - 13 OFD files, the CSV and the 14-entry zip were published under
-  `D:\OFDBox-Workspace\OFD文件\`.
+  `D:\OFDBox-Workspace\OFD文件\`. The CSV was regenerated with all four columns
+  intact after the previous publish step produced empty rows.
 - Every conversion succeeded; 13 OFDs opened for PDF conversion, all page
   counts matched, and 309 of 309 pages rendered to PNG without error.
 - All 13 decks were diffed against the Office reference renders. HOU4 page 2
   MAE is 8.40, VI5M page 2 is 18.05, and VI5M page 26 is 4.01.
-- Compared with the previous package, HOU4, C2T and VI5M changed in size
-  (2,177,403 -> 2,177,429; 2,303,632 -> 2,303,648; 3,284,660 -> 3,284,849
-  bytes); the other ten OFDs are byte-identical. HOU4 additionally carries the
-  DrawPath custom-end-cap arrowhead geometry, and all three affected decks now
-  draw shapes whose DrawingML outline omits `@w` at its 0.75 pt default width;
-  VI5M page 2's red oval and blue connector are restored.
+- Compared with the previous package, IXZ, HOU4, C2T and VI5M changed in size
+  (1,369,246 -> 1,369,464; 2,177,429 -> 2,177,546; 2,303,648 -> 2,303,809;
+  3,284,849 -> 3,285,802 bytes); the other nine OFDs are byte-identical.
+  HOU4 carries the DrawPath custom-end-cap arrowhead geometry, all four affected
+  decks draw DrawingML outline shapes whose `@w` is omitted, and their straight
+  line/connector `headEnd`/`tailEnd` markers are now emitted; VI5M page 2's red
+  oval and blue connector are restored and the open arrowhead is visible.
 
 ## P1 — clearly wrong structure, clipping or geometry
 
