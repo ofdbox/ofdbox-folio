@@ -1889,10 +1889,12 @@ fn apply_shape_effects(
     layers.push(base);
     if let Some(inner) = &effects.inner_shadow {
         let outer = geometry.to_path().transformed(transform);
-        let shifted = geometry
-            .to_path()
-            .transformed(Matrix::translate(inner.offset.0, inner.offset.1).then(transform));
-        if let Some(bounds) = outer.bounds() {
+        if inner.offset.0.hypot(inner.offset.1) > 1e-6
+            && let Some(bounds) = outer.bounds()
+        {
+            let shifted = geometry
+                .to_path()
+                .transformed(Matrix::translate(inner.offset.0, inner.offset.1).then(transform));
             let mut segments = outer.segments().to_vec();
             segments.extend_from_slice(shifted.segments());
             let clip_path = Path::from_segments(segments);
@@ -1951,6 +1953,26 @@ mod tests {
             extent: Size::new(40.0, 20.0),
             ..Xfrm::default()
         }
+    }
+
+    #[test]
+    fn zero_offset_inner_shadow_does_not_darken_the_fill() {
+        let properties = ShapeProperties {
+            xfrm: xfrm(),
+            effects: ShapeEffects {
+                inner_shadow: Some(Shadow {
+                    color: Rgba::new(0, 0, 0, 180),
+                    offset: (0.0, 0.0),
+                    blur: 3.0,
+                }),
+                ..ShapeEffects::default()
+            },
+            ..ShapeProperties::default()
+        };
+        assert!(matches!(
+            composed_shape(properties, None),
+            ComposedItem::Shape(_)
+        ));
     }
 
     #[test]
