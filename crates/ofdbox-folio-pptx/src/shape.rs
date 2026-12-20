@@ -2056,8 +2056,11 @@ pub(crate) fn parse_line(
     element: &quick_xml::events::BytesStart<'_>,
     has_children: bool,
 ) -> Result<Option<StrokePaint>, PptxError> {
-    let width =
-        attr_u64(element, "w").map_or(0.0, |value| emu_to_mm(i64::try_from(value).unwrap_or(0)));
+    // DrawingML's default outline width is 0.75 pt (9525 EMU) when a:ln omits w.
+    let default_width = emu_to_mm(9525);
+    let width = attr_u64(element, "w").map_or(default_width, |value| {
+        emu_to_mm(i64::try_from(value).unwrap_or(0))
+    });
     if width <= 0.0 {
         // A line of zero width paints nothing.
         if has_children {
@@ -2482,6 +2485,15 @@ mod tests {
         assert!((stroke.style.width - 25.4 / 36.0).abs() < 1e-9);
         assert_eq!(stroke.style.dash.len(), 2);
         assert!((stroke.style.dash[0] - 4.0 * stroke.style.width).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_omitted_line_width_uses_the_default_075_pt() {
+        let (properties, _) = parse(
+            r#"<p:spPr><a:ln><a:solidFill><a:srgbClr val="C00000"/></a:solidFill></a:ln></p:spPr>"#,
+        );
+        let stroke = properties.stroke.expect("stroke");
+        assert!((stroke.style.width - 0.75 * 25.4 / 72.0).abs() < 1e-9);
     }
 
     #[test]
