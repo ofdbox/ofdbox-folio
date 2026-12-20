@@ -121,9 +121,10 @@ struct Emf<'r> {
 }
 
 /// Read an EMF metafile.
-pub(crate) fn read(
+pub(crate) fn read<'a>(
     data: &[u8],
-    register: &mut dyn FnMut(ImageAsset) -> ofdbox_folio_ir::AssetId,
+    register: &'a mut dyn FnMut(ImageAsset) -> ofdbox_folio_ir::AssetId,
+    glyphs: Option<&'a mut dyn crate::GlyphTextSource>,
 ) -> Result<Picture, Error> {
     if data.len() < 88 {
         return Err(Error::Structure("the EMF header is truncated".to_owned()));
@@ -170,7 +171,7 @@ pub(crate) fn read(
     };
     let gdi_active = plus.is_none();
     let mut emf = Emf {
-        canvas: Canvas::new(register),
+        canvas: Canvas::with_glyphs(register, glyphs),
         mapping: Mapping {
             mm_per_px,
             frame: (frame.0, frame.1),
@@ -860,17 +861,33 @@ impl Emf<'_> {
         let count = u32_at(record, base + 8) as usize;
         let string_at = u32_at(record, base + 12) as usize;
         let options = u32_at(record, base + 16);
-        // ETO_GLYPH_INDEX: the string holds glyph indices, not characters.
-        if options & 0x10 != 0 {
-            self.canvas.skip_glyph_index_text();
-            self.canvas.skip();
-            return;
-        }
         if count == 0 || string_at == 0 {
             self.canvas.skip();
             return;
         }
-        let text = if wide {
+        let glyph_mode = options & 0x10 != 0;
+        let text = if glyph_mode {
+            let face = self.dc.font.face.clone();
+            let bold = self.dc.font.weight > 500;
+            let italic = self.dc.font.italic;
+            let mut text = String::new();
+            for index in 0..count.min(record.len()) {
+                let offset = string_at + index * 2;
+                let Some(bytes) = record.get(offset..offset + 2) else {
+                    break;
+                };
+                let glyph = u16::from_le_bytes([bytes[0], bytes[1]]);
+                match self.canvas.resolve_glyph(&face, bold, italic, glyph) {
+                    Some(value) => text.push_str(&value),
+                    None => {
+                        self.canvas.skip_glyph_index_text();
+                        self.canvas.skip();
+                        return;
+                    }
+                }
+            }
+            text
+        } else if wide {
             let mut units = Vec::with_capacity(count.min(record.len() / 2));
             for index in 0..count {
                 let offset = string_at + index * 2;
@@ -1214,16 +1231,36 @@ impl Emf<'_> {
         // EMR_SMALLTEXTOUT: x, y, cChars, fuOptions, iGraphicsMode, ex/ey scale,
         // optional Bounds and then the text bytes.
         let options = u32_at(record, 20);
-        if options & 0x10 != 0 {
-            self.canvas.skip_glyph_index_text();
-            self.canvas.skip();
-            return;
-        }
         let count = u32_at(record, 16) as usize;
         let small_chars = options & 0x200 != 0;
         let has_bounds = options & 0x100 == 0;
         let text_at = if has_bounds { 52 } else { 36 };
-        let text = if small_chars {
+        if count == 0 {
+            self.canvas.skip();
+            return;
+        }
+        let text = if options & 0x10 != 0 {
+            let face = self.dc.font.face.clone();
+            let bold = self.dc.font.weight > 500;
+            let italic = self.dc.font.italic;
+            let mut text = String::new();
+            for index in 0..count.min(record.len()) {
+                let offset = text_at + index * 2;
+                let Some(bytes) = record.get(offset..offset + 2) else {
+                    break;
+                };
+                let glyph = u16::from_le_bytes([bytes[0], bytes[1]]);
+                match self.canvas.resolve_glyph(&face, bold, italic, glyph) {
+                    Some(value) => text.push_str(&value),
+                    None => {
+                        self.canvas.skip_glyph_index_text();
+                        self.canvas.skip();
+                        return;
+                    }
+                }
+            }
+            text
+        } else if small_chars {
             let end = (text_at + count).min(record.len());
             record
                 .get(text_at..end)

@@ -2478,9 +2478,11 @@ impl EmfPlus {
         let options = u32_at(data, 4);
         let matrix_present = u32_at(data, 8);
         let count = u32_at(data, 12) as usize;
-        // Only Unicode strings are mapped directly to text; glyph indices
-        // would need the font's cmap.
-        if options & 1 == 0 {
+        let glyph_mode = options & 1 == 0;
+        if glyph_mode
+            && (!matches!(self.objects.get(&(flags as u8)), Some(Object::Font(_)))
+                || data.len() < 16 + count.saturating_mul(2))
+        {
             canvas.skip_glyph_index_text();
             canvas.skip_emf_plus(0x4036);
             return;
@@ -2502,7 +2504,13 @@ impl EmfPlus {
         }
         let font = match self.objects.get(&(flags as u8)) {
             Some(Object::Font(font)) => font,
-            _ => return,
+            _ => {
+                if glyph_mode {
+                    canvas.skip_glyph_index_text();
+                    canvas.skip_emf_plus(0x4036);
+                }
+                return;
+            }
         };
         let color = if flags & 0x8000 != 0 {
             Some(argb(brush_id))
@@ -2511,6 +2519,31 @@ impl EmfPlus {
         };
         let Some(color) = color else {
             return;
+        };
+        let glyph_texts = if glyph_mode {
+            let mut values = Vec::with_capacity(count.min(100_000));
+            for index in 0..count.min(100_000) {
+                let Some(bytes) = data.get(16 + index * 2..18 + index * 2) else {
+                    break;
+                };
+                let glyph = u16::from_le_bytes([bytes[0], bytes[1]]);
+                match canvas.resolve_glyph(
+                    &font.face,
+                    font.style & 1 != 0,
+                    font.style & 2 != 0,
+                    glyph,
+                ) {
+                    Some(value) => values.push(value),
+                    None => {
+                        canvas.skip_glyph_index_text();
+                        canvas.skip_emf_plus(0x4036);
+                        return;
+                    }
+                }
+            }
+            values
+        } else {
+            Vec::new()
         };
         let matrix = if matrix_present == 1 && matrix_offset + 24 <= data.len() {
             Some(matrix_at(&data[matrix_offset..matrix_offset + 24]))
@@ -2533,12 +2566,27 @@ impl EmfPlus {
             else {
                 break;
             };
-            let Some(character) = char::from_u32(u32::from(code)) else {
-                continue;
+            let text = if glyph_mode {
+                let Some(value) = glyph_texts.get(index) else {
+                    break;
+                };
+                if value.is_empty()
+                    || value
+                        .chars()
+                        .all(|character| character.is_whitespace() || character.is_control())
+                {
+                    continue;
+                }
+                value.clone()
+            } else {
+                let Some(character) = char::from_u32(u32::from(code)) else {
+                    continue;
+                };
+                if character.is_whitespace() || character.is_control() {
+                    continue;
+                }
+                character.to_string()
             };
-            if character.is_whitespace() || character.is_control() {
-                continue;
-            }
             let at = positions_at + index * 8;
             if at + 8 > data.len() {
                 break;
@@ -2549,7 +2597,7 @@ impl EmfPlus {
                 reference = matrix.transform_point(reference);
             }
             let line = TextLine {
-                text: character.to_string(),
+                text,
                 face: font.face.clone(),
                 em,
                 color,

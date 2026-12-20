@@ -280,8 +280,12 @@ than a setting.
   world/mapping scale, cosmetic pens keep their fixed unit; the sample corpus
   gives no evidence for a width threshold, so the uniform rule is retained and
   regression-tested);
-- font-aware recovery of glyph-index text using a caller-provided font/cmap
-  source when the metafile is parsed with font access.
+- font-aware recovery of glyph-index text (`read_with_glyphs` and the
+  `GlyphTextSource` reverse-cmap hook now recover legacy `ETO_GLYPH_INDEX`
+  text, `EMR_SMALLTEXTOUT` glyph text and EMF+ `DrawDriverString` glyph runs;
+  callers without a font source and unresolvable glyphs still keep the
+  `glyph_index_text` diagnostic, and the corpus currently has no glyph-index
+  hit).
 
 These items should be scheduled only when they produce a real visual regression
 or when the remaining implementation is small and well isolated.
