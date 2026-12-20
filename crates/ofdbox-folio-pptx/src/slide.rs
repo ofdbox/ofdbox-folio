@@ -15,14 +15,14 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AssetId, Block, Clip, ColumnWidth, ComposedGroup, ComposedImage, ComposedItem, ComposedShape,
     Diagnostic, DiagnosticCode, FillRule, FlowBox, Geometry, Inline, Insets, Margins, Matrix,
-    Paint, Paragraph, Path, PathBuilder, PathSegment, Point, Rect, Size, StrokePaint, Table,
-    TableWidth, Twips,
+    Paint, Paragraph, Path, PathBuilder, PathSegment, Point, Rect, Rgba, Size, StrokePaint,
+    StrokeStyle, Table, TableWidth, Twips,
 };
 
 use crate::PptxError;
 use crate::shape::{
-    LineEndKind, ParseCtx, ShapeProperties, Xfrm, parse_background, parse_group_properties,
-    parse_sp_pr,
+    LineEndKind, ParseCtx, ShapeEffects, ShapeProperties, Xfrm, parse_background,
+    parse_group_properties, parse_sp_pr,
 };
 use crate::template::{PlaceholderTemplate, SlideTemplate, role_of};
 use crate::text::TextBody;
@@ -1714,6 +1714,11 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
         .map(|stroke| line_end_items(&properties, &geometry, stroke))
         .unwrap_or_default();
     let extent = properties.xfrm.extent;
+    let effects = properties.effects.clone();
+    let effect_geometry = geometry.clone();
+    let effect_transform = properties.xfrm.matrix();
+    let effect_fill = fill.clone();
+    let effect_stroke = stroke.clone();
     // A text box can be smaller than its insets, and a decorative shape can have
     // no area at all; the IR rejects a flow box with no room for text, so those
     // bodies are dropped here instead of failing the whole page.
@@ -1771,6 +1776,15 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
             text_shadow,
         })),
     };
+    let base = apply_shape_effects(
+        base,
+        &effects,
+        &effect_geometry,
+        effect_transform,
+        effect_fill.as_ref(),
+        effect_stroke.as_ref(),
+        extent,
+    );
     if marker_items.is_empty() {
         base
     } else {
@@ -1783,12 +1797,152 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
     }
 }
 
+/// Approximate the decorative shape effects using extra composed layers. The
+/// shape itself stays in `base`; glow, soft-edge and reflection layers sit
+/// behind it, while an inner shadow is clipped to the shape and placed above.
+fn apply_shape_effects(
+    base: ComposedItem,
+    effects: &ShapeEffects,
+    geometry: &Geometry,
+    transform: Matrix,
+    fill: Option<&Paint>,
+    stroke: Option<&StrokePaint>,
+    extent: Size,
+) -> ComposedItem {
+    if effects.glow.is_none()
+        && effects.inner_shadow.is_none()
+        && effects.reflection.is_none()
+        && effects.soft_edge.is_none()
+    {
+        return base;
+    }
+    let mut behind = Vec::new();
+    let make_shape =
+        |fill: Option<Paint>, stroke: Option<StrokePaint>, transform: Matrix| -> ComposedItem {
+            ComposedItem::Shape(Box::new(ComposedShape {
+                geometry: geometry.clone(),
+                transform,
+                fill,
+                stroke,
+                rule: FillRule::NonZero,
+                text: None,
+                link: None,
+                shadow: None,
+                text_shadow: None,
+            }))
+        };
+    if let Some(reflection) = &effects.reflection {
+        let reflect = Matrix::scale(1.0, -1.0).then(Matrix::translate(
+            0.0,
+            2.0 * extent.height + reflection.distance,
+        ));
+        behind.push(ComposedItem::Group(ComposedGroup {
+            transform: Matrix::IDENTITY,
+            clip: None,
+            opacity: reflection.opacity as f32,
+            children: vec![make_shape(
+                fill.cloned(),
+                stroke.cloned(),
+                reflect.then(transform),
+            )],
+        }));
+    }
+    if let Some(radius) = effects.soft_edge {
+        let color = match fill {
+            Some(Paint::Color(color)) => *color,
+            _ => Rgba::new(0, 0, 0, 180),
+        };
+        for step in 1..=4 {
+            let fraction = f64::from(step) / 4.0;
+            let alpha = (f64::from(color.a) * (1.0 - fraction * 0.8)).round() as u8;
+            behind.push(make_shape(
+                None,
+                Some(StrokePaint {
+                    paint: Paint::Color(Rgba::new(color.r, color.g, color.b, alpha)),
+                    style: StrokeStyle {
+                        width: radius * 2.0 * fraction,
+                        join: ofdbox_folio_ir::LineJoin::Round,
+                        cap: ofdbox_folio_ir::LineCap::Round,
+                        ..StrokeStyle::default()
+                    },
+                }),
+                transform,
+            ));
+        }
+    }
+    if let Some(glow) = &effects.glow {
+        behind.push(make_shape(
+            None,
+            Some(StrokePaint {
+                paint: Paint::Color(glow.color),
+                style: StrokeStyle {
+                    width: glow.radius * 2.0,
+                    join: ofdbox_folio_ir::LineJoin::Round,
+                    cap: ofdbox_folio_ir::LineCap::Round,
+                    ..StrokeStyle::default()
+                },
+            }),
+            transform,
+        ));
+    }
+    let mut layers = behind;
+    layers.push(base);
+    if let Some(inner) = &effects.inner_shadow {
+        let outer = geometry.to_path().transformed(transform);
+        let shifted = geometry
+            .to_path()
+            .transformed(Matrix::translate(inner.offset.0, inner.offset.1).then(transform));
+        if let Some(bounds) = outer.bounds() {
+            let mut segments = outer.segments().to_vec();
+            segments.extend_from_slice(shifted.segments());
+            let clip_path = Path::from_segments(segments);
+            let rect = Rect::new(
+                bounds.x - 1.0,
+                bounds.y - 1.0,
+                bounds.width + 2.0,
+                bounds.height + 2.0,
+            );
+            layers.push(ComposedItem::Group(ComposedGroup {
+                transform: Matrix::IDENTITY,
+                clip: Some(Arc::new(Clip {
+                    path: Arc::new(clip_path),
+                    rule: FillRule::EvenOdd,
+                })),
+                opacity: 1.0,
+                children: vec![ComposedItem::Shape(Box::new(ComposedShape {
+                    geometry: Geometry::Rect(rect),
+                    transform: Matrix::IDENTITY,
+                    fill: Some(Paint::Color(inner.color)),
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                    text: None,
+                    link: None,
+                    shadow: None,
+                    text_shadow: None,
+                }))],
+            }));
+        }
+    }
+    if layers.len() == 1 {
+        return layers.pop().expect("base layer");
+    }
+    ComposedItem::Group(ComposedGroup {
+        transform: Matrix::IDENTITY,
+        clip: None,
+        opacity: 1.0,
+        children: layers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Crop, composed_picture};
-    use crate::shape::{GeometryKind, LineEnd, LineEndKind, ShapeProperties, Xfrm};
+    use super::{Crop, composed_picture, composed_shape};
+    use crate::shape::{
+        GeometryKind, Glow, LineEnd, LineEndKind, Reflection, ShapeEffects, ShapeProperties, Xfrm,
+    };
     use ofdbox_folio_ir::{
-        AssetId, ComposedItem, Geometry, Matrix, Paint, Point, Rgba, Size, StrokePaint, StrokeStyle,
+        AssetId, ComposedItem, Geometry, Matrix, Paint, Point, Rgba, Shadow, Size, StrokePaint,
+        StrokeStyle,
     };
 
     fn xfrm() -> Xfrm {
@@ -1797,6 +1951,40 @@ mod tests {
             extent: Size::new(40.0, 20.0),
             ..Xfrm::default()
         }
+    }
+
+    #[test]
+    fn decoration_effects_add_approximation_layers() {
+        let properties = ShapeProperties {
+            xfrm: xfrm(),
+            effects: ShapeEffects {
+                glow: Some(Glow {
+                    color: Rgba::new(255, 0, 0, 120),
+                    radius: 2.0,
+                }),
+                inner_shadow: Some(Shadow {
+                    color: Rgba::new(0, 0, 0, 100),
+                    offset: (1.0, 1.0),
+                    blur: 0.0,
+                }),
+                reflection: Some(Reflection {
+                    opacity: 0.4,
+                    distance: 2.0,
+                }),
+                soft_edge: Some(1.5),
+            },
+            ..ShapeProperties::default()
+        };
+        let ComposedItem::Group(group) = composed_shape(properties, None) else {
+            panic!("expected effect layers");
+        };
+        // Reflection, four soft-edge rings, glow, base shape and inner shadow.
+        assert_eq!(group.children.len(), 8);
+        let ComposedItem::Group(inner) = group.children.last().expect("inner shadow layer") else {
+            panic!("expected the inner-shadow clip group");
+        };
+        assert!(inner.clip.is_some());
+        assert!(matches!(group.children[0], ComposedItem::Group(_)));
     }
 
     #[test]

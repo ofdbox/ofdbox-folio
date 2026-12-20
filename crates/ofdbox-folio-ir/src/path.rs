@@ -5,7 +5,7 @@
 //! returns the bounding box of the control points; exact bounds are computed by
 //! the rendering backend.
 
-use crate::geometry::{Point, Rect};
+use crate::geometry::{Matrix, Point, Rect};
 
 /// A path instruction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +65,49 @@ impl Path {
     /// The path instructions.
     pub fn segments(&self) -> &[PathSegment] {
         &self.segments
+    }
+
+    /// A copy whose points are mapped through `matrix`.
+    pub fn transformed(&self, matrix: Matrix) -> Self {
+        let segments = self
+            .segments
+            .iter()
+            .map(|segment| match segment {
+                PathSegment::MoveTo(point) => PathSegment::MoveTo(matrix.transform_point(*point)),
+                PathSegment::LineTo(point) => PathSegment::LineTo(matrix.transform_point(*point)),
+                PathSegment::QuadTo(control, point) => PathSegment::QuadTo(
+                    matrix.transform_point(*control),
+                    matrix.transform_point(*point),
+                ),
+                PathSegment::CubicTo(first, second, point) => PathSegment::CubicTo(
+                    matrix.transform_point(*first),
+                    matrix.transform_point(*second),
+                    matrix.transform_point(*point),
+                ),
+                PathSegment::ArcTo {
+                    rx,
+                    ry,
+                    rotation,
+                    large_arc,
+                    sweep,
+                    to,
+                } => {
+                    let scale_x = matrix.a.hypot(matrix.b);
+                    let scale_y = matrix.c.hypot(matrix.d);
+                    let determinant = matrix.a * matrix.d - matrix.b * matrix.c;
+                    PathSegment::ArcTo {
+                        rx: rx * scale_x,
+                        ry: ry * scale_y,
+                        rotation: rotation + matrix.b.atan2(matrix.a),
+                        large_arc: *large_arc,
+                        sweep: *sweep ^ (determinant < 0.0),
+                        to: matrix.transform_point(*to),
+                    }
+                }
+                PathSegment::Close => PathSegment::Close,
+            })
+            .collect();
+        Self::from_segments(segments)
     }
 
     /// Mutable access to the path instructions.

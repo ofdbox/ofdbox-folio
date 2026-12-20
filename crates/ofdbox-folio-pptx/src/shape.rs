@@ -10,8 +10,9 @@
 //! - a preset geometry this slice does not implement falls back to its
 //!   bounding rectangle;
 //! - line gradients and pattern fills are ignored;
-//! - outer shadows are read, while inner shadows, glows, reflections and soft
-//!   edges are not drawn.
+//! - outer shadows are read, and inner shadows, glows, reflections and soft
+//!   edges are approximated as extra composed layers; other effect entries
+//!   are counted and reported.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -100,7 +101,7 @@ pub(crate) struct ParseCtx {
     pub body_text_shadow: Option<Shadow>,
     /// Number of text runs whose shadow differs from the body's.
     pub conflicting_text_shadows: usize,
-    /// Number of shape effects that are not drawn yet.
+    /// Number of effect entries that are not drawn yet.
     pub unsupported_effects: usize,
     /// The presentation's own default text style (`p:defaultTextStyle`), laid
     /// over the master's `otherStyle` for shapes that are not placeholders.
@@ -119,8 +120,13 @@ impl ParseCtx {
             self.warn(
                 DiagnosticCode::Unsupported,
                 format!(
-                    "{} inner-shadow, glow, reflection or soft-edge effect(s) are not drawn yet",
-                    self.unsupported_effects
+                    "{} effect entr{} cannot be drawn yet",
+                    self.unsupported_effects,
+                    if self.unsupported_effects == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    }
                 ),
             );
         }
@@ -741,6 +747,48 @@ pub(crate) struct ShapeProperties {
     pub tail_end: Option<LineEnd>,
     /// Outer shadow of the shape, if any.
     pub shadow: Option<Shadow>,
+    /// Decorative effects parsed from the same `a:effectLst`.
+    pub effects: ShapeEffects,
+}
+
+/// One decorative effect list entry, approximated by the composed-shape
+/// builder without changing the core IR shape model.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShapeEffects {
+    /// Outer glow.
+    pub glow: Option<Glow>,
+    /// Inner shadow (uses the same colour/offset/blur fields as an outer one).
+    pub inner_shadow: Option<Shadow>,
+    /// Reflection below the shape.
+    pub reflection: Option<Reflection>,
+    /// Soft-edge radius in millimetres.
+    pub soft_edge: Option<f64>,
+}
+
+/// An `a:glow` entry.
+#[derive(Clone, Debug)]
+pub(crate) struct Glow {
+    /// Glow colour, alpha included.
+    pub color: Rgba,
+    /// Glow radius in millimetres.
+    pub radius: f64,
+}
+
+/// An `a:reflection` entry.
+#[derive(Clone, Debug)]
+pub(crate) struct Reflection {
+    /// Opacity of the reflected copy.
+    pub opacity: f64,
+    /// Gap below the shape in millimetres.
+    pub distance: f64,
+}
+
+struct ParsedEffects {
+    shadow: Option<Shadow>,
+    glow: Option<Glow>,
+    inner_shadow: Option<Shadow>,
+    reflection: Option<Reflection>,
+    soft_edge: Option<f64>,
 }
 
 impl ShapeProperties {
@@ -825,9 +873,12 @@ fn handle_property(
             properties.tail_end = line.tail_end;
         }
         "effectLst" => {
-            if let Some(shadow) = parse_effect_list(reader, ctx, has_children)? {
-                properties.shadow = Some(shadow);
-            }
+            let effects = parse_shape_effects(reader, ctx, has_children)?;
+            properties.shadow = effects.shadow;
+            properties.effects.glow = effects.glow;
+            properties.effects.inner_shadow = effects.inner_shadow;
+            properties.effects.reflection = effects.reflection;
+            properties.effects.soft_edge = effects.soft_edge;
         }
         _ => {
             if has_children {
@@ -867,6 +918,174 @@ pub(crate) fn parse_fill(
             Ok(None)
         }
     }
+}
+
+/// Parse an `a:effectLst` subtree including the decoration effects
+/// approximated by the composed-shape builder. Unsupported entries are still
+/// counted for diagnostics.
+fn parse_shape_effects(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    has_children: bool,
+) -> Result<ParsedEffects, PptxError> {
+    let mut effects = ParsedEffects {
+        shadow: None,
+        glow: None,
+        inner_shadow: None,
+        reflection: None,
+        soft_edge: None,
+    };
+    if !has_children {
+        return Ok(effects);
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                "outerShdw" => {
+                    effects.shadow = parse_outer_shadow(reader, ctx, &child, true)?;
+                }
+                "innerShdw" => {
+                    effects.inner_shadow = parse_inner_shadow(reader, ctx, &child, true)?;
+                }
+                "glow" => {
+                    effects.glow = parse_glow(reader, ctx, &child, true)?;
+                }
+                "reflection" => {
+                    effects.reflection = parse_reflection(reader, ctx, &child, true)?;
+                }
+                "softEdge" => {
+                    effects.soft_edge = parse_soft_edge(reader, ctx, &child, true)?;
+                }
+                _ => {
+                    ctx.unsupported_effects += 1;
+                    skip_element(reader, &child)?;
+                }
+            },
+            quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "outerShdw" => {
+                    effects.shadow = parse_outer_shadow(reader, ctx, &child, false)?;
+                }
+                "innerShdw" => {
+                    effects.inner_shadow = parse_inner_shadow(reader, ctx, &child, false)?;
+                }
+                "glow" => {
+                    effects.glow = parse_glow(reader, ctx, &child, false)?;
+                }
+                "reflection" => {
+                    effects.reflection = parse_reflection(reader, ctx, &child, false)?;
+                }
+                "softEdge" => {
+                    effects.soft_edge = parse_soft_edge(reader, ctx, &child, false)?;
+                }
+                _ => ctx.unsupported_effects += 1,
+            },
+            quick_xml::events::Event::End(_) => return Ok(effects),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "a:effectLst has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parse an `a:innerShdw` element using the same geometry attributes as
+/// `a:outerShdw`.
+fn parse_inner_shadow(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<Shadow>, PptxError> {
+    let blur = attr_f64(element, "blurRad").map_or(0.0, |value| emu_to_mm(value as i64).max(0.0));
+    let dist = attr_f64(element, "dist").map_or(0.0, |value| emu_to_mm(value as i64).max(0.0));
+    let angle = attr_f64(element, "dir").unwrap_or(0.0).to_radians() / 60_000.0;
+    let color = parse_effect_color(reader, ctx, has_children, Rgba::new(0, 0, 0, 102))?;
+    Ok(Some(Shadow {
+        color,
+        offset: (dist * angle.cos(), dist * angle.sin()),
+        blur,
+    }))
+}
+
+/// Parse an `a:glow` element.
+fn parse_glow(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<Glow>, PptxError> {
+    let radius = attr_f64(element, "rad").map_or(0.0, |value| emu_to_mm(value as i64).max(0.0));
+    let color = parse_effect_color(reader, ctx, has_children, Rgba::new(255, 255, 255, 255))?;
+    Ok((radius > 0.0).then_some(Glow { color, radius }))
+}
+
+/// Parse an `a:reflection` element; the reflection is approximated as a
+/// vertically flipped, semi-transparent copy below the shape.
+fn parse_reflection(
+    reader: &mut XmlReader<'_>,
+    _ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<Reflection>, PptxError> {
+    if has_children {
+        skip_element(reader, element)?;
+    }
+    let opacity = attr_f64(element, "stA").map_or(0.5, |value| (value / 100_000.0).clamp(0.0, 1.0));
+    let distance = attr_f64(element, "dist").map_or(0.0, |value| emu_to_mm(value as i64).max(0.0));
+    Ok((opacity > 0.0).then_some(Reflection { opacity, distance }))
+}
+
+/// Parse an `a:softEdge` element.
+fn parse_soft_edge(
+    reader: &mut XmlReader<'_>,
+    _ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<f64>, PptxError> {
+    if has_children {
+        skip_element(reader, element)?;
+    }
+    let radius = attr_f64(element, "rad").map_or(0.0, |value| emu_to_mm(value as i64).max(0.0));
+    Ok((radius > 0.0).then_some(radius))
+}
+
+/// Read the colour child of a glow or inner shadow.
+fn parse_effect_color(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    has_children: bool,
+    default: Rgba,
+) -> Result<Rgba, PptxError> {
+    let mut color = default;
+    if !has_children {
+        return Ok(color);
+    }
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => {
+                if let Some(parsed) = parse_color(reader, ctx, &child, true)? {
+                    color = parsed;
+                } else {
+                    skip_element(reader, &child)?;
+                }
+            }
+            quick_xml::events::Event::Empty(child) => {
+                if let Some(parsed) = parse_color(reader, ctx, &child, false)? {
+                    color = parsed;
+                }
+            }
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "an effect colour has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(color)
 }
 
 /// Parse an `a:effectLst` subtree; the caller has consumed its start tag.
@@ -2641,16 +2860,46 @@ mod tests {
     }
 
     #[test]
-    fn other_effects_are_counted_and_reported() {
-        let (_properties, mut ctx) = parse(
-            r#"<p:spPr><a:effectLst><a:glow rad="12700"/><a:softEdge rad="12700"/></a:effectLst></p:spPr>"#,
+    fn decoration_effects_are_parsed() {
+        let (properties, mut ctx) = parse(
+            r#"<p:spPr><a:effectLst>
+                 <a:glow rad="12700"><a:srgbClr val="FF0000"/></a:glow>
+                 <a:softEdge rad="25400"/>
+                 <a:innerShdw blurRad="12700" dist="25400" dir="2700000">
+                   <a:srgbClr val="000000"><a:alpha val="50000"/></a:srgbClr>
+                 </a:innerShdw>
+                 <a:reflection stA="40000" dist="12700"/>
+               </a:effectLst></p:spPr>"#,
         );
-        assert_eq!(ctx.unsupported_effects, 2);
-        ctx.finish();
+        assert_eq!(ctx.unsupported_effects, 0);
+        let glow = properties.effects.glow.as_ref().expect("glow");
+        assert!((glow.radius - 25.4 / 72.0).abs() < 1e-6);
+        assert_eq!(glow.color, Rgba::new(255, 0, 0, 255));
         assert!(
-            ctx.diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.message.contains("not drawn yet"))
+            (properties.effects.soft_edge.expect("soft edge") - 2.0 * 25.4 / 72.0).abs() < 1e-6
         );
+        let inner = properties
+            .effects
+            .inner_shadow
+            .as_ref()
+            .expect("inner shadow");
+        assert_eq!(inner.color, Rgba::new(0, 0, 0, 128));
+        assert!(
+            (inner.offset.0 - 0.498_903).abs() < 1e-4,
+            "offset = {:?}",
+            inner.offset
+        );
+        let reflection = properties.effects.reflection.as_ref().expect("reflection");
+        assert!((reflection.opacity - 0.4).abs() < 1e-9);
+        assert!((reflection.distance - 25.4 / 72.0).abs() < 1e-6);
+        ctx.finish();
+        assert!(ctx.diagnostics.is_empty(), "{:?}", ctx.diagnostics);
+    }
+
+    #[test]
+    fn unknown_effects_are_still_counted() {
+        let (_properties, ctx) =
+            parse(r#"<p:spPr><a:effectLst><a:prstShdw dir="0"/></a:effectLst></p:spPr>"#);
+        assert_eq!(ctx.unsupported_effects, 1);
     }
 }
