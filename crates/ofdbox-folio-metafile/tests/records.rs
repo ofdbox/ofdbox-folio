@@ -2053,6 +2053,78 @@ fn emf_plus_draw_string_uses_string_format_alignment() {
 }
 
 #[test]
+fn emf_plus_draw_string_applies_margins_tracking_trimming_and_tabs() {
+    let mut font = Vec::new();
+    font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    font.extend_from_slice(&4.0_f32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&0_i32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&5_u32.to_le_bytes());
+    for unit in "ARIAL".encode_utf16() {
+        font.extend_from_slice(&unit.to_le_bytes());
+    }
+    font.extend_from_slice(&[0, 0]);
+
+    let mut format = Vec::new();
+    format.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    format.extend_from_slice(&0x1000_u32.to_le_bytes());
+    format.extend_from_slice(&0_u32.to_le_bytes());
+    format.extend_from_slice(&0_u32.to_le_bytes());
+    format.extend_from_slice(&0_u32.to_le_bytes());
+    format.extend_from_slice(&0_u32.to_le_bytes());
+    format.extend_from_slice(&0_u32.to_le_bytes());
+    format.extend_from_slice(&0.0_f32.to_le_bytes());
+    format.extend_from_slice(&0_i32.to_le_bytes());
+    format.extend_from_slice(&3.0_f32.to_le_bytes());
+    format.extend_from_slice(&2.0_f32.to_le_bytes());
+    format.extend_from_slice(&1.5_f32.to_le_bytes());
+    format.extend_from_slice(&3_u32.to_le_bytes());
+    format.extend_from_slice(&2_i32.to_le_bytes());
+    format.extend_from_slice(&0_i32.to_le_bytes());
+    format.extend_from_slice(&5.0_f32.to_le_bytes());
+    format.extend_from_slice(&15.0_f32.to_le_bytes());
+
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    data.extend_from_slice(&10_u32.to_le_bytes());
+    for value in [10.0_f32, 20.0, 20.0, 30.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    for unit in "abcdefghij".encode_utf16() {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4008, 0x0701, &format),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.skipped, 0);
+    let ComposedItem::Group(group) = &picture.items[0] else {
+        panic!("expected the layout clip group");
+    };
+    let text = shape(&group.children[0]);
+    let paragraph = paragraph(text);
+    let Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a text run");
+    };
+    assert_eq!(run.text, "a...");
+    assert_eq!(run.style.letter_spacing, Twips::from_mm(1.0));
+    assert_eq!(paragraph.style.tabs.len(), 2);
+    assert_eq!(paragraph.style.tabs[0].position, Twips::from_mm(5.0));
+    assert_eq!(paragraph.style.tabs[1].position, Twips::from_mm(15.0));
+    let flow = text.text.as_ref().expect("text flow");
+    assert_eq!(flow.wrap, ofdbox_folio_ir::BoxWrap::NoWrap);
+}
+
+#[test]
 fn emf_plus_draw_string_wraps_and_honours_no_clip() {
     let mut font = Vec::new();
     font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
