@@ -99,6 +99,14 @@ pub fn is_metafile(data: &[u8]) -> bool {
     emf::looks(data) || wmf::looks(data)
 }
 
+/// Caller-provided reverse cmap for text records that carry glyph indices
+/// instead of Unicode characters. Metafile parsing does not embed a font
+/// engine; callers that have a font can supply one through [`read_with_glyphs`].
+pub trait GlyphTextSource {
+    /// Map one glyph index for the given face and style to text.
+    fn glyph_text(&mut self, face: &str, bold: bool, italic: bool, glyph: u16) -> Option<String>;
+}
+
 /// Read an EMF or WMF metafile into composed items.
 ///
 /// `register` is called for every bitmap embedded in the metafile (its DIB
@@ -107,8 +115,28 @@ pub fn read(
     data: &[u8],
     register: &mut dyn FnMut(ImageAsset) -> AssetId,
 ) -> Result<Picture, Error> {
+    read_inner(data, register, None)
+}
+
+/// Like [`read`], but resolves glyph-index text (legacy `ETO_GLYPH_INDEX` and
+/// EMF+ `DrawDriverString` without the Unicode option) through a caller's font
+/// cmap. Records whose glyphs cannot be resolved remain counted in
+/// [`PictureDiagnostics::glyph_index_text`].
+pub fn read_with_glyphs<'a>(
+    data: &[u8],
+    register: &'a mut dyn FnMut(ImageAsset) -> AssetId,
+    glyphs: &'a mut dyn GlyphTextSource,
+) -> Result<Picture, Error> {
+    read_inner(data, register, Some(glyphs))
+}
+
+fn read_inner<'a>(
+    data: &[u8],
+    register: &'a mut dyn FnMut(ImageAsset) -> AssetId,
+    glyphs: Option<&'a mut dyn GlyphTextSource>,
+) -> Result<Picture, Error> {
     if emf::looks(data) {
-        emf::read(data, register)
+        emf::read(data, register, glyphs)
     } else if wmf::looks(data) {
         wmf::read(data, register)
     } else {
@@ -366,6 +394,7 @@ pub(crate) struct Canvas<'a> {
     /// Open clipping groups collecting the items that follow.
     clips: Vec<ComposedGroup>,
     register: &'a mut dyn FnMut(ImageAsset) -> AssetId,
+    glyphs: Option<&'a mut dyn GlyphTextSource>,
 }
 
 impl<'a> Canvas<'a> {
@@ -379,6 +408,31 @@ impl<'a> Canvas<'a> {
             suppress: false,
             clips: Vec::new(),
             register,
+            glyphs: None,
+        }
+    }
+
+    /// Start a picture with a caller-provided reverse cmap.
+    pub(crate) fn with_glyphs(
+        register: &'a mut dyn FnMut(ImageAsset) -> AssetId,
+        glyphs: Option<&'a mut dyn GlyphTextSource>,
+    ) -> Self {
+        let mut canvas = Self::new(register);
+        canvas.glyphs = glyphs;
+        canvas
+    }
+
+    /// Resolve one glyph index through the caller's font source, if any.
+    pub(crate) fn resolve_glyph(
+        &mut self,
+        face: &str,
+        bold: bool,
+        italic: bool,
+        glyph: u16,
+    ) -> Option<String> {
+        match self.glyphs.as_mut() {
+            Some(source) => (**source).glyph_text(face, bold, italic, glyph),
+            None => None,
         }
     }
 

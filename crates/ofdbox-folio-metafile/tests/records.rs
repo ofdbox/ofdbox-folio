@@ -2787,6 +2787,44 @@ fn glyph_index_text_paths_are_reported() {
 }
 
 #[test]
+fn legacy_glyph_index_text_uses_a_font_source() {
+    struct MapGlyphs;
+    impl ofdbox_folio_metafile::GlyphTextSource for MapGlyphs {
+        fn glyph_text(
+            &mut self,
+            _face: &str,
+            _bold: bool,
+            _italic: bool,
+            glyph: u16,
+        ) -> Option<String> {
+            match glyph {
+                42 => Some("A".to_owned()),
+                43 => Some("B".to_owned()),
+                _ => None,
+            }
+        }
+    }
+    let mut glyph = text(Point::new(5.0, 15.0), "\u{002A}\u{002B}");
+    glyph[52..56].copy_from_slice(&0x10_u32.to_le_bytes());
+    let bytes = emf(&[glyph, eof()]);
+    let mut store = ResourceStore::default();
+    let mut mapper = MapGlyphs;
+    let picture = ofdbox_folio_metafile::read_with_glyphs(
+        &bytes,
+        &mut |image| store.add_image(image),
+        &mut mapper,
+    )
+    .expect("the fixture is a metafile");
+    assert_eq!(picture.diagnostics.glyph_index_text, 0);
+    assert_eq!(picture.items.len(), 1);
+    let paragraph = paragraph(shape(&picture.items[0]));
+    let Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a text run");
+    };
+    assert_eq!(run.text, "AB");
+}
+
+#[test]
 fn emf_plus_custom_end_cap_draws_the_fill_path_at_a_path_end() {
     let mut cap_path = Vec::new();
     cap_path.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
@@ -2914,6 +2952,87 @@ fn emf_plus_draw_lines_uses_arrow_start_and_end_caps() {
     assert!((start.x - 0.0).abs() < 0.01);
     assert!((start.width - 10.0).abs() < 0.01);
     assert!((end.x - 90.0).abs() < 0.01);
+}
+
+#[test]
+fn emf_plus_draw_driver_string_recovers_glyph_indices_from_a_font_source() {
+    struct MapGlyphs;
+    impl ofdbox_folio_metafile::GlyphTextSource for MapGlyphs {
+        fn glyph_text(
+            &mut self,
+            face: &str,
+            bold: bool,
+            _italic: bool,
+            glyph: u16,
+        ) -> Option<String> {
+            if face == "ARIAL" && bold {
+                match glyph {
+                    42 => Some("A".to_owned()),
+                    43 => Some("B".to_owned()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut font = Vec::new();
+    font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    font.extend_from_slice(&4.0_f32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&1_i32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&5_u32.to_le_bytes());
+    for unit in "ARIAL".encode_utf16() {
+        font.extend_from_slice(&unit.to_le_bytes());
+    }
+    font.extend_from_slice(&[0, 0]);
+
+    let mut driver = Vec::new();
+    driver.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    driver.extend_from_slice(&0_u32.to_le_bytes());
+    driver.extend_from_slice(&0_u32.to_le_bytes());
+    driver.extend_from_slice(&2_u32.to_le_bytes());
+    for glyph in [42_u16, 43] {
+        driver.extend_from_slice(&glyph.to_le_bytes());
+    }
+    for (x, y) in [(10.0_f32, 20.0_f32), (15.0, 20.0)] {
+        driver.extend_from_slice(&x.to_le_bytes());
+        driver.extend_from_slice(&y.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4036, 0x8004, &driver),
+    ]);
+    let bytes = emf(&[stream, eof()]);
+    let mut store = ResourceStore::default();
+    let mut glyphs = MapGlyphs;
+    let picture = ofdbox_folio_metafile::read_with_glyphs(
+        &bytes,
+        &mut |image| store.add_image(image),
+        &mut glyphs,
+    )
+    .expect("the fixture is a metafile");
+    assert_eq!(picture.diagnostics.glyph_index_text, 0);
+    assert_eq!(picture.items.len(), 2);
+    let texts: Vec<String> = picture
+        .items
+        .iter()
+        .map(|item| {
+            let paragraph = paragraph(shape(item));
+            let Inline::Text(run) = &paragraph.runs[0] else {
+                panic!("expected a text run");
+            };
+            run.text.clone()
+        })
+        .collect();
+    assert_eq!(texts, ["A", "B"]);
 }
 
 #[test]
