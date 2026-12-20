@@ -2770,6 +2770,63 @@ fn emf_plus_custom_end_cap_draws_the_fill_path_at_a_path_end() {
 }
 
 #[test]
+fn emf_plus_draw_lines_uses_arrow_start_and_end_caps() {
+    let mut cap = Vec::new();
+    cap.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    cap.extend_from_slice(&1_u32.to_le_bytes());
+    cap.extend_from_slice(&10.0_f32.to_le_bytes());
+    cap.extend_from_slice(&10.0_f32.to_le_bytes());
+    cap.extend_from_slice(&0.0_f32.to_le_bytes());
+    cap.extend_from_slice(&1_u32.to_le_bytes());
+    for _ in 0..3 {
+        cap.extend_from_slice(&0_u32.to_le_bytes());
+    }
+    cap.extend_from_slice(&1.0_f32.to_le_bytes());
+    cap.extend_from_slice(&1.0_f32.to_le_bytes());
+    cap.extend_from_slice(&[0_u8; 16]);
+
+    let mut pen = Vec::new();
+    pen.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&0x1804_u32.to_le_bytes());
+    pen.extend_from_slice(&0_u32.to_le_bytes());
+    pen.extend_from_slice(&1.0_f32.to_le_bytes());
+    pen.extend_from_slice(&255_u32.to_le_bytes());
+    pen.extend_from_slice(&(cap.len() as u32).to_le_bytes());
+    pen.extend_from_slice(&cap);
+    pen.extend_from_slice(&(cap.len() as u32).to_le_bytes());
+    pen.extend_from_slice(&cap);
+    pen.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB, 0, 0, 0, 0, 0xFF, 0, 0, 0xFF]);
+
+    let mut lines = Vec::new();
+    lines.extend_from_slice(&2_u32.to_le_bytes());
+    for value in [0.0_f32, 0.0, 100.0, 0.0] {
+        lines.extend_from_slice(&value.to_le_bytes());
+    }
+    let stream = plus_comment(&[
+        plus_record(
+            0x4001,
+            1,
+            &[0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0],
+        ),
+        plus_record(0x4008, 0x0201, &pen),
+        plus_record(0x400D, 0x0001, &lines),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    assert_eq!(picture.items.len(), 3);
+    assert!(shape(&picture.items[0]).stroke.is_some());
+    let start = path(shape(&picture.items[1]))
+        .bounds()
+        .expect("start arrow bounds");
+    let end = path(shape(&picture.items[2]))
+        .bounds()
+        .expect("end arrow bounds");
+    assert!((start.x - 0.0).abs() < 0.01);
+    assert!((start.width - 10.0).abs() < 0.01);
+    assert!((end.x - 90.0).abs() < 0.01);
+}
+
+#[test]
 fn emf_plus_draw_driver_string_emits_positioned_text_runs() {
     let mut font = Vec::new();
     font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
