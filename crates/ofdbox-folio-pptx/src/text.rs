@@ -13,7 +13,8 @@
 //! - `just`/`dist` anchoring is drawn as top anchoring and `dist` alignment as
 //!   justified;
 //! - a baseline shift is reduced to superscript/subscript, and small caps and
-//!   highlight are not drawn; a text outline that is not a solid colour and
+//!   highlight are not drawn; a text outline that is not a solid colour is
+//!   skipped, a glow is approximated by a zero-offset shadow, and the other
 //!   text effects are not drawn;
 //! - fields use their cached `a:t` text, and bullet pictures are skipped.
 
@@ -2121,6 +2122,21 @@ mod tests {
             r#"<p:txBody><a:bodyPr><a:prstTxWarp prst="textNoShape"/></a:bodyPr><a:lstStyle/><a:p/></p:txBody>"#,
         );
         assert_eq!(normal.wordart, None);
+    }
+
+    #[test]
+    fn a_text_glow_is_approximated_by_a_zero_offset_shadow() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:rPr lang="en-US" sz="3600"><a:effectLst>
+                   <a:glow rad="12700"><a:srgbClr val="FF0000"><a:alpha val="50000"/></a:srgbClr></a:glow>
+                 </a:effectLst></a:rPr><a:t>Glow</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        let shadow = body.text_shadow.expect("glow shadow");
+        assert_eq!(shadow.color, Rgba::new(255, 0, 0, 128));
+        assert_eq!(shadow.offset, (0.0, 0.0));
+        assert!((shadow.blur - 25.4 / 72.0).abs() < 1e-6);
     }
 
     #[test]

@@ -298,7 +298,10 @@ Do not prioritize these ahead of P0 or P1:
   composed layers: clipped inner-shadow overlay, soft-edge stroke rings, glow
   stroke and flipped reflection; blur falloff and gradients remain
   approximations);
-- pattern fills and some text effects;
+- pattern fills and some text effects (pattern fills are approximated by an
+  alpha/density blend of their foreground and background colours; text glow is
+  approximated by a zero-offset outer shadow while other text effects remain
+  diagnostics);
 - table-style decoration;
 - tiny-skia outer-shadow support;
 - GPU-only visual differences that the CPU renderer already paints correctly;
