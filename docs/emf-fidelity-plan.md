@@ -306,7 +306,9 @@ Do not prioritize these ahead of P0 or P1:
   the table flags; unknown styles with header/banding flags now use the same
   theme-accent approximation instead of a plain grid, with other style
   definitions still approximated);
-- tiny-skia outer-shadow support;
+- tiny-skia outer-shadow support (path, stroke, text and image shadows now
+  render in the tiny-skia backend; blur is approximated with a 3x3 weighted
+  spread rather than the CPU backend's Gaussian layer filter);
 - GPU-only visual differences that the CPU renderer already paints correctly;
 - rare legacy/WMF records and advanced StringFormat decoration flags;
 - cosmetic hatch-pattern refinements.

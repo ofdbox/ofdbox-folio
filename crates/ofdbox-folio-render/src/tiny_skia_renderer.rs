@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, ImageAsset,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment, Point,
-    Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
+    Rgba, Scene, SoftMaskMode, StrokePaint, StrokeStyle, TextElement, apply_image_effects,
 };
 use owned_ttf_parser::AsFaceRef;
 use tiny_skia::{
@@ -20,8 +20,8 @@ use crate::error::RenderError;
 use crate::image::{decode_image, decode_image_tier};
 use crate::options::RenderOptions;
 use crate::prepared::{
-    PreparedClip, PreparedCommand, PreparedScene, RenderCommand, RenderMask, coverage_commands,
-    scene_fingerprint,
+    PreparedClip, PreparedCommand, PreparedScene, RenderCommand, RenderMask, ShadowPaint,
+    coverage_commands, scene_fingerprint,
 };
 use crate::renderer::{PixelRect, RasterTarget, RenderCacheStats, RenderRegion};
 
@@ -433,8 +433,29 @@ impl TinySkiaRenderer {
                     transform,
                     paint,
                     rule,
+                    shadow,
                     ..
                 } => {
+                    let frame = frames
+                        .last_mut()
+                        .and_then(|frame| frame.as_mut())
+                        .expect("current frame");
+                    if let Some(shadow) = shadow {
+                        for (dx, dy, factor) in shadow_samples(shadow) {
+                            let element = PathElement {
+                                path: Arc::clone(path),
+                                transform: Matrix::translate(
+                                    shadow.offset.0 + dx,
+                                    shadow.offset.1 + dy,
+                                )
+                                .then((*transform).then(device)),
+                                fill: Some(Paint::Color(shadow_color(shadow.color, factor))),
+                                stroke: None,
+                                rule: *rule,
+                            };
+                            self.draw_path(frame, &element, Matrix::IDENTITY, None);
+                        }
+                    }
                     let element = PathElement {
                         path: Arc::clone(path),
                         transform: (*transform).then(device),
@@ -442,22 +463,38 @@ impl TinySkiaRenderer {
                         stroke: None,
                         rule: *rule,
                     };
-                    self.draw_path(
-                        frames
-                            .last_mut()
-                            .and_then(|frame| frame.as_mut())
-                            .expect("current frame"),
-                        &element,
-                        Matrix::IDENTITY,
-                        None,
-                    );
+                    self.draw_path(frame, &element, Matrix::IDENTITY, None);
                 }
                 PreparedCommand::StrokePath {
                     path,
                     transform,
                     stroke,
+                    shadow,
                     ..
                 } => {
+                    let frame = frames
+                        .last_mut()
+                        .and_then(|frame| frame.as_mut())
+                        .expect("current frame");
+                    if let Some(shadow) = shadow {
+                        for (dx, dy, factor) in shadow_samples(shadow) {
+                            let element = PathElement {
+                                path: Arc::clone(path),
+                                transform: Matrix::translate(
+                                    shadow.offset.0 + dx,
+                                    shadow.offset.1 + dy,
+                                )
+                                .then((*transform).then(device)),
+                                fill: None,
+                                stroke: Some(StrokePaint {
+                                    paint: Paint::Color(shadow_color(shadow.color, factor)),
+                                    style: stroke.style.clone(),
+                                }),
+                                rule: FillRule::NonZero,
+                            };
+                            self.draw_path(frame, &element, Matrix::IDENTITY, None);
+                        }
+                    }
                     let element = PathElement {
                         path: Arc::clone(path),
                         transform: (*transform).then(device),
@@ -465,21 +502,14 @@ impl TinySkiaRenderer {
                         stroke: Some(stroke.clone()),
                         rule: FillRule::NonZero,
                     };
-                    self.draw_path(
-                        frames
-                            .last_mut()
-                            .and_then(|frame| frame.as_mut())
-                            .expect("current frame"),
-                        &element,
-                        Matrix::IDENTITY,
-                        None,
-                    );
+                    self.draw_path(frame, &element, Matrix::IDENTITY, None);
                 }
                 PreparedCommand::DrawImage {
                     image,
                     rect,
                     transform,
                     alpha,
+                    shadow,
                     ..
                 } => {
                     let element = ImageElement {
@@ -496,6 +526,7 @@ impl TinySkiaRenderer {
                         &element,
                         Matrix::IDENTITY,
                         None,
+                        shadow.as_ref(),
                     );
                 }
                 PreparedCommand::DrawText {
@@ -505,8 +536,30 @@ impl TinySkiaRenderer {
                     run,
                     fill,
                     stroke,
+                    shadow,
                     ..
                 } => {
+                    let frame = frames
+                        .last_mut()
+                        .and_then(|frame| frame.as_mut())
+                        .expect("current frame");
+                    if let Some(shadow) = shadow {
+                        for (dx, dy, factor) in shadow_samples(shadow) {
+                            let element = TextElement {
+                                font: Arc::clone(font),
+                                font_size: *font_size,
+                                transform: Matrix::translate(
+                                    shadow.offset.0 + dx,
+                                    shadow.offset.1 + dy,
+                                )
+                                .then((*transform).then(device)),
+                                run: Arc::clone(run),
+                                fill: Some(Paint::Color(shadow_color(shadow.color, factor))),
+                                stroke: None,
+                            };
+                            self.draw_text(frame, &element, Matrix::IDENTITY, None);
+                        }
+                    }
                     let element = TextElement {
                         font: Arc::clone(font),
                         font_size: *font_size,
@@ -515,15 +568,7 @@ impl TinySkiaRenderer {
                         fill: fill.clone(),
                         stroke: stroke.clone(),
                     };
-                    self.draw_text(
-                        frames
-                            .last_mut()
-                            .and_then(|frame| frame.as_mut())
-                            .expect("current frame"),
-                        &element,
-                        Matrix::IDENTITY,
-                        None,
-                    );
+                    self.draw_text(frame, &element, Matrix::IDENTITY, None);
                 }
             }
         }
@@ -774,6 +819,7 @@ impl TinySkiaRenderer {
         element: &ImageElement,
         parent: Matrix,
         mask: Option<&Mask>,
+        shadow: Option<&ShadowPaint>,
     ) {
         let tier = Self::image_tier(element, element.transform.then(parent));
         let Some(image) = self.image(&element.image, tier) else {
@@ -796,6 +842,24 @@ impl TinySkiaRenderer {
         .then(Matrix::translate(element.rect.x, element.rect.y))
         .then(element.transform)
         .then(parent);
+        if let Some(shadow) = shadow {
+            let silhouette = shadow_silhouette(image.as_ref(), shadow.color);
+            for (dx, dy, factor) in shadow_samples(shadow) {
+                let shadow_transform =
+                    Matrix::translate(shadow.offset.0 + dx, shadow.offset.1 + dy).then(transform);
+                pixmap.draw_pixmap(
+                    0,
+                    0,
+                    silhouette.as_ref(),
+                    &PixmapPaint {
+                        opacity: (element.alpha * factor).clamp(0.0, 1.0),
+                        ..PixmapPaint::default()
+                    },
+                    to_skia_transform(shadow_transform),
+                    mask,
+                );
+            }
+        }
         pixmap.draw_pixmap(
             0,
             0,
@@ -1106,6 +1170,49 @@ impl ttf_parser::OutlineBuilder for GlyphBuilder {
     }
 }
 
+/// Draw samples for one shadow. An unblurred shadow is a single copy; a
+/// blurred shadow is approximated by a 3x3 alpha-weighted spread.
+fn shadow_samples(shadow: &ShadowPaint) -> Vec<(f64, f64, f32)> {
+    if shadow.blur <= 0.01 {
+        return vec![(0.0, 0.0, 1.0)];
+    }
+    let step = shadow.blur * 0.75;
+    let mut samples = Vec::with_capacity(9);
+    for y in -1..=1 {
+        for x in -1..=1 {
+            samples.push((f64::from(x) * step, f64::from(y) * step, 1.0 / 9.0));
+        }
+    }
+    samples
+}
+
+fn shadow_color(color: Rgba, factor: f32) -> Rgba {
+    Rgba::new(
+        color.r,
+        color.g,
+        color.b,
+        (f32::from(color.a) * factor).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// The premultiplied silhouette of an image in the shadow colour.
+fn shadow_silhouette(image: &Pixmap, color: Rgba) -> Pixmap {
+    let mut silhouette = Pixmap::new(image.width(), image.height()).expect("shadow pixmap");
+    silhouette.data_mut().copy_from_slice(image.data());
+    for pixel in silhouette.data_mut().as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        let combined = (alpha * u32::from(color.a) + 127) / 255;
+        let channel = |value: u8| -> u8 {
+            u8::try_from((u32::from(value) * combined + 127) / 255).unwrap_or(255)
+        };
+        pixel[0] = channel(color.r);
+        pixel[1] = channel(color.g);
+        pixel[2] = channel(color.b);
+        pixel[3] = combined as u8;
+    }
+    silhouette
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,6 +1257,37 @@ mod tests {
         let index = (y * usize::from(target.width()) + x) * 4;
         assert!(target.data()[index] > 200);
         assert!(target.data()[index + 1] < 40);
+    }
+
+    #[test]
+    fn renders_outer_shadow_under_a_path() {
+        let shadowed = Element::Group(Group {
+            shadow: Some(ofdbox_folio_ir::Shadow {
+                color: Rgba::new(0, 0, 0, 255),
+                offset: (4.0, 4.0),
+                blur: 0.0,
+            }),
+            children: vec![rect_element(5.0, 5.0, 10.0, 10.0)],
+            ..Group::default()
+        });
+        let scene = scene(vec![shadowed]);
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = TinySkiaRenderer::with_defaults();
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let pixel = |x_mm: f64, y_mm: f64| {
+            let x = (x_mm / 25.4 * 96.0) as usize;
+            let y = (y_mm / 25.4 * 96.0) as usize;
+            let index = (y * width + x) * 4;
+            [
+                target.data()[index],
+                target.data()[index + 1],
+                target.data()[index + 2],
+                target.data()[index + 3],
+            ]
+        };
+        assert_eq!(pixel(17.0, 17.0), [0, 0, 0, 255]);
+        assert_eq!(pixel(2.0, 2.0), [255, 255, 255, 255]);
     }
 
     #[test]
