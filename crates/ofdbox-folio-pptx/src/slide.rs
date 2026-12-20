@@ -15,12 +15,14 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AssetId, Block, Clip, ColumnWidth, ComposedGroup, ComposedImage, ComposedItem, ComposedShape,
     Diagnostic, DiagnosticCode, FillRule, FlowBox, Geometry, Inline, Insets, Margins, Matrix,
-    Paint, Paragraph, Path, PathBuilder, PathSegment, Point, Rect, Size, Table, TableWidth, Twips,
+    Paint, Paragraph, Path, PathBuilder, PathSegment, Point, Rect, Size, StrokePaint, Table,
+    TableWidth, Twips,
 };
 
 use crate::PptxError;
 use crate::shape::{
-    ParseCtx, ShapeProperties, Xfrm, parse_background, parse_group_properties, parse_sp_pr,
+    GeometryKind, LineEndKind, ParseCtx, ShapeProperties, Xfrm, parse_background,
+    parse_group_properties, parse_sp_pr,
 };
 use crate::template::{PlaceholderTemplate, SlideTemplate, role_of};
 use crate::text::TextBody;
@@ -1487,7 +1489,145 @@ pub(crate) fn composed_picture(
     })
 }
 
+/// Build the arrowhead or other line-end decorations for a straight line.
+///
+/// DrawingML puts line ends on `a:headEnd` and `a:tailEnd`; the IR has no
+/// marker stroke attribute, so represent them as separate painted shapes in
+/// the same local coordinates as the line.
+fn line_end_items(properties: &ShapeProperties, stroke: &StrokePaint) -> Vec<ComposedItem> {
+    let Some(GeometryKind::Line) = properties.geometry else {
+        return Vec::new();
+    };
+    let size = properties.xfrm.extent;
+    let line_length = size.width.hypot(size.height);
+    if line_length <= 1e-9 || stroke.style.width <= 0.0 {
+        return Vec::new();
+    }
+    let ux = size.width / line_length;
+    let uy = size.height / line_length;
+    let mut items = Vec::new();
+    for (end, tip, dir) in [
+        (
+            properties.head_end.as_ref(),
+            Point::new(0.0, 0.0),
+            Point::new(-ux, -uy),
+        ),
+        (
+            properties.tail_end.as_ref(),
+            Point::new(size.width, size.height),
+            Point::new(ux, uy),
+        ),
+    ] {
+        let Some(end) = end else {
+            continue;
+        };
+        let half = stroke.style.width * end.width * 0.5;
+        let length = stroke.style.width * end.length;
+        if half <= 0.0 || length <= 0.0 {
+            continue;
+        }
+        let normal = Point::new(-dir.y, dir.x);
+        let base = Point::new(tip.x - dir.x * length, tip.y - dir.y * length);
+        let wing_a = Point::new(base.x + normal.x * half, base.y + normal.y * half);
+        let wing_b = Point::new(base.x - normal.x * half, base.y - normal.y * half);
+        let (geometry, fill, marker_stroke) = match end.kind {
+            LineEndKind::Arrow => {
+                let mut path = Path::new();
+                path.move_to(wing_a);
+                path.line_to(tip);
+                path.line_to(wing_b);
+                let mut style = stroke.style.clone();
+                style.dash.clear();
+                style.dash_offset = 0.0;
+                (
+                    Geometry::Path(Arc::new(path)),
+                    None,
+                    Some(StrokePaint {
+                        paint: stroke.paint.clone(),
+                        style,
+                    }),
+                )
+            }
+            LineEndKind::Triangle => {
+                let mut path = Path::new();
+                path.move_to(tip);
+                path.line_to(wing_a);
+                path.line_to(wing_b);
+                path.close();
+                (
+                    Geometry::Path(Arc::new(path)),
+                    Some(stroke.paint.clone()),
+                    None,
+                )
+            }
+            LineEndKind::Stealth => {
+                let notch = Point::new(
+                    base.x + dir.x * length * 0.35,
+                    base.y + dir.y * length * 0.35,
+                );
+                let mut path = Path::new();
+                path.move_to(tip);
+                path.line_to(wing_a);
+                path.line_to(notch);
+                path.line_to(wing_b);
+                path.close();
+                (
+                    Geometry::Path(Arc::new(path)),
+                    Some(stroke.paint.clone()),
+                    None,
+                )
+            }
+            LineEndKind::Diamond => {
+                let middle = Point::new(tip.x - dir.x * length * 0.5, tip.y - dir.y * length * 0.5);
+                let side_a = Point::new(middle.x + normal.x * half, middle.y + normal.y * half);
+                let side_b = Point::new(middle.x - normal.x * half, middle.y - normal.y * half);
+                let mut path = Path::new();
+                path.move_to(tip);
+                path.line_to(side_a);
+                path.line_to(base);
+                path.line_to(side_b);
+                path.close();
+                (
+                    Geometry::Path(Arc::new(path)),
+                    Some(stroke.paint.clone()),
+                    None,
+                )
+            }
+            LineEndKind::Oval => {
+                let center = Point::new(tip.x - dir.x * length * 0.5, tip.y - dir.y * length * 0.5);
+                (
+                    Geometry::Ellipse(Rect::new(
+                        center.x - half,
+                        center.y - half,
+                        half * 2.0,
+                        half * 2.0,
+                    )),
+                    Some(stroke.paint.clone()),
+                    None,
+                )
+            }
+        };
+        items.push(ComposedItem::Shape(Box::new(ComposedShape {
+            geometry,
+            transform: properties.xfrm.matrix(),
+            fill,
+            stroke: marker_stroke,
+            rule: FillRule::NonZero,
+            text: None,
+            link: None,
+            shadow: None,
+            text_shadow: None,
+        })));
+    }
+    items
+}
+
 fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> ComposedItem {
+    let marker_items = properties
+        .stroke
+        .as_ref()
+        .map(|stroke| line_end_items(&properties, stroke))
+        .unwrap_or_default();
     let (geometry, fill, stroke, _approximated) = properties.build();
     let extent = properties.xfrm.extent;
     // A text box can be smaller than its insets, and a decorative shape can have
@@ -1497,7 +1637,7 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
     let flow = text
         .filter(|_| extent.width > 0.0 && extent.height > 0.0)
         .map(|body| body.into_flow_box(extent));
-    match flow {
+    let base = match flow {
         Some(flow) if properties.xfrm.flip_h || properties.xfrm.flip_v => {
             // PowerPoint mirrors a flipped shape's outline but keeps its glyphs
             // upright. Draw the outline with the flipped transform and the text
@@ -1546,14 +1686,26 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
             shadow: properties.shadow,
             text_shadow,
         })),
+    };
+    if marker_items.is_empty() {
+        base
+    } else {
+        ComposedItem::Group(ComposedGroup {
+            transform: Matrix::IDENTITY,
+            clip: None,
+            opacity: 1.0,
+            children: std::iter::once(base).chain(marker_items).collect(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Crop, composed_picture};
-    use crate::shape::Xfrm;
-    use ofdbox_folio_ir::{AssetId, ComposedItem, Matrix, Point, Size};
+    use crate::shape::{GeometryKind, LineEnd, LineEndKind, ShapeProperties, Xfrm};
+    use ofdbox_folio_ir::{
+        AssetId, ComposedItem, Geometry, Matrix, Paint, Point, Rgba, Size, StrokePaint, StrokeStyle,
+    };
 
     fn xfrm() -> Xfrm {
         Xfrm {
@@ -1561,6 +1713,41 @@ mod tests {
             extent: Size::new(40.0, 20.0),
             ..Xfrm::default()
         }
+    }
+
+    #[test]
+    fn a_tail_arrow_adds_an_open_marker_at_the_line_end() {
+        let properties = ShapeProperties {
+            xfrm: Xfrm {
+                extent: Size::new(10.0, 0.0),
+                ..Xfrm::default()
+            },
+            geometry: Some(GeometryKind::Line),
+            stroke: Some(StrokePaint {
+                paint: Paint::Color(Rgba::new(0, 0, 255, 255)),
+                style: StrokeStyle {
+                    width: 0.264_583_333_333_333_3,
+                    ..StrokeStyle::default()
+                },
+            }),
+            tail_end: Some(LineEnd {
+                kind: LineEndKind::Arrow,
+                width: 9.0,
+                length: 9.0,
+            }),
+            ..ShapeProperties::default()
+        };
+        let items = super::line_end_items(&properties, properties.stroke.as_ref().expect("stroke"));
+        assert_eq!(items.len(), 1);
+        let ComposedItem::Shape(marker) = &items[0] else {
+            panic!("expected a marker shape");
+        };
+        assert!(marker.fill.is_none());
+        assert!(marker.stroke.is_some());
+        let Geometry::Path(path) = &marker.geometry else {
+            panic!("expected an open marker path");
+        };
+        assert_eq!(path.segments().len(), 3);
     }
 
     #[test]
