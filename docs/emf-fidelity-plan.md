@@ -314,7 +314,9 @@ Do not prioritize these ahead of P0 or P1:
   `TextOut`/`ExtTextOut` with glyph-source recovery, `Arc`/`Pie`/`Chord` are
   now drawn; DrawString clipping now separates `NoClip`/`FitBlackBox` from
   `NoWrap`/`LineLimit`; remaining exotic legacy records stay explicit skips);
-- cosmetic hatch-pattern refinements.
+- cosmetic hatch-pattern refinements (Small/LargeCheckerBoard and SolidDiamond
+  now use filled tiles instead of stroked approximations; diagonal brick,
+  weave, plaid and sphere patterns remain approximations);
 
 ## Out-of-scope content gaps to track separately
 

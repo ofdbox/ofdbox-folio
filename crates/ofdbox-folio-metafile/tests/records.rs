@@ -1306,6 +1306,10 @@ fn emf_plus_hatch_brushes_draw_diagonal_zigzag_and_wave_patterns() {
         };
         assert!(pattern.clip.is_some(), "style {style} is clipped");
         let lines = shape(&pattern.children[0]);
+        assert!(
+            lines.fill.is_some() || lines.stroke.is_some(),
+            "style {style} draws its pattern"
+        );
         assert!(!path(lines).is_empty(), "style {style} draws lines");
     }
 }
@@ -1341,6 +1345,10 @@ fn emf_plus_all_hatch_styles_draw_pattern_lines() {
         };
         assert!(pattern.clip.is_some(), "style {style} is clipped");
         let lines = shape(&pattern.children[0]);
+        assert!(
+            lines.fill.is_some() || lines.stroke.is_some(),
+            "style {style} draws its pattern"
+        );
         assert!(!path(lines).is_empty(), "style {style} draws lines");
     }
 }

@@ -697,6 +697,53 @@ impl EmfPlus {
         canvas.begin_clip(clip);
         let unit_x = self.mm_per_px.0.max(1e-6);
         let unit_y = self.mm_per_px.1.max(1e-6);
+        if matches!(style, 49 | 50 | 52) {
+            // Checkerboards and solid diamonds are filled tiles rather than
+            // stroked hatch lines.
+            let step = if style == 49 { 2.0 } else { 4.0 };
+            let step_x = step * unit_x;
+            let step_y = step * unit_y;
+            let first_col = (x0 / step_x).floor() as i32 - 1;
+            let last_col = (x1 / step_x).ceil() as i32 + 1;
+            let first_row = (y0 / step_y).floor() as i32 - 1;
+            let last_row = (y1 / step_y).ceil() as i32 + 1;
+            let mut tiles = PathBuilder::new();
+            for row in first_row..=last_row {
+                for col in first_col..=last_col {
+                    let x = f64::from(col) * step_x;
+                    let y = f64::from(row) * step_y;
+                    if style == 52 {
+                        let cx = x + step_x / 2.0;
+                        let cy = y + step_y / 2.0;
+                        let half_x = step_x / 2.0;
+                        let half_y = step_y / 2.0;
+                        tiles.move_to(Point::new(cx, cy - half_y));
+                        tiles.line_to(Point::new(cx + half_x, cy));
+                        tiles.line_to(Point::new(cx, cy + half_y));
+                        tiles.line_to(Point::new(cx - half_x, cy));
+                        tiles.close();
+                    } else if (row + col).rem_euclid(2) == 0 {
+                        tiles.move_to(Point::new(x, y));
+                        tiles.line_to(Point::new(x + step_x, y));
+                        tiles.line_to(Point::new(x + step_x, y + step_y));
+                        tiles.line_to(Point::new(x, y + step_y));
+                        tiles.close();
+                    }
+                }
+            }
+            let tiles = tiles.into_path();
+            if !tiles.is_empty() {
+                canvas.path(
+                    tiles,
+                    Matrix::IDENTITY,
+                    Some(foreground),
+                    None,
+                    FillRule::NonZero,
+                );
+            }
+            canvas.end_clip();
+            return true;
+        }
         let width_factor = match style {
             20 | 21 => 2.0,
             22 | 23 => 3.0,
