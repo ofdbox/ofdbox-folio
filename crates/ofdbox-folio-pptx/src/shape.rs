@@ -901,6 +901,7 @@ pub(crate) fn parse_fill(
             Ok(parse_solid_fill(reader, ctx, element, has_children)?.map(FillSpec::Solid))
         }
         "gradFill" => parse_gradient_fill(reader, ctx, element, has_children),
+        "pattFill" => parse_pattern_fill(reader, ctx, element, has_children),
         "noFill" | "grpFill" => {
             if has_children {
                 skip_element(reader, element)?;
@@ -1107,6 +1108,15 @@ pub(crate) fn parse_effect_list(
                 "outerShdw" => {
                     shadow = parse_outer_shadow(reader, ctx, &child, true)?;
                 }
+                "glow" => {
+                    if let Some(glow) = parse_glow(reader, ctx, &child, true)? {
+                        shadow = Some(Shadow {
+                            color: glow.color,
+                            offset: (0.0, 0.0),
+                            blur: glow.radius,
+                        });
+                    }
+                }
                 _ => {
                     ctx.unsupported_effects += 1;
                     skip_element(reader, &child)?;
@@ -1115,6 +1125,15 @@ pub(crate) fn parse_effect_list(
             quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
                 "outerShdw" => {
                     shadow = parse_outer_shadow(reader, ctx, &child, false)?;
+                }
+                "glow" => {
+                    if let Some(glow) = parse_glow(reader, ctx, &child, false)? {
+                        shadow = Some(Shadow {
+                            color: glow.color,
+                            offset: (0.0, 0.0),
+                            blur: glow.radius,
+                        });
+                    }
                 }
                 _ => ctx.unsupported_effects += 1,
             },
@@ -2023,6 +2042,115 @@ pub(crate) fn parse_solid_fill(
     Ok(color)
 }
 
+/// Read the colour child of an `fgClr`/`bgClr` wrapper and consume the rest of
+/// that wrapper.
+fn parse_color_container(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    has_children: bool,
+) -> Result<Option<Rgba>, PptxError> {
+    if !has_children {
+        return Ok(None);
+    }
+    let color = loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => {
+                break parse_color(reader, ctx, &child, true)?;
+            }
+            quick_xml::events::Event::Empty(child) => {
+                break parse_color(reader, ctx, &child, false)?;
+            }
+            quick_xml::events::Event::End(_) => return Ok(None),
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "a colour wrapper has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    };
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => skip_element(reader, &child)?,
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure(
+                    "a colour wrapper has no end tag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(color)
+}
+
+/// Parse an `a:pattFill` element. The pattern itself is approximated by the
+/// alpha-weighted blend of its foreground and background colours.
+fn parse_pattern_fill(
+    reader: &mut XmlReader<'_>,
+    ctx: &mut ParseCtx,
+    element: &quick_xml::events::BytesStart<'_>,
+    has_children: bool,
+) -> Result<Option<FillSpec>, PptxError> {
+    if !has_children {
+        return Ok(None);
+    }
+    let preset = attr(element, "prst").unwrap_or_else(|| "pct50".to_owned());
+    let mut foreground = Rgba::BLACK;
+    let mut background = Rgba::WHITE;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            quick_xml::events::Event::Start(child) => match child.local_name().as_ref() {
+                "fgClr" => {
+                    if let Some(color) = parse_color_container(reader, ctx, true)? {
+                        foreground = color;
+                    }
+                }
+                "bgClr" => {
+                    if let Some(color) = parse_color_container(reader, ctx, true)? {
+                        background = color;
+                    }
+                }
+                _ => skip_element(reader, &child)?,
+            },
+            quick_xml::events::Event::Empty(child) => match child.local_name().as_ref() {
+                "fgClr" => {
+                    if let Some(color) = parse_color_container(reader, ctx, false)? {
+                        foreground = color;
+                    }
+                }
+                "bgClr" => {
+                    if let Some(color) = parse_color_container(reader, ctx, false)? {
+                        background = color;
+                    }
+                }
+                _ => {}
+            },
+            quick_xml::events::Event::End(_) => break,
+            quick_xml::events::Event::Eof => {
+                return Err(PptxError::Structure("a:pattFill has no end tag".to_owned()));
+            }
+            _ => {}
+        }
+    }
+    // Use the preset density when it is a percentage, otherwise a half blend.
+    let density = preset
+        .strip_prefix("pct")
+        .and_then(|value| value.parse::<f64>().ok())
+        .map_or(0.5, |value| (value / 100.0).clamp(0.0, 1.0));
+    let blend = |fg: u8, bg: u8| (f64::from(fg) * density + f64::from(bg) * (1.0 - density)) as u8;
+    ctx.warn(
+        DiagnosticCode::Approximation,
+        format!("pattern fill {preset} is drawn as a blended solid"),
+    );
+    Ok(Some(FillSpec::Solid(Rgba::new(
+        blend(foreground.r, background.r),
+        blend(foreground.g, background.g),
+        blend(foreground.b, background.b),
+        blend(foreground.a, background.a),
+    ))))
+}
+
 fn parse_gradient_fill(
     reader: &mut XmlReader<'_>,
     ctx: &mut ParseCtx,
@@ -2894,6 +3022,28 @@ mod tests {
         assert!((reflection.distance - 25.4 / 72.0).abs() < 1e-6);
         ctx.finish();
         assert!(ctx.diagnostics.is_empty(), "{:?}", ctx.diagnostics);
+    }
+
+    #[test]
+    fn pattern_fill_blends_its_colours_by_preset_density() {
+        let (properties, mut ctx) = parse(
+            r#"<p:spPr><a:pattFill prst="pct25">
+                 <a:fgClr><a:srgbClr val="FF0000"/></a:fgClr>
+                 <a:bgClr><a:srgbClr val="0000FF"/></a:bgClr>
+               </a:pattFill></p:spPr>"#,
+        );
+        match properties.fill {
+            Some(FillSpec::Solid(color)) => {
+                assert_eq!(color, Rgba::new(63, 0, 191, 255));
+            }
+            other => panic!("expected the blended pattern colour, got {other:?}"),
+        }
+        ctx.finish();
+        assert!(
+            ctx.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("pattern fill pct25"))
+        );
     }
 
     #[test]
