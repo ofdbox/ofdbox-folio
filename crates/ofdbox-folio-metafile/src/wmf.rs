@@ -36,6 +36,9 @@ struct Dc {
     win_ext: (f64, f64),
     has_window_extent: bool,
     vp_org: (f64, f64),
+    vp_ext: (f64, f64),
+    has_viewport_extent: bool,
+    map_mode: u16,
     pen: Pen,
     brush: Brush,
     font: Font,
@@ -51,6 +54,11 @@ impl Default for Dc {
             win_ext: (1.0, 1.0),
             has_window_extent: false,
             vp_org: (0.0, 0.0),
+            vp_ext: (1.0, 1.0),
+            has_viewport_extent: false,
+            // Placeable metafiles commonly use anisotropic mapping without an
+            // explicit SetMapMode; keep that as the default playback mode.
+            map_mode: 8,
             pen: Pen::default(),
             brush: Brush::default(),
             font: Font::default(),
@@ -71,28 +79,54 @@ struct Mapping {
 
 impl Mapping {
     fn matrix(&self, dc: &Dc) -> Matrix {
-        // WMF window/viewport extents map logical coordinates onto the
-        // placeable bounding box. A negative window extent flips that axis
-        // (common for Y in y-up drawing coordinates).
-        let scale = if dc.has_window_extent {
-            let sx = if dc.win_ext.0 != 0.0 {
-                self.frame_extent.0 / dc.win_ext.0
-            } else {
-                1.0
-            };
-            let sy = if dc.win_ext.1 != 0.0 {
-                self.frame_extent.1 / dc.win_ext.1
-            } else {
-                1.0
-            };
-            Matrix::scale(sx, sy)
+        // Fixed-unit mapping modes; metric/English/twip modes have Y up.
+        let fixed = match dc.map_mode {
+            2 => Some((0.1, true)),
+            3 => Some((0.01, true)),
+            4 => Some((0.254, true)),
+            5 => Some((0.0254, true)),
+            6 => Some((25.4 / 1440.0, true)),
+            _ => None,
+        };
+        let (sx, sy, base_x, base_y) = if let Some((mm_per_unit, up)) = fixed {
+            (
+                1.0,
+                1.0,
+                mm_per_unit,
+                if up { -mm_per_unit } else { mm_per_unit },
+            )
         } else {
-            Matrix::IDENTITY
+            let (sx, sy) = if dc.has_window_extent {
+                let target = if dc.has_viewport_extent {
+                    dc.vp_ext
+                } else {
+                    self.frame_extent
+                };
+                let raw_x = if dc.win_ext.0 != 0.0 {
+                    target.0 / dc.win_ext.0
+                } else {
+                    1.0
+                };
+                let raw_y = if dc.win_ext.1 != 0.0 {
+                    target.1 / dc.win_ext.1
+                } else {
+                    1.0
+                };
+                if dc.map_mode == 7 {
+                    let scale = raw_x.abs().min(raw_y.abs());
+                    (raw_x.signum() * scale, raw_y.signum() * scale)
+                } else {
+                    (raw_x, raw_y)
+                }
+            } else {
+                (1.0, 1.0)
+            };
+            (sx, sy, self.mm_per_unit, self.mm_per_unit)
         };
         Matrix::translate(-dc.win_org.0, -dc.win_org.1)
-            .then(scale)
+            .then(Matrix::scale(sx, sy))
             .then(Matrix::translate(dc.vp_org.0, dc.vp_org.1))
-            .then(Matrix::scale(self.mm_per_unit, self.mm_per_unit))
+            .then(Matrix::scale(base_x, base_y))
     }
 }
 
@@ -244,9 +278,12 @@ impl Wmf<'_> {
     fn record(&mut self, function: u16, params: &[u8]) {
         match function {
             0x0103 => {
-                // MM_ANISOTROPIC is the mapping implemented by the
-                // window/viewport extents; other modes stay explicit skips.
-                if u16_at(params, 0) != 8 {
+                // All fixed-unit modes plus the two extent-driven modes are
+                // reproduced; unknown enum values stay explicit skips.
+                let mode = u16_at(params, 0);
+                if (1..=8).contains(&mode) {
+                    self.dc.map_mode = mode;
+                } else {
                     self.canvas.skip();
                 }
             }
@@ -259,8 +296,45 @@ impl Wmf<'_> {
                 self.dc.win_ext = (f64::from(i16_at(params, 2)), f64::from(i16_at(params, 0)));
                 self.dc.has_window_extent = true;
             }
-            0x020F => {
+            0x020D => {
                 self.dc.vp_org = (f64::from(i16_at(params, 2)), f64::from(i16_at(params, 0)));
+            }
+            0x020E => {
+                self.dc.vp_ext = (f64::from(i16_at(params, 2)), f64::from(i16_at(params, 0)));
+                self.dc.has_viewport_extent = true;
+            }
+            0x020F => {
+                self.dc.win_org.0 += f64::from(i16_at(params, 2));
+                self.dc.win_org.1 += f64::from(i16_at(params, 0));
+            }
+            0x0211 => {
+                self.dc.vp_org.0 += f64::from(i16_at(params, 2));
+                self.dc.vp_org.1 += f64::from(i16_at(params, 0));
+            }
+            0x0410 => {
+                let (y_den, y_num, x_den, x_num) = (
+                    f64::from(i16_at(params, 0)),
+                    f64::from(i16_at(params, 2)),
+                    f64::from(i16_at(params, 4)),
+                    f64::from(i16_at(params, 6)),
+                );
+                if x_den != 0.0 && y_den != 0.0 {
+                    self.dc.win_ext.0 *= x_num / x_den;
+                    self.dc.win_ext.1 *= y_num / y_den;
+                }
+            }
+            0x0411 => {
+                let (y_den, y_num, x_den, x_num) = (
+                    f64::from(i16_at(params, 0)),
+                    f64::from(i16_at(params, 2)),
+                    f64::from(i16_at(params, 4)),
+                    f64::from(i16_at(params, 6)),
+                );
+                if x_den != 0.0 && y_den != 0.0 {
+                    self.dc.vp_ext.0 *= x_num / x_den;
+                    self.dc.vp_ext.1 *= y_num / y_den;
+                    self.dc.has_viewport_extent = true;
+                }
             }
             0x0106 => self.dc.poly_fill = i32::from(i16_at(params, 0)),
             0x012E => self.dc.text_align = u32::from(u16_at(params, 0)),

@@ -837,13 +837,64 @@ fn a_wmf_polygon_uses_its_brush_and_the_placeable_frame() {
 }
 
 #[test]
-fn a_wmf_unsupported_map_mode_is_an_explicit_skip() {
+fn a_wmf_map_mode_is_supported_without_skipping() {
+    for mode in [1_u16, 2, 3, 4, 5, 6, 7, 8] {
+        let (picture, _) = read(&wmf(&[
+            wmf_words(0x0103, &[mode as i16]),
+            wmf_words(0x0000, &[]),
+        ]));
+        assert!(picture.items.is_empty(), "mode {mode}");
+        assert_eq!(picture.skipped, 0, "mode {mode}");
+    }
+}
+
+#[test]
+fn a_wmf_metric_map_mode_uses_physical_units_and_y_up() {
     let (picture, _) = read(&wmf(&[
-        wmf_words(0x0103, &[1]), // SetMapMode(MM_TEXT)
+        wmf_words(0x0103, &[2]),                        // SetMapMode(MM_LOMETRIC)
+        wmf_words(0x02FC, &[0, 0, 255, 0]),             // CreateBrushIndirect: blue
+        wmf_words(0x012D, &[0]),                        // SelectObject(brush)
+        wmf_words(0x02FA, &[5, 0, 0, 0, 0]),            // CreatePenIndirect: null pen
+        wmf_words(0x012D, &[1]),                        // SelectObject(pen)
+        wmf_words(0x0324, &[3, 0, 0, 100, 0, 0, -100]), // Polygon
         wmf_words(0x0000, &[]),
     ]));
-    assert!(picture.items.is_empty());
-    assert_eq!(picture.skipped, 1);
+    assert_eq!(picture.skipped, 0);
+    let shape = shape(&picture.items[0]);
+    assert_eq!((shape.transform.a, shape.transform.d), (0.1, -0.1));
+    let bounds = path(shape).bounds().expect("the polygon has bounds");
+    assert_eq!(
+        (bounds.x, bounds.y, bounds.width, bounds.height),
+        (0.0, -100.0, 100.0, 100.0)
+    );
+}
+
+#[test]
+fn a_wmf_viewport_extent_and_origin_drive_the_mapping() {
+    let (picture, _) = read(&wmf(&[
+        wmf_words(0x0103, &[8]),                       // SetMapMode(MM_ANISOTROPIC)
+        wmf_words(0x020C, &[100, 100]),                // SetWindowExt: Y, X
+        wmf_words(0x020E, &[50, 100]),                 // SetViewportExt: Y, X
+        wmf_words(0x020D, &[10, 20]),                  // SetViewportOrg: Y, X
+        wmf_words(0x020F, &[0, 0]),                    // OffsetWindowOrg: Y, X
+        wmf_words(0x02FC, &[0, 0, 255, 0]),            // CreateBrushIndirect: blue
+        wmf_words(0x012D, &[0]),                       // SelectObject(brush)
+        wmf_words(0x02FA, &[5, 0, 0, 0, 0]),           // CreatePenIndirect: null pen
+        wmf_words(0x012D, &[1]),                       // SelectObject(pen)
+        wmf_words(0x0324, &[3, 0, 0, 100, 0, 0, 100]), // Polygon
+        wmf_words(0x0000, &[]),
+    ]));
+    assert_eq!(picture.skipped, 0);
+    let shape = shape(&picture.items[0]);
+    assert_eq!(
+        (
+            shape.transform.a,
+            shape.transform.d,
+            shape.transform.e,
+            shape.transform.f
+        ),
+        (0.0254, 0.0127, 0.508, 0.254)
+    );
 }
 
 #[test]
