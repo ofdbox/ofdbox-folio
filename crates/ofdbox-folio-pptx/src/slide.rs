@@ -21,8 +21,8 @@ use ofdbox_folio_ir::{
 
 use crate::PptxError;
 use crate::shape::{
-    GeometryKind, LineEndKind, ParseCtx, ShapeProperties, Xfrm, parse_background,
-    parse_group_properties, parse_sp_pr,
+    LineEndKind, ParseCtx, ShapeProperties, Xfrm, parse_background, parse_group_properties,
+    parse_sp_pr,
 };
 use crate::template::{PlaceholderTemplate, SlideTemplate, role_of};
 use crate::text::TextBody;
@@ -1494,141 +1494,225 @@ pub(crate) fn composed_picture(
 /// DrawingML puts line ends on `a:headEnd` and `a:tailEnd`; the IR has no
 /// marker stroke attribute, so represent them as separate painted shapes in
 /// the same local coordinates as the line.
-fn line_end_items(properties: &ShapeProperties, stroke: &StrokePaint) -> Vec<ComposedItem> {
-    let Some(GeometryKind::Line) = properties.geometry else {
+fn line_end_items(
+    properties: &ShapeProperties,
+    geometry: &Geometry,
+    stroke: &StrokePaint,
+) -> Vec<ComposedItem> {
+    let Geometry::Path(path) = geometry else {
         return Vec::new();
     };
-    let size = properties.xfrm.extent;
-    let line_length = size.width.hypot(size.height);
-    if line_length <= 1e-9 || stroke.style.width <= 0.0 {
+    if stroke.style.width <= 0.0 {
         return Vec::new();
     }
-    let ux = size.width / line_length;
-    let uy = size.height / line_length;
-    let mut items = Vec::new();
-    for (end, tip, dir) in [
-        (
-            properties.head_end.as_ref(),
-            Point::new(0.0, 0.0),
-            Point::new(-ux, -uy),
-        ),
-        (
-            properties.tail_end.as_ref(),
-            Point::new(size.width, size.height),
-            Point::new(ux, uy),
-        ),
-    ] {
-        let Some(end) = end else {
-            continue;
-        };
-        let half = stroke.style.width * end.width * 0.5;
-        let length = stroke.style.width * end.length;
-        if half <= 0.0 || length <= 0.0 {
-            continue;
+    struct OpenContour {
+        start: Point,
+        start_direction: Option<Point>,
+        end: Point,
+        end_direction: Option<Point>,
+        closed: bool,
+    }
+    let mut contours: Vec<OpenContour> = Vec::new();
+    let mut current: Option<OpenContour> = None;
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(point) => {
+                if let Some(contour) = current.take() {
+                    contours.push(contour);
+                }
+                current = Some(OpenContour {
+                    start: *point,
+                    start_direction: None,
+                    end: *point,
+                    end_direction: None,
+                    closed: false,
+                });
+            }
+            PathSegment::LineTo(point) => {
+                if let Some(contour) = &mut current {
+                    contour.start_direction.get_or_insert(Point::new(
+                        point.x - contour.start.x,
+                        point.y - contour.start.y,
+                    ));
+                    contour.end_direction =
+                        Some(Point::new(point.x - contour.end.x, point.y - contour.end.y));
+                    contour.end = *point;
+                }
+            }
+            PathSegment::QuadTo(control, point) => {
+                if let Some(contour) = &mut current {
+                    contour.start_direction.get_or_insert(Point::new(
+                        control.x - contour.start.x,
+                        control.y - contour.start.y,
+                    ));
+                    contour.end_direction =
+                        Some(Point::new(point.x - control.x, point.y - control.y));
+                    contour.end = *point;
+                }
+            }
+            PathSegment::CubicTo(first, second, point) => {
+                if let Some(contour) = &mut current {
+                    contour.start_direction.get_or_insert(Point::new(
+                        first.x - contour.start.x,
+                        first.y - contour.start.y,
+                    ));
+                    contour.end_direction =
+                        Some(Point::new(point.x - second.x, point.y - second.y));
+                    contour.end = *point;
+                }
+            }
+            PathSegment::Close => {
+                if let Some(mut contour) = current.take() {
+                    contour.closed = true;
+                    contours.push(contour);
+                }
+            }
+            _ => {}
         }
-        let normal = Point::new(-dir.y, dir.x);
-        let base = Point::new(tip.x - dir.x * length, tip.y - dir.y * length);
-        let wing_a = Point::new(base.x + normal.x * half, base.y + normal.y * half);
-        let wing_b = Point::new(base.x - normal.x * half, base.y - normal.y * half);
-        let (geometry, fill, marker_stroke) = match end.kind {
-            LineEndKind::Arrow => {
-                let mut path = Path::new();
-                path.move_to(wing_a);
-                path.line_to(tip);
-                path.line_to(wing_b);
-                let mut style = stroke.style.clone();
-                style.dash.clear();
-                style.dash_offset = 0.0;
-                (
-                    Geometry::Path(Arc::new(path)),
-                    None,
-                    Some(StrokePaint {
-                        paint: stroke.paint.clone(),
-                        style,
-                    }),
-                )
+    }
+    if let Some(contour) = current.take() {
+        contours.push(contour);
+    }
+    let mut items = Vec::new();
+    for contour in contours.into_iter().filter(|contour| !contour.closed) {
+        for (end, tip, direction) in [
+            (
+                properties.head_end.as_ref(),
+                contour.start,
+                contour
+                    .start_direction
+                    .map(|dir| Point::new(-dir.x, -dir.y)),
+            ),
+            (
+                properties.tail_end.as_ref(),
+                contour.end,
+                contour.end_direction,
+            ),
+        ] {
+            let Some(end) = end else {
+                continue;
+            };
+            let Some(direction) = direction else {
+                continue;
+            };
+            let direction_length = direction.x.hypot(direction.y);
+            if direction_length <= 1e-9 {
+                continue;
             }
-            LineEndKind::Triangle => {
-                let mut path = Path::new();
-                path.move_to(tip);
-                path.line_to(wing_a);
-                path.line_to(wing_b);
-                path.close();
-                (
-                    Geometry::Path(Arc::new(path)),
-                    Some(stroke.paint.clone()),
-                    None,
-                )
+            let dir = Point::new(
+                direction.x / direction_length,
+                direction.y / direction_length,
+            );
+            let half = stroke.style.width * end.width * 0.5;
+            let length = stroke.style.width * end.length;
+            if half <= 0.0 || length <= 0.0 {
+                continue;
             }
-            LineEndKind::Stealth => {
-                let notch = Point::new(
-                    base.x + dir.x * length * 0.35,
-                    base.y + dir.y * length * 0.35,
-                );
-                let mut path = Path::new();
-                path.move_to(tip);
-                path.line_to(wing_a);
-                path.line_to(notch);
-                path.line_to(wing_b);
-                path.close();
-                (
-                    Geometry::Path(Arc::new(path)),
-                    Some(stroke.paint.clone()),
-                    None,
-                )
-            }
-            LineEndKind::Diamond => {
-                let middle = Point::new(tip.x - dir.x * length * 0.5, tip.y - dir.y * length * 0.5);
-                let side_a = Point::new(middle.x + normal.x * half, middle.y + normal.y * half);
-                let side_b = Point::new(middle.x - normal.x * half, middle.y - normal.y * half);
-                let mut path = Path::new();
-                path.move_to(tip);
-                path.line_to(side_a);
-                path.line_to(base);
-                path.line_to(side_b);
-                path.close();
-                (
-                    Geometry::Path(Arc::new(path)),
-                    Some(stroke.paint.clone()),
-                    None,
-                )
-            }
-            LineEndKind::Oval => {
-                let center = Point::new(tip.x - dir.x * length * 0.5, tip.y - dir.y * length * 0.5);
-                (
-                    Geometry::Ellipse(Rect::new(
-                        center.x - half,
-                        center.y - half,
-                        half * 2.0,
-                        half * 2.0,
-                    )),
-                    Some(stroke.paint.clone()),
-                    None,
-                )
-            }
-        };
-        items.push(ComposedItem::Shape(Box::new(ComposedShape {
-            geometry,
-            transform: properties.xfrm.matrix(),
-            fill,
-            stroke: marker_stroke,
-            rule: FillRule::NonZero,
-            text: None,
-            link: None,
-            shadow: None,
-            text_shadow: None,
-        })));
+            let normal = Point::new(-dir.y, dir.x);
+            let base = Point::new(tip.x - dir.x * length, tip.y - dir.y * length);
+            let wing_a = Point::new(base.x + normal.x * half, base.y + normal.y * half);
+            let wing_b = Point::new(base.x - normal.x * half, base.y - normal.y * half);
+            let (geometry, fill, marker_stroke) = match end.kind {
+                LineEndKind::Arrow => {
+                    let mut path = Path::new();
+                    path.move_to(wing_a);
+                    path.line_to(tip);
+                    path.line_to(wing_b);
+                    let mut style = stroke.style.clone();
+                    style.dash.clear();
+                    style.dash_offset = 0.0;
+                    (
+                        Geometry::Path(Arc::new(path)),
+                        None,
+                        Some(StrokePaint {
+                            paint: stroke.paint.clone(),
+                            style,
+                        }),
+                    )
+                }
+                LineEndKind::Triangle => {
+                    let mut path = Path::new();
+                    path.move_to(tip);
+                    path.line_to(wing_a);
+                    path.line_to(wing_b);
+                    path.close();
+                    (
+                        Geometry::Path(Arc::new(path)),
+                        Some(stroke.paint.clone()),
+                        None,
+                    )
+                }
+                LineEndKind::Stealth => {
+                    let notch = Point::new(
+                        base.x + dir.x * length * 0.35,
+                        base.y + dir.y * length * 0.35,
+                    );
+                    let mut path = Path::new();
+                    path.move_to(tip);
+                    path.line_to(wing_a);
+                    path.line_to(notch);
+                    path.line_to(wing_b);
+                    path.close();
+                    (
+                        Geometry::Path(Arc::new(path)),
+                        Some(stroke.paint.clone()),
+                        None,
+                    )
+                }
+                LineEndKind::Diamond => {
+                    let middle =
+                        Point::new(tip.x - dir.x * length * 0.5, tip.y - dir.y * length * 0.5);
+                    let side_a = Point::new(middle.x + normal.x * half, middle.y + normal.y * half);
+                    let side_b = Point::new(middle.x - normal.x * half, middle.y - normal.y * half);
+                    let mut path = Path::new();
+                    path.move_to(tip);
+                    path.line_to(side_a);
+                    path.line_to(base);
+                    path.line_to(side_b);
+                    path.close();
+                    (
+                        Geometry::Path(Arc::new(path)),
+                        Some(stroke.paint.clone()),
+                        None,
+                    )
+                }
+                LineEndKind::Oval => {
+                    let center =
+                        Point::new(tip.x - dir.x * length * 0.5, tip.y - dir.y * length * 0.5);
+                    (
+                        Geometry::Ellipse(Rect::new(
+                            center.x - half,
+                            center.y - half,
+                            half * 2.0,
+                            half * 2.0,
+                        )),
+                        Some(stroke.paint.clone()),
+                        None,
+                    )
+                }
+            };
+            items.push(ComposedItem::Shape(Box::new(ComposedShape {
+                geometry,
+                transform: properties.xfrm.matrix(),
+                fill,
+                stroke: marker_stroke,
+                rule: FillRule::NonZero,
+                text: None,
+                link: None,
+                shadow: None,
+                text_shadow: None,
+            })));
+        }
     }
     items
 }
 
 fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> ComposedItem {
-    let marker_items = properties
-        .stroke
-        .as_ref()
-        .map(|stroke| line_end_items(&properties, stroke))
-        .unwrap_or_default();
     let (geometry, fill, stroke, _approximated) = properties.build();
+    let marker_items = stroke
+        .as_ref()
+        .map(|stroke| line_end_items(&properties, &geometry, stroke))
+        .unwrap_or_default();
     let extent = properties.xfrm.extent;
     // A text box can be smaller than its insets, and a decorative shape can have
     // no area at all; the IR rejects a flow box with no room for text, so those
@@ -1737,7 +1821,12 @@ mod tests {
             }),
             ..ShapeProperties::default()
         };
-        let items = super::line_end_items(&properties, properties.stroke.as_ref().expect("stroke"));
+        let (geometry, _, _, _) = properties.build();
+        let items = super::line_end_items(
+            &properties,
+            &geometry,
+            properties.stroke.as_ref().expect("stroke"),
+        );
         assert_eq!(items.len(), 1);
         let ComposedItem::Shape(marker) = &items[0] else {
             panic!("expected a marker shape");
@@ -1748,6 +1837,51 @@ mod tests {
             panic!("expected an open marker path");
         };
         assert_eq!(path.segments().len(), 3);
+    }
+
+    #[test]
+    fn an_open_custom_path_gets_markers_at_its_two_ends() {
+        let properties = ShapeProperties {
+            xfrm: Xfrm {
+                extent: Size::new(10.0, 5.0),
+                ..Xfrm::default()
+            },
+            stroke: Some(StrokePaint {
+                paint: Paint::Color(Rgba::new(0, 0, 0, 255)),
+                style: StrokeStyle {
+                    width: 0.5,
+                    ..StrokeStyle::default()
+                },
+            }),
+            head_end: Some(LineEnd {
+                kind: LineEndKind::Triangle,
+                width: 9.0,
+                length: 9.0,
+            }),
+            tail_end: Some(LineEnd {
+                kind: LineEndKind::Arrow,
+                width: 9.0,
+                length: 9.0,
+            }),
+            ..ShapeProperties::default()
+        };
+        let mut path = ofdbox_folio_ir::Path::new();
+        path.move_to(Point::new(0.0, 0.0));
+        path.line_to(Point::new(5.0, 0.0));
+        path.line_to(Point::new(10.0, 5.0));
+        let geometry = Geometry::Path(std::sync::Arc::new(path));
+        let items = super::line_end_items(
+            &properties,
+            &geometry,
+            properties.stroke.as_ref().expect("stroke"),
+        );
+        assert_eq!(items.len(), 2);
+        let base = super::line_end_items(
+            &properties,
+            &Geometry::Path(std::sync::Arc::new(ofdbox_folio_ir::Path::new())),
+            properties.stroke.as_ref().expect("stroke"),
+        );
+        assert!(base.is_empty());
     }
 
     #[test]
