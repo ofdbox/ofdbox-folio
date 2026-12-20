@@ -248,7 +248,9 @@ than a setting.
 - `DrawString` advanced StringFormat flags beyond the implemented
   trimming/tracking/leading-and-trailing-margin/tab-stop support (the GDI+
   fit, digit-substitution and hotkey interactions remain);
-- RTL and vertical text when a real sample needs it;
+- RTL and vertical text when a real sample needs it (EMF+ `DrawString`
+  direction flags now reverse horizontal runs and rotate the vertical layout;
+  full bidi shaping and vertical East Asian layout remain font-engine work);
 - translucent overlap in union/XOR/complement clip terms and boolean Region
   fills;
 - transformed texture, Clamp texture and non-bitmap texture details once
