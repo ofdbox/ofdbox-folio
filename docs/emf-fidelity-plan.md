@@ -276,7 +276,10 @@ than a setting.
   `SetViewportExt`/`SetViewportOrg`, offset origins and scale-extent records are
   handled, with unknown modes still explicit skips);
 - geometric `ExtCreatePen` width classification and any per-width scaling rule
-  (the cosmetic pen class is fixed in P1.2);
+  (classification is centralized in `pen_width_scale`: geometric pens follow the
+  world/mapping scale, cosmetic pens keep their fixed unit; the sample corpus
+  gives no evidence for a width threshold, so the uniform rule is retained and
+  regression-tested);
 - font-aware recovery of glyph-index text using a caller-provided font/cmap
   source when the metafile is parsed with font access.
 

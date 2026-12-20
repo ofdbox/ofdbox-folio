@@ -772,6 +772,45 @@ fn a_record_for_a_shape_the_reader_does_not_draw_is_counted() {
 
 /// A placeable Windows Metafile whose frame is 200 by 100 units at 1000 to the
 /// inch, so each unit is 0.0254 millimetres.
+#[test]
+fn emf_geometric_extcreatepen_width_follows_the_world_scale() {
+    let geometric = record(95, &[1, 0, 0, 0, 0, 0x1_0000, 10, 0, 0x00FF_0000]);
+    let cosmetic = record(95, &[2, 0, 0, 0, 0, 0, 10, 0, 0x00FF_0000]);
+    let scale = 2.0_f32.to_bits() as i32;
+    let stream = emf(&[
+        record(35, &[scale, 0, 0, scale, 0, 0]),
+        geometric,
+        record(37, &[1]),
+        record(43, &[0, 0, 100, 100]),
+        cosmetic,
+        record(37, &[2]),
+        record(43, &[0, 0, 100, 100]),
+        eof(),
+    ]);
+    let (picture, _) = read(&stream);
+    assert_eq!(picture.items.len(), 2);
+    let geometric = shape(&picture.items[0]);
+    let cosmetic = shape(&picture.items[1]);
+    assert_eq!(
+        geometric
+            .stroke
+            .as_ref()
+            .expect("geometric stroke")
+            .style
+            .width,
+        20.0
+    );
+    assert_eq!(
+        cosmetic
+            .stroke
+            .as_ref()
+            .expect("cosmetic stroke")
+            .style
+            .width,
+        10.0
+    );
+}
+
 fn wmf(records: &[Vec<u8>]) -> Vec<u8> {
     let mut file = vec![0_u8; 40];
     file[0..4].copy_from_slice(&[0xD7, 0xCD, 0xC6, 0x9A]);
