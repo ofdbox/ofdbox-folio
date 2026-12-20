@@ -3325,6 +3325,48 @@ mod tests {
     }
 
     #[test]
+    fn renders_group_shadow_via_cpu_fallback() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let scene = Scene {
+            size: Size::new(40.0, 40.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::new(0, 0, 0, 255),
+                        offset: (4.0, 4.0),
+                        blur: 0.0,
+                    }),
+                    children: vec![Element::Path(rectangle(5.0, 5.0))],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = usize::try_from(target.width()).expect("width");
+        let height = usize::try_from(target.height()).expect("height");
+        let pixel = |x_mm: f64, y_mm: f64| {
+            let x = (x_mm / 25.4 * 96.0) as usize;
+            let y = (y_mm / 25.4 * 96.0) as usize;
+            let index = (y.min(height - 1) * width + x.min(width - 1)) * 4;
+            [
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            ]
+        };
+        assert_eq!(pixel(10.0, 10.0), [255, 0, 0, 255]);
+        assert_eq!(pixel(17.0, 17.0), [0, 0, 0, 255]);
+    }
+
+    #[test]
     fn culls_paths_outside_the_tile() {
         let scene = Scene {
             size: Size::new(120.0, 40.0),
