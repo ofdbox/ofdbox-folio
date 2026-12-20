@@ -2000,6 +2000,65 @@ fn emf_plus_draw_string_emits_text_in_its_layout_rectangle() {
 }
 
 #[test]
+fn emf_plus_draw_string_honours_rtl_and_vertical_direction() {
+    let mut font = Vec::new();
+    font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);
+    font.extend_from_slice(&4.0_f32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&0_i32.to_le_bytes());
+    font.extend_from_slice(&0_u32.to_le_bytes());
+    font.extend_from_slice(&5_u32.to_le_bytes());
+    for unit in "ARIAL".encode_utf16() {
+        font.extend_from_slice(&unit.to_le_bytes());
+    }
+    font.extend_from_slice(&[0, 0]);
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xFFFF_0000_u32.to_le_bytes());
+    data.extend_from_slice(&1_u32.to_le_bytes());
+    data.extend_from_slice(&3_u32.to_le_bytes());
+    for value in [10.0_f32, 20.0, 100.0, 30.0] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    for unit in "abc".encode_utf16() {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    let header = [0x02, 0x10, 0xC0, 0xDB, 1, 0, 0, 0, 96, 0, 0, 0, 96, 0, 0, 0];
+    let make_format = |flags: u32| {
+        let mut format = vec![0x02, 0x10, 0xC0, 0xDB];
+        format.extend_from_slice(&flags.to_le_bytes());
+        format.extend_from_slice(&[0_u8; 52]);
+        format
+    };
+    let rtl = make_format(0x5001);
+    let stream = plus_comment(&[
+        plus_record(0x4001, 1, &header),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4008, 0x0701, &rtl),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    let text = shape(&picture.items[0]);
+    let paragraph = paragraph(text);
+    assert_eq!(paragraph.style.align, ofdbox_folio_ir::Align::Right);
+    let Inline::Text(run) = &paragraph.runs[0] else {
+        panic!("expected a text run");
+    };
+    assert_eq!(run.text, "cba");
+
+    let vertical = make_format(0x5002);
+    let stream = plus_comment(&[
+        plus_record(0x4001, 1, &header),
+        plus_record(0x4008, 0x0604, &font),
+        plus_record(0x4008, 0x0701, &vertical),
+        plus_record(0x401C, 0x8004, &data),
+    ]);
+    let (picture, _) = read(&emf(&[stream, eof()]));
+    let text = shape(&picture.items[0]);
+    assert!(text.transform.b.abs() > 0.9);
+    assert!(text.transform.c.abs() > 0.9);
+}
+
+#[test]
 fn emf_plus_draw_string_uses_string_format_alignment() {
     let mut font = Vec::new();
     font.extend_from_slice(&[0x02, 0x10, 0xC0, 0xDB]);

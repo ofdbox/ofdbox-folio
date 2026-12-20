@@ -2400,6 +2400,17 @@ impl EmfPlus {
             2 => TextAlignY::Bottom,
             _ => TextAlignY::Top,
         };
+        let vertical = format.flags & 0x2 != 0;
+        let rtl = format.flags & 0x1 != 0;
+        let align_x = if rtl {
+            match align_x {
+                TextAlignX::Left => TextAlignX::Right,
+                TextAlignX::Right => TextAlignX::Left,
+                TextAlignX::Center => TextAlignX::Center,
+            }
+        } else {
+            align_x
+        };
         let original_rect = rect;
         let leading = if format.leading_margin.is_finite() {
             format.leading_margin.max(0.0)
@@ -2414,15 +2425,34 @@ impl EmfPlus {
         rect.x += leading;
         rect.width = (rect.width - leading - trailing).max(0.0);
         let wrap = format.flags & 0x1000 == 0 && rect.width > 0.0 && rect.height > 0.0;
+        let fit_width = if vertical { rect.height } else { rect.width };
+        let text: String = if rtl {
+            text.chars().rev().collect()
+        } else {
+            text
+        };
         let text = if wrap {
             text
         } else {
-            trim_draw_string_text(&text, rect.width, em, format.tracking, format.trimming)
+            trim_draw_string_text(&text, fit_width, em, format.tracking, format.trimming)
         };
         if text.is_empty() {
             return;
         }
         let clip = format.flags & 0x6000 == 0;
+        let (layout_rect, rotation) = if vertical {
+            (
+                Rect::new(
+                    rect.x + rect.width,
+                    rect.y,
+                    rect.height.max(0.0),
+                    rect.width.max(0.0),
+                ),
+                std::f64::consts::FRAC_PI_2,
+            )
+        } else {
+            (rect, 0.0)
+        };
         let line = TextLine {
             text,
             face: font.face,
@@ -2434,18 +2464,18 @@ impl EmfPlus {
             strike: font.style & 8 != 0,
             align_x,
             align_y,
-            rotation: 0.0,
+            rotation,
             letter_spacing: em * 0.5 * (format.tracking - 1.0),
             tab_stops: format.tab_stops,
-            reference: Point::new(rect.x, rect.y),
+            reference: Point::new(layout_rect.x, layout_rect.y),
         };
         let transform = self.transform();
         if clip {
             canvas.begin_clip(self.clip_for_rect(original_rect));
-            canvas.text_box(&line, rect, wrap, transform);
+            canvas.text_box(&line, layout_rect, wrap, transform);
             canvas.end_clip();
         } else {
-            canvas.text_box(&line, rect, wrap, transform);
+            canvas.text_box(&line, layout_rect, wrap, transform);
         }
     }
 
