@@ -256,7 +256,9 @@ than a setting.
   previous overlapping replay remains the capped fallback when the 256-term
   budget is exceeded);
 - transformed texture, Clamp texture and non-bitmap texture details once
-  whole-stream fallback containment is complete;
+  whole-stream fallback containment is complete (transform matrices,
+  DoNotTransform, bitmap/embedded-metafile tiling and WrapMode 4 are now
+  parsed; Clamp is approximated with a single texture placement);
 - EMF+ custom start/end caps (`DrawPath` default fill-path end caps are now
   drawn at the path endpoint; adjustable-arrow caps, outline paths and the
   other stroked primitives remain follow-up);
