@@ -39,7 +39,8 @@ use ofdbox_folio_ir::{
     Align, AssetId, Autofit, Block, BoxWrap, Clip, ComposedGroup, ComposedImage, ComposedItem,
     ComposedShape, FillRule, FlowBox, FontFamily, Geometry, ImageAsset, Inline, Insets, LineCap,
     LineJoin, Matrix, Paint, ParaStyle, Paragraph, Path, Point, Rect, Rgba, Size, StrokePaint,
-    StrokeStyle, TextRun, TextStyle, Twips, VerticalAlign, WritingMode,
+    StrokeStyle, TabAlign, TabLeader, TabStop, TextRun, TextStyle, Twips, VerticalAlign,
+    WritingMode,
 };
 
 /// A metafile picture: its natural size and its drawing, in paint order.
@@ -162,6 +163,10 @@ pub(crate) struct TextLine {
     pub align_y: TextAlignY,
     /// Extra rotation from the font's escapement or orientation, in radians.
     pub rotation: f64,
+    /// Extra character spacing, in logical units.
+    pub letter_spacing: f64,
+    /// Explicit tab stops, in logical units from the start of the text area.
+    pub tab_stops: Vec<f64>,
     /// The reference point, in logical units.
     pub reference: Point,
 }
@@ -675,6 +680,7 @@ impl<'a> Canvas<'a> {
             underline: line.underline,
             strike: line.strike,
             color: line.color,
+            letter_spacing: Twips::from_mm(line.letter_spacing * scale),
             ..TextStyle::default()
         };
         let mut blocks = Vec::new();
@@ -686,6 +692,17 @@ impl<'a> Canvas<'a> {
             blocks.push(Block::Paragraph(Paragraph {
                 style: ParaStyle {
                     align,
+                    tabs: line
+                        .tab_stops
+                        .iter()
+                        .map(|stop| {
+                            TabStop::new(
+                                Twips::from_mm(stop * scale),
+                                TabAlign::Left,
+                                TabLeader::None,
+                            )
+                        })
+                        .collect(),
                     ..ParaStyle::default()
                 },
                 runs: vec![Inline::Text(TextRun::new(

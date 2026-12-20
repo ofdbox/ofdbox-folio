@@ -245,8 +245,9 @@ than a setting.
 
 ## P2 — visual approximation with content present
 
-- `DrawString` trimming, tracking, leading/trailing margins and advanced
-  StringFormat behavior;
+- `DrawString` advanced StringFormat flags beyond the implemented
+  trimming/tracking/leading-and-trailing-margin/tab-stop support (the GDI+
+  fit, digit-substitution and hotkey interactions remain);
 - RTL and vertical text when a real sample needs it;
 - translucent overlap in union/XOR/complement clip terms and boolean Region
   fills;

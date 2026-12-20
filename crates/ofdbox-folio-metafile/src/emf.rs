@@ -983,6 +983,8 @@ impl Emf<'_> {
                             align_x: TextAlignX::Left,
                             align_y,
                             rotation,
+                            letter_spacing: 0.0,
+                            tab_stops: Vec::new(),
                             reference: Point::new(
                                 start.x + dir_x * advance,
                                 start.y + dir_y * advance,
@@ -1010,6 +1012,8 @@ impl Emf<'_> {
             align_x,
             align_y,
             rotation,
+            letter_spacing: 0.0,
+            tab_stops: Vec::new(),
             reference,
         };
         self.canvas.text(&line, mapping);
@@ -1299,6 +1303,8 @@ impl Emf<'_> {
             align_x,
             align_y,
             rotation: -(self.dc.font.escapement * 0.1).to_radians(),
+            letter_spacing: 0.0,
+            tab_stops: Vec::new(),
             reference,
         };
         self.canvas.text(&line, mapping);

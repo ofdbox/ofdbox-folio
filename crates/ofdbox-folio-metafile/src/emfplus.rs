@@ -76,11 +76,31 @@ enum Object {
     StringFormat(PlusFormat),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone)]
 struct PlusFormat {
     flags: u32,
     alignment: u32,
     line_alignment: u32,
+    leading_margin: f64,
+    trailing_margin: f64,
+    tracking: f64,
+    trimming: u32,
+    tab_stops: Vec<f64>,
+}
+
+impl Default for PlusFormat {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            alignment: 0,
+            line_alignment: 0,
+            leading_margin: 0.0,
+            trailing_margin: 0.0,
+            tracking: 1.0,
+            trimming: 0,
+            tab_stops: Vec::new(),
+        }
+    }
 }
 
 enum PlusImageData {
@@ -2300,6 +2320,8 @@ impl EmfPlus {
                 align_x: TextAlignX::Left,
                 align_y: TextAlignY::Baseline,
                 rotation: 0.0,
+                letter_spacing: 0.0,
+                tab_stops: Vec::new(),
                 reference,
             };
             canvas.text(&line, mapping);
@@ -2330,7 +2352,7 @@ impl EmfPlus {
             canvas.skip_emf_plus(0x401C);
             return;
         }
-        let Some((rect, _)) = rect_at(data, 12, false) else {
+        let Some((mut rect, _)) = rect_at(data, 12, false) else {
             canvas.skip_emf_plus(0x401C);
             return;
         };
@@ -2359,7 +2381,7 @@ impl EmfPlus {
             PlusFormat::default()
         } else {
             match self.objects.get(&(format_id as u8)) {
-                Some(Object::StringFormat(format)) => *format,
+                Some(Object::StringFormat(format)) => format.clone(),
                 _ => PlusFormat::default(),
             }
         };
@@ -2378,7 +2400,28 @@ impl EmfPlus {
             2 => TextAlignY::Bottom,
             _ => TextAlignY::Top,
         };
+        let original_rect = rect;
+        let leading = if format.leading_margin.is_finite() {
+            format.leading_margin.max(0.0)
+        } else {
+            0.0
+        };
+        let trailing = if format.trailing_margin.is_finite() {
+            format.trailing_margin.max(0.0)
+        } else {
+            0.0
+        };
+        rect.x += leading;
+        rect.width = (rect.width - leading - trailing).max(0.0);
         let wrap = format.flags & 0x1000 == 0 && rect.width > 0.0 && rect.height > 0.0;
+        let text = if wrap {
+            text
+        } else {
+            trim_draw_string_text(&text, rect.width, em, format.tracking, format.trimming)
+        };
+        if text.is_empty() {
+            return;
+        }
         let clip = format.flags & 0x6000 == 0;
         let line = TextLine {
             text,
@@ -2392,11 +2435,13 @@ impl EmfPlus {
             align_x,
             align_y,
             rotation: 0.0,
+            letter_spacing: em * 0.5 * (format.tracking - 1.0),
+            tab_stops: format.tab_stops,
             reference: Point::new(rect.x, rect.y),
         };
         let transform = self.transform();
         if clip {
-            canvas.begin_clip(self.clip_for_rect(rect));
+            canvas.begin_clip(self.clip_for_rect(original_rect));
             canvas.text_box(&line, rect, wrap, transform);
             canvas.end_clip();
         } else {
@@ -2677,15 +2722,88 @@ fn shift_path(path: &Path, dx: f64, dy: f64) -> Option<Path> {
     Some(builder.into_path())
 }
 
-fn parse_string_format(data: &[u8]) -> PlusFormat {
-    if data.len() < 20 {
-        return PlusFormat::default();
+fn trim_draw_string_text(text: &str, width: f64, em: f64, tracking: f64, trimming: u32) -> String {
+    if trimming == 0 || !(width.is_finite() && width > 0.0) || !(em.is_finite() && em > 0.0) {
+        return text.to_owned();
     }
-    PlusFormat {
+    let advance = (em * 0.55 * tracking.max(0.1)).max(0.01);
+    let max_chars = (width / advance).floor().max(0.0) as usize;
+    let characters: Vec<char> = text.chars().collect();
+    if characters.len() <= max_chars {
+        return text.to_owned();
+    }
+    let ellipsis = 3usize;
+    let (keep, suffix) = match trimming {
+        3 | 4 => (max_chars.saturating_sub(ellipsis), true),
+        5 => (max_chars.saturating_sub(ellipsis), false),
+        1 | 2 => (max_chars, false),
+        _ => return text.to_owned(),
+    };
+    let mut result: String = match trimming {
+        2 | 4 => {
+            let prefix: String = characters[..keep].iter().collect();
+            let trimmed = prefix.trim_end();
+            if trimmed.is_empty() {
+                prefix
+            } else if let Some(index) = trimmed.rfind(' ') {
+                if index == 0 {
+                    trimmed.to_owned()
+                } else {
+                    trimmed[..index].trim_end().to_owned()
+                }
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        5 => {
+            let split = keep / 3;
+            let suffix_len = keep.saturating_sub(split);
+            let mut value: String = characters[..split].iter().collect();
+            value.push_str("...");
+            value.extend(characters[characters.len().saturating_sub(suffix_len)..].iter());
+            value
+        }
+        _ => characters[..keep].iter().collect(),
+    };
+    if suffix {
+        result.push_str("...");
+    }
+    if result.chars().count() > max_chars {
+        result = result.chars().take(max_chars).collect();
+    }
+    result
+}
+
+fn parse_string_format(data: &[u8]) -> PlusFormat {
+    let mut format = PlusFormat {
         flags: u32_at(data, 4),
         alignment: u32_at(data, 12),
         line_alignment: u32_at(data, 16),
+        ..PlusFormat::default()
+    };
+    if data.len() < 60 {
+        return format;
     }
+    format.leading_margin = f64::from(f32_at(data, 36)).max(0.0);
+    format.trailing_margin = f64::from(f32_at(data, 40)).max(0.0);
+    let tracking = f64::from(f32_at(data, 44));
+    if tracking.is_finite() && tracking > 0.0 {
+        format.tracking = tracking;
+    }
+    format.trimming = u32_at(data, 48);
+    let tab_count = i32_at(data, 52).max(0) as usize;
+    let mut offset = 60usize;
+    for _ in 0..tab_count.min(4096) {
+        if offset + 4 > data.len() {
+            break;
+        }
+        let stop = f64::from(f32_at(data, offset));
+        if stop.is_finite() && stop >= 0.0 {
+            format.tab_stops.push(stop);
+        }
+        offset += 4;
+    }
+    format
 }
 
 fn parse_texture_brush(data: &[u8]) -> Option<PlusTexture> {
