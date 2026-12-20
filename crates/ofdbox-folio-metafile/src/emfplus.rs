@@ -122,10 +122,17 @@ struct PlusFont {
     style: i32,
 }
 
+#[derive(Clone)]
+struct CustomCap {
+    fill: Option<Path>,
+    width_scale: f64,
+}
+
 struct PlusPen {
     color: Rgba,
     width: f64,
     end_cap: u32,
+    custom_end_cap: Option<CustomCap>,
     join: u32,
     miter_limit: f64,
     line_style: u32,
@@ -1284,6 +1291,112 @@ impl EmfPlus {
         }
     }
 
+    fn custom_end_cap(&self, id: u32) -> Option<(CustomCap, Rgba, f64)> {
+        let Object::Pen(pen) = self.objects.get(&(id as u8))? else {
+            return None;
+        };
+        Some((pen.custom_end_cap.clone()?, pen.color, pen.width))
+    }
+
+    fn draw_custom_end_cap(
+        &self,
+        path: &Path,
+        cap: &CustomCap,
+        color: Rgba,
+        pen_width: f64,
+        canvas: &mut Canvas,
+    ) {
+        let Some(fill) = &cap.fill else {
+            return;
+        };
+        let mut current = None;
+        let mut direction = None;
+        let mut closed = false;
+        for segment in path.segments() {
+            match segment {
+                PathSegment::MoveTo(point) => {
+                    current = Some(*point);
+                    closed = false;
+                }
+                PathSegment::LineTo(point) => {
+                    if let Some(previous) = current {
+                        direction = Some(Point::new(point.x - previous.x, point.y - previous.y));
+                    }
+                    current = Some(*point);
+                    closed = false;
+                }
+                PathSegment::QuadTo(control, point) => {
+                    if let Some(previous) = current {
+                        direction = Some(Point::new(point.x - previous.x, point.y - previous.y));
+                    } else {
+                        direction = Some(Point::new(point.x - control.x, point.y - control.y));
+                    }
+                    current = Some(*point);
+                    closed = false;
+                }
+                PathSegment::CubicTo(_, control, point) => {
+                    direction = Some(Point::new(point.x - control.x, point.y - control.y));
+                    current = Some(*point);
+                    closed = false;
+                }
+                PathSegment::Close => {
+                    closed = true;
+                }
+                _ => {}
+            }
+        }
+        let (Some(end), Some(tangent)) = (current, direction) else {
+            return;
+        };
+        if closed {
+            return;
+        }
+        let length = tangent.x.hypot(tangent.y);
+        let scale = pen_width * cap.width_scale;
+        if length <= 1e-9 || !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let (dx, dy) = (tangent.x / length, tangent.y / length);
+        let (nx, ny) = (-dy, dx);
+        let map = |point: Point| {
+            Point::new(
+                end.x + (point.x * nx + point.y * dx) * scale,
+                end.y + (point.x * ny + point.y * dy) * scale,
+            )
+        };
+        let mut builder = PathBuilder::new();
+        for segment in fill.segments() {
+            match segment {
+                PathSegment::MoveTo(point) => {
+                    builder.move_to(map(*point));
+                }
+                PathSegment::LineTo(point) => {
+                    builder.line_to(map(*point));
+                }
+                PathSegment::QuadTo(control, point) => {
+                    builder.quad_to(map(*control), map(*point));
+                }
+                PathSegment::CubicTo(first, second, point) => {
+                    builder.cubic_to(map(*first), map(*second), map(*point));
+                }
+                PathSegment::Close => {
+                    builder.close();
+                }
+                _ => {}
+            }
+        }
+        let cap_path = builder.into_path();
+        if !cap_path.is_empty() {
+            canvas.path(
+                cap_path,
+                self.transform(),
+                Some(color),
+                None,
+                FillRule::NonZero,
+            );
+        }
+    }
+
     fn pen(&self, id: u32) -> Option<StrokePaint> {
         let Object::Pen(pen) = self.objects.get(&(id as u8))? else {
             return None;
@@ -2076,7 +2189,8 @@ impl EmfPlus {
             0x4015 => {
                 // DrawPath: path id in flags low byte, pen id in the data.
                 let path_id = flags & 0xFF;
-                let pen = self.pen(u32_at(data, 0));
+                let pen_id = u32_at(data, 0);
+                let pen = self.pen(pen_id);
                 if let Some(stroke) = pen
                     && let Some(path) = self.path(u32::from(path_id))
                 {
@@ -2087,6 +2201,9 @@ impl EmfPlus {
                         Some(stroke),
                         FillRule::NonZero,
                     );
+                    if let Some((cap, color, width)) = self.custom_end_cap(pen_id) {
+                        self.draw_custom_end_cap(path, &cap, color, width, canvas);
+                    }
                 }
             }
             _ => canvas.skip_emf_plus(kind),
@@ -2813,17 +2930,66 @@ fn parse_plus_pen(data: &[u8]) -> PlusPen {
                 dash.push(value);
             }
         }
+        position = position.saturating_add(count.saturating_mul(4));
     }
+    if flags & 0x200 != 0 {
+        position = position.saturating_add(4);
+    }
+    if flags & 0x400 != 0 {
+        let count = u32_at(data, position) as usize;
+        position = position.saturating_add(4 + count.saturating_mul(4));
+    }
+    if flags & 0x800 != 0 {
+        let size = u32_at(data, position) as usize;
+        position = position.saturating_add(4 + size);
+    }
+    let custom_end_cap = if flags & 0x1000 != 0 {
+        let size = u32_at(data, position) as usize;
+        let start = position.saturating_add(4);
+        let end = start.saturating_add(size).min(data.len());
+        if start <= end {
+            parse_custom_cap(&data[start..end])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     PlusPen {
         color,
         width,
         end_cap,
+        custom_end_cap,
         join,
         miter_limit,
         line_style,
         dash_offset,
         dash,
     }
+}
+
+fn parse_custom_cap(data: &[u8]) -> Option<CustomCap> {
+    if data.len() < 60 || u32_at(data, 4) != 0 {
+        return None;
+    }
+    let flags = u32_at(data, 8);
+    let width_scale = f64::from(f32_at(data, 36));
+    if !width_scale.is_finite() || width_scale <= 0.0 {
+        return None;
+    }
+    let mut position = 56usize;
+    let fill = if flags & 1 != 0 {
+        let size = u32_at(data, position) as usize;
+        position = position.saturating_add(4);
+        let end = position.saturating_add(size).min(data.len());
+        parse_path(&data[position..end])
+    } else {
+        None
+    };
+    Some(CustomCap {
+        fill: Some(fill?),
+        width_scale,
+    })
 }
 
 fn embedded_brush_color(data: &[u8]) -> Option<Rgba> {

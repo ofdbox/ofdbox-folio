@@ -248,7 +248,9 @@ than a setting.
   fills;
 - transformed texture, Clamp texture and non-bitmap texture details once
   whole-stream fallback containment is complete;
-- EMF+ custom start/end caps;
+- EMF+ custom start/end caps (`DrawPath` default fill-path end caps are now
+  drawn at the path endpoint; adjustable-arrow caps, outline paths and the
+  other stroked primitives remain follow-up);
 - exact complex hatch patterns;
 - remaining legacy/WMF coverage not represented in the sample inventory
   (`SetMapMode(MM_ANISOTROPIC)` is now recognised; other WMF map modes remain
