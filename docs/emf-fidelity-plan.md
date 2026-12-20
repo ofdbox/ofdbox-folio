@@ -27,13 +27,13 @@ field is not a sufficient reason.
 ## Current baseline
 
 - Final deliverable baseline: `main` at
-  `5adbd744990a2fd5a95b8930aa36a4ff58f37b00`, refreshed on 2026-12-20.
+  `29fd6b89ba5d7642eaf503439fccdbcc88f29e04`, refreshed on 2026-12-20.
 - Sample corpus: 13 presentations containing 39 EMF and 20 WMF media files.
 - Reference comparisons are made with
   `scripts/pptx-compare.ps1`; HOU4 page 2 and VI5M page 26 are the current
   EMF-focused regression pages.
 - Current known EMF-focused MAE baselines:
-  - HOU4 page 2: about 9.47
+  - HOU4 page 2: about 9.45
   - VI5M page 26: about 4.01
 - Many recent EMF+ readers have synthetic fixtures but no matching record in
   the current sample corpus. They must not be treated as sample-validated until
@@ -174,18 +174,17 @@ After the priority work:
 This is a release gate, not an optional polish task.
 
 Status: refreshed and validated on 2026-12-20 from `main`
-`5adbd744990a2fd5a95b8930aa36a4ff58f37b00`.
+`29fd6b89ba5d7642eaf503439fccdbcc88f29e04`.
 
 - 13 OFD files, the CSV and the 14-entry zip were published under
   `D:\OFDBox-Workspace\OFD文件\`.
 - Every conversion succeeded; 13 OFDs opened for PDF conversion, all page
   counts matched, and 309 of 309 pages rendered to PNG without error.
 - All 13 decks were diffed against the Office reference renders. HOU4 page 2
-  MAE is 9.47 and VI5M page 26 is 4.01.
-- Compared with the previous package, HOU4 and VI5M changed in size
-  (2,176,816 -> 2,176,798; 3,284,390 -> 3,284,660 bytes); the other eleven OFDs
-  are byte-identical. These two decks contain the metafile records affected by
-  the cosmetic legacy pen-width correction.
+  MAE is 9.45 and VI5M page 26 is 4.01.
+- Compared with the previous package, only HOU4 changed in size
+  (2,176,798 -> 2,177,403 bytes); the other twelve OFDs are byte-identical.
+  HOU4 now carries the DrawPath custom-end-cap arrowhead geometry.
 
 ## P1 — clearly wrong structure, clipping or geometry
 
