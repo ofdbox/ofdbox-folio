@@ -11,8 +11,8 @@ use ofdbox_folio_ir::{FillRule, ImageAsset, ImageFormat, Matrix, Path, PathBuild
 
 use crate::dib;
 use crate::{
-    Brush, Canvas, Error, Font, Object, Pen, Picture, PictureDiagnostics, colorref, i16_at,
-    stroke_of, u16_at, u32_at,
+    Brush, Canvas, Error, Font, Object, Pen, Picture, PictureDiagnostics, TextAlignX, TextAlignY,
+    TextLine, colorref, i16_at, stroke_of, u16_at, u32_at,
 };
 
 /// Whether the bytes start like a Windows Metafile.
@@ -140,9 +140,10 @@ struct Wmf<'r> {
 }
 
 /// Read a WMF metafile.
-pub(crate) fn read(
+pub(crate) fn read<'a>(
     data: &[u8],
-    register: &mut dyn FnMut(ImageAsset) -> ofdbox_folio_ir::AssetId,
+    register: &'a mut dyn FnMut(ImageAsset) -> ofdbox_folio_ir::AssetId,
+    glyphs: Option<&'a mut dyn crate::GlyphTextSource>,
 ) -> Result<Picture, Error> {
     if data.len() < 22 {
         return Err(Error::Structure("the WMF header is truncated".to_owned()));
@@ -180,7 +181,7 @@ pub(crate) fn read(
         (0.0, 0.0)
     };
     let mut wmf = Wmf {
-        canvas: Canvas::new(register),
+        canvas: Canvas::with_glyphs(register, glyphs),
         mapping: Mapping {
             mm_per_unit,
             frame_extent: (bbox.2 - bbox.0, bbox.3 - bbox.1),
@@ -228,6 +229,48 @@ impl Wmf<'_> {
     fn scale(&self) -> f64 {
         let matrix = self.transform();
         (matrix.a * matrix.d - matrix.b * matrix.c).abs().sqrt()
+    }
+
+    fn wmf_text(&mut self, text: String, x: f64, y: f64) {
+        if text.is_empty() {
+            return;
+        }
+        let font = &self.dc.font;
+        let em = if font.height < 0.0 {
+            -font.height
+        } else if font.height > 0.0 {
+            font.height * 0.75
+        } else {
+            12.0
+        };
+        let align = self.dc.text_align;
+        let align_x = match align & 0x6 {
+            0x2 => TextAlignX::Right,
+            0x6 => TextAlignX::Center,
+            _ => TextAlignX::Left,
+        };
+        let align_y = match align & 0x18 {
+            0x8 => TextAlignY::Bottom,
+            0x18 => TextAlignY::Baseline,
+            _ => TextAlignY::Top,
+        };
+        let line = TextLine {
+            text,
+            face: font.face.clone(),
+            em,
+            color: self.dc.text_color,
+            bold: font.weight > 500,
+            italic: font.italic,
+            underline: font.underline,
+            strike: font.strike,
+            align_x,
+            align_y,
+            rotation: -(font.escapement * 0.1).to_radians(),
+            letter_spacing: 0.0,
+            tab_stops: Vec::new(),
+            reference: Point::new(x, y),
+        };
+        self.canvas.text(&line, self.transform());
     }
 
     fn emit(&mut self, path: Path, fill: bool, stroke: bool) {
@@ -419,6 +462,91 @@ impl Wmf<'_> {
                 }));
             }
             0x02FB | 0x01F9 | 0x0142 => self.put(Object::Brush(Brush { fill: None })),
+            0x0521 => {
+                // TextOut: length, string bytes (word-padded), YStart, XStart.
+                let length = i16_at(params, 0);
+                if length > 0 {
+                    let count = length as usize;
+                    let end = 2 + count;
+                    if end + 4 <= params.len() {
+                        let text: String = params[2..end]
+                            .iter()
+                            .map(|byte| char::from(*byte))
+                            .collect();
+                        let padded = 2 + ((count + 1) & !1);
+                        self.wmf_text(
+                            text,
+                            f64::from(i16_at(params, padded + 2)),
+                            f64::from(i16_at(params, padded)),
+                        );
+                    } else {
+                        self.canvas.skip();
+                    }
+                }
+            }
+            0x0A32 => {
+                // ExtTextOut: Y, X, byte length, options, optional rectangle,
+                // string bytes, optional Dx array.
+                let length = i16_at(params, 4).max(0) as usize;
+                let options = u16_at(params, 6);
+                let mut offset = 8;
+                if options & 0x6 != 0 {
+                    offset += 8;
+                }
+                let end = offset + length;
+                if end > params.len() {
+                    self.canvas.skip();
+                } else if options & 0x10 != 0 {
+                    let mut text = String::new();
+                    for pair in params[offset..end].as_chunks::<2>().0 {
+                        let glyph = u16::from_le_bytes([pair[0], pair[1]]);
+                        match self.canvas.resolve_glyph(
+                            &self.dc.font.face,
+                            self.dc.font.weight > 500,
+                            self.dc.font.italic,
+                            glyph,
+                        ) {
+                            Some(value) => text.push_str(&value),
+                            None => {
+                                self.canvas.skip_glyph_index_text();
+                                self.canvas.skip();
+                                return;
+                            }
+                        }
+                    }
+                    self.wmf_text(
+                        text,
+                        f64::from(i16_at(params, 2)),
+                        f64::from(i16_at(params, 0)),
+                    );
+                } else {
+                    let text: String = params[offset..end]
+                        .iter()
+                        .map(|byte| char::from(*byte))
+                        .collect();
+                    self.wmf_text(
+                        text,
+                        f64::from(i16_at(params, 2)),
+                        f64::from(i16_at(params, 0)),
+                    );
+                }
+            }
+            0x0817 | 0x081A | 0x0830 => {
+                // Arc, Pie and Chord: start/end points then bottom/right/top/left.
+                if params.len() < 16 {
+                    self.canvas.skip();
+                } else {
+                    let rect = wmf_rect(&params[8..]);
+                    let start =
+                        Point::new(f64::from(i16_at(params, 2)), f64::from(i16_at(params, 0)));
+                    let end =
+                        Point::new(f64::from(i16_at(params, 6)), f64::from(i16_at(params, 4)));
+                    let path = wmf_arc_path(rect, start, end, function);
+                    if !path.is_empty() {
+                        self.emit(path, function != 0x0817, true);
+                    }
+                }
+            }
             0x0324 => {
                 // Polygon: count then points
                 let count = usize::from(u16_at(params, 0));
@@ -569,6 +697,39 @@ impl Wmf<'_> {
 }
 
 /// The rectangle of a WMF `Rectangle`/`Ellipse` record (Bottom, Right, Top, Left).
+/// An ellipse arc for META_ARC, META_PIE and META_CHORD. The start and end
+/// points select radial angles; the arc runs from start to end.
+fn wmf_arc_path(rect: Rect, start: Point, end: Point, function: u16) -> Path {
+    let cx = rect.x + rect.width / 2.0;
+    let cy = rect.y + rect.height / 2.0;
+    let rx = rect.width / 2.0;
+    let ry = rect.height / 2.0;
+    if rx <= 1e-9 || ry <= 1e-9 {
+        return Path::new();
+    }
+    let angle = |point: Point| ((point.y - cy) / ry).atan2((point.x - cx) / rx);
+    let start_angle = angle(start);
+    let mut end_angle = angle(end);
+    if end_angle <= start_angle {
+        end_angle += std::f64::consts::TAU;
+    }
+    let point_at = |angle: f64| Point::new(cx + rx * angle.cos(), cy + ry * angle.sin());
+    let mut builder = PathBuilder::new();
+    builder.move_to(point_at(start_angle));
+    for step in 1..=32 {
+        let angle = start_angle + (end_angle - start_angle) * f64::from(step) / 32.0;
+        builder.line_to(point_at(angle));
+    }
+    if function == 0x081A {
+        builder.line_to(Point::new(cx, cy));
+        builder.close();
+    } else if function == 0x0830 {
+        builder.line_to(point_at(end_angle));
+        builder.close();
+    }
+    builder.into_path()
+}
+
 fn wmf_rect(params: &[u8]) -> Rect {
     let bottom = f64::from(i16_at(params, 0));
     let right = f64::from(i16_at(params, 2));

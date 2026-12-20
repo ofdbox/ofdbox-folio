@@ -2727,7 +2727,7 @@ impl EmfPlus {
         if text.is_empty() {
             return;
         }
-        let clip = format.flags & 0x6000 == 0;
+        let clip = format.flags & 0x4004 == 0;
         let (layout_rect, rotation) = if vertical {
             (
                 Rect::new(
