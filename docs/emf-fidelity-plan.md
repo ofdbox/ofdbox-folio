@@ -271,8 +271,10 @@ than a setting.
   checkerboard, brick, weave and outlined/solid diamond approximations are
   tracked under P3.7);
 - remaining legacy/WMF coverage not represented in the sample inventory
-  (`SetMapMode(MM_ANISOTROPIC)` is now recognised; other WMF map modes remain
-  explicit skips);
+  (`SetMapMode` MM_TEXT, MM_LOMETRIC, MM_HIMETRIC, MM_LOENGLISH,
+  MM_HIENGLISH, MM_TWIPS, MM_ISOTROPIC and MM_ANISOTROPIC are now reproduced;
+  `SetViewportExt`/`SetViewportOrg`, offset origins and scale-extent records are
+  handled, with unknown modes still explicit skips);
 - geometric `ExtCreatePen` width classification and any per-width scaling rule
   (the cosmetic pen class is fixed in P1.2);
 - font-aware recovery of glyph-index text using a caller-provided font/cmap
