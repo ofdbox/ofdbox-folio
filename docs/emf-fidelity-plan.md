@@ -252,7 +252,9 @@ than a setting.
   direction flags now reverse horizontal runs and rotate the vertical layout;
   full bidi shaping and vertical East Asian layout remain font-engine work);
 - translucent overlap in union/XOR/complement clip terms and boolean Region
-  fills;
+  fills (disjunctive terms are now split into pairwise disjoint terms; the
+  previous overlapping replay remains the capped fallback when the 256-term
+  budget is exceeded);
 - transformed texture, Clamp texture and non-bitmap texture details once
   whole-stream fallback containment is complete;
 - EMF+ custom start/end caps (`DrawPath` default fill-path end caps are now

@@ -49,6 +49,16 @@ pub(crate) struct EmfPlus {
 
 type ClipTerm = Vec<Arc<Clip>>;
 
+fn dedupe_clip_term(term: ClipTerm) -> ClipTerm {
+    let mut unique: ClipTerm = Vec::with_capacity(term.len());
+    for clip in term {
+        if !unique.iter().any(|existing| existing == &clip) {
+            unique.push(clip);
+        }
+    }
+    unique
+}
+
 struct Saved {
     world: Matrix,
     clips: Vec<Arc<Clip>>,
@@ -560,6 +570,70 @@ impl EmfPlus {
         })
     }
 
+    fn uncomplement_clip(&self, clip: &Clip) -> Option<Arc<Clip>> {
+        if clip.rule != FillRule::EvenOdd {
+            return None;
+        }
+        let (width, height) = (self.page_extent.0.max(1.0), self.page_extent.1.max(1.0));
+        let segments = clip.path.segments();
+        if segments.len() <= 5 {
+            return None;
+        }
+        let page_rect = matches!(
+            (&segments[0], &segments[1], &segments[2], &segments[3], &segments[4]),
+            (
+                PathSegment::MoveTo(a),
+                PathSegment::LineTo(b),
+                PathSegment::LineTo(c),
+                PathSegment::LineTo(d),
+                PathSegment::Close
+            ) if a.x == 0.0
+                && a.y == 0.0
+                && b.x == width
+                && b.y == 0.0
+                && c.x == width
+                && c.y == height
+                && d.x == 0.0
+                && d.y == height
+        );
+        if !page_rect {
+            return None;
+        }
+        let mut builder = PathBuilder::new();
+        for segment in &segments[5..] {
+            match *segment {
+                PathSegment::MoveTo(point) => {
+                    builder.move_to(point);
+                }
+                PathSegment::LineTo(point) => {
+                    builder.line_to(point);
+                }
+                PathSegment::QuadTo(control, end) => {
+                    builder.quad_to(control, end);
+                }
+                PathSegment::CubicTo(control_a, control_b, end) => {
+                    builder.cubic_to(control_a, control_b, end);
+                }
+                PathSegment::Close => {
+                    builder.close();
+                }
+                _ => {}
+            }
+        }
+        let inner = builder.into_path();
+        (!inner.is_empty()).then(|| {
+            Arc::new(Clip {
+                path: Arc::new(inner),
+                rule: FillRule::NonZero,
+            })
+        })
+    }
+
+    fn negate_clip(&self, clip: &Clip) -> Arc<Clip> {
+        self.uncomplement_clip(clip)
+            .unwrap_or_else(|| self.complement_clip(clip))
+    }
+
     fn set_clip_path(&mut self, flags: u16, canvas: &mut Canvas) {
         let Some(clip) = self.clip_for_path(u32::from(flags & 0xFF)) else {
             canvas.skip_emf_plus(0x4033);
@@ -919,6 +993,46 @@ impl EmfPlus {
         (terms.len() <= 256).then_some(terms)
     }
 
+    /// Split a union into pairwise disjoint terms so translucent paint is
+    /// composited once per covered pixel. Returns `None` when the complement
+    /// expansion would exceed the term budget.
+    fn disjoint_clip_terms(&self, terms: &[ClipTerm]) -> Option<Vec<ClipTerm>> {
+        let mut output: Vec<ClipTerm> = Vec::new();
+        for term in terms {
+            let term = dedupe_clip_term(term.clone());
+            if output.contains(&term) {
+                continue;
+            }
+            let mut pieces = vec![term];
+            for previous in &output {
+                let not_previous = self.clip_terms_complement(std::slice::from_ref(previous))?;
+                let mut next: Vec<ClipTerm> = Vec::new();
+                for piece in pieces {
+                    for candidate in
+                        self.clip_terms_intersect(std::slice::from_ref(&piece), &not_previous)?
+                    {
+                        let candidate = dedupe_clip_term(candidate);
+                        if !output.contains(&candidate) && !next.contains(&candidate) {
+                            next.push(candidate);
+                        }
+                        if next.len() > 256 {
+                            return None;
+                        }
+                    }
+                }
+                pieces = next;
+                if pieces.is_empty() {
+                    break;
+                }
+            }
+            output.extend(pieces);
+            if output.len() > 256 {
+                return None;
+            }
+        }
+        Self::canonical_clip_terms(output)
+    }
+
     /// The terms for `new \ current`, where `current` is a disjunction of
     /// conjunctions. `new` is intersected with the complement of each
     /// existing conjunction and distributed over the complements of its
@@ -943,7 +1057,7 @@ impl EmfPlus {
                         return None;
                     }
                     let mut combined = base.clone();
-                    combined.push(self.complement_clip(existing));
+                    combined.push(self.negate_clip(existing));
                     next.push(combined);
                 }
             }
@@ -953,6 +1067,11 @@ impl EmfPlus {
     }
 
     fn install_clip_terms(&mut self, terms: Vec<ClipTerm>, canvas: &mut Canvas) {
+        let terms = if terms.len() > 1 {
+            self.disjoint_clip_terms(&terms).unwrap_or(terms)
+        } else {
+            terms
+        };
         if terms.len() == 1 {
             self.clips = terms.into_iter().next().unwrap_or_default();
             self.clip_terms = None;
@@ -1001,7 +1120,7 @@ impl EmfPlus {
             }
             let complement: Vec<ClipTerm> = term
                 .iter()
-                .map(|clip| vec![self.complement_clip(clip)])
+                .map(|clip| vec![self.negate_clip(clip)])
                 .collect();
             result = self.clip_terms_intersect(&result, &complement)?;
         }
@@ -1100,7 +1219,7 @@ impl EmfPlus {
                     canvas.begin_clip(clip);
                 }
                 4 => {
-                    let clip = self.complement_clip(&clip);
+                    let clip = self.negate_clip(&clip);
                     self.clips.push(Arc::clone(&clip));
                     canvas.begin_clip(clip);
                 }
@@ -1124,7 +1243,7 @@ impl EmfPlus {
                 terms
             }
             3 => {
-                let complement = self.complement_clip(&clip);
+                let complement = self.negate_clip(&clip);
                 let mut terms: Vec<ClipTerm> = current
                     .iter()
                     .map(|term| {
@@ -1141,7 +1260,7 @@ impl EmfPlus {
                 terms
             }
             4 => {
-                let complement = self.complement_clip(&clip);
+                let complement = self.negate_clip(&clip);
                 current
                     .into_iter()
                     .map(|mut term| {
@@ -2135,46 +2254,44 @@ impl EmfPlus {
                     self.texture(u32_at(data, 0))
                 };
                 if let Some(Object::Region(Some(region))) = self.objects.get(&region_id) {
-                    let terms = region_terms(region, false);
-                    let (width, height) =
-                        (self.page_extent.0.max(1.0), self.page_extent.1.max(1.0));
-                    let page = rect_path(Rect::new(0.0, 0.0, width, height));
-                    for term in &terms {
-                        let base_index = term.iter().position(|(_, positive)| *positive);
-                        let mut clips = Vec::new();
-                        for (index, (path, positive)) in term.iter().enumerate() {
-                            if Some(index) == base_index {
-                                continue;
-                            }
-                            let Some(transformed) = self.transformed_path(path) else {
-                                continue;
-                            };
-                            let clip = Arc::new(Clip {
-                                path: Arc::new(transformed),
-                                rule: FillRule::NonZero,
-                            });
-                            clips.push(if *positive {
-                                clip
-                            } else {
-                                self.complement_clip(&clip)
-                            });
-                        }
-                        for clip in &clips {
-                            canvas.begin_clip(Arc::clone(clip));
-                        }
-                        let base = base_index
-                            .map(|index| term[index].0.clone())
-                            .unwrap_or_else(|| page.clone());
+                    let raw_terms = region_terms(region, false);
+                    if raw_terms.len() == 1 && raw_terms[0].len() == 1 && raw_terms[0][0].1 {
                         self.fill_path_style(
-                            base,
+                            raw_terms[0][0].0.clone(),
                             brush,
                             hatch,
                             texture,
                             FillRule::NonZero,
                             canvas,
                         );
-                        for _ in &clips {
-                            canvas.end_clip();
+                    } else {
+                        let Some(terms) = self.region_clip_terms(region) else {
+                            canvas.skip_emf_plus(0x4013);
+                            return;
+                        };
+                        let terms = if terms.len() > 1 {
+                            self.disjoint_clip_terms(&terms).unwrap_or(terms)
+                        } else {
+                            terms
+                        };
+                        let (width, height) =
+                            (self.page_extent.0.max(1.0), self.page_extent.1.max(1.0));
+                        let page = rect_path(Rect::new(0.0, 0.0, width, height));
+                        for term in &terms {
+                            for clip in term {
+                                canvas.begin_clip(Arc::clone(clip));
+                            }
+                            self.fill_path_style(
+                                page.clone(),
+                                brush,
+                                hatch,
+                                texture,
+                                FillRule::NonZero,
+                                canvas,
+                            );
+                            for _ in term {
+                                canvas.end_clip();
+                            }
                         }
                     }
                 } else {
