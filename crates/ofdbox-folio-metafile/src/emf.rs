@@ -17,7 +17,8 @@ use crate::dib;
 use crate::emfplus::{EmfPlus, comment_payload};
 use crate::{
     Brush, Canvas, Clip, Error, Font, Object, Pen, Picture, PictureDiagnostics, TextAlignX,
-    TextAlignY, TextLine, colorref, f32_at, i16_at, i32_at, stroke_of, u16_at, u32_at,
+    TextAlignY, TextLine, colorref, f32_at, i16_at, i32_at, pen_width_scale, stroke_of, u16_at,
+    u32_at,
 };
 
 /// The signature EMFs carry at offset 40.
@@ -273,11 +274,7 @@ impl Emf<'_> {
         let stroke_paint = if stroke {
             // Cosmetic pens (without PS_GEOMETRIC) keep their fixed pen-width
             // unit; only geometric pens follow the logical transform scale.
-            let width_scale = if self.dc.pen.style & 0x1_0000 == 0 {
-                1.0
-            } else {
-                self.scale()
-            };
+            let width_scale = pen_width_scale(&self.dc.pen, self.scale());
             stroke_of(&self.dc.pen, width_scale, self.dc.miter_limit)
         } else {
             None

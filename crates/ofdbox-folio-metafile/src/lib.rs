@@ -248,6 +248,18 @@ pub(crate) enum Object {
 }
 
 /// The pen's outline paint, or `None` when the pen draws nothing.
+/// Width multiplier for a legacy EMF pen. Cosmetic pens keep their fixed unit;
+/// geometric pens (PS_GEOMETRIC, bit 16 of the pen style) follow the logical
+/// transform scale. The per-width rule is intentionally uniform; the sample
+/// corpus gives no evidence for a separate width threshold.
+pub(crate) fn pen_width_scale(pen: &Pen, transform_scale: f64) -> f64 {
+    if pen.style & 0x1_0000 != 0 {
+        transform_scale
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn stroke_of(pen: &Pen, scale: f64, miter_limit: f64) -> Option<StrokePaint> {
     let style = pen.style & 0xF;
     if pen.none || style == 5 {
