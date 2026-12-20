@@ -7,7 +7,8 @@
 //! the composed table then rides on the Flow IR table so the page engine can
 //! typeset it. The built-in `Medium Style 2 - Accent 1` table style (the one
 //! PowerPoint gives new tables) is applied from the row and column flags; other
-//! styles fall back to a plain grey grid.
+//! styles with those flags use a theme-accent approximation, or a plain grey
+//! grid when no theme accent is available.
 //!
 //! A chart frame (`a:graphicData` with the chart URI) hands its relationship id
 //! to the resolver and turns the chart part into composed items.
@@ -365,27 +366,47 @@ fn parse_table(reader: &mut XmlReader<'_>, ctx: &mut ParseCtx) -> Result<Table, 
         width: TableWidth::Twips(width),
         autofit: false,
     };
-    if let Some(id) = style_id.as_deref() {
-        let known = id
-            .trim()
-            .trim_matches(|c: char| c == '{' || c == '}')
-            .to_ascii_lowercase();
-        if known == MEDIUM_STYLE_2_ACCENT_1.trim_matches(|c: char| c == '{' || c == '}') {
-            match crate::shape::scheme_color(ctx, "accent1") {
-                Some(accent) => apply_medium_style_2(&mut table, accent, flags),
-                None => {
-                    apply_plain_grid(&mut table);
-                    ctx.table_styles_ignored += 1;
-                }
-            }
-        } else {
-            // A table style this reader does not know: draw a plain grid so the
-            // table stays readable, and say so.
-            apply_plain_grid(&mut table);
-            ctx.table_styles_ignored += 1;
-        }
-    }
+    apply_table_style(
+        &mut table,
+        style_id.as_deref(),
+        flags,
+        crate::shape::scheme_color(ctx, "accent1"),
+        ctx,
+    );
     Ok(table)
+}
+
+/// Apply a known built-in table style, or a theme-accent approximation when an
+/// unknown style requests header/banding flags. Without a theme accent the
+/// fallback remains the plain grid.
+fn apply_table_style(
+    table: &mut Table,
+    style_id: Option<&str>,
+    flags: TableFlags,
+    accent: Option<Rgba>,
+    ctx: &mut ParseCtx,
+) {
+    let known = style_id.map(|id| {
+        id.trim()
+            .trim_matches(|c: char| c == '{' || c == '}')
+            .to_ascii_lowercase()
+    });
+    let medium = known.as_deref()
+        == Some(MEDIUM_STYLE_2_ACCENT_1.trim_matches(|c: char| c == '{' || c == '}'));
+    if medium && let Some(accent) = accent {
+        apply_medium_style_2(table, accent, flags);
+    } else if (flags.first_row || flags.band_row)
+        && let Some(accent) = accent
+        && style_id.is_some()
+    {
+        apply_medium_style_2(table, accent, flags);
+        ctx.table_styles_ignored += 1;
+    } else if style_id.is_some() {
+        // A table style this reader does not know: draw a plain grid so the
+        // table stays readable, and say so.
+        apply_plain_grid(table);
+        ctx.table_styles_ignored += 1;
+    }
 }
 
 /// Draw a plain grey grid over the cells, for tables whose style is unknown.
@@ -826,5 +847,30 @@ mod tests {
             "{:?}",
             table.transform
         );
+    }
+
+    #[test]
+    fn an_unknown_style_with_theme_accent_uses_the_decorated_fallback() {
+        let (item, _) = read(FRAME);
+        let Some(ComposedItem::Table(mut table)) = item else {
+            panic!("expected a table");
+        };
+        let mut ctx = ParseCtx::default();
+        apply_table_style(
+            &mut table.table,
+            Some("{00000000-0000-0000-0000-000000000000}"),
+            TableFlags {
+                first_row: true,
+                band_row: false,
+            },
+            Some(Rgba::new(0x12, 0x34, 0x56, 255)),
+            &mut ctx,
+        );
+        assert_eq!(ctx.table_styles_ignored, 1);
+        assert_eq!(
+            table.table.rows[0].cells[1].shading,
+            Some(Rgba::new(0x12, 0x34, 0x56, 255))
+        );
+        assert!(table.table.borders.outer.is_some());
     }
 }

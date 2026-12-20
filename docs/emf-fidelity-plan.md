@@ -302,7 +302,10 @@ Do not prioritize these ahead of P0 or P1:
   alpha/density blend of their foreground and background colours; text glow is
   approximated by a zero-offset outer shadow while other text effects remain
   diagnostics);
-- table-style decoration;
+- table-style decoration (the built-in Medium Style 2 Accent 1 is applied from
+  the table flags; unknown styles with header/banding flags now use the same
+  theme-accent approximation instead of a plain grid, with other style
+  definitions still approximated);
 - tiny-skia outer-shadow support;
 - GPU-only visual differences that the CPU renderer already paints correctly;
 - rare legacy/WMF records and advanced StringFormat decoration flags;
