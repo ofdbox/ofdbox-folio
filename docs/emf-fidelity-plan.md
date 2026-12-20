@@ -259,9 +259,10 @@ than a setting.
   whole-stream fallback containment is complete (transform matrices,
   DoNotTransform, bitmap/embedded-metafile tiling and WrapMode 4 are now
   parsed; Clamp is approximated with a single texture placement);
-- EMF+ custom start/end caps (`DrawPath` default fill-path end caps are now
-  drawn at the path endpoint; adjustable-arrow caps, outline paths and the
-  other stroked primitives remain follow-up);
+- EMF+ custom start/end caps (default and adjustable-arrow
+  cap data, fill and outline paths, start and end caps, and the stroked
+  `DrawPath`/`DrawLines`/`DrawArc`/`DrawCurve`/`DrawBeziers` primitives are now
+  emitted; closed primitives do not receive caps);
 - exact complex hatch patterns;
 - remaining legacy/WMF coverage not represented in the sample inventory
   (`SetMapMode(MM_ANISOTROPIC)` is now recognised; other WMF map modes remain

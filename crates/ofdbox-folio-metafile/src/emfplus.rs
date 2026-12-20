@@ -158,6 +158,7 @@ struct PlusFont {
 #[derive(Clone)]
 struct CustomCap {
     fill: Option<Path>,
+    outline: Option<Path>,
     width_scale: f64,
 }
 
@@ -165,6 +166,7 @@ struct PlusPen {
     color: Rgba,
     width: f64,
     end_cap: u32,
+    custom_start_cap: Option<CustomCap>,
     custom_end_cap: Option<CustomCap>,
     join: u32,
     miter_limit: f64,
@@ -1453,109 +1455,194 @@ impl EmfPlus {
         }
     }
 
-    fn custom_end_cap(&self, id: u32) -> Option<(CustomCap, Rgba, f64)> {
+    fn custom_caps(&self, id: u32) -> Option<(Option<CustomCap>, Option<CustomCap>, Rgba, f64)> {
         let Object::Pen(pen) = self.objects.get(&(id as u8))? else {
             return None;
         };
-        Some((pen.custom_end_cap.clone()?, pen.color, pen.width))
+        if pen.custom_start_cap.is_none() && pen.custom_end_cap.is_none() {
+            return None;
+        }
+        Some((
+            pen.custom_start_cap.clone(),
+            pen.custom_end_cap.clone(),
+            pen.color,
+            pen.width,
+        ))
     }
 
-    fn draw_custom_end_cap(
+    fn draw_pen_caps(&self, path: &Path, pen_id: u32, canvas: &mut Canvas) {
+        if let Some((start_cap, end_cap, color, width)) = self.custom_caps(pen_id) {
+            self.draw_custom_caps(
+                path,
+                start_cap.as_ref(),
+                end_cap.as_ref(),
+                color,
+                width,
+                canvas,
+            );
+        }
+    }
+
+    fn draw_custom_caps(
         &self,
         path: &Path,
-        cap: &CustomCap,
+        start_cap: Option<&CustomCap>,
+        end_cap: Option<&CustomCap>,
         color: Rgba,
         pen_width: f64,
         canvas: &mut Canvas,
     ) {
-        let Some(fill) = &cap.fill else {
+        if start_cap.is_none() && end_cap.is_none() {
             return;
-        };
-        let mut current = None;
-        let mut direction = None;
-        let mut closed = false;
+        }
+        struct Contour {
+            start: Point,
+            start_direction: Option<Point>,
+            end: Point,
+            end_direction: Option<Point>,
+            closed: bool,
+        }
+        let mut contours: Vec<Contour> = Vec::new();
+        let mut current: Option<Contour> = None;
         for segment in path.segments() {
             match segment {
                 PathSegment::MoveTo(point) => {
-                    current = Some(*point);
-                    closed = false;
+                    if let Some(contour) = current.take() {
+                        contours.push(contour);
+                    }
+                    current = Some(Contour {
+                        start: *point,
+                        start_direction: None,
+                        end: *point,
+                        end_direction: None,
+                        closed: false,
+                    });
                 }
                 PathSegment::LineTo(point) => {
-                    if let Some(previous) = current {
-                        direction = Some(Point::new(point.x - previous.x, point.y - previous.y));
+                    if let Some(contour) = &mut current {
+                        contour.start_direction.get_or_insert(Point::new(
+                            point.x - contour.start.x,
+                            point.y - contour.start.y,
+                        ));
+                        contour.end_direction =
+                            Some(Point::new(point.x - contour.end.x, point.y - contour.end.y));
+                        contour.end = *point;
                     }
-                    current = Some(*point);
-                    closed = false;
                 }
                 PathSegment::QuadTo(control, point) => {
-                    if let Some(previous) = current {
-                        direction = Some(Point::new(point.x - previous.x, point.y - previous.y));
-                    } else {
-                        direction = Some(Point::new(point.x - control.x, point.y - control.y));
+                    if let Some(contour) = &mut current {
+                        contour.start_direction.get_or_insert(Point::new(
+                            control.x - contour.start.x,
+                            control.y - contour.start.y,
+                        ));
+                        contour.end_direction =
+                            Some(Point::new(point.x - control.x, point.y - control.y));
+                        contour.end = *point;
                     }
-                    current = Some(*point);
-                    closed = false;
-                }
-                PathSegment::CubicTo(_, control, point) => {
-                    direction = Some(Point::new(point.x - control.x, point.y - control.y));
-                    current = Some(*point);
-                    closed = false;
-                }
-                PathSegment::Close => {
-                    closed = true;
-                }
-                _ => {}
-            }
-        }
-        let (Some(end), Some(tangent)) = (current, direction) else {
-            return;
-        };
-        if closed {
-            return;
-        }
-        let length = tangent.x.hypot(tangent.y);
-        let scale = pen_width * cap.width_scale;
-        if length <= 1e-9 || !scale.is_finite() || scale <= 0.0 {
-            return;
-        }
-        let (dx, dy) = (tangent.x / length, tangent.y / length);
-        let (nx, ny) = (-dy, dx);
-        let map = |point: Point| {
-            Point::new(
-                end.x + (point.x * nx + point.y * dx) * scale,
-                end.y + (point.x * ny + point.y * dy) * scale,
-            )
-        };
-        let mut builder = PathBuilder::new();
-        for segment in fill.segments() {
-            match segment {
-                PathSegment::MoveTo(point) => {
-                    builder.move_to(map(*point));
-                }
-                PathSegment::LineTo(point) => {
-                    builder.line_to(map(*point));
-                }
-                PathSegment::QuadTo(control, point) => {
-                    builder.quad_to(map(*control), map(*point));
                 }
                 PathSegment::CubicTo(first, second, point) => {
-                    builder.cubic_to(map(*first), map(*second), map(*point));
+                    if let Some(contour) = &mut current {
+                        contour.start_direction.get_or_insert(Point::new(
+                            first.x - contour.start.x,
+                            first.y - contour.start.y,
+                        ));
+                        contour.end_direction =
+                            Some(Point::new(point.x - second.x, point.y - second.y));
+                        contour.end = *point;
+                    }
                 }
                 PathSegment::Close => {
-                    builder.close();
+                    if let Some(mut contour) = current.take() {
+                        contour.closed = true;
+                        contours.push(contour);
+                    }
                 }
                 _ => {}
             }
         }
-        let cap_path = builder.into_path();
-        if !cap_path.is_empty() {
-            canvas.path(
-                cap_path,
-                self.transform(),
-                Some(color),
-                None,
-                FillRule::NonZero,
-            );
+        if let Some(contour) = current.take() {
+            contours.push(contour);
+        }
+        let transform = self.transform();
+        for contour in contours.into_iter().filter(|contour| !contour.closed) {
+            for (cap, tip, direction) in [
+                (
+                    start_cap,
+                    contour.start,
+                    contour
+                        .start_direction
+                        .map(|dir| Point::new(-dir.x, -dir.y)),
+                ),
+                (end_cap, contour.end, contour.end_direction),
+            ] {
+                let Some(cap) = cap else {
+                    continue;
+                };
+                let Some(direction) = direction else {
+                    continue;
+                };
+                let length = direction.x.hypot(direction.y);
+                let scale = pen_width * cap.width_scale;
+                if length <= 1e-9 || !scale.is_finite() || scale <= 0.0 {
+                    continue;
+                }
+                let (dx, dy) = (direction.x / length, direction.y / length);
+                let (nx, ny) = (-dy, dx);
+                let map = |point: Point| {
+                    Point::new(
+                        tip.x + (point.x * nx + point.y * dx) * scale,
+                        tip.y + (point.x * ny + point.y * dy) * scale,
+                    )
+                };
+                let build = |source: &Path| {
+                    let mut builder = PathBuilder::new();
+                    for segment in source.segments() {
+                        match segment {
+                            PathSegment::MoveTo(point) => {
+                                builder.move_to(map(*point));
+                            }
+                            PathSegment::LineTo(point) => {
+                                builder.line_to(map(*point));
+                            }
+                            PathSegment::QuadTo(control, point) => {
+                                builder.quad_to(map(*control), map(*point));
+                            }
+                            PathSegment::CubicTo(first, second, point) => {
+                                builder.cubic_to(map(*first), map(*second), map(*point));
+                            }
+                            PathSegment::Close => {
+                                builder.close();
+                            }
+                            _ => {}
+                        }
+                    }
+                    builder.into_path()
+                };
+                if let Some(fill) = &cap.fill {
+                    let cap_path = build(fill);
+                    if !cap_path.is_empty() {
+                        canvas.path(cap_path, transform, Some(color), None, FillRule::NonZero);
+                    }
+                }
+                if let Some(outline) = &cap.outline {
+                    let cap_path = build(outline);
+                    if !cap_path.is_empty() {
+                        canvas.path(
+                            cap_path,
+                            transform,
+                            None,
+                            Some(StrokePaint {
+                                paint: Paint::Color(color),
+                                style: StrokeStyle {
+                                    width: pen_width.max(0.02),
+                                    ..StrokeStyle::default()
+                                },
+                            }),
+                            FillRule::NonZero,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2057,7 +2144,8 @@ impl EmfPlus {
             }
             0x400D => {
                 // DrawLines
-                let pen = self.pen(u32::from(flags & 0xFF));
+                let pen_id = u32::from(flags & 0xFF);
+                let pen = self.pen(pen_id);
                 let count = u32_at(data, 0) as usize;
                 let points = points_at_flags(data, 4, count.min(1_000_000), u32::from(flags))
                     .map(|(points, _)| points)
@@ -2065,12 +2153,13 @@ impl EmfPlus {
                 if let Some(stroke) = pen {
                     let path = polyline_path(&points);
                     canvas.path(
-                        path,
+                        path.clone(),
                         self.transform(),
                         None,
                         Some(stroke),
                         FillRule::NonZero,
                     );
+                    self.draw_pen_caps(&path, pen_id, canvas);
                 }
             }
             0x400E => {
@@ -2142,7 +2231,8 @@ impl EmfPlus {
             }
             0x4011 | 0x4012 => {
                 // DrawPie / DrawArc
-                let pen = self.pen(u32::from(flags & 0xFF));
+                let pen_id = u32::from(flags & 0xFF);
+                let pen = self.pen(pen_id);
                 let compressed = flags & 0x4000 != 0;
                 if let Some((rect, _)) = rect_at(data, 8, compressed)
                     && let Some(stroke) = pen
@@ -2151,12 +2241,15 @@ impl EmfPlus {
                     let sweep = f64::from(f32_at(data, 4));
                     let path = pie_arc_path(rect, start, sweep, kind == 0x4011);
                     canvas.path(
-                        path,
+                        path.clone(),
                         self.transform(),
                         None,
                         Some(stroke),
                         FillRule::NonZero,
                     );
+                    if kind == 0x4012 {
+                        self.draw_pen_caps(&path, pen_id, canvas);
+                    }
                 }
             }
             0x4016 => {
@@ -2215,7 +2308,8 @@ impl EmfPlus {
             }
             0x4018 => {
                 // DrawCurve
-                let pen = self.pen(u32::from(flags & 0xFF));
+                let pen_id = u32::from(flags & 0xFF);
+                let pen = self.pen(pen_id);
                 if let Some(stroke) = pen {
                     let tension = f64::from(f32_at(data, 0));
                     let offset = u32_at(data, 4) as usize;
@@ -2227,18 +2321,20 @@ impl EmfPlus {
                     let path = open_curve_path(&points, offset, segments, tension);
                     if !path.is_empty() {
                         canvas.path(
-                            path,
+                            path.clone(),
                             self.transform(),
                             None,
                             Some(stroke),
                             FillRule::NonZero,
                         );
+                        self.draw_pen_caps(&path, pen_id, canvas);
                     }
                 }
             }
             0x4019 => {
                 // DrawBeziers
-                let pen = self.pen(u32::from(flags & 0xFF));
+                let pen_id = u32::from(flags & 0xFF);
+                let pen = self.pen(pen_id);
                 if let Some(stroke) = pen {
                     let count = u32_at(data, 0) as usize;
                     if count >= 4 {
@@ -2248,12 +2344,13 @@ impl EmfPlus {
                         let path = bezier_path(&points);
                         if !path.is_empty() {
                             canvas.path(
-                                path,
+                                path.clone(),
                                 self.transform(),
                                 None,
                                 Some(stroke),
                                 FillRule::NonZero,
                             );
+                            self.draw_pen_caps(&path, pen_id, canvas);
                         }
                     }
                 }
@@ -2363,9 +2460,7 @@ impl EmfPlus {
                         Some(stroke),
                         FillRule::NonZero,
                     );
-                    if let Some((cap, color, width)) = self.custom_end_cap(pen_id) {
-                        self.draw_custom_end_cap(path, &cap, color, width, canvas);
-                    }
+                    self.draw_pen_caps(path, pen_id, canvas);
                 }
             }
             _ => canvas.skip_emf_plus(kind),
@@ -3255,26 +3350,34 @@ fn parse_plus_pen(data: &[u8]) -> PlusPen {
         let count = u32_at(data, position) as usize;
         position = position.saturating_add(4 + count.saturating_mul(4));
     }
+    let mut custom_start_cap = None;
+    let mut custom_end_cap = None;
     if flags & 0x800 != 0 {
-        let size = u32_at(data, position) as usize;
-        position = position.saturating_add(4 + size);
-    }
-    let custom_end_cap = if flags & 0x1000 != 0 {
         let size = u32_at(data, position) as usize;
         let start = position.saturating_add(4);
         let end = start.saturating_add(size).min(data.len());
-        if start <= end {
+        position = end;
+        custom_start_cap = if start <= end {
             parse_custom_cap(&data[start..end])
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
+    }
+    if flags & 0x1000 != 0 {
+        let size = u32_at(data, position) as usize;
+        let start = position.saturating_add(4);
+        let end = start.saturating_add(size).min(data.len());
+        custom_end_cap = if start <= end {
+            parse_custom_cap(&data[start..end])
+        } else {
+            None
+        };
+    }
     PlusPen {
         color,
         width,
         end_cap,
+        custom_start_cap,
         custom_end_cap,
         join,
         miter_limit,
@@ -3285,7 +3388,42 @@ fn parse_plus_pen(data: &[u8]) -> PlusPen {
 }
 
 fn parse_custom_cap(data: &[u8]) -> Option<CustomCap> {
-    if data.len() < 60 || u32_at(data, 4) != 0 {
+    if data.len() < 60 {
+        return None;
+    }
+    if u32_at(data, 4) == 1 {
+        let width = f64::from(f32_at(data, 8));
+        let height = f64::from(f32_at(data, 12));
+        let middle_inset = f64::from(f32_at(data, 16));
+        let fill_state = u32_at(data, 20) != 0;
+        let width_scale = f64::from(f32_at(data, 40));
+        if !(width.is_finite()
+            && height.is_finite()
+            && width > 0.0
+            && height > 0.0
+            && width_scale.is_finite()
+            && width_scale > 0.0)
+        {
+            return None;
+        }
+        let half = width * 0.5;
+        let notch = (height - middle_inset.clamp(0.0, height)).max(0.0);
+        let mut builder = PathBuilder::new();
+        builder.move_to(Point::new(0.0, 0.0));
+        builder.line_to(Point::new(-half, -height));
+        if notch > 0.0 {
+            builder.line_to(Point::new(0.0, -notch));
+        }
+        builder.line_to(Point::new(half, -height));
+        builder.close();
+        let path = builder.into_path();
+        return Some(CustomCap {
+            fill: fill_state.then_some(path.clone()),
+            outline: (!fill_state).then_some(path),
+            width_scale,
+        });
+    }
+    if u32_at(data, 4) != 0 {
         return None;
     }
     let flags = u32_at(data, 8);
@@ -3294,16 +3432,27 @@ fn parse_custom_cap(data: &[u8]) -> Option<CustomCap> {
         return None;
     }
     let mut position = 56usize;
-    let fill = if flags & 1 != 0 {
+    let mut fill = None;
+    let mut outline = None;
+    if flags & 1 != 0 {
         let size = u32_at(data, position) as usize;
         position = position.saturating_add(4);
         let end = position.saturating_add(size).min(data.len());
-        parse_path(&data[position..end])
-    } else {
-        None
-    };
+        fill = parse_path(&data[position..end]);
+        position = end;
+    }
+    if flags & 2 != 0 && position + 4 <= data.len() {
+        let size = u32_at(data, position) as usize;
+        position = position.saturating_add(4);
+        let end = position.saturating_add(size).min(data.len());
+        outline = parse_path(&data[position..end]);
+    }
+    if fill.is_none() && outline.is_none() {
+        return None;
+    }
     Some(CustomCap {
-        fill: Some(fill?),
+        fill,
+        outline,
         width_scale,
     })
 }
