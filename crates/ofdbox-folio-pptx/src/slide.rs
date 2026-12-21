@@ -1854,7 +1854,7 @@ fn apply_shape_effects(
         };
         for step in 1..=4 {
             let fraction = f64::from(step) / 4.0;
-            let alpha = (f64::from(color.a) * (1.0 - fraction * 0.8)).round() as u8;
+            let alpha = (f64::from(color.a) * 0.5 * (1.0 - fraction * 0.8)).round() as u8;
             behind.push(make_shape(
                 None,
                 Some(StrokePaint {

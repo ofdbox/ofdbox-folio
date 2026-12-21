@@ -878,7 +878,11 @@ fn handle_property(
             properties.effects.glow = effects.glow;
             properties.effects.inner_shadow = effects.inner_shadow;
             properties.effects.reflection = effects.reflection;
-            properties.effects.soft_edge = effects.soft_edge;
+            properties.effects.soft_edge = if effects.shadow.is_some() {
+                None
+            } else {
+                effects.soft_edge
+            };
         }
         _ => {
             if has_children {
