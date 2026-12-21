@@ -27,7 +27,9 @@ field is not a sufficient reason.
 ## Current baseline
 
 - Final deliverable baseline: `main` at
-  `60b86188be2c84b193fc360f31907c1e42196518`, refreshed on 2026-12-21.
+  `6714973a8260179253add7fd5ab1d790ae4e842c`; the package was refreshed at
+  `60b86188be2c84b193fc360f31907c1e42196518` on 2026-12-21 and the final
+  13-deck conversion at this baseline reproduced byte-identical OFDs.
 - Sample corpus: 13 presentations containing 39 EMF and 20 WMF media files.
 - Reference comparisons are made with
   `scripts/pptx-compare.ps1`; HOU4 page 2 and VI5M page 26 are the current
@@ -174,7 +176,10 @@ After the priority work:
 This is a release gate, not an optional polish task.
 
 Status: refreshed and validated on 2026-12-21 from `main`
-`60b86188be2c84b193fc360f31907c1e42196518`.
+`60b86188be2c84b193fc360f31907c1e42196518`; after the P2/P3 work the final
+13-deck conversion at `main` `6714973a8260179253add7fd5ab1d790ae4e842c`
+reproduced every OFD byte-identically, so the published CSV and zip stay
+current.
 
 - 13 OFD files, the CSV and the 14-entry zip were published under
   `D:\OFDBox-Workspace\OFD文件\`. The CSV was regenerated with all four columns
@@ -352,12 +357,16 @@ prioritized above decoration if they occur in the target decks:
 - [x] Prioritized plan documented.
 - [x] Real-sample diagnostics inventory recorded.
 - [x] Whole-stream EMF+ fallback containment implemented.
-- [x] Glyph-index text paths diagnosed instead of silent.
+- [x] Glyph-index text paths diagnosed instead of silent; a caller font/cmap
+      now recovers legacy and EMF+ glyph-index text.
 - [x] Clipping correctness resolved for observed sample hits; legacy OR/XOR
       over an existing clip remains explicit backlog.
-- [x] Legacy cosmetic pen-width scaling resolved; geometric `ExtCreatePen`
-      width classification is explicit P2 follow-up.
+- [x] Legacy cosmetic pen-width scaling and geometric `ExtCreatePen`
+      classification resolved.
 - [x] Final deliverables refreshed and validated.
+- [x] P2 items 1-9 implemented with their documented approximations.
+- [x] P3 items 1-7 implemented or explicitly approximated as documented.
 
-All P0/P1 work is complete for the current corpus. The remaining items are the
-explicit P2/P3 backlog above.
+All P0-P3 plan items are complete for the current corpus. The approximation
+residuals listed under each item remain explicit; no current sample output
+changed from the validated delivery at `60b8618` after the P2/P3 work.
