@@ -297,8 +297,10 @@ Do not prioritize these ahead of P0 or P1:
 - inner shadows, glows, reflections and soft edges (now approximated as extra
   composed layers: clipped inner-shadow overlay, soft-edge stroke rings, glow
   stroke and flipped reflection; blur falloff and gradients remain
-  approximations, and a zero-offset inner shadow is left undrawn because the
-  clipped overlay darkened the sample fill);
+  approximations; a zero-offset inner shadow is left undrawn because the
+  clipped overlay darkened the sample fill, and soft edges are suppressed when
+  the same shape also has an outer shadow because the combined ring
+  approximation regressed the diagram sample);
 - pattern fills and some text effects (pattern fills are approximated by an
   alpha/density blend of their foreground and background colours; text glow is
   approximated by a zero-offset outer shadow while other text effects remain
