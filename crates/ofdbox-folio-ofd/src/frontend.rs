@@ -25,10 +25,10 @@ use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
 use ofdbox_folio_ir::{
     Clip, Cluster, Diagnostic, DiagnosticCode, Element, FillRule, FontAsset, FontProvider,
     FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
-    ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, Page, PageInfo, Paint, Path,
-    PathElement, PathSegment, Point, RadialGradient, Rect, Rgba, Rotation, Scene, Size,
-    StrokePaint, StrokeStyle, TextElement, TextItem, TextLayer, TextLine, detect_image_format,
-    image_dimensions,
+    ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, NativeFill, Page, PageInfo, Paint,
+    Path, PathElement, PathSegment, PatternFill, PatternReflect as IrPatternReflect, Point,
+    RadialGradient, Rect, Rgba, Rotation, Scene, Size, StrokePaint, StrokeStyle, TextElement,
+    TextItem, TextLayer, TextLine, detect_image_format, image_dimensions,
 };
 
 use crate::OfdError;
@@ -1053,6 +1053,23 @@ impl Builder<'_> {
             rule,
         }));
         fill.opacity = (alpha.clamp(0, 255) as f32) / 255.0;
+        let reflect = match &pattern.reflect_method {
+            PatternReflect::Row => IrPatternReflect::Row,
+            PatternReflect::Column => IrPatternReflect::Column,
+            PatternReflect::RowAndColumn => IrPatternReflect::RowAndColumn,
+            PatternReflect::Normal | PatternReflect::Other(_) => IrPatternReflect::Normal,
+        };
+        fill.native_fill = Some(Arc::new(NativeFill::Pattern(PatternFill {
+            children: tile,
+            width,
+            height,
+            x_step: pattern.x_step,
+            y_step: pattern.y_step,
+            reflect,
+            relative_to_page,
+            transform: pattern.ctm.as_ref().and_then(matrix_from_array),
+            alpha: 1.0,
+        })));
         fill.children.push(Element::Group(arrangement));
         Some(Element::Group(fill))
     }
@@ -1169,6 +1186,19 @@ impl Builder<'_> {
             path: Arc::new(path.clone()),
             rule,
         }));
+        fill.native_fill = Some(Arc::new(NativeFill::Mesh(ofdbox_folio_ir::MeshFill {
+            points: points
+                .iter()
+                .map(|point| ofdbox_folio_ir::MeshPoint {
+                    position: point.position,
+                    color: point.color,
+                })
+                .collect(),
+            vertices_per_row,
+            back_color,
+            extend,
+            alpha: 1.0,
+        })));
         if extend && let Some(back) = back_color {
             fill.children.push(Element::Path(PathElement {
                 path: Arc::new(path.clone()),

@@ -15,7 +15,7 @@ use crate::asset::{AssetId, FontAsset, ImageAsset, ResourceStore, TemplateId};
 use crate::flow::{Attachment, LinkTarget};
 use crate::geometry::{Matrix, Point, Rect, Rotation, Size};
 use crate::meta::{Metadata, Report};
-use crate::paint::{BlendMode, FillRule, Paint, Shadow, StrokePaint};
+use crate::paint::{BlendMode, FillRule, Paint, Rgba, Shadow, StrokePaint};
 use crate::path::Path;
 use crate::text::{GlyphRun, TextLayer};
 
@@ -192,6 +192,9 @@ pub struct Group {
     pub knockout: bool,
     /// Optional tiling pattern whose cells are expanded against the device pixel grid.
     pub tiling: Option<Arc<TilingElement>>,
+    /// Optional native pattern or mesh fill preserved for writers that support
+    /// it; renderers keep using the group's approximation children.
+    pub native_fill: Option<Arc<NativeFill>>,
     /// Child elements.
     pub children: Vec<Element>,
     /// Outer shadow cast by everything in the group.
@@ -210,6 +213,7 @@ impl Group {
             mask: None,
             knockout: false,
             tiling: None,
+            native_fill: None,
             children: Vec::new(),
             shadow: None,
         }
@@ -264,6 +268,77 @@ pub struct TilingElement {
     pub paint_bounds: Option<Rect>,
     /// Page scene size used to derive the visible region when bounds are unknown.
     pub scene_size: Size,
+}
+
+/// A native tiling pattern preserved for output formats that support one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatternFill {
+    /// Cell content in pattern space.
+    pub children: Vec<Element>,
+    /// Cell width in pattern space.
+    pub width: f64,
+    /// Cell height in pattern space.
+    pub height: f64,
+    /// Horizontal step; defaults to the cell width.
+    pub x_step: Option<f64>,
+    /// Vertical step; defaults to the cell height.
+    pub y_step: Option<f64>,
+    /// Reflection mode.
+    pub reflect: PatternReflect,
+    /// Whether the pattern origin is relative to the page.
+    pub relative_to_page: bool,
+    /// Optional pattern-to-object transform.
+    pub transform: Option<Matrix>,
+    /// Fill alpha applied to the pattern as a whole.
+    pub alpha: f32,
+}
+
+/// Reflection mode of a native tiling pattern.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PatternReflect {
+    /// Repeat without reflection.
+    #[default]
+    Normal,
+    /// Reflect alternating rows.
+    Row,
+    /// Reflect alternating columns.
+    Column,
+    /// Reflect rows and columns.
+    RowAndColumn,
+}
+
+/// One colored vertex of a mesh fill.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshPoint {
+    /// Vertex position.
+    pub position: Point,
+    /// Vertex color, including any original alpha.
+    pub color: Rgba,
+}
+
+/// A native Gouraud or lattice-Gouraud mesh preserved for output formats that
+/// support one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshFill {
+    /// Mesh vertices.
+    pub points: Vec<MeshPoint>,
+    /// Row width for a lattice-Gouraud mesh; `None` for a triangle ribbon.
+    pub vertices_per_row: Option<usize>,
+    /// Optional background color for the extended region.
+    pub back_color: Option<Rgba>,
+    /// Whether the mesh background should be extended.
+    pub extend: bool,
+    /// Outer alpha applied by the fill color.
+    pub alpha: f32,
+}
+
+/// Native pattern or mesh fill preserved alongside a vector approximation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativeFill {
+    /// Tiling pattern.
+    Pattern(PatternFill),
+    /// Gouraud or lattice-Gouraud mesh.
+    Mesh(MeshFill),
 }
 
 /// A clipping path.

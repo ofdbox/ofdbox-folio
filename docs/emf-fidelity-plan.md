@@ -342,8 +342,9 @@ prioritized above decoration if they occur in the target decks:
   DrawingML definition table (including `corner`, `halfFrame` and
   `circularArrow`); only names absent from both still fall back to a bounding
   box;
-- OFD pattern/mesh fills that are not written;
-- PDF mesh shadings that are not read.
+- OFD pattern and mesh fills are now preserved by the reader as native fill metadata and written
+  back by the OFD writer, with the vector approximation retained for renderers;
+- PDF mesh shadings (types 4-7) are read and sampled into images;
 
 ## Definition of done for each item
 
