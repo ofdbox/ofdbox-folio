@@ -4,6 +4,60 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+### Added
+
+- **PPTX**: new `ofdbox-folio-pptx` adapter and `pptx` facade feature. Supports
+  package/slide order/geometry, themes and master/layout/placeholder inheritance,
+  backgrounds, shape and text inheritance, preset and custom geometry, text layout
+  (paragraph spacing, bullets, fields, hyperlinks, WordArt, outlines), pictures
+  (including GIF, CMYK JPEG and colour effects), tables, SmartArt stored drawings,
+  OLE previews, charts (column/bar, line, scatter, bubble, radar, area, stock,
+  surface, pie and pie-of-pie), line-end markers, outer shadows and decorative
+  effects with documented approximations.
+- **Microsoft metafiles**: new pure-Rust `ofdbox-folio-metafile` crate with native
+  EMF+ playback, legacy EMF/WMF GDI fallback, EMF+ clip/region/transform playback,
+  hatch and texture brushes, text and glyph-index recovery, custom pen caps, WMF
+  mapping modes and diagnostics for skipped/fallback records.
+- **Composed IR**: `ComposedDocument`/`ComposedItem` and Composed-to-Fixed
+  typesetting, including PPTX-to-OFD conversion examples.
+- **OFD**: native pattern and Gouraud mesh fills are preserved by the reader and
+  written by the writer; group shadows are baked into written pages; image effects,
+  CMYK JPEG and 32-bit BMP handling were added.
+- **Rendering**: tiny-skia outer shadows for paths, strokes, text and images; wgpu
+  CPU fallback coverage for shadows, blend modes, masks, knockout groups and tiling.
+- **Release**: `ofdbox-folio-metafile` and `ofdbox-folio-pptx` are now part of the
+  workspace publication order.
+
+### Changed
+
+- `Group` in the Fixed IR gained `native_fill` plus `NativeFill`, `PatternFill`,
+  `MeshFill`, `MeshPoint` and `PatternReflect`; `Group::new`/`Group::default`
+  initialize it and struct literals need the field.
+- PPTX approximation coverage now includes the full ECMA-376 preset geometry
+  definition table, all chart kinds above, tables and SmartArt stored drawings.
+- The EMF/EMF+ P2 and P3 backlog was completed with the residuals documented in
+  `docs/emf-fidelity-plan.md`.
+
+### Fixed
+
+- **PDF**: path transforms and small matrix precision, outlined text fill/stroke,
+  GIF image writing, and CMYK output handling were corrected.
+- **OFD/PDF**: significant whitespace in OFD text codes, clip paths relative to
+  their boundary, image-effect baking, 32-bit BMP and CMYK JPEG inputs were fixed.
+- **Layout/PPTX**: PowerPoint line spacing, tab steps, percentage spacing, anchored
+  trailing blanks, autofit rounding, placeholder inheritance, glyph fallback and
+  overflowing text were corrected; malformed or oversized EMF+ paths no longer
+  panic.
+
+### Notes
+
+- PPTX and metafile approximations remain explicitly documented in the README and
+  `docs/emf-fidelity-plan.md`; the current 13-deck OFD package is validated and
+  published.
+- The final 0.3.0 tree passes workspace fmt, clippy, tests and documentation checks.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
@@ -191,6 +245,7 @@ first where a password-protected document opens in both.
 Initial publish of the workspace: IR, layout, render, OFD/PDF adapters and the `ofdbox-folio`
 facade.
 
+[0.3.0]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.2.0
 [0.1.1]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.1.1
 [0.1.0]: https://github.com/ofdbox/ofdbox-folio/releases/tag/v0.1.0
