@@ -6,7 +6,10 @@
 //! presets decks actually use into paths in shape-local millimetres, so a chevron
 //! stays a chevron instead of collapsing into its bounding box.
 //!
-//! Presets that are not listed here are reported and drawn as their box.
+//! Presets listed here use compact hand-written outlines. Presets absent from
+//! this list are evaluated from the ECMA-376 definition data through
+//! [`crate::preset_geometry`]; only names absent from both are reported and
+//! drawn as their box.
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -47,7 +50,7 @@ const SUPPORTED: &[&str] = &[
 
 /// Whether a preset is drawn by [`build`].
 pub(crate) fn is_supported(preset: &str) -> bool {
-    SUPPORTED.contains(&preset)
+    SUPPORTED.contains(&preset) || crate::preset_geometry::is_defined(preset)
 }
 
 /// Build a preset's outline in shape-local millimetres.
@@ -159,7 +162,7 @@ pub(crate) fn build(preset: &str, width: f64, height: f64, guides: &Adjust) -> O
             path
         }
         "flowChartTerminator" => shape.stadium(),
-        _ => return None,
+        _ => return crate::preset_geometry::build(preset, shape.width, shape.height, guides),
     };
     Some(path)
 }
@@ -499,8 +502,8 @@ mod tests {
 
     #[test]
     fn an_unknown_preset_has_no_outline() {
-        assert!(!is_supported("moon"));
-        assert!(build("moon", 100.0, 60.0, &Adjust::new()).is_none());
+        assert!(!is_supported("notARealPreset"));
+        assert!(build("notARealPreset", 100.0, 60.0, &Adjust::new()).is_none());
     }
 
     #[test]

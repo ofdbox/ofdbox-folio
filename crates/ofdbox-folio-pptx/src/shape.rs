@@ -7,8 +7,8 @@
 //! Approximations, all recorded through [`ParseCtx`] instead of being dropped
 //! silently:
 //!
-//! - a preset geometry this slice does not implement falls back to its
-//!   bounding rectangle;
+//! - a preset geometry missing from both the hand-written outlines and the
+//!   ECMA-376 definition table falls back to its bounding rectangle;
 //! - line gradients and pattern fills are ignored;
 //! - outer shadows are read, and inner shadows, glows, reflections and soft
 //!   edges are approximated as extra composed layers; other effect entries
@@ -1900,13 +1900,8 @@ fn parse_prst_geom(
         },
         "ellipse" => GeometryKind::Ellipse,
         "line" | "straightConnector1" => GeometryKind::Line,
-        // A SmartArt ring arrow has no simple outline here; painting its
-        // bounding rectangle over the diagram would hide the layout, so the
-        // shape is skipped instead.
-        "circularArrow" => {
-            ctx.skipped_presets.insert(preset);
-            GeometryKind::Unsupported("circularArrow".to_owned())
-        }
+        // Presets not implemented above are evaluated from the ECMA-376
+        // definition data in preset_geometry.rs.
         other if crate::preset::is_supported(other) => GeometryKind::Preset {
             name: other.to_owned(),
             adjust: guides,
@@ -2794,16 +2789,32 @@ mod tests {
     }
 
     #[test]
+    fn a_generic_preset_becomes_a_path() {
+        let (properties, mut ctx) = parse(
+            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="457200"/></a:xfrm>
+               <a:prstGeom prst="moon"/></p:spPr>"#,
+        );
+        let (geometry, _, _, approximated) = properties.build();
+        assert!(!approximated);
+        match geometry {
+            ofdbox_folio_ir::Geometry::Path(path) => assert!(!path.is_empty()),
+            other => panic!("expected a path, got {other:?}"),
+        }
+        ctx.finish();
+        assert!(ctx.diagnostics.is_empty(), "{:?}", ctx.diagnostics);
+    }
+
+    #[test]
     fn unknown_presets_fall_back_to_a_rectangle() {
         let (properties, mut ctx) = parse(
-            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="moon"/></p:spPr>"#,
+            r#"<p:spPr><a:xfrm><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="notARealPreset"/></p:spPr>"#,
         );
         let (geometry, _, _, approximated) = properties.build();
         assert!(approximated);
         assert!(matches!(geometry, ofdbox_folio_ir::Geometry::Rect(_)));
         ctx.finish();
         assert_eq!(ctx.diagnostics.len(), 1);
-        assert!(ctx.diagnostics[0].message.contains("moon"));
+        assert!(ctx.diagnostics[0].message.contains("notARealPreset"));
     }
 
     #[test]
