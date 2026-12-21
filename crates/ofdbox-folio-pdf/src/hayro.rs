@@ -3691,6 +3691,8 @@ fn shading_paint_dict(
                     end,
                     stops,
                     extend: GradientExtend::Pad,
+                    extend_start: start_extend,
+                    extend_end: end_extend,
                 }),
                 linear_shading_path(start, end, start_extend, end_extend),
             )
@@ -3832,6 +3834,8 @@ fn shading_paint_dict(
                     end_radius,
                     stops,
                     extend: GradientExtend::Pad,
+                    extend_start: start_extend,
+                    extend_end: end_extend,
                     eccentricity: 0.0,
                     angle: 0.0,
                 }),

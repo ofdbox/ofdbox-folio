@@ -622,7 +622,7 @@ impl Writer {
     }
 
     fn embed_gradient(&mut self, paint: &Paint) -> Result<ShadingResource, PdfError> {
-        let (stops, coords, shading_type) = match paint {
+        let (stops, coords, shading_type, extend_start, extend_end) = match paint {
             Paint::LinearGradient(gradient) => (
                 &gradient.stops,
                 format!(
@@ -633,6 +633,8 @@ impl Writer {
                     number(gradient.end.y)
                 ),
                 2,
+                gradient.extend_start,
+                gradient.extend_end,
             ),
             Paint::RadialGradient(gradient) => (
                 &gradient.stops,
@@ -646,6 +648,8 @@ impl Writer {
                     number(gradient.end_radius)
                 ),
                 3,
+                gradient.extend_start,
+                gradient.extend_end,
             ),
             _ => {
                 return Err(PdfError::Unsupported(
@@ -699,7 +703,7 @@ impl Writer {
         let name_index = self.writer.objects.len() + 1;
         let object = self.writer.add(
             format!(
-                "<< /ShadingType {shading_type} /ColorSpace /DeviceRGB /Coords {coords} /Function {function} /Extend [true true] >>"
+                "<< /ShadingType {shading_type} /ColorSpace /DeviceRGB /Coords {coords} /Function {function} /Extend [{extend_start} {extend_end}] >>"
             )
             .into_bytes(),
         );
@@ -715,9 +719,15 @@ impl Writer {
         } else {
             image.format
         };
-        // A JPEG with a mask cannot take the DCTDecode passthrough or the mask would be lost; decode it and write an SMask instead.
-        if format == ImageFormat::Jpeg && image.mask.is_none() {
+        // A JPEG with a mask cannot take the DCTDecode passthrough or the mask would be lost; decode it and write an SMask instead. CMYK JPEGs are also decoded here because not every PDF consumer applies Adobe's inverted CMYK convention consistently.
+        if format == ImageFormat::Jpeg
+            && image.mask.is_none()
+            && jpeg_components(&image.encoded) != Some(4)
+        {
             return self.embed_jpeg(image, name);
+        }
+        if format == ImageFormat::Jpeg2000 && image.mask.is_none() {
+            return self.embed_jpeg2000(image, name);
         }
         let decoded = decode_rgba(image, self.options.max_image_pixels)?;
         let mut rgb = Vec::with_capacity(decoded.rgba.len() / 4 * 3);
@@ -762,6 +772,35 @@ impl Writer {
         let object = self.writer.stream(
             &format!(
                 "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /DCTDecode",
+                image.pixel_width.max(1),
+                image.pixel_height.max(1)
+            ),
+            &image.encoded,
+        );
+        Ok(ImageResource {
+            name,
+            object,
+            width: image.pixel_width.max(1),
+            height: image.pixel_height.max(1),
+        })
+    }
+
+    /// JPEG 2000 data can be passed through with JPXDecode; the PDF viewer applies
+    /// the JP2 colour space and component layout.
+    fn embed_jpeg2000(
+        &mut self,
+        image: &ImageAsset,
+        name: String,
+    ) -> Result<ImageResource, PdfError> {
+        let components = jpeg2000_components(&image.encoded).unwrap_or(3);
+        let colorspace = match components {
+            1 => "/DeviceGray",
+            4 => "/DeviceCMYK",
+            _ => "/DeviceRGB",
+        };
+        let object = self.writer.stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /JPXDecode",
                 image.pixel_width.max(1),
                 image.pixel_height.max(1)
             ),
@@ -839,6 +878,13 @@ fn decode_rgba(image: &ImageAsset, max_pixels: u64) -> Result<DecodedImage, PdfE
         .map_err(|error| PdfError::Image(format!("image mask unavailable: {error}")))?;
     }
     Ok(decoded)
+}
+
+/// Number of colour components declared by a JP2 image header.
+fn jpeg2000_components(data: &[u8]) -> Option<u8> {
+    let position = data.windows(4).position(|window| window == b"ihdr")?;
+    let components = u16::from_be_bytes(data.get(position + 12..position + 14)?.try_into().ok()?);
+    u8::try_from(components).ok().filter(|value| *value > 0)
 }
 
 /// Counts the number of JPEG sampling components.
@@ -957,14 +1003,16 @@ fn decode_jpeg(data: &[u8], max_pixels: u64) -> Result<DecodedImage, PdfError> {
             .0
             .iter()
             .flat_map(|pixel| {
+                // jpeg-decoder normalizes Adobe and YCCK CMYK to ink values; convert
+                // with the usual multiplicative black-channel reduction.
                 let c = u16::from(pixel[0]);
                 let m = u16::from(pixel[1]);
                 let y = u16::from(pixel[2]);
                 let k = u16::from(pixel[3]);
                 [
-                    (255 - ((c + k).min(255))) as u8,
-                    (255 - ((m + k).min(255))) as u8,
-                    (255 - ((y + k).min(255))) as u8,
+                    ((255 - c) * (255 - k) / 255) as u8,
+                    ((255 - m) * (255 - k) / 255) as u8,
+                    ((255 - y) * (255 - k) / 255) as u8,
                     255,
                 ]
             })
@@ -1079,6 +1127,11 @@ fn detect_format(data: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Png)
     } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some(ImageFormat::Jpeg)
+    } else if data.starts_with(&[
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+    ]) || data.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+    {
+        Some(ImageFormat::Jpeg2000)
     } else if data.starts_with(b"BM") {
         Some(ImageFormat::Bmp)
     } else if data.starts_with(&[0x97, b'J', b'B', b'2']) || data.first() == Some(&0x97) {

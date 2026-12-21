@@ -1530,6 +1530,8 @@ impl Builder<'_> {
                 end: Point::new(coords[2], coords[3]),
                 stops,
                 extend: GradientExtend::Pad,
+                extend_start: true,
+                extend_end: true,
             })),
             3 if coords.len() >= 6 => Some(Paint::RadialGradient(RadialGradient {
                 start_center: Point::new(coords[0], coords[1]),
@@ -1538,6 +1540,8 @@ impl Builder<'_> {
                 end_radius: coords[5].max(0.0),
                 stops,
                 extend: GradientExtend::Pad,
+                extend_start: true,
+                extend_end: true,
                 eccentricity: 0.0,
                 angle: 0.0,
             })),

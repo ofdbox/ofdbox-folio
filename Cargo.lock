@@ -1673,6 +1673,7 @@ version = "0.3.0"
 dependencies = [
  "bmp",
  "gif",
+ "hayro-jpeg2000",
  "jpeg-decoder",
  "justbig2",
  "ofdbox-folio-ir",

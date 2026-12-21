@@ -1,7 +1,7 @@
 //! Image decoding.
 //!
-//! Fixed IR only stores encoded bytes; the renderer decodes PNG, JPEG, BMP,
-//! TIFF, GIF and JBIG2 to RGBA8 on demand and applies transparency masks.
+//! Fixed IR only stores encoded bytes; the renderer decodes PNG, JPEG, JPEG 2000,
+//! BMP, TIFF, GIF and JBIG2 to RGBA8 on demand and applies transparency masks.
 
 use std::io::Cursor;
 
@@ -46,6 +46,11 @@ pub fn detect_format(data: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Png)
     } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some(ImageFormat::Jpeg)
+    } else if data.starts_with(&[
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+    ]) || data.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+    {
+        Some(ImageFormat::Jpeg2000)
     } else if data.starts_with(b"BM") {
         Some(ImageFormat::Bmp)
     } else if data.starts_with(&[0x97, b'J', b'B', b'2']) || data.first() == Some(&0x97) {
@@ -70,6 +75,7 @@ pub fn decode_image(
     let image = match format {
         ImageFormat::Png => decode_png(data, max_pixels)?,
         ImageFormat::Jpeg => decode_jpeg(data, max_pixels)?,
+        ImageFormat::Jpeg2000 => decode_jpeg2000(data, max_pixels)?,
         ImageFormat::Bmp => decode_bmp(data)?,
         ImageFormat::Jbig2 => decode_jbig2(data)?,
         ImageFormat::Tiff => decode_tiff(data, max_pixels)?,
@@ -150,10 +156,9 @@ fn decode_jpeg_tier(
         .info()
         .ok_or_else(|| RenderError::Image("missing JPEG image info".to_owned()))?;
     let pixel_format = info.pixel_format;
-    let adobe_inverted = jpeg_has_adobe_marker(data);
     let width = u32::from(info.width);
     let height = u32::from(info.height);
-    let rgba = jpeg_to_rgba(pixels, pixel_format, adobe_inverted);
+    let rgba = jpeg_to_rgba(pixels, pixel_format);
     Ok(DecodedImage {
         width,
         height,
@@ -161,43 +166,7 @@ fn decode_jpeg_tier(
     })
 }
 
-/// True when the JPEG carries an Adobe APP14 marker.
-///
-/// Adobe writes CMYK samples inverted (0 means full ink), so the conversion has to
-/// un-invert them before mixing with the black channel.
-fn jpeg_has_adobe_marker(data: &[u8]) -> bool {
-    let mut offset = 2_usize;
-    while offset + 4 <= data.len() {
-        if data[offset] != 0xFF {
-            offset += 1;
-            continue;
-        }
-        let marker = data[offset + 1];
-        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            offset += 2;
-            continue;
-        }
-        // Start of scan: no more segments before the entropy-coded data.
-        if marker == 0xDA {
-            return false;
-        }
-        let length = (usize::from(data[offset + 2]) << 8) | usize::from(data[offset + 3]);
-        if marker == 0xEE && length >= 7 {
-            let end = (offset + 2 + length).min(data.len());
-            if data[offset + 4..end].starts_with(b"Adobe") {
-                return true;
-            }
-        }
-        offset += 2 + length;
-    }
-    false
-}
-
-fn jpeg_to_rgba(
-    pixels: Vec<u8>,
-    pixel_format: jpeg_decoder::PixelFormat,
-    adobe_inverted: bool,
-) -> Vec<u8> {
+fn jpeg_to_rgba(pixels: Vec<u8>, pixel_format: jpeg_decoder::PixelFormat) -> Vec<u8> {
     match pixel_format {
         jpeg_decoder::PixelFormat::L8 => pixels
             .iter()
@@ -214,24 +183,16 @@ fn jpeg_to_rgba(
             .0
             .iter()
             .flat_map(|pixel| {
-                // Adobe stores the ink values inverted, so white arrives as 255 and has
-                // to be flipped before mixing; without this a scanned page came out
-                // solid black.
-                let ink = |value: u8| {
-                    if adobe_inverted {
-                        255 - u16::from(value)
-                    } else {
-                        u16::from(value)
-                    }
-                };
-                let c = ink(pixel[0]);
-                let m = ink(pixel[1]);
-                let y = ink(pixel[2]);
-                let k = 255 - ink(pixel[3]);
+                // jpeg-decoder already returns CMYK components in ink order, including
+                // for Adobe APP14 and YCCK files, so only CMYK -> RGB conversion is needed.
+                let c = u16::from(pixel[0]);
+                let m = u16::from(pixel[1]);
+                let y = u16::from(pixel[2]);
+                let k = u16::from(pixel[3]);
                 [
-                    ((255 - c) * k / 255) as u8,
-                    ((255 - m) * k / 255) as u8,
-                    ((255 - y) * k / 255) as u8,
+                    ((255 - c) * (255 - k) / 255) as u8,
+                    ((255 - m) * (255 - k) / 255) as u8,
+                    ((255 - y) * (255 - k) / 255) as u8,
                     255,
                 ]
             })
@@ -357,12 +318,86 @@ fn decode_jpeg(data: &[u8], max_pixels: u64) -> Result<DecodedImage, RenderError
             "16-bit grayscale JPEG is not supported".to_owned(),
         ));
     }
-    let rgba = jpeg_to_rgba(pixels, info.pixel_format, jpeg_has_adobe_marker(data));
+    let rgba = jpeg_to_rgba(pixels, info.pixel_format);
     Ok(DecodedImage {
         width: u32::from(info.width),
         height: u32::from(info.height),
         rgba,
     })
+}
+
+fn decode_jpeg2000(data: &[u8], max_pixels: u64) -> Result<DecodedImage, RenderError> {
+    let image = hayro_jpeg2000::Image::new(data, &hayro_jpeg2000::DecodeSettings::default())
+        .map_err(|error| RenderError::Image(error.to_string()))?;
+    let width = image.width();
+    let height = image.height();
+    if width == 0 || height == 0 {
+        return Err(RenderError::Image(
+            "JPEG 2000 image has empty dimensions".to_owned(),
+        ));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > max_pixels {
+        return Err(RenderError::Image(
+            "image pixel count exceeds the limit".to_owned(),
+        ));
+    }
+    let channels = usize::from(image.color_space().num_channels());
+    let has_alpha = image.has_alpha();
+    let samples = {
+        let mut context = hayro_jpeg2000::DecoderContext::default();
+        image
+            .decode(&mut context)
+            .map_err(|error| RenderError::Image(error.to_string()))?
+            .data_u8()
+    };
+    let rgba = jpeg2000_to_rgba(&samples, channels, has_alpha);
+    if rgba.len() != (width as usize * height as usize * 4) {
+        return Err(RenderError::Image(
+            "JPEG 2000 image has an unsupported channel layout".to_owned(),
+        ));
+    }
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
+fn jpeg2000_to_rgba(samples: &[u8], channels: usize, has_alpha: bool) -> Vec<u8> {
+    if channels == 0 || !samples.chunks_exact(channels).remainder().is_empty() {
+        return Vec::new();
+    }
+    let color_channels = channels.saturating_sub(usize::from(has_alpha));
+    let mut rgba = Vec::with_capacity(samples.len() / channels * 4);
+    for pixel in samples.chunks_exact(channels) {
+        let alpha = if has_alpha {
+            pixel[color_channels]
+        } else {
+            255
+        };
+        let (red, green, blue) = match color_channels {
+            1 => {
+                let value = pixel[0];
+                (value, value, value)
+            }
+            3 => (pixel[0], pixel[1], pixel[2]),
+            4 => {
+                let c = u16::from(pixel[0]);
+                let m = u16::from(pixel[1]);
+                let y = u16::from(pixel[2]);
+                let k = u16::from(pixel[3]);
+                (
+                    ((255 - c) * (255 - k) / 255) as u8,
+                    ((255 - m) * (255 - k) / 255) as u8,
+                    ((255 - y) * (255 - k) / 255) as u8,
+                )
+            }
+            _ => return Vec::new(),
+        };
+        rgba.extend_from_slice(&[red, green, blue, alpha]);
+    }
+    rgba
 }
 
 fn decode_bmp(data: &[u8]) -> Result<DecodedImage, RenderError> {
@@ -656,7 +691,8 @@ fn resize_rgba_box(image: DecodedImage, width: u32, height: u32) -> DecodedImage
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodedImage, decode_image, detect_format, resize_rgba};
+    use super::{DecodedImage, decode_image, detect_format, jpeg_to_rgba, resize_rgba};
+    use jpeg_decoder::PixelFormat;
     use ofdbox_folio_ir::ImageFormat;
 
     #[test]
@@ -798,7 +834,23 @@ mod tests {
             Some(ImageFormat::Tiff)
         );
         assert_eq!(detect_format(b"GIF89a"), Some(ImageFormat::Gif));
+        assert_eq!(
+            detect_format(&[
+                0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+            ]),
+            Some(ImageFormat::Jpeg2000)
+        );
         assert_eq!(detect_format(b"not-an-image"), None);
+    }
+
+    #[test]
+    fn cmyk_jpeg_channels_use_ink_order_after_decoding() {
+        let white = jpeg_to_rgba(vec![0, 0, 0, 0], PixelFormat::CMYK32);
+        assert_eq!(white, vec![255, 255, 255, 255]);
+        let black = jpeg_to_rgba(vec![0, 0, 0, 255], PixelFormat::CMYK32);
+        assert_eq!(black, vec![0, 0, 0, 255]);
+        let cyan = jpeg_to_rgba(vec![255, 0, 0, 0], PixelFormat::CMYK32);
+        assert_eq!(cyan, vec![0, 255, 255, 255]);
     }
 
     #[test]

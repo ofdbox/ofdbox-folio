@@ -1547,6 +1547,8 @@ mod tests {
                     },
                 ],
                 extend: Default::default(),
+                extend_start: true,
+                extend_end: true,
             })),
             stroke: None,
             rule: FillRule::NonZero,
