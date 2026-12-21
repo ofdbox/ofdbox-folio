@@ -195,8 +195,12 @@ pub struct LinearGradient {
     pub end: Point,
     /// Color stops.
     pub stops: Vec<GradientStop>,
-    /// Fill behavior outside the range.
+    /// Fill behavior for repeated or reflected color cycles.
     pub extend: GradientExtend,
+    /// Whether the gradient paints beyond the start point.
+    pub extend_start: bool,
+    /// Whether the gradient paints beyond the end point.
+    pub extend_end: bool,
 }
 
 /// A radial gradient, supporting the two-point conical form and elliptical squash.
@@ -212,8 +216,12 @@ pub struct RadialGradient {
     pub end_radius: f64,
     /// Color stops.
     pub stops: Vec<GradientStop>,
-    /// Fill behavior outside the range.
+    /// Fill behavior for repeated or reflected color cycles.
     pub extend: GradientExtend,
+    /// Whether the gradient paints beyond the start circle.
+    pub extend_start: bool,
+    /// Whether the gradient paints beyond the end circle.
+    pub extend_end: bool,
     /// Ellipse eccentricity; 0 means a circle.
     pub eccentricity: f64,
     /// Angle between the ellipse major axis and the positive X axis, in degrees.

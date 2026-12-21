@@ -156,6 +156,22 @@ fn build_scene(
         physical_box.width,
         physical_box.height,
     );
+    let application_box = page
+        .data
+        .area
+        .as_ref()
+        .and_then(|area| page_application_box(Some(area)))
+        .or_else(|| {
+            page.data.templates.iter().find_map(|reference| {
+                let template = templates.get(&reference.template_id.to_string())?;
+                page_application_box(template.content.data.area.as_ref())
+            })
+        })
+        .or_else(|| page_application_box(Some(&common.page_area)));
+    let visible = visible_page_box(
+        physical,
+        application_box.map(|box_| Rect::new(box_.x, box_.y, box_.width, box_.height)),
+    );
     let default_color_space = common.default_cs.map(|id| id.to_string());
     let page_id = page.id().map(str::to_owned);
     let mut builder = Builder {
@@ -211,8 +227,19 @@ fn build_scene(
     {
         return Err(OfdError::Unsupported(diagnostic.message.clone()));
     }
+    if visible.is_none() {
+        children.clear();
+    }
     let mut root = Group::new(Matrix::translate(-physical.x, -physical.y));
     root.children = children;
+    if let Some(visible) = visible
+        && visible != physical
+    {
+        root.clip = Some(Arc::new(Clip {
+            path: Arc::new(visible.to_path()),
+            rule: FillRule::NonZero,
+        }));
+    }
     Ok(Scene {
         size: Size::new(physical.width, physical.height),
         root,
@@ -228,6 +255,34 @@ fn declared_box(value: StBox) -> Option<StBox> {
 /// The physical box declared in the page area.
 fn page_area_box(area: Option<&PageArea>) -> Option<StBox> {
     area.and_then(|area| declared_box(area.physical_box))
+}
+
+/// The application (display) box declared in the page area.
+fn page_application_box(area: Option<&PageArea>) -> Option<StBox> {
+    area.and_then(|area| area.application_box)
+        .filter(|value| *value != StBox::default())
+}
+
+/// Intersect a page display box with the physical page. A zero-sized result
+/// means the page has no visible area.
+fn visible_page_box(physical: Rect, application: Option<Rect>) -> Option<Rect> {
+    let application = application.unwrap_or(physical);
+    if !(application.width.is_finite()
+        && application.height.is_finite()
+        && physical.width.is_finite()
+        && physical.height.is_finite())
+    {
+        return Some(physical);
+    }
+    let left = physical.x.max(application.x);
+    let top = physical.y.max(application.y);
+    let right = (physical.x + physical.width).min(application.x + application.width);
+    let bottom = (physical.y + physical.height).min(application.y + application.height);
+    if right <= left || bottom <= top {
+        None
+    } else {
+        Some(Rect::new(left, top, right - left, bottom - top))
+    }
 }
 
 #[derive(Default)]
@@ -1912,6 +1967,8 @@ impl Builder<'_> {
                     end,
                     stops: self.gradient_stops(&shd.segments, color.alpha),
                     extend: gradient_extend(&shd.map_type),
+                    extend_start: shd.extend & 1 != 0,
+                    extend_end: shd.extend & 2 != 0,
                 }))
             }
             ColorKind::RadialShd(shd) => {
@@ -1928,6 +1985,8 @@ impl Builder<'_> {
                     end_radius,
                     stops: self.gradient_stops(&shd.segments, color.alpha),
                     extend: gradient_extend(&shd.map_type),
+                    extend_start: shd.extend & 1 != 0,
+                    extend_end: shd.extend & 2 != 0,
                     eccentricity: shd.eccentricity,
                     angle: shd.angle,
                 }))
@@ -2601,14 +2660,11 @@ fn gradient_axis(
     (start, Point::new(start.x + dx * unit, start.y + dy * unit))
 }
 
-/// A Direct gradient must not keep painting in directions where `Extend` does not allow extension.
-/// Returns a clipping path that restricts the fill to the area the gradient actually covers.
+/// OFD `Extend` controls where a gradient may paint, independently of `MapType`.
+/// Returns a clipping path that restricts the fill to the area the gradient covers.
 fn gradient_fill_clip(color: &Color) -> Option<Path> {
     match &color.kind {
         ColorKind::AxialShd(shd) => {
-            if !is_direct(&shd.map_type) {
-                return None;
-            }
             let extend = shd.extend;
             if extend == 3 {
                 return None;
@@ -2618,9 +2674,6 @@ fn gradient_fill_clip(color: &Color) -> Option<Path> {
             axial_clip_path(start, end, extend)
         }
         ColorKind::RadialShd(shd) => {
-            if !is_direct(&shd.map_type) {
-                return None;
-            }
             let extend = shd.extend;
             if extend == 3 {
                 return None;
@@ -3010,7 +3063,9 @@ fn image_format_from_media(format: &str) -> ImageFormat {
     match format.trim().to_ascii_uppercase().as_str() {
         "PNG" => ImageFormat::Png,
         "JPG" | "JPEG" => ImageFormat::Jpeg,
+        "JP2" | "J2K" | "J2C" | "JPEG2000" => ImageFormat::Jpeg2000,
         "BMP" => ImageFormat::Bmp,
+        "GIF" => ImageFormat::Gif,
         "JBIG2" | "GBIG2" | "JB2" => ImageFormat::Jbig2,
         "TIF" | "TIFF" => ImageFormat::Tiff,
         _ => ImageFormat::Unknown,
@@ -3029,12 +3084,17 @@ fn image_format_from_path(path: &str) -> ImageFormat {
 mod tests {
     use super::glyph_slots;
     use super::{
-        components_to_rgba, distribute_stops, gradient_axis, gradient_extend, map_cg_glyph,
-        matrix_from_array, parse_color_components, parse_path_data, wrap_bare_cff_font,
+        components_to_rgba, distribute_stops, gradient_axis, gradient_extend, gradient_fill_clip,
+        image_format_from_media, map_cg_glyph, matrix_from_array, parse_color_components,
+        parse_path_data, visible_page_box, wrap_bare_cff_font,
     };
-    use ofdbox_core::model::definition::{DeltaArray, StArray};
-    use ofdbox_core::model::page::{CgTransform, MapType, TextCode, TextObject};
-    use ofdbox_folio_ir::{GradientExtend, GradientStop, Matrix, PathSegment, Point, Rgba};
+    use ofdbox_core::model::definition::{DeltaArray, StArray, StPos};
+    use ofdbox_core::model::page::{
+        AxialShd, CgTransform, Color, ColorKind, MapType, TextCode, TextObject,
+    };
+    use ofdbox_folio_ir::{
+        GradientExtend, GradientStop, ImageFormat, Matrix, PathSegment, Point, Rect, Rgba,
+    };
     use std::str::FromStr;
 
     #[test]
@@ -3168,6 +3228,55 @@ mod tests {
             Some(25.0),
         );
         assert_eq!(end, Point::new(0.0, 100.0));
+    }
+
+    #[test]
+    fn intersects_application_box_with_physical_page() {
+        let physical = Rect::new(0.0, 0.0, 210.0, 297.0);
+        assert_eq!(
+            visible_page_box(physical, Some(Rect::new(0.0, 0.0, 150.0, 150.0))),
+            Some(Rect::new(0.0, 0.0, 150.0, 150.0))
+        );
+        assert_eq!(
+            visible_page_box(
+                Rect::new(10.0, 20.0, 100.0, 100.0),
+                Some(Rect::new(0.0, 0.0, 50.0, 50.0))
+            ),
+            Some(Rect::new(10.0, 20.0, 40.0, 30.0))
+        );
+        assert_eq!(
+            visible_page_box(physical, Some(Rect::new(220.0, 0.0, 20.0, 20.0))),
+            None
+        );
+        assert_eq!(visible_page_box(physical, None), Some(physical));
+    }
+
+    #[test]
+    fn repeat_gradients_still_respect_extend() {
+        let color = Color {
+            value: None,
+            index: None,
+            color_space: None,
+            alpha: 255,
+            kind: ColorKind::AxialShd(AxialShd {
+                map_type: MapType::Repeat,
+                extend: 0,
+                start_point: StPos { x: 0.0, y: 0.0 },
+                end_point: StPos { x: 100.0, y: 0.0 },
+                ..Default::default()
+            }),
+        };
+        let clip = gradient_fill_clip(&color).expect("repeat gradient must be clipped");
+        let bounds = clip.bounds().expect("clip bounds");
+        assert_eq!(bounds.x, 0.0);
+        assert_eq!(bounds.width, 100.0);
+    }
+
+    #[test]
+    fn recognizes_jpeg2000_media_names() {
+        assert_eq!(image_format_from_media("jp2"), ImageFormat::Jpeg2000);
+        assert_eq!(image_format_from_media("J2K"), ImageFormat::Jpeg2000);
+        assert_eq!(image_format_from_media("png"), ImageFormat::Png);
     }
 
     /// The `g <count> <value>` compressed form of `DeltaX`/`DeltaY` is parsed by `DeltaArray`.

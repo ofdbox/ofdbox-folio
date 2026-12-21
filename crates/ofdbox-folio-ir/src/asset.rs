@@ -229,6 +229,8 @@ pub enum ImageFormat {
     Png,
     /// JPEG.
     Jpeg,
+    /// JPEG 2000 (JP2 container or raw J2K codestream).
+    Jpeg2000,
     /// BMP.
     Bmp,
     /// TIFF.
@@ -628,6 +630,11 @@ pub fn detect_image_format(data: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Png)
     } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Some(ImageFormat::Jpeg)
+    } else if data.starts_with(&[
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+    ]) || data.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+    {
+        Some(ImageFormat::Jpeg2000)
     } else if data.starts_with(b"BM") {
         Some(ImageFormat::Bmp)
     } else if data.starts_with(&[0x97, b'J', b'B', b'2']) || data.first() == Some(&0x97) {
@@ -681,6 +688,14 @@ pub fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         }
         return None;
     }
+    if data.starts_with(&[
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+    ]) {
+        return jp2_dimensions(data);
+    }
+    if data.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
+        return j2k_dimensions(data);
+    }
     if data.starts_with(b"BM") && data.len() >= 26 {
         let width = i32::from_le_bytes(data.get(18..22)?.try_into().ok()?);
         let height = i32::from_le_bytes(data.get(22..26)?.try_into().ok()?);
@@ -699,6 +714,26 @@ pub fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         return Some((width, height));
     }
     None
+}
+
+fn jp2_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    // In a JP2 `ihdr` box the height and width follow the four-byte box type.
+    let position = data.windows(4).position(|window| window == b"ihdr")?;
+    let height = u32::from_be_bytes(data.get(position + 4..position + 8)?.try_into().ok()?);
+    let width = u32::from_be_bytes(data.get(position + 8..position + 12)?.try_into().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn j2k_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    // The SIZ marker follows the SOC cap and carries the image and origin sizes.
+    let siz = data.windows(2).position(|window| window == [0xFF, 0x51])?;
+    let x_size = u32::from_be_bytes(data.get(siz + 6..siz + 10)?.try_into().ok()?);
+    let y_size = u32::from_be_bytes(data.get(siz + 10..siz + 14)?.try_into().ok()?);
+    let x_origin = u32::from_be_bytes(data.get(siz + 14..siz + 18)?.try_into().ok()?);
+    let y_origin = u32::from_be_bytes(data.get(siz + 18..siz + 22)?.try_into().ok()?);
+    let width = x_size.checked_sub(x_origin)?;
+    let height = y_size.checked_sub(y_origin)?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 fn tiff_dimensions(data: &[u8], little_endian: bool) -> Option<(u32, u32)> {
@@ -845,7 +880,29 @@ mod tests {
         );
         assert_eq!(detect_image_format(b"GIF89a"), Some(ImageFormat::Gif));
         assert_eq!(detect_image_format(b"GIF87a"), Some(ImageFormat::Gif));
+        assert_eq!(
+            detect_image_format(&[
+                0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+            ]),
+            Some(ImageFormat::Jpeg2000)
+        );
+        assert_eq!(
+            detect_image_format(&[0xFF, 0x4F, 0xFF, 0x51]),
+            Some(ImageFormat::Jpeg2000)
+        );
         assert_eq!(detect_image_format(b"not-an-image"), None);
+    }
+
+    #[test]
+    fn reads_jpeg2000_dimensions_from_the_header() {
+        let mut jp2 = vec![
+            0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
+        ];
+        jp2.extend_from_slice(b"ihdr");
+        jp2.extend_from_slice(&80_u32.to_be_bytes());
+        jp2.extend_from_slice(&120_u32.to_be_bytes());
+        jp2.extend_from_slice(&3_u16.to_be_bytes());
+        assert_eq!(image_dimensions(&jp2), Some((120, 80)));
     }
 
     #[test]

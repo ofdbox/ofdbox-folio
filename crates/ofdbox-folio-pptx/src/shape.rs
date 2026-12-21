@@ -621,6 +621,8 @@ impl FillSpec {
                     end,
                     stops: stops.clone(),
                     extend: ofdbox_folio_ir::GradientExtend::Pad,
+                    extend_start: true,
+                    extend_end: true,
                 })
             }
         }
@@ -661,6 +663,8 @@ fn radial_gradient(stops: &[GradientStop], extent: Size, focus_x: f64, focus_y: 
         end_radius: reach,
         stops: sampled,
         extend: ofdbox_folio_ir::GradientExtend::Pad,
+        extend_start: true,
+        extend_end: true,
         eccentricity: 0.0,
         angle: 0.0,
     })

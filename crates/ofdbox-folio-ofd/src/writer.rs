@@ -540,12 +540,35 @@ impl PageWriter<'_> {
     /// OFD clipping areas live in object space and are not scaled by the object CTM; when writing
     /// out they are given directly in page coordinates.
     fn clips_value(&self) -> Option<Clips> {
+        self.clips_value_for(None)
+    }
+
+    /// Emit clips, optionally dropping those that contain the whole image. Some
+    /// readers (notably WPS) drop an image when it carries a clip that covers the
+    /// entire picture, even though clipping to it is a no-op.
+    fn clips_value_for(&self, object_bounds: Option<Rect>) -> Option<Clips> {
         if self.clips.is_empty() {
             return None;
         }
         let clips = self
             .clips
             .iter()
+            .filter(|clip| {
+                let Some(object_bounds) = object_bounds else {
+                    return true;
+                };
+                let path = transform_path(&clip.path, clip.world);
+                let Some(bounds) = path.bounds() else {
+                    return true;
+                };
+                const TOLERANCE: f64 = 0.01;
+                let contains = bounds.x <= object_bounds.x + TOLERANCE
+                    && bounds.y <= object_bounds.y + TOLERANCE
+                    && bounds.x + bounds.width >= object_bounds.x + object_bounds.width - TOLERANCE
+                    && bounds.y + bounds.height
+                        >= object_bounds.y + object_bounds.height - TOLERANCE;
+                !(contains && is_axis_aligned_rectangle(&path, bounds))
+            })
             .map(|clip| {
                 let path = transform_path(&clip.path, clip.world);
                 let boundary = path
@@ -571,8 +594,8 @@ impl PageWriter<'_> {
                     }],
                 }
             })
-            .collect();
-        Some(Clips { clips })
+            .collect::<Vec<_>>();
+        (!clips.is_empty()).then_some(Clips { clips })
     }
 
     fn path(&mut self, element: &PathElement, parent: Matrix) {
@@ -730,6 +753,12 @@ impl PageWriter<'_> {
             .then(translate)
             .then(element.transform)
             .then(parent);
+        let image_bounds = element.transform.then(parent).transform_rect(Rect::new(
+            element.rect.x,
+            element.rect.y,
+            width,
+            height,
+        ));
         if let Some(shadow) = self.silhouette {
             // The shadow of a picture is the silhouette of its rectangle.
             let id = self.state.alloc();
@@ -761,6 +790,7 @@ impl PageWriter<'_> {
         let (resource, mask) = self.image_resource(&element.image);
         let alpha = (element.alpha.clamp(0.0, 1.0) * self.opacity).clamp(0.0, 1.0);
         let mut common = self.common(ctm);
+        common.clips = self.clips_value_for(Some(image_bounds));
         common.alpha = (alpha * 255.0).round().clamp(0.0, 255.0) as i32;
         self.objects.push(GraphicObject::Image(ImageObject {
             id: StId::new(id),
@@ -1034,8 +1064,12 @@ fn color_value(paint: &Paint, opacity: f32) -> Color {
                     opacity,
                 );
             }
-            let (map_type, map_unit, extend) =
-                gradient_map(gradient.extend, distance(gradient.start, gradient.end));
+            let (map_type, map_unit, extend) = gradient_map(
+                gradient.extend,
+                gradient.extend_start,
+                gradient.extend_end,
+                distance(gradient.start, gradient.end),
+            );
             Color {
                 kind: ColorKind::AxialShd(AxialShd {
                     segments: shd_segments(&gradient.stops, opacity),
@@ -1060,6 +1094,8 @@ fn color_value(paint: &Paint, opacity: f32) -> Color {
             }
             let (map_type, map_unit, extend) = gradient_map(
                 gradient.extend,
+                gradient.extend_start,
+                gradient.extend_end,
                 distance(gradient.start_center, gradient.end_center),
             );
             Color {
@@ -1109,18 +1145,21 @@ fn shd_segments(stops: &[ofdbox_folio_ir::GradientStop], opacity: f32) -> Vec<Sh
         .collect()
 }
 
-/// Under a Direct gradient, `Extend` controls whether either side extends; Pad is equivalent to both sides extending.
-fn gradient_map(extend: GradientExtend, map_unit: f64) -> (MapType, Option<f64>, i32) {
+/// Map an IR gradient back to OFD `MapType` and `Extend` flags.
+fn gradient_map(
+    extend: GradientExtend,
+    extend_start: bool,
+    extend_end: bool,
+    map_unit: f64,
+) -> (MapType, Option<f64>, i32) {
     let map_type = match extend {
         GradientExtend::Pad => MapType::Direct,
         GradientExtend::Repeat => MapType::Repeat,
         GradientExtend::Reflect => MapType::Reflect,
     };
-    if extend == GradientExtend::Pad {
-        (map_type, None, 3)
-    } else {
-        (map_type, Some(map_unit), 0)
-    }
+    let map_unit = (extend != GradientExtend::Pad).then_some(map_unit);
+    let extend = (if extend_start { 1 } else { 0 }) | (if extend_end { 2 } else { 0 });
+    (map_type, map_unit, extend)
 }
 
 fn distance(a: Point, b: Point) -> f64 {
@@ -1210,12 +1249,40 @@ fn font_extension(data: &[u8]) -> &'static str {
     }
 }
 
+/// Whether a clip outline is a four-corner axis-aligned rectangle. Only that
+/// simple shape is safe to recognize as a redundant whole-image clip.
+fn is_axis_aligned_rectangle(path: &Path, bounds: Rect) -> bool {
+    let mut corners = Vec::new();
+    for segment in path.segments() {
+        match segment {
+            ofdbox_folio_ir::PathSegment::MoveTo(point)
+            | ofdbox_folio_ir::PathSegment::LineTo(point) => corners.push(*point),
+            ofdbox_folio_ir::PathSegment::Close => {}
+            _ => return false,
+        }
+    }
+    let expected = [
+        Point::new(bounds.x, bounds.y),
+        Point::new(bounds.x + bounds.width, bounds.y),
+        Point::new(bounds.x + bounds.width, bounds.y + bounds.height),
+        Point::new(bounds.x, bounds.y + bounds.height),
+    ];
+    const EPSILON: f64 = 0.001;
+    expected.iter().all(|corner| {
+        corners.iter().any(|point| {
+            (point.x - corner.x).abs() <= EPSILON && (point.y - corner.y).abs() <= EPSILON
+        })
+    })
+}
+
 fn image_extension(format: ImageFormat) -> &'static str {
     match format {
         ImageFormat::Png => "png",
         ImageFormat::Jpeg => "jpg",
+        ImageFormat::Jpeg2000 => "jp2",
         ImageFormat::Bmp => "bmp",
         ImageFormat::Tiff => "tif",
+        ImageFormat::Gif => "gif",
         ImageFormat::Jbig2 => "jb2",
         ImageFormat::Ccitt => "ccitt",
         _ => "bin",
@@ -1226,8 +1293,10 @@ fn image_format_name(format: ImageFormat) -> &'static str {
     match format {
         ImageFormat::Png => "PNG",
         ImageFormat::Jpeg => "JPEG",
+        ImageFormat::Jpeg2000 => "JP2",
         ImageFormat::Bmp => "BMP",
         ImageFormat::Tiff => "TIFF",
+        ImageFormat::Gif => "GIF",
         ImageFormat::Jbig2 => "JBIG2",
         ImageFormat::Ccitt => "CCITT",
         _ => "UNKNOWN",
@@ -1587,6 +1656,7 @@ mod tests {
         clip_path.move_to(Point::new(0.0, 0.0));
         clip_path.line_to(Point::new(50.0, 0.0));
         clip_path.line_to(Point::new(50.0, 50.0));
+        clip_path.line_to(Point::new(0.0, 50.0));
         clip_path.close();
         let mut shape = Path::new();
         shape.move_to(Point::new(5.0, 5.0));
@@ -1623,6 +1693,8 @@ mod tests {
                             },
                         ],
                         extend: GradientExtend::Pad,
+                        extend_start: true,
+                        extend_end: true,
                     })),
                     stroke: None,
                     rule: FillRule::NonZero,
@@ -1668,6 +1740,10 @@ mod tests {
             panic!("the second graphic unit should be an image");
         };
         assert_eq!(image.content.graphic.alpha, 128);
+        assert!(
+            image.content.graphic.clips.is_none(),
+            "a clip that contains the whole image must be omitted for reader compatibility"
+        );
         assert!(
             image.content.resource_id.0 >= 1,
             "image resource ID must be non-default"

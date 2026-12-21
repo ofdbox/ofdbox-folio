@@ -3790,6 +3790,8 @@ mod tests {
                     },
                 ],
                 extend: Default::default(),
+                extend_start: true,
+                extend_end: true,
             }));
         }
         let mut root = Group::default();
@@ -3847,6 +3849,8 @@ mod tests {
                     },
                 ],
                 extend: Default::default(),
+                extend_start: true,
+                extend_end: true,
                 eccentricity: 0.8,
                 angle: 30.0,
             }));
@@ -4026,6 +4030,8 @@ mod tests {
                     },
                 ],
                 extend: Default::default(),
+                extend_start: true,
+                extend_end: true,
             })),
             stroke: None,
             rule: FillRule::NonZero,
