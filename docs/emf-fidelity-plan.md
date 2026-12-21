@@ -335,8 +335,9 @@ The following are not part of the EMF/EMF+ implementation checklist, but they
 are content-visible gaps in the wider presentation reader and should be
 prioritized above decoration if they occur in the target decks:
 
-- bubble, radar, area, stock, surface and pie-of-pie charts that are currently
-  reported rather than drawn;
+- bubble, radar, area, stock, surface and pie-of-pie charts are now drawn
+  (3-D variants are flat, stock charts draw series lines with high-low ranges,
+  surface charts draw a colour grid, and pie-of-pie charts draw two side pies);
 - preset geometries that fall back to a bounding box;
 - OFD pattern/mesh fills that are not written;
 - PDF mesh shadings that are not read.

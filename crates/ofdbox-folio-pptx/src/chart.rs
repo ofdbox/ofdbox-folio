@@ -9,14 +9,15 @@
 //!
 //! Approximations, recorded through [`ParseCtx`]:
 //!
-//! - 3-D variants (`bar3DChart`, `line3DChart`, `pie3DChart`) are drawn flat;
+//! - 3-D variants (`bar3DChart`, `line3DChart`, `pie3DChart`,
+//!   `area3DChart`, `bubble3DChart` and `surface3DChart`) are drawn flat;
 //! - a doughnut chart is drawn as a pie;
-//! - scatter and line series with markers draw the marker shapes from their
-//!   series properties, but marker fill pictures (`a:blipFill`) fall back to
-//!   the series colour, smooth curves are drawn straight and dashed or dotted
-//!   line patterns are drawn solid;
-//! - bubble, radar, area, stock, surface and pie-of-pie charts are counted
-//!   and skipped.
+//! - stock charts are drawn as series lines with high-low ranges, surface
+//!   charts as a colour grid, and pie-of-pie charts as two side pies;
+//! - scatter, bubble and line series with markers draw the marker shapes from
+//!   their series properties, but marker fill pictures (`a:blipFill`) fall
+//!   back to the series colour, smooth curves are drawn straight and dashed
+//!   or dotted line patterns are drawn solid;
 
 use std::sync::Arc;
 
@@ -695,6 +696,13 @@ enum Grouping {
     PercentStacked,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RadarStyle {
+    Standard,
+    Markers,
+    Filled,
+}
+
 #[derive(Clone, PartialEq)]
 enum PlotKind {
     Bar {
@@ -704,24 +712,50 @@ enum PlotKind {
     Line {
         grouping: Grouping,
     },
+    Area {
+        grouping: Grouping,
+    },
+    Stock,
     Scatter {
         /// Whether the series are joined by lines (`c:scatterStyle` names a
         /// line style beside the markers).
         lines: bool,
     },
+    Bubble,
+    Radar {
+        style: RadarStyle,
+    },
+    Surface,
     Pie,
+    OfPie,
 }
 
 impl PlotKind {
     fn grouping(&self) -> Option<Grouping> {
         match self {
-            Self::Bar { grouping, .. } | Self::Line { grouping } => Some(*grouping),
-            Self::Scatter { .. } | Self::Pie => None,
+            Self::Bar { grouping, .. } | Self::Line { grouping } | Self::Area { grouping } => {
+                Some(*grouping)
+            }
+            Self::Stock
+            | Self::Scatter { .. }
+            | Self::Bubble
+            | Self::Radar { .. }
+            | Self::Surface
+            | Self::Pie
+            | Self::OfPie => None,
         }
     }
 
     fn is_pie(&self) -> bool {
-        matches!(self, Self::Pie)
+        matches!(self, Self::Pie | Self::OfPie)
+    }
+
+    fn is_numeric_x(&self) -> bool {
+        matches!(self, Self::Scatter { .. } | Self::Bubble)
+    }
+
+    fn is_radial(&self) -> bool {
+        matches!(self, Self::Radar { .. })
     }
 }
 
@@ -862,8 +896,10 @@ impl AxisSpec {
 struct SeriesSpec {
     name: String,
     values: Vec<Option<f64>>,
-    /// Horizontal values of a scatter series (`c:xVal`).
+    /// Horizontal values of a scatter or bubble series (`c:xVal`).
     x_values: Vec<Option<f64>>,
+    /// Bubble sizes (`c:bubbleSize`).
+    bubble_sizes: Vec<Option<f64>>,
     fill: Option<Rgba>,
     line: Option<(Rgba, f64)>,
     marker: Option<MarkerSpec>,
@@ -995,14 +1031,18 @@ fn plot_kind(name: &str) -> Result<Option<PlotKind>, &'static str> {
         "lineChart" | "line3DChart" => Ok(Some(PlotKind::Line {
             grouping: Grouping::Standard,
         })),
+        "areaChart" | "area3DChart" => Ok(Some(PlotKind::Area {
+            grouping: Grouping::Standard,
+        })),
+        "stockChart" => Ok(Some(PlotKind::Stock)),
         "pieChart" | "pie3DChart" | "doughnutChart" => Ok(Some(PlotKind::Pie)),
+        "ofPieChart" => Ok(Some(PlotKind::OfPie)),
         "scatterChart" => Ok(Some(PlotKind::Scatter { lines: true })),
-        "bubbleChart" => Err("bubble"),
-        "radarChart" => Err("radar"),
-        "areaChart" | "area3DChart" => Err("area"),
-        "stockChart" => Err("stock"),
-        "surfaceChart" | "surface3DChart" => Err("surface"),
-        "ofPieChart" => Err("pie of pie"),
+        "bubbleChart" | "bubble3DChart" => Ok(Some(PlotKind::Bubble)),
+        "radarChart" => Ok(Some(PlotKind::Radar {
+            style: RadarStyle::Standard,
+        })),
+        "surfaceChart" | "surface3DChart" => Ok(Some(PlotKind::Surface)),
         _ => Ok(None),
     }
 }
@@ -1087,6 +1127,14 @@ fn parse_series(node: &Element, ctx: &ParseCtx) -> SeriesSpec {
             Source::Text(_) => Vec::new(),
         })
         .unwrap_or_default();
+    let bubble_sizes = node
+        .child("bubbleSize")
+        .and_then(data_source)
+        .map(|source| match source {
+            Source::Numbers(values, _) => values,
+            Source::Text(_) => Vec::new(),
+        })
+        .unwrap_or_default();
     let (fill, line) = match node.child("spPr") {
         Some(sp) => (fill_from(sp, ctx), line_from(sp, ctx).flatten()),
         None => (None, None),
@@ -1107,6 +1155,7 @@ fn parse_series(node: &Element, ctx: &ParseCtx) -> SeriesSpec {
         name,
         values,
         x_values,
+        bubble_sizes,
         fill,
         line,
         marker: node.child("marker").map(|marker| parse_marker(marker, ctx)),
@@ -1233,6 +1282,40 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
                 grouping: grouping(plot_node, Grouping::Standard),
             }
         }
+        PlotKind::Area { .. } => {
+            if name == "area3DChart" {
+                ctx.approximated_charts
+                    .insert("a 3-D area chart is drawn flat".to_owned());
+            }
+            PlotKind::Area {
+                grouping: grouping(plot_node, Grouping::Standard),
+            }
+        }
+        PlotKind::Stock => {
+            ctx.approximated_charts
+                .insert("a stock chart is drawn as series lines with high-low ranges".to_owned());
+            PlotKind::Stock
+        }
+        PlotKind::Bubble => {
+            if name == "bubble3DChart" {
+                ctx.approximated_charts
+                    .insert("a 3-D bubble chart is drawn flat".to_owned());
+            }
+            PlotKind::Bubble
+        }
+        PlotKind::Radar { .. } => {
+            let style = match plot_node.child("radarStyle").and_then(|style| style.val()) {
+                Some("filled") => RadarStyle::Filled,
+                Some("marker") => RadarStyle::Markers,
+                _ => RadarStyle::Standard,
+            };
+            PlotKind::Radar { style }
+        }
+        PlotKind::Surface => {
+            ctx.approximated_charts
+                .insert("a surface chart is drawn as a colour grid".to_owned());
+            PlotKind::Surface
+        }
         PlotKind::Scatter { .. } => {
             let style = plot_node
                 .child("scatterStyle")
@@ -1271,6 +1354,7 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
             }
             PlotKind::Pie
         }
+        PlotKind::OfPie => PlotKind::OfPie,
     };
 
     let mut series: Vec<SeriesSpec> = plot_node
@@ -1308,6 +1392,31 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
         }
     }
 
+    if matches!(
+        kind,
+        PlotKind::Radar {
+            style: RadarStyle::Markers
+        }
+    ) {
+        for (index, series) in series.iter_mut().enumerate() {
+            if series.marker.is_none() {
+                let symbol = match index % 5 {
+                    0 => MarkerSymbol::Diamond,
+                    1 => MarkerSymbol::Square,
+                    2 => MarkerSymbol::Triangle,
+                    3 => MarkerSymbol::Circle,
+                    _ => MarkerSymbol::Cross,
+                };
+                series.marker = Some(MarkerSpec {
+                    symbol,
+                    size: points_to_mm(4.0),
+                    fill: None,
+                    line: None,
+                });
+            }
+        }
+    }
+
     // Axes: match the plot's axId references to the axis elements.
     let mut axes: Vec<(String, AxisSpec, String)> = Vec::new();
     for axis in &plot_area.children {
@@ -1331,14 +1440,23 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
             .or_else(|| axes.iter().find(|(_, axis, _)| axis.value == want_value))
             .map(|(_, axis, _)| axis.clone())
     };
-    let (category_axis, value_axis) = if matches!(kind, PlotKind::Scatter { .. }) {
+    let (category_axis, value_axis) = if kind.is_numeric_x() {
         // Both axes of a scatter chart are value axes: the bottom one is x
-        // and the left one is y.
+        // and the left one is y. A bubble chart may use a category x axis, so
+        // accept that axis as a fallback for x.
         let has = |id: &str| referenced.is_empty() || referenced.iter().any(|item| item == id);
         let mut x: Option<(String, AxisSpec)> = None;
         for (id, axis, position) in &axes {
             if axis.value && has(id) && matches!(position.as_str(), "b" | "t") && x.is_none() {
                 x = Some((id.clone(), axis.clone()));
+            }
+        }
+        if x.is_none() && matches!(kind, PlotKind::Bubble) {
+            for (id, axis, position) in &axes {
+                if !axis.value && has(id) && matches!(position.as_str(), "b" | "t") {
+                    x = Some((id.clone(), axis.clone()));
+                    break;
+                }
             }
         }
         if x.is_none() {
@@ -1380,7 +1498,7 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
         )
     };
     let mut category_axis = category_axis;
-    if matches!(kind, PlotKind::Pie) {
+    if kind.is_pie() {
         category_axis.visible = false;
         category_axis.gridlines = false;
         category_axis.title = None;
@@ -1434,7 +1552,7 @@ fn extract_plot(plot_area: &Element, ctx: &mut ParseCtx) -> Option<PlotSpec> {
     let vary_colours = plot_node
         .child("varyColors")
         .map(|vary| vary.flag())
-        .unwrap_or(matches!(kind, PlotKind::Pie));
+        .unwrap_or(matches!(kind, PlotKind::Pie | PlotKind::OfPie));
     let (plot_fill, plot_line) = match plot_area.child("spPr") {
         Some(sp) => (fill_from(sp, ctx), line_from(sp, ctx).flatten()),
         None => (None, None),
@@ -2206,7 +2324,7 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
         }
     );
     let scale = scale_of(plot);
-    let scatter_x = matches!(plot.kind, PlotKind::Scatter { .. });
+    let scatter_x = plot.kind.is_numeric_x();
     let x_scale = scatter_x.then(|| scatter_x_scale(plot));
     let value_style = base.style(&plot.value_axis.props);
     let category_style = base.style(&plot.category_axis.props);
@@ -2230,7 +2348,7 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
     };
 
     // Tick labels and the category axis.
-    let has_value_axis = !plot.kind.is_pie();
+    let has_value_axis = !plot.kind.is_pie() && !plot.kind.is_radial();
     let tick_labels: Vec<String> = if has_value_axis {
         scale
             .ticks
@@ -2727,6 +2845,29 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
                 ctx,
             );
         }
+        PlotKind::Area { grouping } => {
+            draw_areas(
+                &mut items,
+                plot,
+                &layout,
+                &scale,
+                *grouping,
+                &category_axis,
+                &base,
+                ctx,
+            );
+        }
+        PlotKind::Stock => {
+            draw_stock(
+                &mut items,
+                plot,
+                &layout,
+                &scale,
+                &category_axis,
+                &base,
+                ctx,
+            );
+        }
         PlotKind::Scatter { .. } => {
             draw_scatter(
                 &mut items,
@@ -2738,7 +2879,34 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
                 ctx,
             );
         }
+        PlotKind::Bubble => {
+            draw_bubble(
+                &mut items,
+                plot,
+                &layout,
+                &scale,
+                x_scale.as_ref().expect("bubble charts have an x scale"),
+                &base,
+                ctx,
+            );
+        }
+        PlotKind::Radar { style } => {
+            draw_radar(
+                &mut items,
+                plot,
+                &layout,
+                &scale,
+                *style,
+                &category_axis,
+                &base,
+                ctx,
+            );
+        }
+        PlotKind::Surface => {
+            draw_surface(&mut items, plot, &layout, &scale, ctx);
+        }
         PlotKind::Pie => draw_pie(&mut items, plot, &layout, &base, ctx),
+        PlotKind::OfPie => draw_of_pie(&mut items, plot, &layout, &base, ctx),
     }
 
     // Grid lines, axis lines and labels.
@@ -2796,43 +2964,47 @@ fn stroked_rect_outline(rect: Rect, stroke: (Rgba, f64)) -> ComposedItem {
 
 /// The legend's entries: series names for bars and lines, categories for pies.
 fn legend_entries(chart: &Chart, ctx: &ParseCtx) -> Vec<(String, Rgba)> {
-    match &chart.plot.kind {
-        PlotKind::Pie => {
-            let first = &chart.plot.series[0];
-            chart
-                .plot
-                .categories
-                .iter()
-                .enumerate()
-                .map(|(index, name)| {
-                    let colour = first
-                        .point_fills
-                        .get(index)
-                        .and_then(|colour| *colour)
-                        .or(first.fill)
-                        .unwrap_or_else(|| accent(ctx, index));
-                    (name.clone(), colour)
-                })
-                .collect()
-        }
-        _ => chart
+    if chart.plot.kind.is_pie() {
+        let first = &chart.plot.series[0];
+        return chart
             .plot
-            .series
+            .categories
             .iter()
             .enumerate()
-            .map(|(index, series)| {
-                let colour = match chart.plot.kind {
-                    PlotKind::Line { .. } | PlotKind::Scatter { .. } => series
-                        .line
-                        .map(|(colour, _)| colour)
-                        .or(series.fill)
-                        .unwrap_or_else(|| accent(ctx, index)),
-                    _ => series.fill.unwrap_or_else(|| accent(ctx, index)),
-                };
-                (series.name.clone(), colour)
+            .map(|(index, name)| {
+                let colour = first
+                    .point_fills
+                    .get(index)
+                    .and_then(|colour| *colour)
+                    .or(first.fill)
+                    .unwrap_or_else(|| accent(ctx, index));
+                (name.clone(), colour)
             })
-            .collect(),
+            .collect();
     }
+    chart
+        .plot
+        .series
+        .iter()
+        .enumerate()
+        .map(|(index, series)| {
+            let colour = match chart.plot.kind {
+                PlotKind::Line { .. }
+                | PlotKind::Area { .. }
+                | PlotKind::Stock
+                | PlotKind::Scatter { .. }
+                | PlotKind::Bubble
+                | PlotKind::Radar { .. }
+                | PlotKind::Surface => series
+                    .line
+                    .map(|(colour, _)| colour)
+                    .or(series.fill)
+                    .unwrap_or_else(|| accent(ctx, index)),
+                _ => series.fill.unwrap_or_else(|| accent(ctx, index)),
+            };
+            (series.name.clone(), colour)
+        })
+        .collect()
 }
 
 // --------------------------------------------------------------------------
@@ -3240,6 +3412,621 @@ fn draw_lines(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_areas(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    scale: &Scale,
+    grouping: Grouping,
+    categories: &CategoryAxis,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let count = categories.count();
+    if count == 0 {
+        return;
+    }
+    let stacked = !matches!(grouping, Grouping::Standard);
+    let mut positive_cursors = vec![0.0_f64; count];
+    let mut negative_cursors = vec![0.0_f64; count];
+    let mut positive_totals = vec![0.0_f64; count];
+    let mut negative_totals = vec![0.0_f64; count];
+    if matches!(grouping, Grouping::PercentStacked) {
+        for series in &plot.series {
+            for (category, value) in series.values.iter().enumerate() {
+                if let Some(value) = value
+                    && category < count
+                {
+                    if *value >= 0.0 {
+                        positive_totals[category] += value;
+                    } else {
+                        negative_totals[category] += value;
+                    }
+                }
+            }
+        }
+    }
+    for (series_index, series) in plot.series.iter().enumerate() {
+        let colour = series.fill.unwrap_or_else(|| accent(ctx, series_index));
+        let line = series.line.unwrap_or((colour, points_to_mm(1.0)));
+        let labels = series.labels.clone().or_else(|| plot.labels.clone());
+        let mut run: Vec<(f64, f64, f64, usize, f64, f64)> = Vec::new();
+        let flush = |items: &mut Vec<ComposedItem>,
+                     run: &mut Vec<(f64, f64, f64, usize, f64, f64)>,
+                     labels: &Option<LabelSpec>| {
+            if run.is_empty() {
+                return;
+            }
+            let mut area = PathBuilder::new();
+            let first = run[0];
+            let y_of = |value: f64| value_position(scale, &rect, false, clamped(scale, value));
+            area.move_to(Point::new(rect.x + first.0 * rect.width, y_of(first.1)));
+            for point in run.iter() {
+                area.line_to(Point::new(rect.x + point.0 * rect.width, y_of(point.2)));
+            }
+            for point in run.iter().rev() {
+                area.line_to(Point::new(rect.x + point.0 * rect.width, y_of(point.1)));
+            }
+            area.close();
+            items.push(filled_path(area.into_path(), colour));
+            let mut top = PathBuilder::new();
+            for (index, point) in run.iter().enumerate() {
+                let p = Point::new(rect.x + point.0 * rect.width, y_of(point.2));
+                if index == 0 {
+                    top.move_to(p);
+                } else {
+                    top.line_to(p);
+                }
+            }
+            let top = top.into_path();
+            if !top.is_empty() {
+                items.push(stroked_path(top, line));
+            }
+            if let Some(labels) = labels
+                && labels.shown()
+            {
+                for point in run.iter() {
+                    let style = base.style(&labels.props);
+                    let parts = label_text(
+                        labels,
+                        &series.name,
+                        point.3,
+                        &plot.categories,
+                        point.4,
+                        point.5,
+                    );
+                    let height = line_height(style.size) * parts.len() as f64;
+                    let centre = Point::new(
+                        rect.x + point.0 * rect.width,
+                        y_of(point.2) - 0.2 * style.size - height / 2.0,
+                    );
+                    items.extend(label_items(&parts, &style, centre));
+                }
+            }
+            run.clear();
+        };
+        for category in 0..count {
+            let Some(fraction) = categories.position(category) else {
+                flush(items, &mut run, &labels);
+                continue;
+            };
+            let Some(Some(value)) = series.values.get(category).copied() else {
+                flush(items, &mut run, &labels);
+                continue;
+            };
+            let percent_value = if matches!(grouping, Grouping::PercentStacked) {
+                let total = if value >= 0.0 {
+                    positive_totals[category]
+                } else {
+                    negative_totals[category]
+                };
+                if total.abs() < f64::MIN_POSITIVE {
+                    0.0
+                } else {
+                    value / total * 100.0
+                }
+            } else {
+                value
+            };
+            let previous = if value >= 0.0 {
+                positive_cursors[category]
+            } else {
+                negative_cursors[category]
+            };
+            let next = if stacked {
+                previous + percent_value
+            } else {
+                percent_value
+            };
+            if stacked {
+                if value >= 0.0 {
+                    positive_cursors[category] = next;
+                } else {
+                    negative_cursors[category] = next;
+                }
+            }
+            let from = if stacked { previous } else { 0.0 };
+            run.push((fraction, from, next, category, value, percent_value));
+        }
+        flush(items, &mut run, &labels);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_stock(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    scale: &Scale,
+    categories: &CategoryAxis,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    draw_lines(
+        items,
+        plot,
+        layout,
+        scale,
+        Grouping::Standard,
+        categories,
+        base,
+        ctx,
+    );
+    let rect = layout.plot;
+    for category in 0..categories.count() {
+        let Some(fraction) = categories.position(category) else {
+            continue;
+        };
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for series in &plot.series {
+            if let Some(Some(value)) = series.values.get(category)
+                && value.is_finite()
+            {
+                low = low.min(*value);
+                high = high.max(*value);
+            }
+        }
+        if !low.is_finite() || !high.is_finite() {
+            continue;
+        }
+        let x = rect.x + fraction * rect.width;
+        let top = value_position(scale, &rect, false, clamped(scale, high));
+        let bottom = value_position(scale, &rect, false, clamped(scale, low));
+        items.push(stroked_path(
+            line_path(Point::new(x, top), Point::new(x, bottom)),
+            (Rgba::BLACK, points_to_mm(0.75)),
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bubble(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    y_scale: &Scale,
+    x_scale: &Scale,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let x_span = (x_scale.max - x_scale.min).max(f64::MIN_POSITIVE);
+    let y_span = (y_scale.max - y_scale.min).max(f64::MIN_POSITIVE);
+    let point_of = |x: f64, y: f64| -> Option<Point> {
+        let mut x_fraction = (x - x_scale.min) / x_span;
+        let mut y_fraction = (y - y_scale.min) / y_span;
+        if !(0.0..=1.0).contains(&x_fraction) || !(0.0..=1.0).contains(&y_fraction) {
+            return None;
+        }
+        if x_scale.reversed {
+            x_fraction = 1.0 - x_fraction;
+        }
+        if y_scale.reversed {
+            y_fraction = 1.0 - y_fraction;
+        }
+        Some(Point::new(
+            rect.x + x_fraction * rect.width,
+            rect.bottom() - y_fraction * rect.height,
+        ))
+    };
+    let max_bubble = plot
+        .series
+        .iter()
+        .flat_map(|series| series.bubble_sizes.iter().flatten().copied())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .fold(0.0_f64, f64::max);
+    let min_dimension = rect.width.min(rect.height);
+    let base_radius = min_dimension * 0.035;
+    let max_radius = min_dimension * 0.16;
+    for (series_index, series) in plot.series.iter().enumerate() {
+        let colour = series.fill.unwrap_or_else(|| accent(ctx, series_index));
+        let labels = series.labels.clone().or_else(|| plot.labels.clone());
+        for (index, y) in series.values.iter().enumerate() {
+            let (Some(y), Some(Some(x))) = (y, series.x_values.get(index)) else {
+                continue;
+            };
+            let Some(point) = point_of(*x, *y) else {
+                continue;
+            };
+            let size = series
+                .bubble_sizes
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(0.0);
+            let fraction = if max_bubble > 0.0 && size > 0.0 {
+                (size / max_bubble).sqrt().clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let radius = base_radius + fraction * (max_radius - base_radius);
+            let colour = series
+                .point_fills
+                .get(index)
+                .and_then(|colour| *colour)
+                .unwrap_or(colour);
+            items.push(filled_path(circle_path(point, radius), colour));
+            if let Some(marker) = &series.marker {
+                push_marker(items, point, marker, colour);
+            }
+            if let Some(labels) = &labels
+                && labels.shown()
+            {
+                let style = base.style(&labels.props);
+                let parts = label_text(labels, &series.name, index, &plot.categories, *y, *y);
+                let height = line_height(style.size) * parts.len() as f64;
+                let centre =
+                    Point::new(point.x, point.y - radius - 0.2 * style.size - height / 2.0);
+                items.extend(label_items(&parts, &style, centre));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_radar(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    scale: &Scale,
+    style: RadarStyle,
+    categories: &CategoryAxis,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let count = categories.count();
+    if count == 0 {
+        return;
+    }
+    let centre = rect.center();
+    let radius = rect.width.min(rect.height) * 0.42;
+    if radius <= 0.0 {
+        return;
+    }
+    let angle_of = |index: usize| {
+        -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * index as f64 / count as f64
+    };
+    let ring = |fraction: f64| -> Path {
+        let mut builder = PathBuilder::new();
+        for index in 0..count {
+            let angle = angle_of(index);
+            let point = Point::new(
+                centre.x + radius * fraction * angle.cos(),
+                centre.y + radius * fraction * angle.sin(),
+            );
+            if index == 0 {
+                builder.move_to(point);
+            } else {
+                builder.line_to(point);
+            }
+        }
+        builder.close();
+        builder.into_path()
+    };
+    let grid_colour = plot
+        .value_axis
+        .grid_colour
+        .unwrap_or_else(|| Rgba::new(160, 160, 160, 255));
+    let grid_stroke = (grid_colour, points_to_mm(0.5));
+    for fraction in [0.25, 0.5, 0.75, 1.0] {
+        items.push(stroked_path(ring(fraction), grid_stroke));
+    }
+    for index in 0..count {
+        let angle = angle_of(index);
+        items.push(stroked_path(
+            line_path(
+                centre,
+                Point::new(
+                    centre.x + radius * angle.cos(),
+                    centre.y + radius * angle.sin(),
+                ),
+            ),
+            grid_stroke,
+        ));
+    }
+    let category_style = base.style(&plot.category_axis.props);
+    for index in 0..count {
+        let label = plot.categories.get(index).cloned().unwrap_or_default();
+        if label.is_empty() {
+            continue;
+        }
+        let angle = angle_of(index);
+        let point = Point::new(
+            centre.x + radius * 1.12 * angle.cos(),
+            centre.y + radius * 1.12 * angle.sin(),
+        );
+        let width = text_width(&label, category_style.size) + 0.6 * base.size;
+        let height = line_height(category_style.size);
+        items.push(runs_block(
+            &[(label, category_style.clone())],
+            Align::Center,
+            VerticalAlign::Center,
+            Rect::new(point.x - width / 2.0, point.y - height / 2.0, width, height),
+        ));
+    }
+    let span = (scale.max - scale.min).max(f64::MIN_POSITIVE);
+    for (series_index, series) in plot.series.iter().enumerate() {
+        let colour = series.fill.unwrap_or_else(|| accent(ctx, series_index));
+        let line_colour = series.line.map(|(colour, _)| colour).unwrap_or(colour);
+        let line_width = series
+            .line
+            .map(|(_, width)| width)
+            .unwrap_or_else(|| points_to_mm(2.0));
+        let labels = series.labels.clone().or_else(|| plot.labels.clone());
+        let mut points = Vec::new();
+        let mut builder = PathBuilder::new();
+        let mut started = false;
+        for index in 0..count {
+            let Some(Some(value)) = series.values.get(index).copied() else {
+                continue;
+            };
+            let fraction = ((value - scale.min) / span).clamp(0.0, 1.0);
+            let fraction = if scale.reversed {
+                1.0 - fraction
+            } else {
+                fraction
+            };
+            let angle = angle_of(index);
+            let point = Point::new(
+                centre.x + radius * fraction * angle.cos(),
+                centre.y + radius * fraction * angle.sin(),
+            );
+            points.push((index, point));
+            if started {
+                builder.line_to(point);
+            } else {
+                builder.move_to(point);
+                started = true;
+            }
+        }
+        if started {
+            builder.close();
+            let path = builder.into_path();
+            if matches!(style, RadarStyle::Filled) {
+                let fill = Rgba::new(
+                    colour.r,
+                    colour.g,
+                    colour.b,
+                    if colour.a < 255 { colour.a } else { 170 },
+                );
+                items.push(filled_path(path.clone(), fill));
+            }
+            items.push(stroked_path(path, (line_colour, line_width)));
+        }
+        if let Some(marker) = &series.marker {
+            for (_, point) in &points {
+                push_marker(items, *point, marker, colour);
+            }
+        }
+        if let Some(labels) = &labels
+            && labels.shown()
+        {
+            for (index, point) in &points {
+                let Some(Some(value)) = series.values.get(*index).copied() else {
+                    continue;
+                };
+                let style = base.style(&labels.props);
+                let parts =
+                    label_text(labels, &series.name, *index, &plot.categories, value, value);
+                let height = line_height(style.size) * parts.len() as f64;
+                items.extend(label_items(
+                    &parts,
+                    &style,
+                    Point::new(point.x, point.y - 0.2 * style.size - height / 2.0),
+                ));
+            }
+        }
+    }
+}
+
+fn surface_colour(value: f64) -> Rgba {
+    const STOPS: [(f64, [u8; 3]); 4] = [
+        (0.0, [68, 114, 196]),
+        (0.33, [112, 173, 71]),
+        (0.66, [255, 192, 0]),
+        (1.0, [255, 0, 0]),
+    ];
+    let value = value.clamp(0.0, 1.0);
+    let mut index = 0;
+    while index + 2 < STOPS.len() && value > STOPS[index + 1].0 {
+        index += 1;
+    }
+    let (from_t, from) = STOPS[index];
+    let (to_t, to) = STOPS[index + 1];
+    let t = if to_t > from_t {
+        (value - from_t) / (to_t - from_t)
+    } else {
+        0.0
+    };
+    Rgba::new(
+        (f64::from(from[0]) + t * (f64::from(to[0]) - f64::from(from[0]))).round() as u8,
+        (f64::from(from[1]) + t * (f64::from(to[1]) - f64::from(from[1]))).round() as u8,
+        (f64::from(from[2]) + t * (f64::from(to[2]) - f64::from(from[2]))).round() as u8,
+        255,
+    )
+}
+
+fn draw_surface(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    scale: &Scale,
+    _ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let rows = plot.series.len();
+    let columns = plot.categories.len().max(
+        plot.series
+            .iter()
+            .map(|series| series.values.len())
+            .max()
+            .unwrap_or(0),
+    );
+    if rows == 0 || columns == 0 {
+        return;
+    }
+    let cell_width = rect.width / columns as f64;
+    let cell_height = rect.height / rows as f64;
+    let span = (scale.max - scale.min).max(f64::MIN_POSITIVE);
+    for (row, series) in plot.series.iter().enumerate() {
+        for column in 0..columns {
+            let Some(Some(value)) = series.values.get(column).copied() else {
+                continue;
+            };
+            let fraction = ((value - scale.min) / span).clamp(0.0, 1.0);
+            let cell = Rect::new(
+                rect.x + column as f64 * cell_width,
+                rect.y + row as f64 * cell_height,
+                cell_width,
+                cell_height,
+            );
+            items.push(rectangle(
+                cell,
+                Some(surface_colour(fraction)),
+                Some((Rgba::WHITE, points_to_mm(0.25))),
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pie_series(
+    items: &mut Vec<ComposedItem>,
+    series: &SeriesSpec,
+    categories: &[String],
+    count: usize,
+    centre: Point,
+    radius: f64,
+    fallback_labels: &Option<LabelSpec>,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    if radius <= 0.0 || count == 0 {
+        return;
+    }
+    let total: f64 = series
+        .values
+        .iter()
+        .flatten()
+        .filter(|value| **value > 0.0)
+        .sum();
+    if total <= 0.0 {
+        return;
+    }
+    let labels = series.labels.clone().or_else(|| fallback_labels.clone());
+    let mut start = -90.0_f64;
+    for index in 0..count {
+        let value = series.values.get(index).copied().flatten().unwrap_or(0.0);
+        let sweep = if value > 0.0 {
+            value / total * 360.0
+        } else {
+            0.0
+        };
+        let end = start + sweep;
+        if sweep > 0.0 {
+            let colour = series
+                .point_fills
+                .get(index)
+                .and_then(|colour| *colour)
+                .or(series.fill)
+                .unwrap_or_else(|| accent(ctx, index));
+            items.push(filled_path(slice_path(centre, radius, start, end), colour));
+            if let Some(labels) = &labels
+                && labels.shown()
+            {
+                let style = base.style(&labels.props);
+                let parts = label_text(
+                    labels,
+                    &series.name,
+                    index,
+                    categories,
+                    value,
+                    value / total * 100.0,
+                );
+                if !parts.is_empty() {
+                    let middle = ((start + end) / 2.0).to_radians();
+                    let point = Point::new(
+                        centre.x + radius * 0.7 * middle.cos(),
+                        centre.y + radius * 0.7 * middle.sin(),
+                    );
+                    items.extend(label_items(&parts, &style, point));
+                }
+            }
+        }
+        start = end;
+    }
+}
+
+fn draw_of_pie(
+    items: &mut Vec<ComposedItem>,
+    plot: &PlotSpec,
+    layout: &Layout,
+    base: &TextBase,
+    ctx: &ParseCtx,
+) {
+    let rect = layout.plot;
+    let Some(first) = plot.series.first() else {
+        return;
+    };
+    if plot.series.len() < 2 {
+        draw_pie(items, plot, layout, base, ctx);
+        return;
+    }
+    let second = &plot.series[1];
+    let primary_width = rect.width * 0.55;
+    let primary_radius = (primary_width.min(rect.height) / 2.0) * 0.9;
+    let primary_centre = Point::new(rect.x + primary_width / 2.0, rect.center().y);
+    let second_radius = ((rect.width * 0.4).min(rect.height) / 2.0) * 0.75;
+    let second_centre = Point::new(rect.x + rect.width * 0.78, rect.center().y);
+    let count = |series: &SeriesSpec| plot.categories.len().max(series.values.len());
+    draw_pie_series(
+        items,
+        first,
+        &plot.categories,
+        count(first),
+        primary_centre,
+        primary_radius,
+        &plot.labels,
+        base,
+        ctx,
+    );
+    draw_pie_series(
+        items,
+        second,
+        &plot.categories,
+        count(second),
+        second_centre,
+        second_radius,
+        &plot.labels,
+        base,
+        ctx,
+    );
+}
+
 /// Draw a series marker centred on a data point.
 fn push_marker(items: &mut Vec<ComposedItem>, point: Point, marker: &MarkerSpec, fallback: Rgba) {
     let Some(path) = marker_path(point, marker.size, marker.symbol) else {
@@ -3552,7 +4339,7 @@ fn draw_axes(
             items.push(item);
         }
     }
-    if matches!(plot.kind, PlotKind::Scatter { .. }) && plot.category_axis.gridlines {
+    if plot.kind.is_numeric_x() && plot.category_axis.gridlines {
         let colour = plot.category_axis.grid_colour.unwrap_or(Rgba::BLACK);
         let stroke = (colour, points_to_mm(0.75));
         for fraction in &ticks.positions {
@@ -3563,7 +4350,7 @@ fn draw_axes(
             ));
         }
     }
-    if !matches!(plot.kind, PlotKind::Scatter { .. }) && plot.category_axis.gridlines {
+    if !plot.kind.is_numeric_x() && plot.category_axis.gridlines {
         // Category and date axes draw their gridlines across the plot at the
         // major tick positions.
         let colour = plot.category_axis.grid_colour.unwrap_or(Rgba::BLACK);
@@ -3727,8 +4514,162 @@ fn draw_axes(
 
 #[cfg(test)]
 mod tests {
-    use super::{AxisSpec, MarkerSymbol, Point, marker_path, scale_from_bounds, slice_path};
-    use ofdbox_folio_ir::PathSegment;
+    use super::{
+        AxisSpec, MarkerSymbol, ParseCtx, Point, marker_path, read, scale_from_bounds, slice_path,
+    };
+    use ofdbox_folio_ir::{PathSegment, Size};
+
+    fn number_values(values: &[f64]) -> String {
+        let mut points = String::new();
+        for (index, value) in values.iter().enumerate() {
+            points.push_str(&format!(r#"<c:pt idx="{index}"><c:v>{value}</c:v></c:pt>"#));
+        }
+        format!(
+            r#"<c:numRef><c:numCache><c:formatCode>General</c:formatCode>{points}</c:numCache></c:numRef>"#
+        )
+    }
+
+    fn string_values(values: &[&str]) -> String {
+        let mut points = String::new();
+        for (index, value) in values.iter().enumerate() {
+            points.push_str(&format!(r#"<c:pt idx="{index}"><c:v>{value}</c:v></c:pt>"#));
+        }
+        format!(r#"<c:strRef><c:strCache>{points}</c:strCache></c:strRef>"#)
+    }
+
+    fn series(name: &str, values: &[f64], extra: &str) -> String {
+        format!(
+            "<c:ser><c:tx><c:v>{name}</c:v></c:tx><c:cat>{}</c:cat><c:val>{}</c:val>{extra}</c:ser>",
+            string_values(&["A", "B", "C"]),
+            number_values(values)
+        )
+    }
+
+    fn axes(first: &str, second: &str) -> String {
+        format!(
+            "<c:{first}><c:axId val=\"1\"/><c:scaling/></c:{first}><c:{second}><c:axId val=\"2\"/><c:scaling/></c:{second}>"
+        )
+    }
+
+    fn plot(plot_name: &str, body: &str, axes_xml: &str) -> String {
+        format!(
+            "<c:chartSpace><c:chart><c:plotArea><c:{plot_name}>{body}<c:axId val=\"1\"/><c:axId val=\"2\"/></c:{plot_name}>{axes_xml}</c:plotArea></c:chart></c:chartSpace>"
+        )
+    }
+
+    fn rendered(xml: &str) -> (Vec<ofdbox_folio_ir::ComposedItem>, ParseCtx) {
+        let mut ctx = ParseCtx::default();
+        let items = read(xml, Size::new(300.0, 180.0), &mut ctx)
+            .expect("chart parser")
+            .expect("chart items");
+        assert!(!items.is_empty(), "the chart must draw content");
+        assert!(
+            ctx.unsupported_charts.is_empty(),
+            "unexpected unsupported charts: {:?}",
+            ctx.unsupported_charts
+        );
+        (items, ctx)
+    }
+
+    #[test]
+    fn an_area_chart_draws_filled_areas() {
+        let xml = plot(
+            "areaChart",
+            &series("One", &[1.0, 3.0, 2.0], ""),
+            &axes("catAx", "valAx"),
+        );
+        let (items, _) = rendered(&xml);
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, ofdbox_folio_ir::ComposedItem::Shape(_)))
+        );
+    }
+
+    #[test]
+    fn a_stock_chart_draws_high_low_ranges() {
+        let xml = plot(
+            "stockChart",
+            &format!(
+                "{}{}{}",
+                series("High", &[10.0, 12.0, 11.0], ""),
+                series("Low", &[5.0, 6.0, 7.0], ""),
+                series("Close", &[8.0, 9.0, 8.5], "")
+            ),
+            &axes("catAx", "valAx"),
+        );
+        let (_, ctx) = rendered(&xml);
+        assert!(
+            ctx.approximated_charts
+                .iter()
+                .any(|message| message.contains("stock chart"))
+        );
+    }
+
+    #[test]
+    fn a_bubble_chart_draws_bubbles() {
+        let extra = format!(
+            "<c:xVal>{}</c:xVal><c:bubbleSize>{}</c:bubbleSize>",
+            number_values(&[1.0, 2.0, 3.0]),
+            number_values(&[4.0, 9.0, 16.0])
+        );
+        let xml = plot(
+            "bubbleChart",
+            &series("Bubbles", &[5.0, 8.0, 6.0], &extra),
+            &axes("valAx", "valAx"),
+        );
+        let (_, ctx) = rendered(&xml);
+        assert!(!ctx.unsupported_charts.contains("bubble"));
+    }
+
+    #[test]
+    fn a_radar_chart_draws_spokes_and_series() {
+        let xml = plot(
+            "radarChart",
+            &format!(
+                r#"<c:radarStyle val="filled"/><c:varyColors val="0"/>{}{}"#,
+                series("One", &[1.0, 3.0, 2.0], ""),
+                series("Two", &[2.0, 2.0, 3.0], "")
+            ),
+            &axes("catAx", "valAx"),
+        );
+        let (_, ctx) = rendered(&xml);
+        assert!(!ctx.unsupported_charts.contains("radar"));
+    }
+
+    #[test]
+    fn a_surface_chart_draws_a_colour_grid() {
+        let xml = plot(
+            "surfaceChart",
+            &format!(
+                "{}{}",
+                series("Row one", &[1.0, 2.0, 3.0], ""),
+                series("Row two", &[3.0, 2.0, 1.0], "")
+            ),
+            &axes("catAx", "valAx"),
+        );
+        let (_, ctx) = rendered(&xml);
+        assert!(
+            ctx.approximated_charts
+                .iter()
+                .any(|message| message.contains("surface chart"))
+        );
+    }
+
+    #[test]
+    fn a_pie_of_pie_chart_draws_two_pies() {
+        let xml = plot(
+            "ofPieChart",
+            &format!(
+                "{}{}",
+                series("Primary", &[4.0, 3.0, 5.0], ""),
+                series("Secondary", &[1.0, 2.0, 3.0], "")
+            ),
+            "",
+        );
+        let (_, ctx) = rendered(&xml);
+        assert!(!ctx.unsupported_charts.contains("pie of pie"));
+    }
 
     #[test]
     fn a_scatter_axis_with_an_explicit_max_uses_unit_ticks() {
