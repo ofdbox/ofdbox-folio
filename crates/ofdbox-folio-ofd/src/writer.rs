@@ -21,10 +21,11 @@ use ofdbox_core::model::definition::{
 };
 use ofdbox_core::model::document::{OutlineElem, Outlines, PageEntry};
 use ofdbox_core::model::page::{
-    AxialShd, Cap, CgTransform, Clip, ClipArea, ClipContent, ClipPath, Clips, Color, ColorKind,
-    GraphicObject, GraphicUnit, ImageContent, ImageObject, Join, Layer, LayerType, MapType,
-    Page as OfdPage, PageContent, PathContent, PathObject, PathRule, RadialShd, ShdSegment,
-    TextCode, TextContent, TextObject,
+    AxialShd, Cap, CellContent, CgTransform, Clip, ClipArea, ClipContent, ClipPath, Clips, Color,
+    ColorKind, GouraudPoint, GouraudShd, GraphicObject, GraphicUnit, ImageContent, ImageObject,
+    Join, LaGouraudPoint, LaGouraudShd, Layer, LayerType, MapType, Page as OfdPage, PageContent,
+    PathContent, PathObject, PathRule, Pattern as OfdPattern, PatternReflect as OfdPatternReflect,
+    PatternRelativeTo, RadialShd, ShdSegment, TextCode, TextContent, TextObject,
 };
 use ofdbox_core::model::res::{Charset, Font, Fonts, MultiMedia, MultiMediaType, MultiMedias, Res};
 use ofdbox_core::model_xml;
@@ -32,8 +33,8 @@ use ofdbox_core::store::{CreateOptions, ObjectContext, OfdFile, Storage, Stored}
 
 use ofdbox_folio_ir::{
     Destination, Element, FillRule, FixedDocument, FontAsset, Glyph, GradientExtend, Group,
-    ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, Matrix, OutlineItem, Page, Paint,
-    Path, PathElement, PathSegment, Point, Rect, Rgba, StrokeStyle, TextElement,
+    ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, Matrix, NativeFill, OutlineItem,
+    Page, Paint, Path, PathElement, PathSegment, Point, Rect, Rgba, StrokeStyle, TextElement,
     extract_truetype_face, subset_truetype,
 };
 
@@ -330,6 +331,16 @@ struct PageWriter<'a> {
 impl PageWriter<'_> {
     fn group(&mut self, group: &Group, parent: Matrix) {
         let transform = group.transform.then(parent);
+        if let Some(native) = &group.native_fill
+            && let Some(clip) = &group.clip
+            && self.silhouette.is_none()
+            && group.shadow.is_none()
+        {
+            if let Some(color) = self.native_color(native, self.opacity * group.opacity) {
+                self.native_path(&clip.path, clip.rule, transform, color);
+            }
+            return;
+        }
         let clipped = group.clip.is_some();
         if let Some(clip) = &group.clip {
             self.clips.push(ClipSpec {
@@ -362,6 +373,136 @@ impl PageWriter<'_> {
         if clipped {
             self.clips.pop();
         }
+    }
+
+    fn native_color(&mut self, native: &NativeFill, opacity: f32) -> Option<Color> {
+        match native {
+            NativeFill::Pattern(pattern) => {
+                let objects = self.pattern_cell_objects(&pattern.children);
+                Some(Color {
+                    kind: ColorKind::Pattern(OfdPattern {
+                        cell_content: CellContent {
+                            thumbnail: None,
+                            objects,
+                        },
+                        width: pattern.width,
+                        height: pattern.height,
+                        x_step: pattern.x_step,
+                        y_step: pattern.y_step,
+                        reflect_method: match pattern.reflect {
+                            ofdbox_folio_ir::PatternReflect::Normal => OfdPatternReflect::Normal,
+                            ofdbox_folio_ir::PatternReflect::Row => OfdPatternReflect::Row,
+                            ofdbox_folio_ir::PatternReflect::Column => OfdPatternReflect::Column,
+                            ofdbox_folio_ir::PatternReflect::RowAndColumn => {
+                                OfdPatternReflect::RowAndColumn
+                            }
+                        },
+                        relative_to: if pattern.relative_to_page {
+                            PatternRelativeTo::Page
+                        } else {
+                            PatternRelativeTo::Object
+                        },
+                        ctm: pattern.transform.map(matrix_array),
+                    }),
+                    alpha: color_alpha(255, opacity * pattern.alpha),
+                    ..Default::default()
+                })
+            }
+            NativeFill::Mesh(mesh) => {
+                let color = |point: &ofdbox_folio_ir::MeshPoint| solid_color(point.color, 1.0);
+                let back_color = mesh
+                    .back_color
+                    .map(|value| Box::new(solid_color(value, 1.0)));
+                let alpha = color_alpha(255, opacity * mesh.alpha);
+                Some(if let Some(vertices_per_row) = mesh.vertices_per_row {
+                    let vertices_per_row = i32::try_from(vertices_per_row).ok()?;
+                    if vertices_per_row <= 0 {
+                        return None;
+                    }
+                    Color {
+                        kind: ColorKind::LaGouraudShd(LaGouraudShd {
+                            points: mesh
+                                .points
+                                .iter()
+                                .map(|point| LaGouraudPoint {
+                                    x: Some(point.position.x),
+                                    y: Some(point.position.y),
+                                    color: color(point),
+                                })
+                                .collect(),
+                            back_color,
+                            vertices_per_row,
+                            extend: Some(i32::from(mesh.extend)),
+                        }),
+                        alpha,
+                        ..Default::default()
+                    }
+                } else {
+                    Color {
+                        kind: ColorKind::GouraudShd(GouraudShd {
+                            points: mesh
+                                .points
+                                .iter()
+                                .map(|point| GouraudPoint {
+                                    x: point.position.x,
+                                    y: point.position.y,
+                                    edge_flag: Some(1),
+                                    color: color(point),
+                                })
+                                .collect(),
+                            back_color,
+                            extend: Some(i32::from(mesh.extend)),
+                        }),
+                        alpha,
+                        ..Default::default()
+                    }
+                })
+            }
+        }
+    }
+
+    fn pattern_cell_objects(&mut self, children: &[Element]) -> Vec<GraphicObject> {
+        let saved_objects = std::mem::take(&mut self.objects);
+        let saved_clips = std::mem::take(&mut self.clips);
+        let saved_opacity = self.opacity;
+        let saved_silhouette = self.silhouette.take();
+        let saved_shift = self.shadow_shift;
+        self.opacity = 1.0;
+        self.shadow_shift = (0.0, 0.0);
+        let cell = Group {
+            children: children.to_vec(),
+            ..Group::default()
+        };
+        self.children(&cell, Matrix::IDENTITY);
+        let objects = std::mem::replace(&mut self.objects, saved_objects);
+        self.clips = saved_clips;
+        self.opacity = saved_opacity;
+        self.silhouette = saved_silhouette;
+        self.shadow_shift = saved_shift;
+        objects
+    }
+
+    fn native_path(&mut self, path: &Path, rule: FillRule, transform: Matrix, color: Color) {
+        if path.is_empty() {
+            return;
+        }
+        let id = self.state.alloc();
+        self.objects.push(GraphicObject::Path(PathObject {
+            id: StId::new(id),
+            content: PathContent {
+                graphic: self.common(transform),
+                stroke_color: None,
+                fill_color: Some(color),
+                abbreviated_data: path_data(path),
+                stroke: false,
+                fill: true,
+                rule: if rule == FillRule::EvenOdd {
+                    PathRule::EvenOdd
+                } else {
+                    PathRule::NonZero
+                },
+            },
+        }));
     }
 
     fn children(&mut self, group: &Group, transform: Matrix) {
@@ -1102,10 +1243,11 @@ mod tests {
     use ofdbox_core::model::res::Res;
     use ofdbox_core::model_xml;
     use ofdbox_folio_ir::{
-        Cluster, Destination, DocumentSource, Element, FillRule, FixedDocument, FontAsset, Glyph,
-        GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
-        LinearGradient, Matrix, OutlineItem, Page, PageInfo, Paint, Path, PathElement, Point, Rect,
-        Rgba, Rotation, Scene, Shadow, Size, TextElement,
+        Clip, Cluster, Destination, DocumentSource, Element, FillRule, FixedDocument, FontAsset,
+        Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
+        ImageFormat, LinearGradient, Matrix, MeshFill, MeshPoint, NativeFill, OutlineItem, Page,
+        PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, Rect, Rgba,
+        Rotation, Scene, Shadow, Size, TextElement,
     };
     use std::io::{Cursor, Read};
     use std::sync::Arc;
@@ -1153,6 +1295,124 @@ mod tests {
             stroke: None,
         }));
         page
+    }
+
+    fn has_native_fill(element: &Element) -> bool {
+        match element {
+            Element::Group(group) => {
+                group.native_fill.is_some() || group.children.iter().any(has_native_fill)
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn writes_native_pattern_and_mesh_fills() {
+        let mut shape = Path::new();
+        shape.move_to(Point::new(10.0, 10.0));
+        shape.line_to(Point::new(90.0, 10.0));
+        shape.line_to(Point::new(90.0, 90.0));
+        shape.line_to(Point::new(10.0, 90.0));
+        shape.close();
+        let shape = Arc::new(shape);
+        let mut cell = Path::new();
+        cell.move_to(Point::new(0.0, 0.0));
+        cell.line_to(Point::new(10.0, 0.0));
+        cell.line_to(Point::new(10.0, 10.0));
+        cell.line_to(Point::new(0.0, 10.0));
+        cell.close();
+        let cell = Element::Path(PathElement {
+            path: Arc::new(cell),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(Rgba::from_rgb(10, 20, 30))),
+            stroke: None,
+            rule: FillRule::NonZero,
+        });
+        let pattern_page = Page::new(
+            sample_page().info,
+            Scene {
+                size: Size::new(100.0, 100.0),
+                root: Group {
+                    children: vec![Element::Group(Group {
+                        clip: Some(Arc::new(Clip {
+                            path: Arc::clone(&shape),
+                            rule: FillRule::NonZero,
+                        })),
+                        native_fill: Some(Arc::new(NativeFill::Pattern(PatternFill {
+                            children: vec![cell],
+                            width: 10.0,
+                            height: 10.0,
+                            x_step: Some(10.0),
+                            y_step: Some(10.0),
+                            reflect: PatternReflect::Normal,
+                            relative_to_page: false,
+                            transform: None,
+                            alpha: 1.0,
+                        }))),
+                        ..Group::default()
+                    })],
+                    ..Group::default()
+                },
+                diagnostics: Vec::new(),
+            },
+        );
+        let mut document = FixedDocument::default();
+        document.pages.push(pattern_page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write pattern");
+        let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
+        assert!(content.contains("Pattern"), "{content}");
+        assert!(content.contains("CellContent"), "{content}");
+        let mut reader = OfdDocument::open_bytes(bytes.clone(), OfdReadOptions::default())
+            .expect("read pattern");
+        let page = reader.load_page(0).expect("pattern page");
+        assert!(has_native_fill(&Element::Group(page.content.root)));
+
+        let mesh_page = Page::new(
+            sample_page().info,
+            Scene {
+                size: Size::new(100.0, 100.0),
+                root: Group {
+                    children: vec![Element::Group(Group {
+                        clip: Some(Arc::new(Clip {
+                            path: shape,
+                            rule: FillRule::NonZero,
+                        })),
+                        native_fill: Some(Arc::new(NativeFill::Mesh(MeshFill {
+                            points: vec![
+                                MeshPoint {
+                                    position: Point::new(10.0, 10.0),
+                                    color: Rgba::from_rgb(255, 0, 0),
+                                },
+                                MeshPoint {
+                                    position: Point::new(90.0, 10.0),
+                                    color: Rgba::from_rgb(0, 255, 0),
+                                },
+                                MeshPoint {
+                                    position: Point::new(10.0, 90.0),
+                                    color: Rgba::from_rgb(0, 0, 255),
+                                },
+                            ],
+                            vertices_per_row: None,
+                            back_color: None,
+                            extend: false,
+                            alpha: 1.0,
+                        }))),
+                        ..Group::default()
+                    })],
+                    ..Group::default()
+                },
+                diagnostics: Vec::new(),
+            },
+        );
+        let mut document = FixedDocument::default();
+        document.pages.push(mesh_page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write mesh");
+        let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
+        assert!(content.contains("GouraudShd"), "{content}");
+        let mut reader =
+            OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("read mesh");
+        let page = reader.load_page(0).expect("mesh page");
+        assert!(has_native_fill(&Element::Group(page.content.root)));
     }
 
     #[test]

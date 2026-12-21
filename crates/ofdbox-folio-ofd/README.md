@@ -36,7 +36,9 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
 
 ## Known Limitations
 
-- Pattern and mesh fills are not yet written; they fall back to the first color stop.
+- Native OFD `Pattern` and Gouraud/mesh fills are preserved from the reader and written when the
+  Fixed IR group carries that native metadata; other pattern-like approximations remain vector
+  fallbacks.
 - Group transparency is distributed to the alpha of child element colors, so independent layer semantics are not preserved.
 
 ## See Also
