@@ -338,7 +338,10 @@ prioritized above decoration if they occur in the target decks:
 - bubble, radar, area, stock, surface and pie-of-pie charts are now drawn
   (3-D variants are flat, stock charts draw series lines with high-low ranges,
   surface charts draw a colour grid, and pie-of-pie charts draw two side pies);
-- preset geometries that fall back to a bounding box;
+- preset geometries are evaluated from the compact outlines or the ECMA-376
+  DrawingML definition table (including `corner`, `halfFrame` and
+  `circularArrow`); only names absent from both still fall back to a bounding
+  box;
 - OFD pattern/mesh fills that are not written;
 - PDF mesh shadings that are not read.
 

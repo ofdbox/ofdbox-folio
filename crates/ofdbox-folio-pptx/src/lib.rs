@@ -14,14 +14,14 @@
 //! A slide shape that declares no placement of its own inherits it from the
 //! layout, which inherits from the master; text properties fall back to the
 //! master's `p:txStyles`. Layout and master placeholder prompt text is never
-//! drawn. The presets decks actually use (polygons, arrows, stars, chevrons, the
-//! flowchart shapes, a plus, a minus and a donut) are drawn as their real
-//! outline, custom geometry is evaluated from its guide formulas, and the rest
-//! fall back to their box. Tables (including PowerPoint's built-in
-//! `Medium Style 2 - Accent 1` style), charts (column/bar, line, scatter and
-//! pie, with date axes and manual layouts), SmartArt stored drawings, OLE
-//! preview pictures and WMF/EMF pictures with native EMF+ playback are read;
-//! other chart kinds and the remaining approximations are recorded as
+//! drawn. Preset geometries are evaluated from their hand-written outlines or
+//! the ECMA-376 DrawingML definition data, custom geometry is evaluated from its
+//! guide formulas, and only names missing from both sources fall back to their
+//! box. Tables (including PowerPoint's built-in
+//! `Medium Style 2 - Accent 1` style), charts (column/bar, line, scatter, bubble,
+//! radar, area, stock, surface and pie, with date axes and manual layouts),
+//! SmartArt stored drawings, OLE preview pictures and WMF/EMF pictures with
+//! native EMF+ playback are read; the remaining approximations are recorded as
 //! diagnostics.
 //!
 //! # Units
@@ -34,6 +34,7 @@ mod chart;
 mod package;
 mod presentation;
 mod preset;
+mod preset_geometry;
 mod shape;
 mod slide;
 mod table;
