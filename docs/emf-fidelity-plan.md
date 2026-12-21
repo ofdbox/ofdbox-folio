@@ -27,9 +27,9 @@ field is not a sufficient reason.
 ## Current baseline
 
 - Final deliverable baseline: `main` at
-  `6714973a8260179253add7fd5ab1d790ae4e842c`; the package was refreshed at
-  `60b86188be2c84b193fc360f31907c1e42196518` on 2026-12-21 and the final
-  13-deck conversion at this baseline reproduced byte-identical OFDs.
+  `fb6099f00596584f097f3d3eeb7521ac7470b7ae`; the package was refreshed on
+  2026-12-21 and the final 13-deck conversion at this baseline reproduced the
+  published OFDs.
 - Sample corpus: 13 presentations containing 39 EMF and 20 WMF media files.
 - Reference comparisons are made with
   `scripts/pptx-compare.ps1`; HOU4 page 2 and VI5M page 26 are the current
@@ -176,10 +176,10 @@ After the priority work:
 This is a release gate, not an optional polish task.
 
 Status: refreshed and validated on 2026-12-21 from `main`
-`60b86188be2c84b193fc360f31907c1e42196518`; after the P2/P3 work the final
-13-deck conversion at `main` `6714973a8260179253add7fd5ab1d790ae4e842c`
-reproduced every OFD byte-identically, so the published CSV and zip stay
-current.
+`fb6099f00596584f097f3d3eeb7521ac7470b7ae`. The P2/P3 work had already
+reproduced the `60b8618` package byte-identically; after the section-3 chart,
+preset and OFD changes the final 13-deck conversion reproduced the published
+package again, with only GMK changed by the new preset geometry support.
 
 - 13 OFD files, the CSV and the 14-entry zip were published under
   `D:\OFDBox-Workspace\OFD文件\`. The CSV was regenerated with all four columns
@@ -197,6 +197,11 @@ current.
   hatch spacing and VI5M changes are the P2 EMF+ hatch/cap playback refinements.
   The unchanged pages retain the previous metrics and the changed pages are
   still dominated by the pre-existing EMF+ gaps documented below.
+- The final section-3 refresh changes only GMK (5,190,852 -> 5,191,103 bytes);
+  its diagram pages 38 and 39 improve from MAE 10.44 to 9.69 and 9.21 to 8.46
+  with the ECMA preset geometry table, while pages 37, 40 and 41 keep their
+  metrics. GMK was converted to PDF successfully; the other twelve OFDs remain
+  byte-identical.
 
 ## P1 — clearly wrong structure, clipping or geometry
 
@@ -329,11 +334,11 @@ Do not prioritize these ahead of P0 or P1:
   now use filled tiles instead of stroked approximations; diagonal brick,
   weave, plaid and sphere patterns remain approximations);
 
-## Out-of-scope content gaps to track separately
+## Out-of-scope content gaps (now addressed)
 
-The following are not part of the EMF/EMF+ implementation checklist, but they
-are content-visible gaps in the wider presentation reader and should be
-prioritized above decoration if they occur in the target decks:
+The following were outside the EMF/EMF+ implementation checklist, but they
+were content-visible gaps in the wider presentation reader. All four are now
+covered:
 
 - bubble, radar, area, stock, surface and pie-of-pie charts are now drawn
   (3-D variants are flat, stock charts draw series lines with high-low ranges,
@@ -342,8 +347,9 @@ prioritized above decoration if they occur in the target decks:
   DrawingML definition table (including `corner`, `halfFrame` and
   `circularArrow`); only names absent from both still fall back to a bounding
   box;
-- OFD pattern and mesh fills are now preserved by the reader as native fill metadata and written
-  back by the OFD writer, with the vector approximation retained for renderers;
+- OFD pattern and mesh fills are now preserved by the reader as native fill
+  metadata and written back by the OFD writer, with the vector approximation
+  retained for renderers;
 - PDF mesh shadings (types 4-7) are read and sampled into images;
 
 ## Definition of done for each item
@@ -371,7 +377,11 @@ prioritized above decoration if they occur in the target decks:
 - [x] Final deliverables refreshed and validated.
 - [x] P2 items 1-9 implemented with their documented approximations.
 - [x] P3 items 1-7 implemented or explicitly approximated as documented.
+- [x] Section-3 out-of-scope gaps covered: missing chart types, full ECMA
+      preset geometry table, native OFD pattern/mesh writing, and PDF mesh
+      shading reading.
 
-All P0-P3 plan items are complete for the current corpus. The approximation
-residuals listed under each item remain explicit; no current sample output
-changed from the validated delivery at `60b8618` after the P2/P3 work.
+All P0-P3 plan items and the section-3 content gaps are complete for the
+current corpus. The approximation residuals listed under each item remain
+explicit. The package was refreshed after the section-3 work; only GMK changed
+from the validated `60b8618` delivery.
