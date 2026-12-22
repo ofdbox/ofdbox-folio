@@ -32,7 +32,7 @@ once when opened.
 | `TilingElement` / pattern fills | Yes: native `Pattern` read and write | Partial: PatternType 1 is expanded into `TilingElement`; the writer does not emit native patterns | Partial: preset pattern fills are approximated by a blended solid colour | N/A |
 | `NativeFill::Mesh` / mesh fills | Yes: native mesh read and write | Partial: mesh shadings are sampled into images on read | No | N/A |
 | Blend modes, soft masks, knockout and isolated groups | Partial: OFD has no equivalent group state; the writer distributes group opacity to child alpha | Yes (read/render): parsed into Fixed IR, CPU and tiny-skia render them, wgpu falls back to CPU; the writer preserves constant alpha but not the full group state | Partial: shape fill and line transparency; full group state is not modelled | N/A |
-| `AnnotationInfo` | Partial: appearance groups are rendered into page content; metadata is not exposed on `DocumentInfo` | Yes (read): metadata, appearance selection, link areas and widget drawing; link areas with URI or internal-page targets are written back, while anchor targets are skipped | No | No |
+| `AnnotationInfo` | Partial: appearance groups are rendered into page content; metadata is exposed on `DocumentInfo`, but OFD `Parameters` are not mapped | Yes (read): metadata, appearance selection, link areas and widget drawing; link areas with URI or internal-page targets are written back, while anchor targets are skipped | No | No |
 | Form fields | N/A: OFD has no AcroForm equivalent | Yes (read): field metadata and widget appearances; existing-PDF writeback through `fill_acroform` with `lopdf-pdf`; Fixed IR writer does not create forms | No | No |
 | Signatures | No: OFD signature entries are not exposed | Partial: metadata, CMS digest checks, RSA/ECDSA P-256 CMS and certificate-chain checks, and embedded DSS CRL/OCSP checks; general signing and writeback are not implemented | No | No |
 | Optional content groups | N/A | Partial: default visibility, group metadata and configuration selection on read; content-to-group membership is not retained and the writer does not emit OCGs | No | No |
@@ -47,7 +47,7 @@ prioritized format/IR items to the current code.
 | --- | --- |
 | P0: capability matrix and regression baseline | This document; existing format tests; in-memory OFD template roundtrip test |
 | P1: OFD template layers | Preserved by the reader as `Page.templates`, composed by `Page::composed_scene`, and written back as OFD template pages; nested references are flattened inside the referenced template scene |
-| P1: OFD annotations, forms and signatures | Annotation appearances are still flattened into page content; metadata and writeback are open |
+| P1: OFD annotations, forms and signatures | Annotation metadata is exposed on `DocumentInfo`; appearances are still flattened into page content, OFD parameters are not mapped, and forms, signatures and writeback are open |
 | P1: optional content group metadata and visibility | PDF read coverage exists; content association and writeback are open. OFD has no OCG equivalent |
 | P1: transparency group attributes | PDF read and CPU/tiny-skia rendering are covered; complete PDF writeback and other formats are open |
 | P2: PDF tiling/mesh native IR and cross-format `NativeFill` | PDF tiling is represented as an expanded `TilingElement`; mesh shadings are sampled; native pattern/mesh writing is open |
