@@ -7,9 +7,9 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
 use ofdbox_folio_ir::{
     DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop, Group,
-    ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, Metadata, Page, PageInfo, Paint,
-    Path, PathElement, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation,
-    Scene, Size, TemplateId, TemplateLayer, TemplateZOrder,
+    ImageAsset, ImageElement, ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata,
+    Page, PageInfo, Paint, Path, PathElement, Point, RadialGradient, RadialShading, Rect,
+    ResourceStore, Rgba, Rotation, Scene, Size, TemplateId, TemplateLayer, TemplateZOrder,
 };
 use ofdbox_folio_pdf::{PdfBackend, PdfOptions, probe, write_fixed};
 
@@ -525,6 +525,49 @@ fn writes_page_templates_into_page_content() {
     let mut reader = open_reader(pdf, None).expect("open");
     let page = reader.load_page(0).expect("page");
     assert_eq!(count_paths(&page.content.root), 2);
+}
+
+#[test]
+fn writes_link_annotations() {
+    let mut first = page(scene());
+    first.links.push(LinkArea {
+        rect: Rect::new(10.0, 20.0, 30.0, 15.0),
+        target: LinkTarget::Uri("https://example.com/a?b=1".to_owned()),
+    });
+    first.links.push(LinkArea {
+        rect: Rect::new(50.0, 20.0, 10.0, 10.0),
+        target: LinkTarget::Page(1),
+    });
+    let mut document = FixedDocument::default();
+    document.pages.push(first);
+    document.pages.push(page(scene()));
+
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Subtype /Link"));
+    assert!(text.contains("/URI (https://example.com/a?b=1)"));
+    assert!(text.contains("/Dest ["));
+
+    #[cfg(feature = "hayro-syntax")]
+    {
+        let mut reader =
+            ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts_and_password(
+                pdf, None, None,
+            )
+            .expect("open");
+        assert_eq!(reader.info().page_count, 2);
+        let page = reader.load_page(0).expect("page");
+        assert_eq!(page.links.len(), 2);
+        assert_eq!(
+            page.links[0].target,
+            LinkTarget::Uri("https://example.com/a?b=1".to_owned())
+        );
+        assert_eq!(page.links[1].target, LinkTarget::Page(1));
+        assert!((page.links[0].rect.x - 10.0).abs() < 0.01);
+        assert!((page.links[0].rect.y - 20.0).abs() < 0.01);
+        assert!((page.links[0].rect.width - 30.0).abs() < 0.01);
+        assert!((page.links[0].rect.height - 15.0).abs() < 0.01);
+    }
 }
 
 #[cfg(windows)]
