@@ -1,8 +1,8 @@
 //! wgpu compute backend.
 //!
 //! Paths and strokes are rasterized by a compute pass; text glyphs and images are
-//! drawn by small render pipelines on top. Radial gradients and blend modes are
-//! not implemented yet.
+//! drawn by small render pipelines on top. Blend modes and unsupported paint
+//! combinations fall back to the CPU renderer.
 
 #[cfg(any(feature = "wgpu27", feature = "wgpu30"))]
 mod atlas;
