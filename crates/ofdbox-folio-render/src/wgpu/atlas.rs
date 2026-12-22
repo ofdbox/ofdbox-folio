@@ -8,7 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ofdbox_folio_ir::{Matrix, Path};
+use ofdbox_folio_ir::{Matrix, Path, StrokeStyle};
+use vello_cpu::kurbo::{StrokeOpts, stroke as expand_stroke};
 
 #[cfg(feature = "wgpu30")]
 use wgpu as wgpu_lib;
@@ -16,6 +17,7 @@ use wgpu as wgpu_lib;
 use wgpu27 as wgpu_lib;
 
 use super::enabled::flatten_path;
+use crate::renderer::{bez_to_path, kurbo_stroke_scaled, to_bez_path};
 
 /// One rasterized glyph.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,8 +57,17 @@ pub(crate) struct AtlasGlyph {
     pub layer: u32,
 }
 
-/// Key identifying a rasterized glyph: font, glyph id, pixel size, bold.
-type GlyphKey = (usize, u16, u32, bool);
+/// Which rasterization of a glyph the atlas entry represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GlyphVariant {
+    /// The filled glyph outline.
+    Fill,
+    /// A stroked outline, keyed by the style hash.
+    Stroke(u64),
+}
+
+/// Key identifying a rasterized glyph.
+type GlyphKey = (usize, u16, u32, GlyphVariant);
 
 /// Integer texel rectangle inside one atlas layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,10 +174,10 @@ impl GlyphPacker {
         font: usize,
         glyph: u16,
         pixel_size: u32,
-        bold: bool,
+        variant: GlyphVariant,
     ) -> Option<AtlasGlyph> {
         self.placed
-            .get(&(font, glyph, pixel_size, bold))
+            .get(&(font, glyph, pixel_size, variant))
             .map(|placed| placed.atlas)
     }
 
@@ -186,10 +197,10 @@ impl GlyphPacker {
         font: usize,
         glyph: u16,
         pixel_size: u32,
-        bold: bool,
+        variant: GlyphVariant,
         bitmap: &GlyphBitmap,
     ) -> Option<AtlasGlyph> {
-        let key = (font, glyph, pixel_size, bold);
+        let key = (font, glyph, pixel_size, variant);
         if let Some(placed) = self.placed.get(&key) {
             return Some(placed.atlas);
         }
@@ -350,11 +361,11 @@ impl GlyphAtlas {
         font: usize,
         glyph: u16,
         pixel_size: u32,
-        bold: bool,
+        variant: GlyphVariant,
     ) -> Option<AtlasGlyph> {
-        let key = (font, glyph, pixel_size, bold);
+        let key = (font, glyph, pixel_size, variant);
         let layer = self.usage.get(&key)?.1;
-        let atlas = self.packers[layer as usize].get(font, glyph, pixel_size, bold)?;
+        let atlas = self.packers[layer as usize].get(font, glyph, pixel_size, variant)?;
         self.touch(key, layer);
         Some(atlas)
     }
@@ -561,89 +572,28 @@ pub(crate) fn rasterize_glyph(
     })
 }
 
-/// Rasterize a synthetic-bold glyph by dilating an already rasterized coverage
-/// bitmap. The glyph is upsampled 4x, dilated with a separable max filter and
-/// area-averaged back down.
-fn rasterize_glyph_bold(
+/// Rasterize a stroked glyph in font units at `pixel_size` into R8 coverage.
+fn rasterize_stroke_glyph(
     path: &Path,
     units_per_em: u16,
     pixel_size: f64,
-    radius_px: f32,
+    style: &StrokeStyle,
 ) -> Option<GlyphBitmap> {
-    let base = rasterize_glyph(path, units_per_em, pixel_size)?;
-    if !(radius_px.is_finite() && radius_px > 0.0) {
-        return Some(base);
+    if units_per_em == 0 || !(pixel_size.is_finite() && pixel_size > 0.0) {
+        return None;
     }
-    const SCALE: u32 = 4;
-    let pad = radius_px.ceil().max(1.0) as u32;
-    let out_width = base.width + pad * 2;
-    let out_height = base.height + pad * 2;
-    let high_width = out_width * SCALE;
-    let high_height = out_height * SCALE;
-    let mut high = vec![0_u8; (high_width * high_height) as usize];
-    for y in 0..base.height {
-        for x in 0..base.width {
-            let value = base.coverage[(y * base.width + x) as usize];
-            for sy in 0..SCALE {
-                for sx in 0..SCALE {
-                    let hx = (x + pad) * SCALE + sx;
-                    let hy = (y + pad) * SCALE + sy;
-                    high[(hy * high_width + hx) as usize] = value;
-                }
-            }
-        }
+    let outline = to_bez_path(path);
+    if outline.elements().is_empty() {
+        return None;
     }
-    let radius = (radius_px * SCALE as f32).round().max(1.0) as usize;
-    let dilated = dilate(&high, high_width as usize, high_height as usize, radius);
-    let mut coverage = vec![0_u8; (out_width * out_height) as usize];
-    for y in 0..out_height {
-        for x in 0..out_width {
-            let mut sum = 0_u32;
-            for sy in 0..SCALE {
-                for sx in 0..SCALE {
-                    let hx = x * SCALE + sx;
-                    let hy = y * SCALE + sy;
-                    sum += u32::from(dilated[(hy * high_width + hx) as usize]);
-                }
-            }
-            coverage[(y * out_width + x) as usize] = (sum / (SCALE * SCALE)) as u8;
-        }
+    let tolerance = (f64::from(units_per_em) / pixel_size * 0.25).max(1.0e-4);
+    let stroke = kurbo_stroke_scaled(style, 1.0);
+    let expanded = expand_stroke(outline.iter(), &stroke, &StrokeOpts::default(), tolerance);
+    if expanded.elements().is_empty() {
+        return None;
     }
-    Some(GlyphBitmap {
-        width: out_width,
-        height: out_height,
-        left: base.left - pad as f32,
-        top: base.top - pad as f32,
-        coverage,
-    })
-}
-
-fn dilate(source: &[u8], width: usize, height: usize, radius: usize) -> Vec<u8> {
-    let mut horizontal = vec![0_u8; source.len()];
-    for y in 0..height {
-        for x in 0..width {
-            let mut value = 0_u8;
-            let start = x.saturating_sub(radius);
-            let end = (x + radius + 1).min(width);
-            for sample in start..end {
-                value = value.max(source[y * width + sample]);
-            }
-            horizontal[y * width + x] = value;
-        }
-    }
-    let mut vertical = vec![0_u8; source.len()];
-    for y in 0..height {
-        for x in 0..width {
-            let mut value = 0_u8;
-            let start = y.saturating_sub(radius);
-            let end = (y + radius + 1).min(height);
-            for sample in start..end {
-                value = value.max(horizontal[sample * width + x]);
-            }
-            vertical[y * width + x] = value;
-        }
-    }
-    vertical
+    let expanded = bez_to_path(&expanded);
+    rasterize_glyph(&expanded, units_per_em, pixel_size)
 }
 
 fn fill_span(high: &mut [u8], high_width: u32, row: u32, start: f64, end: f64, left: f64) {
@@ -782,20 +732,24 @@ impl GpuAtlas {
         font: usize,
         glyph: u16,
         pixel_size: u32,
-        bold: bool,
-        radius_px: f32,
+        variant: GlyphVariant,
+        stroke_style: Option<&StrokeStyle>,
         path: &Path,
         units_per_em: u16,
     ) -> Option<AtlasGlyph> {
-        if let Some(packed) = self.layout.get(font, glyph, pixel_size, bold) {
+        if let Some(packed) = self.layout.get(font, glyph, pixel_size, variant) {
             return Some(packed);
         }
-        let bitmap = if bold {
-            rasterize_glyph_bold(path, units_per_em, f64::from(pixel_size), radius_px)?
-        } else {
-            rasterize_glyph(path, units_per_em, f64::from(pixel_size))?
+        let bitmap = match variant {
+            GlyphVariant::Fill => rasterize_glyph(path, units_per_em, f64::from(pixel_size))?,
+            GlyphVariant::Stroke(_) => {
+                let style = stroke_style?;
+                rasterize_stroke_glyph(path, units_per_em, f64::from(pixel_size), style)?
+            }
         };
-        let (packed, rect) = self.layout.pack((font, glyph, pixel_size, bold), &bitmap)?;
+        let (packed, rect) = self
+            .layout
+            .pack((font, glyph, pixel_size, variant), &bitmap)?;
         let width = bitmap.width.max(1);
         let height = bitmap.height.max(1);
         let padded = padded_row_bytes(width);
@@ -1060,13 +1014,35 @@ mod tests {
     }
 
     #[test]
+    fn rasterizes_a_stroked_square_glyph() {
+        let mut path = Path::new();
+        path.move_to(Point::new(100.0, 0.0));
+        path.line_to(Point::new(900.0, 0.0));
+        path.line_to(Point::new(900.0, 800.0));
+        path.line_to(Point::new(100.0, 800.0));
+        path.close();
+        let style = StrokeStyle {
+            width: 200.0,
+            ..Default::default()
+        };
+        let bitmap = rasterize_stroke_glyph(&path, 1000, 10.0, &style).expect("stroked bitmap");
+        assert!(bitmap.width >= 9, "stroke did not expand horizontally");
+        assert!(bitmap.height >= 9, "stroke did not expand vertically");
+        assert!(bitmap.coverage.contains(&255));
+    }
+
+    #[test]
     fn packs_glyphs_without_overlap() {
         let bitmap = test_bitmap(4, 4);
         let mut packer = GlyphPacker::new(16, 0);
-        let first = packer.insert(1, 2, 3, false, &bitmap).expect("first");
-        let second = packer.insert(4, 5, 6, false, &bitmap).expect("second");
+        let first = packer
+            .insert(1, 2, 3, GlyphVariant::Fill, &bitmap)
+            .expect("first");
+        let second = packer
+            .insert(4, 5, 6, GlyphVariant::Fill, &bitmap)
+            .expect("second");
         assert_ne!((first.u0, first.v0), (second.u0, second.v0));
-        assert_eq!(packer.get(1, 2, 3, false), Some(first));
+        assert_eq!(packer.get(1, 2, 3, GlyphVariant::Fill), Some(first));
         assert_packer_consistent(&packer);
     }
 
@@ -1074,16 +1050,20 @@ mod tests {
     fn free_rects_are_reused_and_split_without_overlap() {
         let mut packer = GlyphPacker::new(16, 0);
         let small = test_bitmap(8, 8);
-        packer.insert(0, 1, 1, false, &small).expect("first");
-        packer.insert(0, 2, 1, false, &small).expect("second");
-        assert!(packer.remove((0, 1, 1, false)).is_some());
+        packer
+            .insert(0, 1, 1, GlyphVariant::Fill, &small)
+            .expect("first");
+        packer
+            .insert(0, 2, 1, GlyphVariant::Fill, &small)
+            .expect("second");
+        assert!(packer.remove((0, 1, 1, GlyphVariant::Fill)).is_some());
 
-        let reused = packer.insert(0, 3, 1, false, &test_bitmap(6, 6));
+        let reused = packer.insert(0, 3, 1, GlyphVariant::Fill, &test_bitmap(6, 6));
         let reused = reused.expect("a freed hole must be reused");
         assert_eq!(reused.u0, 0.0);
         assert_eq!(reused.v0, 0.0);
         assert_eq!(
-            packer.rect((0, 3, 1, false)),
+            packer.rect((0, 3, 1, GlyphVariant::Fill)),
             Some(AtlasRect {
                 x: 0,
                 y: 0,
@@ -1120,11 +1100,13 @@ mod tests {
         let small = test_bitmap(8, 8);
         for glyph in 0..4 {
             packer
-                .insert(0, glyph, 8, false, &small)
+                .insert(0, glyph, 8, GlyphVariant::Fill, &small)
                 .expect("packed glyph");
         }
         for glyph in 0..4 {
-            packer.remove((0, glyph, 8, false)).expect("removed glyph");
+            packer
+                .remove((0, glyph, 8, GlyphVariant::Fill))
+                .expect("removed glyph");
         }
         // Evicting a whole shelf row must coalesce into one full-width hole.
         assert_eq!(
@@ -1145,20 +1127,24 @@ mod tests {
         let small = test_bitmap(8, 8);
         for glyph in 0u16..4 {
             atlas
-                .pack((0, glyph, 8, false), &small)
+                .pack((0, glyph, 8, GlyphVariant::Fill), &small)
                 .expect("packed glyph");
         }
-        atlas.get(0, 0, 8, false).expect("cached glyph");
-        atlas.get(0, 1, 8, false).expect("cached glyph");
+        atlas
+            .get(0, 0, 8, GlyphVariant::Fill)
+            .expect("cached glyph");
+        atlas
+            .get(0, 1, 8, GlyphVariant::Fill)
+            .expect("cached glyph");
 
         assert!(atlas.evict_one_lru());
         assert!(
-            atlas.get(0, 2, 8, false).is_none(),
+            atlas.get(0, 2, 8, GlyphVariant::Fill).is_none(),
             "the least recently used glyph must be evicted"
         );
-        assert!(atlas.get(0, 0, 8, false).is_some());
-        assert!(atlas.get(0, 1, 8, false).is_some());
-        assert!(atlas.get(0, 3, 8, false).is_some());
+        assert!(atlas.get(0, 0, 8, GlyphVariant::Fill).is_some());
+        assert!(atlas.get(0, 1, 8, GlyphVariant::Fill).is_some());
+        assert!(atlas.get(0, 3, 8, GlyphVariant::Fill).is_some());
         assert_atlas_consistent(&atlas);
     }
 
@@ -1168,16 +1154,18 @@ mod tests {
         let small = test_bitmap(8, 8);
         for glyph in 0u16..4 {
             atlas
-                .pack((0, glyph, 8, false), &small)
+                .pack((0, glyph, 8, GlyphVariant::Fill), &small)
                 .expect("packed glyph");
         }
         atlas.begin_frame();
         for glyph in 0u16..3 {
-            atlas.get(0, glyph, 8, false).expect("cached glyph");
+            atlas
+                .get(0, glyph, 8, GlyphVariant::Fill)
+                .expect("cached glyph");
         }
         assert!(atlas.evict_one_lru());
         assert!(
-            atlas.get(0, 3, 8, false).is_none(),
+            atlas.get(0, 3, 8, GlyphVariant::Fill).is_none(),
             "a glyph not used by this frame is evictable"
         );
         assert!(
@@ -1185,7 +1173,7 @@ mod tests {
             "frame-protected glyphs must not be evicted"
         );
         for glyph in 0u16..3 {
-            assert!(atlas.get(0, glyph, 8, false).is_some());
+            assert!(atlas.get(0, glyph, 8, GlyphVariant::Fill).is_some());
         }
         atlas.end_frame();
         assert!(atlas.evict_one_lru());
@@ -1195,11 +1183,11 @@ mod tests {
     fn evicted_glyph_can_be_packed_again_in_bounds() {
         let mut atlas = GlyphAtlas::new(32, 1, 1.0);
         let small = test_bitmap(8, 8);
-        let key = (0usize, 7u16, 8u32, false);
+        let key = (0usize, 7u16, 8u32, GlyphVariant::Fill);
         let (first, _) = atlas.pack(key, &small).expect("packed glyph");
         assert_eq!(first.layer, 0);
         assert!(atlas.evict_one_lru());
-        assert!(atlas.get(0, 7, 8, false).is_none());
+        assert!(atlas.get(0, 7, 8, GlyphVariant::Fill).is_none());
 
         let (second, rect) = atlas.pack(key, &small).expect("repacked glyph");
         assert_eq!(
@@ -1224,11 +1212,11 @@ mod tests {
         let small = test_bitmap(8, 8);
         for glyph in 0u16..16 {
             atlas
-                .pack((0, glyph, 8, false), &small)
+                .pack((0, glyph, 8, GlyphVariant::Fill), &small)
                 .expect("packed glyph");
         }
         let (_, rect) = atlas
-            .pack((0, 99, 16, false), &test_bitmap(16, 16))
+            .pack((0, 99, 16, GlyphVariant::Fill), &test_bitmap(16, 16))
             .expect("eviction must free room for a larger glyph");
         assert_eq!(rect.width, 16);
         assert_eq!(rect.height, 16);
@@ -1245,7 +1233,7 @@ mod tests {
         let small = test_bitmap(8, 8);
         for glyph in 0u16..16 {
             atlas
-                .pack((0, glyph, 8, false), &small)
+                .pack((0, glyph, 8, GlyphVariant::Fill), &small)
                 .expect("packed glyph");
         }
         assert!((atlas.occupancy() - 1.0).abs() < 1e-6);

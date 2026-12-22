@@ -16,7 +16,7 @@ use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
 use ofdbox_folio_ir::{
     FillRule, GradientExtend, GradientStop, ImageAsset, ImageElement, LinearGradient, Matrix,
-    Paint, Path, PathSegment, Point, RadialGradient, RadialShading, Rgba, Scene, Size,
+    Paint, Path, PathSegment, Point, RadialGradient, RadialShading, Rgba, Scene, Size, StrokeStyle,
     apply_image_effects,
 };
 
@@ -27,7 +27,7 @@ use crate::options::RenderOptions;
 use crate::prepared::{PreparedClip, PreparedCommand, PreparedScene, scene_fingerprint};
 use crate::renderer::{CpuRenderer, RasterTarget, RenderCacheStats, RenderRegion};
 
-use super::atlas::{GlyphInstance, GpuAtlas};
+use super::atlas::{GlyphInstance, GlyphVariant, GpuAtlas};
 use super::image::ImagePipeline;
 use super::text::TextPipeline;
 
@@ -353,7 +353,7 @@ impl Default for WgpuOptions {
 pub struct WgpuCapabilities {
     /// Solid-color paths.
     pub solid_paths: bool,
-    /// Solid and gradient path strokes.
+    /// Solid and gradient strokes for paths and text.
     pub strokes: bool,
     /// Linear gradients.
     pub linear_gradients: bool,
@@ -361,7 +361,7 @@ pub struct WgpuCapabilities {
     pub radial_gradients: bool,
     /// Clip paths.
     pub clips: bool,
-    /// Text glyphs drawn from a glyph atlas.
+    /// Text glyph fills and strokes drawn from a glyph atlas.
     pub text_outlines: bool,
     /// Images.
     pub images: bool,
@@ -2930,19 +2930,51 @@ fn text_paint(
     }
 }
 
-fn first_paint_color(paint: &Paint) -> Rgba {
-    match paint {
-        Paint::Color(color) => *color,
-        Paint::LinearGradient(gradient) => gradient
-            .stops
-            .first()
-            .map_or(Rgba::BLACK, |stop| stop.color),
-        Paint::RadialGradient(gradient) => gradient
-            .stops
-            .first()
-            .map_or(Rgba::BLACK, |stop| stop.color),
-        _ => Rgba::BLACK,
+/// Convert a text stroke style from millimeters to font units.
+fn text_stroke_style(
+    style: &StrokeStyle,
+    units_per_em: u16,
+    font_size: f64,
+) -> Option<StrokeStyle> {
+    if units_per_em == 0
+        || !(font_size.is_finite() && font_size > 0.0)
+        || !(style.width.is_finite() && style.width > 1.0e-9)
+    {
+        return None;
     }
+    let scale = f64::from(units_per_em) / font_size;
+    Some(StrokeStyle {
+        width: style.width * scale,
+        cap: style.cap,
+        join: style.join,
+        dash: style.dash.iter().map(|value| *value * scale).collect(),
+        dash_offset: style.dash_offset * scale,
+        miter_limit: style.miter_limit,
+    })
+}
+
+fn stroke_style_hash(style: &StrokeStyle) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u64(style.width.to_bits());
+    style.cap.hash(&mut hasher);
+    style.join.hash(&mut hasher);
+    hasher.write_u64(style.miter_limit.to_bits());
+    hasher.write_u32(u32::try_from(style.dash.len()).unwrap_or(u32::MAX));
+    for value in &style.dash {
+        hasher.write_u64(value.to_bits());
+    }
+    hasher.write_u64(style.dash_offset.to_bits());
+    hasher.finish()
+}
+
+fn text_stroke_style_key(
+    style: &StrokeStyle,
+    units_per_em: u16,
+    font_size: f64,
+) -> Option<(StrokeStyle, u64)> {
+    let style = text_stroke_style(style, units_per_em, font_size)?;
+    let hash = stroke_style_hash(&style);
+    Some((style, hash))
 }
 
 /// Emit atlas-backed glyph quads for one text element.
@@ -2962,14 +2994,14 @@ fn emit_text_instances(
     instances: &mut Vec<GlyphInstance>,
     gradient_stops: &mut Vec<[f32; 4]>,
 ) {
-    let Some(paint) = text
-        .fill
-        .as_ref()
-        .and_then(|fill| text_paint(fill, world, scale, origin_px, opacity, gradient_stops))
-    else {
+    if text.fill.is_none()
+        && text
+            .stroke
+            .as_ref()
+            .is_none_or(|stroke| !(stroke.style.width.is_finite() && stroke.style.width > 1.0e-9))
+    {
         return;
-    };
-    let fill_color = text.fill.as_ref().map_or(Rgba::BLACK, first_paint_color);
+    }
     let font_ptr = Arc::as_ptr(&text.font) as usize;
     let face_index = text.font.face_index();
     let font_key = {
@@ -3035,129 +3067,150 @@ fn emit_text_instances(
     let x_axis = (world.a * factor, world.b * factor);
     let y_axis = (world.c * factor, world.d * factor);
     let font_key = font_key as usize;
-    for glyph in &text.run.glyphs {
-        let Ok(glyph_id) = u16::try_from(glyph.id) else {
-            continue;
-        };
-        let key = (font_key, glyph_id);
-        let glyph_path = {
-            let mut cache = glyph_cache
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(path) = cache.get(key) {
-                path
-            } else {
-                let mut builder = GlyphPathBuilder::default();
-                if face
-                    .outline_glyph(ttf_parser::GlyphId(glyph_id), &mut builder)
-                    .is_none()
-                    || builder.path.is_empty()
+    let fill_paint = text
+        .fill
+        .as_ref()
+        .and_then(|fill| text_paint(fill, world, scale, origin_px, opacity, gradient_stops));
+    let stroke_pass = text.stroke.as_ref().and_then(|stroke| {
+        let (style, hash) = text_stroke_style_key(&stroke.style, units, text.font_size)?;
+        let paint = text_paint(
+            &stroke.paint,
+            world,
+            scale,
+            origin_px,
+            opacity,
+            gradient_stops,
+        )?;
+        Some((paint, style, hash))
+    });
+    if fill_paint.is_none() && stroke_pass.is_none() {
+        return;
+    }
+    let mut emit =
+        |paint: &TextPaint, variant: GlyphVariant, stroke_style: Option<&StrokeStyle>| {
+            for glyph in &text.run.glyphs {
+                let Ok(glyph_id) = u16::try_from(glyph.id) else {
+                    continue;
+                };
+                let key = (font_key, glyph_id);
+                let glyph_path = {
+                    let mut cache = glyph_cache
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if let Some(path) = cache.get(key) {
+                        path
+                    } else {
+                        let mut builder = GlyphPathBuilder::default();
+                        if face
+                            .outline_glyph(ttf_parser::GlyphId(glyph_id), &mut builder)
+                            .is_none()
+                            || builder.path.is_empty()
+                        {
+                            continue;
+                        }
+                        let path = Arc::new(builder.path);
+                        cache.insert(
+                            key,
+                            CachedGlyph {
+                                _font: Arc::clone(&text.font),
+                                path: Arc::clone(&path),
+                            },
+                        );
+                        path
+                    }
+                };
+                let Some(packed) = atlas.glyph(
+                    font_key,
+                    glyph_id,
+                    pixel_size,
+                    variant,
+                    stroke_style,
+                    &glyph_path,
+                    units,
+                ) else {
+                    continue;
+                };
+                if packed.width <= 0.0 || packed.height <= 0.0 {
+                    continue;
+                }
+                let baseline = world.apply(Point::new(glyph.x, glyph.y));
+                let origin_x = baseline.x * scale - origin_px.0
+                    + x_axis.0 * f64::from(packed.left)
+                    + y_axis.0 * f64::from(packed.top);
+                let origin_y = baseline.y * scale - origin_px.1
+                    + x_axis.1 * f64::from(packed.left)
+                    + y_axis.1 * f64::from(packed.top);
+                let x_advance = (
+                    x_axis.0 * f64::from(packed.width),
+                    x_axis.1 * f64::from(packed.width),
+                );
+                let y_advance = (
+                    y_axis.0 * f64::from(packed.height),
+                    y_axis.1 * f64::from(packed.height),
+                );
+                let corners = [
+                    (origin_x, origin_y),
+                    (origin_x + x_advance.0, origin_y + x_advance.1),
+                    (
+                        origin_x + x_advance.0 + y_advance.0,
+                        origin_y + x_advance.1 + y_advance.1,
+                    ),
+                    (origin_x + y_advance.0, origin_y + y_advance.1),
+                ];
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for (x, y) in corners {
+                    min_x = min_x.min(x as f32);
+                    min_y = min_y.min(y as f32);
+                    max_x = max_x.max(x as f32);
+                    max_y = max_y.max(y as f32);
+                }
+                let bounds = [min_x, min_y, max_x, max_y];
+                if !bounds.iter().all(|value| value.is_finite()) || !viewport.intersects(bounds) {
+                    continue;
+                }
+                if let Some(clip) = clip
+                    && intersect_bounds(bounds, clip).is_none()
                 {
                     continue;
                 }
-                let path = Arc::new(builder.path);
-                cache.insert(
-                    key,
-                    CachedGlyph {
-                        _font: Arc::clone(&text.font),
-                        path: Arc::clone(&path),
-                    },
-                );
-                path
+                let instance = GlyphInstance {
+                    origin: [origin_x as f32, origin_y as f32],
+                    x_axis: [x_advance.0 as f32, x_advance.1 as f32],
+                    y_axis: [y_advance.0 as f32, y_advance.1 as f32],
+                    uv0: [packed.u0, packed.v0],
+                    uv1: [packed.u1, packed.v1],
+                    _pad: [0.0; 2],
+                    color: paint.color,
+                    gradient: paint.gradient,
+                    end_color: paint.end_color,
+                    mode: paint.mode,
+                    _pad_a: 0.0,
+                    _pad_b: 0.0,
+                    _pad_c: 0.0,
+                    clip_start: 0,
+                    clip_count: 0,
+                    clip_rule: 0,
+                    _clip_pad: 0,
+                    ellipse: paint.ellipse,
+                    radial_end: paint.radial_end,
+                    atlas_layer: packed.layer,
+                    _atlas_pad: [0; 3],
+                    shading: paint.shading,
+                    stop_start: paint.stop_start,
+                    stop_count: paint.stop_count,
+                    _gradient_pad: [0; 2],
+                };
+                instances.push(instance);
             }
         };
-        let (bold, bold_radius) = match text.stroke.as_ref() {
-            Some(stroke) if matches!(&stroke.paint, Paint::Color(color) if *color == fill_color) => {
-                let radius = stroke.style.width * scale * determinant.sqrt() * 0.5;
-                (true, radius as f32)
-            }
-            _ => (false, 0.0),
-        };
-        let Some(packed) = atlas.glyph(
-            font_key,
-            glyph_id,
-            pixel_size,
-            bold,
-            bold_radius,
-            &glyph_path,
-            units,
-        ) else {
-            continue;
-        };
-        if packed.width <= 0.0 || packed.height <= 0.0 {
-            continue;
-        }
-        let baseline = world.apply(Point::new(glyph.x, glyph.y));
-        let origin_x = baseline.x * scale - origin_px.0
-            + x_axis.0 * f64::from(packed.left)
-            + y_axis.0 * f64::from(packed.top);
-        let origin_y = baseline.y * scale - origin_px.1
-            + x_axis.1 * f64::from(packed.left)
-            + y_axis.1 * f64::from(packed.top);
-        let x_advance = (
-            x_axis.0 * f64::from(packed.width),
-            x_axis.1 * f64::from(packed.width),
-        );
-        let y_advance = (
-            y_axis.0 * f64::from(packed.height),
-            y_axis.1 * f64::from(packed.height),
-        );
-        let corners = [
-            (origin_x, origin_y),
-            (origin_x + x_advance.0, origin_y + x_advance.1),
-            (
-                origin_x + x_advance.0 + y_advance.0,
-                origin_y + x_advance.1 + y_advance.1,
-            ),
-            (origin_x + y_advance.0, origin_y + y_advance.1),
-        ];
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for (x, y) in corners {
-            min_x = min_x.min(x as f32);
-            min_y = min_y.min(y as f32);
-            max_x = max_x.max(x as f32);
-            max_y = max_y.max(y as f32);
-        }
-        let bounds = [min_x, min_y, max_x, max_y];
-        if !bounds.iter().all(|value| value.is_finite()) || !viewport.intersects(bounds) {
-            continue;
-        }
-        if let Some(clip) = clip
-            && intersect_bounds(bounds, clip).is_none()
-        {
-            continue;
-        }
-        let instance = GlyphInstance {
-            origin: [origin_x as f32, origin_y as f32],
-            x_axis: [x_advance.0 as f32, x_advance.1 as f32],
-            y_axis: [y_advance.0 as f32, y_advance.1 as f32],
-            uv0: [packed.u0, packed.v0],
-            uv1: [packed.u1, packed.v1],
-            _pad: [0.0; 2],
-            color: paint.color,
-            gradient: paint.gradient,
-            end_color: paint.end_color,
-            mode: paint.mode,
-            _pad_a: 0.0,
-            _pad_b: 0.0,
-            _pad_c: 0.0,
-            clip_start: 0,
-            clip_count: 0,
-            clip_rule: 0,
-            _clip_pad: 0,
-            ellipse: paint.ellipse,
-            radial_end: paint.radial_end,
-            atlas_layer: packed.layer,
-            _atlas_pad: [0; 3],
-            shading: paint.shading,
-            stop_start: paint.stop_start,
-            stop_count: paint.stop_count,
-            _gradient_pad: [0; 2],
-        };
-        instances.push(instance);
+    if let Some(paint) = &fill_paint {
+        emit(paint, GlyphVariant::Fill, None);
+    }
+    if let Some((paint, style, hash)) = &stroke_pass {
+        emit(paint, GlyphVariant::Stroke(*hash), Some(style));
     }
 }
 
@@ -4286,6 +4339,76 @@ mod tests {
     }
 
     #[test]
+    fn renders_gradient_text_stroke() {
+        let Ok(font_data) = std::fs::read("C:/Windows/Fonts/arial.ttf") else {
+            return;
+        };
+        let font = std::sync::Arc::new(ofdbox_folio_ir::FontAsset::new(
+            std::sync::Arc::from(font_data.into_boxed_slice()),
+            0,
+        ));
+        let mut element = text_element(&font, 'A', 5.0, 20.0);
+        if let Element::Text(text) = &mut element {
+            text.fill = None;
+            text.stroke = Some(ofdbox_folio_ir::StrokePaint {
+                paint: Paint::LinearGradient(LinearGradient {
+                    start: Point::new(5.0, 20.0),
+                    end: Point::new(12.0, 20.0),
+                    stops: vec![
+                        GradientStop {
+                            offset: 0.0,
+                            color: Rgba::from_rgb(255, 0, 0),
+                        },
+                        GradientStop {
+                            offset: 0.5,
+                            color: Rgba::from_rgb(0, 255, 0),
+                        },
+                        GradientStop {
+                            offset: 1.0,
+                            color: Rgba::from_rgb(0, 0, 255),
+                        },
+                    ],
+                    extend: GradientExtend::Pad,
+                    extend_start: true,
+                    extend_end: true,
+                }),
+                style: ofdbox_folio_ir::StrokeStyle {
+                    width: 1.0,
+                    ..Default::default()
+                },
+            });
+        }
+        let scene = Scene {
+            size: Size::new(30.0, 30.0),
+            root: Group {
+                children: vec![element],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let Some((pixels, _, _)) = render_gpu_scene(&scene) else {
+            return;
+        };
+        let mut red = 0;
+        let mut green = 0;
+        let mut blue = 0;
+        for pixel in pixels.chunks(4) {
+            if pixel[0] > 160 && pixel[2] < 100 {
+                red += 1;
+            }
+            if pixel[1] > 160 && pixel[0] < 100 && pixel[2] < 100 {
+                green += 1;
+            }
+            if pixel[2] > 160 && pixel[0] < 100 {
+                blue += 1;
+            }
+        }
+        assert!(red > 5, "expected red text-stroke pixels, got {red}");
+        assert!(green > 5, "expected green text-stroke pixels, got {green}");
+        assert!(blue > 5, "expected blue text-stroke pixels, got {blue}");
+    }
+
+    #[test]
     fn renders_radial_gradient_text() {
         let Ok(font_data) = std::fs::read("C:/Windows/Fonts/arial.ttf") else {
             return;
@@ -4421,7 +4544,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_bold_thickens_glyphs() {
+    fn text_stroke_covers_more_pixels() {
         let Ok(font_data) = std::fs::read("C:/Windows/Fonts/arial.ttf") else {
             return;
         };
@@ -4451,8 +4574,8 @@ mod tests {
                 .count()
         };
         let regular = count(text_element(&font, 'A', 5.0, 20.0));
-        let mut bold = text_element(&font, 'A', 5.0, 20.0);
-        if let Element::Text(text) = &mut bold {
+        let mut stroked = text_element(&font, 'A', 5.0, 20.0);
+        if let Element::Text(text) = &mut stroked {
             text.stroke = Some(ofdbox_folio_ir::StrokePaint {
                 paint: Paint::Color(Rgba::from_rgb(0, 0, 0)),
                 style: ofdbox_folio_ir::StrokeStyle {
@@ -4461,10 +4584,10 @@ mod tests {
                 },
             });
         }
-        let thicker = count(bold);
+        let thicker = count(stroked);
         assert!(
             thicker > regular,
-            "synthetic bold must cover more pixels: {thicker} vs {regular}"
+            "text stroke must cover more pixels: {thicker} vs {regular}"
         );
     }
 
