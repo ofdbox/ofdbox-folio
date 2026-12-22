@@ -9,7 +9,8 @@
 //!
 //! - a preset geometry missing from both the hand-written outlines and the
 //!   ECMA-376 definition table falls back to its bounding rectangle;
-//! - line gradients and pattern fills are ignored;
+//! - line gradients are ignored and pattern fills are approximated by a blended
+//!   solid colour;
 //! - outer shadows are read, and inner shadows, glows, reflections and soft
 //!   edges are approximated as extra composed layers; other effect entries
 //!   are counted and reported.
