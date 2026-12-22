@@ -12,10 +12,10 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AssetId, Element, FixedDocument, FontAsset, GradientExtend, GradientStop, Group, ImageAsset,
-    ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, OutlineItem, Page,
-    Paint, Path, PathElement, PathSegment, Point, RadialGradient, RadialShading, Rgba, Scene,
-    StrokeStyle, TextElement, apply_image_mask, subset_truetype,
+    AnnotationElement, AssetId, Element, FixedDocument, FontAsset, GradientExtend, GradientStop,
+    Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix,
+    OutlineItem, Page, Paint, Path, PathElement, PathSegment, Point, RadialGradient, RadialShading,
+    Rgba, Scene, StrokeStyle, TextElement, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -1244,7 +1244,10 @@ fn collect_images(group: &Group, images: &mut HashMap<AssetId, Arc<ImageAsset>>)
                     .entry(image.image.id())
                     .or_insert_with(|| Arc::clone(&image.image));
             }
-            Element::Path(_) | Element::Text(_) => {}
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                collect_images(&annotation.appearance, images);
+            }
+            Element::Path(_) | Element::Text(_) | Element::Annotation(_) => {}
             _ => {}
         }
     }
@@ -1269,7 +1272,10 @@ fn collect_fonts(
                         .filter_map(|glyph| u16::try_from(glyph.id).ok()),
                 );
             }
-            Element::Path(_) | Element::Image(_) => {}
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                collect_fonts(&annotation.appearance, fonts, glyphs);
+            }
+            Element::Path(_) | Element::Image(_) | Element::Annotation(_) => {}
             _ => {}
         }
     }
@@ -1299,6 +1305,9 @@ fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
             Element::Image(image) => {
                 insert_alpha(alphas, opacity * image.alpha);
             }
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                collect_alphas(&annotation.appearance, opacity, alphas);
+            }
             _ => {}
         }
     }
@@ -1318,6 +1327,9 @@ fn collect_gradients(group: &Group, gradients: &mut HashMap<String, Paint>) {
                 }
             }
             Element::Image(_) | Element::Text(_) => {}
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                collect_gradients(&annotation.appearance, gradients);
+            }
             _ => {}
         }
     }
@@ -1376,9 +1388,22 @@ impl<'a> ContentBuilder<'a> {
                 Element::Path(path) => self.path_element(path, opacity),
                 Element::Image(image) => self.image_element(image, opacity),
                 Element::Text(text) => self.text_element(text, opacity),
+                Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                    self.annotation(annotation, opacity);
+                }
                 _ => {}
             }
         }
+        self.raw("Q\n");
+    }
+
+    fn annotation(&mut self, annotation: &AnnotationElement, opacity: f32) {
+        self.raw("q\n");
+        self.matrix(Matrix::translate(
+            annotation.info.rect.x,
+            annotation.info.rect.y,
+        ));
+        self.group(&annotation.appearance, opacity);
         self.raw("Q\n");
     }
 

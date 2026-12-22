@@ -17,6 +17,7 @@ use crate::geometry::{Matrix, Point, Rect, Rotation, Size};
 use crate::meta::{Metadata, Report};
 use crate::paint::{BlendMode, FillRule, Paint, Rgba, Shadow, StrokePaint};
 use crate::path::Path;
+use crate::source::AnnotationInfo;
 use crate::text::{GlyphRun, TextLayer};
 
 /// A complete fixed-layout document.
@@ -393,6 +394,24 @@ pub enum Element {
     Text(TextElement),
     /// An image.
     Image(ImageElement),
+    /// An annotation and its appearance.
+    Annotation(AnnotationElement),
+}
+
+/// An annotation and the appearance that draws it.
+///
+/// The appearance is in annotation-local coordinates and is positioned by
+/// `info.rect`, whose origin is the annotation's top-left corner in the parent
+/// coordinate system. Annotation metadata is kept separately from the page
+/// content so it can be inspected and written back without flattening.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotationElement {
+    /// Annotation metadata.
+    pub info: AnnotationInfo,
+    /// Appearance drawing, in annotation-local coordinates.
+    pub appearance: Group,
+    /// Format-neutral annotation parameters, in document order.
+    pub parameters: Vec<(String, String)>,
 }
 
 /// A path element.
@@ -568,6 +587,15 @@ fn group_bytes(group: &Group) -> usize {
                     + text.run.clusters.len() * std::mem::size_of::<crate::text::Cluster>()
             }
             Element::Image(_) => std::mem::size_of::<ImageElement>(),
+            Element::Annotation(annotation) => {
+                std::mem::size_of::<AnnotationElement>()
+                    + group_bytes(&annotation.appearance)
+                    + annotation
+                        .parameters
+                        .iter()
+                        .map(|(name, value)| name.len() + value.len())
+                        .sum::<usize>()
+            }
         })
         .sum::<usize>()
 }

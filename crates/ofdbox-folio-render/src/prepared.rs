@@ -1072,6 +1072,11 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
             bounds: text_bounds(text, text.transform.then(transform)),
             shadow: None,
         }),
+        Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+            let transform =
+                Matrix::translate(annotation.info.rect.x, annotation.info.rect.y).then(transform);
+            walk_group(&annotation.appearance, transform, commands);
+        }
         _ => {}
     }
 }

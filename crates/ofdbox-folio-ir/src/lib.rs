@@ -33,10 +33,10 @@ pub use composed::{
     ComposedPage, ComposedShape, ComposedTable, FlowBox, Geometry, Insets, WordArt, WritingMode,
 };
 pub use fixed::{
-    Clip, Destination, Element, EngineInfo, FixedDocument, FontFingerprint, Group, ImageElement,
-    LinkArea, MeshFill, MeshPoint, NativeFill, OutlineItem, Page, PageInfo, PathElement,
-    PatternFill, PatternReflect, Scene, SoftMask, SoftMaskMode, TemplateLayer, TemplateZOrder,
-    TextElement, TilingElement, ValidationError,
+    AnnotationElement, Clip, Destination, Element, EngineInfo, FixedDocument, FontFingerprint,
+    Group, ImageElement, LinkArea, MeshFill, MeshPoint, NativeFill, OutlineItem, Page, PageInfo,
+    PathElement, PatternFill, PatternReflect, Scene, SoftMask, SoftMaskMode, TemplateLayer,
+    TemplateZOrder, TextElement, TilingElement, ValidationError,
 };
 pub use flow::{
     Align, Attachment, Block, Border, BorderStyle, Cell, CellBorders, Column, ColumnWidth, Field,

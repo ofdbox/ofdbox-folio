@@ -574,6 +574,17 @@ fn apply_transform(element: &mut Element, transform: Matrix) {
         Element::Path(path) => path.transform = path.transform.then(transform),
         Element::Text(text) => text.transform = text.transform.then(transform),
         Element::Image(image) => image.transform = image.transform.then(transform),
+        Element::Annotation(annotation) => {
+            let rect = transform.transform_rect(annotation.info.rect);
+            let base = Matrix::translate(-rect.x, -rect.y)
+                .then(transform)
+                .then(Matrix::translate(
+                    annotation.info.rect.x,
+                    annotation.info.rect.y,
+                ));
+            annotation.appearance.transform = annotation.appearance.transform.then(base);
+            annotation.info.rect = rect;
+        }
         _ => {}
     }
 }
@@ -590,6 +601,11 @@ fn rehome_element(store: &mut ResourceStore, element: &mut Element) {
         }
         Element::Image(image) => {
             image.image = rehome_image(store, &image.image);
+        }
+        Element::Annotation(annotation) => {
+            for child in &mut annotation.appearance.children {
+                rehome_element(store, child);
+            }
         }
         Element::Path(_) => {}
         _ => {}
@@ -834,6 +850,14 @@ fn element_bounds(element: &Element) -> Option<Rect> {
         }
         Element::Group(group) => {
             group_bounds(&group.children).map(|bounds| group.transform.transform_rect(bounds))
+        }
+        Element::Annotation(annotation) => {
+            let bounds = group_bounds(&annotation.appearance.children)?;
+            let local = annotation.appearance.transform.transform_rect(bounds);
+            Some(
+                Matrix::translate(annotation.info.rect.x, annotation.info.rect.y)
+                    .transform_rect(local),
+            )
         }
         _ => None,
     }

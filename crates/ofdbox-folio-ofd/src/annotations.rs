@@ -62,15 +62,18 @@ pub(crate) fn read(document: &Loaded<Document>, pages: &[PageEntry]) -> Vec<Anno
 /// Some writers put a template or page-sequence ID in `Annotations/Page/@PageID` while still
 /// naming the annotation file after the real page. Use the `Page_<n>` path segment as a fallback.
 fn page_index_from_path(path: &str, page_count: usize) -> Option<usize> {
+    path_page_number(path).filter(|index| *index < page_count)
+}
+
+pub(crate) fn path_page_number(path: &str) -> Option<usize> {
     path.split('/').find_map(|segment| {
         segment
             .strip_prefix("Page_")
             .and_then(|value| value.parse::<usize>().ok())
-            .filter(|index| *index < page_count)
     })
 }
 
-fn annotation_info(page: usize, annot: &Annot) -> AnnotationInfo {
+pub(crate) fn annotation_info(page: usize, annot: &Annot) -> AnnotationInfo {
     let rect = appearance_rect(annot);
     let mut flags = 0;
     if !annot.visible {
