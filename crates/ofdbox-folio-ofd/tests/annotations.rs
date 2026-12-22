@@ -1,0 +1,137 @@
+//! Reading tests for OFD annotation metadata.
+
+use std::io::{Cursor, Write};
+
+use ofdbox_folio_ir::DocumentSource;
+use ofdbox_folio_ofd::{OfdDocument, OfdReadOptions};
+
+fn ofd_with_annotation(annotation_page_id: &str) -> Vec<u8> {
+    let annotation_index = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Annotations xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Page PageID="{annotation_page_id}"><ofd:FileLoc>Page_0/Annotation.xml</ofd:FileLoc></ofd:Page>
+</ofd:Annotations>"#
+    );
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let entries = [
+        (
+            "OFD.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.0" DocType="OFD">
+  <ofd:DocBody>
+    <ofd:DocInfo><ofd:DocID>annotations</ofd:DocID><ofd:Creator>test</ofd:Creator></ofd:DocInfo>
+    <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#,
+        ),
+        (
+            "Doc_0/Document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData>
+    <ofd:MaxUnitID>50</ofd:MaxUnitID>
+    <ofd:PageArea><ofd:PhysicalBox>0 0 100 100</ofd:PhysicalBox></ofd:PageArea>
+  </ofd:CommonData>
+  <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+  <ofd:Annotations>Annots/Annotations.xml</ofd:Annotations>
+</ofd:Document>"#,
+        ),
+        (
+            "Doc_0/Pages/Page_0/Content.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Area><ofd:PhysicalBox>0 0 100 100</ofd:PhysicalBox></ofd:Area>
+  <ofd:Content><ofd:Layer ID="2"/></ofd:Content>
+</ofd:Page>"#,
+        ),
+        ("Doc_0/Annots/Annotations.xml", annotation_index.as_str()),
+        (
+            "Doc_0/Annots/Page_0/Annotation.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:PageAnnot xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Annot Type="Stamp" ID="42" Creator="Test" LastModDate="2023-06-24 16:32:03" Visible="false" Print="false" NoZoom="true" NoRotate="true" ReadOnly="true" Subtype="SignatureInFile">
+    <ofd:Remark>hello</ofd:Remark>
+    <ofd:Appearance Boundary="10 20 30 40">
+      <ofd:PathObject ID="43" Boundary="0 0 30 40" Fill="true" Stroke="false">
+        <ofd:AbbreviatedData>M 0 0 L 30 0 L 30 40 L 0 40 C</ofd:AbbreviatedData>
+      </ofd:PathObject>
+    </ofd:Appearance>
+  </ofd:Annot>
+  <ofd:Annot Type="Path" ID="44" Creator="" LastModDate="" Visible="true" Print="true" Subtype="None">
+    <ofd:Appearance>
+      <ofd:PathObject ID="45" Boundary="50 60 10 5" Fill="true" Stroke="false">
+        <ofd:AbbreviatedData>M 0 0 L 10 0 L 10 5 L 0 5 C</ofd:AbbreviatedData>
+      </ofd:PathObject>
+      <ofd:PathObject ID="46" Boundary="65 60 5 5" Fill="true" Stroke="false">
+        <ofd:AbbreviatedData>M 0 0 L 5 0 L 5 5 L 0 5 C</ofd:AbbreviatedData>
+      </ofd:PathObject>
+    </ofd:Appearance>
+  </ofd:Annot>
+</ofd:PageAnnot>"#,
+        ),
+    ];
+    for (name, content) in entries {
+        zip.start_file(name, options).expect("zip entry");
+        zip.write_all(content.as_bytes()).expect("zip write");
+    }
+    zip.finish().expect("zip finish").into_inner()
+}
+
+#[test]
+fn reads_annotation_metadata_into_document_info() {
+    let document =
+        OfdDocument::open_bytes(ofd_with_annotation("1"), OfdReadOptions::default()).expect("open");
+    let info = document.info();
+    assert_eq!(info.annotations.len(), 2);
+    let annotation = &info.annotations[0];
+    assert_eq!(annotation.page, Some(0));
+    assert_eq!(annotation.subtype, "Stamp");
+    assert_eq!(
+        annotation.rect,
+        ofdbox_folio_ir::Rect::new(10.0, 20.0, 30.0, 40.0)
+    );
+    assert_eq!(annotation.contents.as_deref(), Some("hello"));
+    assert_eq!(annotation.author.as_deref(), Some("Test"));
+    assert_eq!(annotation.name.as_deref(), Some("42"));
+    assert_eq!(
+        annotation.appearance_state.as_deref(),
+        Some("SignatureInFile")
+    );
+    assert_eq!(annotation.flags, (1 << 1) | (1 << 3) | (1 << 4) | (1 << 6));
+    assert!(annotation.has_appearance);
+    let modified = annotation.modified_at.expect("modified date");
+    assert_eq!((modified.year, modified.month, modified.day), (2023, 6, 24));
+    assert_eq!(
+        (modified.hour, modified.minute, modified.second),
+        (16, 32, 3)
+    );
+
+    let annotation = &info.annotations[1];
+    assert_eq!(annotation.page, Some(0));
+    assert_eq!(annotation.subtype, "Path");
+    assert_eq!(
+        annotation.rect,
+        ofdbox_folio_ir::Rect::new(50.0, 60.0, 20.0, 5.0)
+    );
+    assert_eq!(annotation.author, None);
+    assert_eq!(annotation.name.as_deref(), Some("44"));
+    assert_eq!(annotation.appearance_state.as_deref(), Some("None"));
+    assert_eq!(annotation.flags, (1 << 2) | (1 << 6));
+    assert!(annotation.has_appearance);
+    assert!(annotation.modified_at.is_none());
+    assert_eq!(annotation.additional_actions, Vec::<String>::new());
+}
+
+#[test]
+fn falls_back_to_page_number_when_annotation_page_id_does_not_match() {
+    let document = OfdDocument::open_bytes(
+        ofd_with_annotation("missing-page-id"),
+        OfdReadOptions::default(),
+    )
+    .expect("open");
+    let info = document.info();
+    assert_eq!(info.annotations.len(), 2);
+    assert_eq!(info.annotations[0].page, Some(0));
+    assert_eq!(info.annotations[1].page, Some(0));
+}

@@ -9,6 +9,7 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod annotations;
 mod attachments;
 mod frontend;
 mod image;
@@ -201,6 +202,7 @@ impl OfdDocument {
         let pages = document.data.pages.pages.clone();
         let page_count = pages.len();
         let attachments = attachments::read(document.context(), &document.data);
+        let annotations = annotations::read(&document, &pages);
         let info = DocumentInfo {
             format: SourceFormat::Ofd,
             metadata: Metadata::default(),
@@ -211,7 +213,7 @@ impl OfdDocument {
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
-            annotations: Vec::new(),
+            annotations,
             acroform: ofdbox_folio_ir::AcroFormInfo::default(),
         };
         Ok(Self {

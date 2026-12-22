@@ -40,6 +40,8 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
   Fixed IR group carries that native metadata; other pattern-like approximations remain vector
   fallbacks.
 - Group transparency is distributed to the alpha of child element colors, so independent layer semantics are not preserved.
+- OFD annotation metadata is exposed through `DocumentInfo`; annotation appearances are still
+  flattened into page content, and annotations are not yet written back.
 
 ## See Also
 
