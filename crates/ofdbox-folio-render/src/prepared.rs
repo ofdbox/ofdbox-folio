@@ -852,7 +852,11 @@ pub struct PageSnapshot {
 impl PageSnapshot {
     /// Builds a snapshot, consuming the page so parser-owned state cannot cross threads.
     pub fn from_page(page: Page) -> Self {
-        let plan = Arc::new(RenderPlan::from_scene(&page.content));
+        let plan = if page.templates.is_empty() {
+            Arc::new(RenderPlan::from_scene(&page.content))
+        } else {
+            Arc::new(RenderPlan::from_scene(&page.composed_scene()))
+        };
         Self {
             info: page.info,
             plan,
@@ -864,9 +868,14 @@ impl PageSnapshot {
 
     /// Builds a snapshot from a borrowed page.
     pub fn from_page_ref(page: &Page) -> Self {
+        let plan = if page.templates.is_empty() {
+            Arc::new(RenderPlan::from_scene(&page.content))
+        } else {
+            Arc::new(RenderPlan::from_scene(&page.composed_scene()))
+        };
         Self {
             info: page.info.clone(),
-            plan: Arc::new(RenderPlan::from_scene(&page.content)),
+            plan,
             text: Arc::new(page.text.clone()),
             links: page.links.clone().into(),
             diagnostics: page.content.diagnostics.clone(),
@@ -1344,6 +1353,21 @@ mod tests {
         assert_eq!(snapshot.plan.commands.len(), 1);
         assert!(snapshot.plan.bounds.is_some());
         assert!(snapshot.text.items.is_empty());
+    }
+
+    #[test]
+    fn page_snapshot_includes_template_layers() {
+        use ofdbox_folio_ir::{TemplateId, TemplateLayer, TemplateZOrder};
+
+        let mut page = Page::new(PageInfo::default(), scene(vec![path_element(0.0)]));
+        page.templates.push(Arc::new(TemplateLayer {
+            id: TemplateId::new(1),
+            name: None,
+            z_order: TemplateZOrder::Background,
+            scene: scene(vec![path_element(5.0)]),
+        }));
+        let snapshot = PageSnapshot::from_page(page);
+        assert_eq!(snapshot.plan.commands.len(), 2);
     }
 
     #[test]

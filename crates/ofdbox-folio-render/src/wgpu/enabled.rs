@@ -1220,7 +1220,11 @@ impl WgpuBackend {
         page: &ofdbox_folio_ir::Page,
         target: &WgpuTarget,
     ) -> Result<(), RenderError> {
-        self.render_to_target(&page.content, target)
+        if page.templates.is_empty() {
+            self.render_to_target(&page.content, target)
+        } else {
+            self.render_to_target(&page.composed_scene(), target)
+        }
     }
 
     /// Renders one region of a Fixed IR page into an offscreen tile.
@@ -1230,7 +1234,11 @@ impl WgpuBackend {
         target: &WgpuTarget,
         origin_px: (f64, f64),
     ) -> Result<(), RenderError> {
-        self.render_region(&page.content, target, origin_px)
+        if page.templates.is_empty() {
+            self.render_region(&page.content, target, origin_px)
+        } else {
+            self.render_region(&page.composed_scene(), target, origin_px)
+        }
     }
 
     /// Renders the given region of a scene into an offscreen texture.
