@@ -4,6 +4,37 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-22
+
+### Added
+
+- **IR**: `RadialShading` exposes an OFD radial gradient's allowed circular
+  parameter range and its `Repeat`/`Reflect` color-cycle frequency. It is exported
+  from `ofdbox-folio-ir` and stored in the new `RadialGradient::shading` field.
+- **Images**: `ImageFormat::Jpeg2000` and header-based JPEG 2000 detection.
+- **PDF**: JPEG 2000 images are passed through to PDF readers that support them.
+
+### Changed
+
+- `LinearGradient` and `RadialGradient` gained `extend_start` and `extend_end`;
+  `RadialGradient` also gained `shading`. Struct literals need the new fields.
+- OFD `Extend` is applied independently of `MapType`, and non-Direct gradient
+  fills are clipped to their allowed extension region.
+- `RadialGradient` values that produce a repeated/reflected color cycle now use
+  the circle-family parameter rather than rescaled geometry for color selection.
+
+### Fixed
+
+- **OFD**: radial gradients select the largest valid root inside the `Extend`
+  interval, matching Suwell for Direct, Repeat and Reflect fills. The
+  `Eccentricity=1.0` panel is omitted because it is outside the OFD range.
+- **PDF**: radial gradients carry finite parameter ranges and `Repeat`/`Reflect`
+  color cycles into Type 4 shadings, and apply the eccentricity transform to the
+  shading coordinate system. Foxit and Suwell now match the OFD rendering.
+- **OFD/PDF/images**: page boxes honor `ApplicationBox`; CMYK JPEG and JPEG 2000
+  decoding, JPEG 2000 PDF output, GIF metadata, and redundant whole-image clip
+  rectangles were corrected.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added
