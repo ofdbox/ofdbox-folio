@@ -3853,6 +3853,7 @@ mod tests {
                 extend_end: true,
                 eccentricity: 0.8,
                 angle: 30.0,
+                shading: None,
             }));
         }
         let mut root = Group::default();

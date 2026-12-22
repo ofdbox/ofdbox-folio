@@ -18,7 +18,7 @@ use ofdbox_core::model::document::{Document, PageZOrder};
 use ofdbox_core::model::page::{
     Cap, ClipContent, Color, ColorKind, CompositeObject, GraphicObject, GraphicUnit, ImageObject,
     Join, MapType, Page as PageModel, PageContent, PathObject, PathRule, Pattern, PatternReflect,
-    PatternRelativeTo, ShdSegment, Template, TemplateZOrder, TextObject,
+    PatternRelativeTo, RadialShd, ShdSegment, Template, TemplateZOrder, TextObject,
 };
 use ofdbox_core::model::res::{Charset, CompositeGraphicUnit, DrawParam, Res};
 use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
@@ -27,8 +27,8 @@ use ofdbox_folio_ir::{
     FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
     ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, NativeFill, Page, PageInfo, Paint,
     Path, PathElement, PathSegment, PatternFill, PatternReflect as IrPatternReflect, Point,
-    RadialGradient, Rect, Rgba, Rotation, Scene, Size, StrokePaint, StrokeStyle, TextElement,
-    TextItem, TextLayer, TextLine, detect_image_format, image_dimensions,
+    RadialGradient, RadialShading, Rect, Rgba, Rotation, Scene, Size, StrokePaint, StrokeStyle,
+    TextElement, TextItem, TextLayer, TextLine, detect_image_format, image_dimensions,
 };
 
 use crate::OfdError;
@@ -955,7 +955,9 @@ impl Builder<'_> {
             return Some(Element::Group(group));
         }
         let gradient_clip = if fill_paint.is_some() {
-            fill_color.as_ref().and_then(gradient_fill_clip)
+            fill_color
+                .as_ref()
+                .and_then(|color| gradient_fill_clip(color, boundary))
         } else {
             None
         };
@@ -1974,21 +1976,25 @@ impl Builder<'_> {
             ColorKind::RadialShd(shd) => {
                 let start_center = point_from_pos(shd.start_point);
                 let end_center = point_from_pos(shd.end_point);
-                let start_radius = shd.start_radius;
-                let end_radius = shd.end_radius;
-                let (start_center, end_center) =
-                    gradient_axis(start_center, end_center, &shd.map_type, shd.map_unit);
+                let (parameter_start, parameter_end) = radial_parameter_range(shd);
+                let color_frequency =
+                    radial_color_frequency(&shd.map_type, shd.map_unit, start_center, end_center);
                 Some(Paint::RadialGradient(RadialGradient {
                     start_center,
-                    start_radius,
+                    start_radius: shd.start_radius,
                     end_center,
-                    end_radius,
+                    end_radius: shd.end_radius,
                     stops: self.gradient_stops(&shd.segments, color.alpha),
                     extend: gradient_extend(&shd.map_type),
                     extend_start: shd.extend & 1 != 0,
                     extend_end: shd.extend & 2 != 0,
                     eccentricity: shd.eccentricity,
                     angle: shd.angle,
+                    shading: Some(RadialShading {
+                        parameter_start,
+                        parameter_end,
+                        color_frequency,
+                    }),
                 }))
             }
             other => {
@@ -2660,9 +2666,57 @@ fn gradient_axis(
     (start, Point::new(start.x + dx * unit, start.y + dy * unit))
 }
 
+/// Parameter interval of the circle family that the OFD `Extend` flags allow.
+/// Radius zero is the natural end of a one-sided extension when the radii
+/// shrink in that direction.
+fn radial_parameter_range(shd: &RadialShd) -> (f64, f64) {
+    let start_radius = shd.start_radius.max(0.0);
+    let end_radius = shd.end_radius.max(0.0);
+    let delta = end_radius - start_radius;
+    let mut low = 0.0;
+    let mut high = 1.0;
+    if shd.extend & 1 != 0 {
+        low = if delta > 0.0 {
+            -start_radius / delta
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if shd.extend & 2 != 0 {
+        high = if delta < 0.0 {
+            -start_radius / delta
+        } else {
+            f64::INFINITY
+        };
+    }
+    (low, high)
+}
+
+/// Color-cycle frequency per unit circle-family parameter. One interval along
+/// the center line has the length of `MapUnit` (the center-line length by
+/// default).
+fn radial_color_frequency(
+    map_type: &MapType,
+    map_unit: Option<f64>,
+    start: Point,
+    end: Point,
+) -> f64 {
+    if gradient_extend(map_type) == GradientExtend::Pad {
+        return 1.0;
+    }
+    let length = distance(start, end);
+    let unit = map_unit
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(length);
+    if length <= f64::EPSILON || !unit.is_finite() || unit <= 0.0 {
+        return 1.0;
+    }
+    length / unit
+}
+
 /// OFD `Extend` controls where a gradient may paint, independently of `MapType`.
 /// Returns a clipping path that restricts the fill to the area the gradient covers.
-fn gradient_fill_clip(color: &Color) -> Option<Path> {
+fn gradient_fill_clip(color: &Color, boundary: &Rect) -> Option<Path> {
     match &color.kind {
         ColorKind::AxialShd(shd) => {
             let extend = shd.extend;
@@ -2673,20 +2727,7 @@ fn gradient_fill_clip(color: &Color) -> Option<Path> {
             let end = point_from_pos(shd.end_point);
             axial_clip_path(start, end, extend)
         }
-        ColorKind::RadialShd(shd) => {
-            let extend = shd.extend;
-            if extend == 3 {
-                return None;
-            }
-            let start = point_from_pos(shd.start_point);
-            let end = point_from_pos(shd.end_point);
-            let start_radius = shd.start_radius;
-            let end_radius = shd.end_radius;
-            let eccentricity = shd.eccentricity.clamp(0.0, 0.999);
-            let ratio = (1.0 - eccentricity * eccentricity).max(1e-4).sqrt();
-            let angle = shd.angle;
-            radial_clip_path(start, start_radius, end, end_radius, ratio, angle, extend)
-        }
+        ColorKind::RadialShd(shd) => radial_support_clip(shd, boundary),
         _ => None,
     }
 }
@@ -2735,84 +2776,288 @@ fn axial_clip_path(start: Point, end: Point, extend: i32) -> Option<Path> {
     Some(path)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn radial_clip_path(
-    start: Point,
-    start_radius: f64,
-    end: Point,
-    end_radius: f64,
-    ratio: f64,
-    angle: f64,
-    extend: i32,
-) -> Option<Path> {
-    let end_rx = end_radius.max(0.0);
-    let end_ry = (end_radius * ratio).max(0.0);
-    let start_rx = start_radius.max(0.0);
-    let start_ry = (start_radius * ratio).max(0.0);
-    match extend {
-        0 => {
-            if end_rx <= 0.0 || end_ry <= 0.0 {
-                return Some(Path::new());
-            }
-            let mut path = ellipse_path(end, end_rx, end_ry, angle, false);
-            if start_rx > 0.0 && start_ry > 0.0 {
-                append_ellipse(&mut path, start, start_rx, start_ry, angle, true);
-            }
-            Some(path)
-        }
-        1 => {
-            if end_rx <= 0.0 || end_ry <= 0.0 {
-                return Some(Path::new());
-            }
-            Some(ellipse_path(end, end_rx, end_ry, angle, false))
-        }
-        2 => {
-            if start_rx <= 0.0 || start_ry <= 0.0 {
-                // When the start radius is 0, "outside the start ellipse" is the whole plane.
-                return None;
-            }
-            const BIG: f64 = 1.0e5;
-            let mut path = Path::new();
-            path.move_to(Point::new(start.x - BIG, start.y - BIG));
-            path.line_to(Point::new(start.x + BIG, start.y - BIG));
-            path.line_to(Point::new(start.x + BIG, start.y + BIG));
-            path.line_to(Point::new(start.x - BIG, start.y + BIG));
-            path.close();
-            append_ellipse(&mut path, start, start_rx, start_ry, angle, true);
-            Some(path)
-        }
-        _ => None,
+/// Build the support region of a radial shading. The filled region bounded by
+/// the endpoint ellipses at parameters t0 and t1 is the convex hull of the two
+/// ellipses minus the intersection of their interiors. Extend moves those
+/// parameters beyond the nominal [0, 1] interval.
+fn radial_support_clip(shd: &RadialShd, boundary: &Rect) -> Option<Path> {
+    let local = Rect::new(0.0, 0.0, boundary.width, boundary.height);
+    if !local.width.is_finite()
+        || !local.height.is_finite()
+        || local.width <= 0.0
+        || local.height <= 0.0
+    {
+        return None;
     }
+    let start_radius = shd.start_radius.max(0.0);
+    let end_radius = shd.end_radius.max(0.0);
+    let dr = end_radius - start_radius;
+    let mut low = 0.0;
+    let mut high = 1.0;
+    let mut low_infinite = false;
+    let mut high_infinite = false;
+    if shd.extend & 1 != 0 {
+        if dr > 0.0 {
+            low = -start_radius / dr;
+        } else {
+            low_infinite = true;
+        }
+    }
+    if shd.extend & 2 != 0 {
+        if dr < 0.0 {
+            high = -start_radius / dr;
+        } else {
+            high_infinite = true;
+        }
+    }
+    let eccentricity = shd.eccentricity.clamp(0.0, 0.999);
+    let ratio = (1.0 - eccentricity * eccentricity).max(1e-4).sqrt();
+    let angle = shd.angle;
+    let local_area = local.width * local.height;
+    let mut far = 1.0;
+    let mut previous_area: Option<f64> = None;
+    let mut last_support = Path::new();
+    const MAX_GROWTH_STEPS: usize = 24;
+    for _ in 0..=MAX_GROWTH_STEPS {
+        let low_t = if low_infinite { -far } else { low };
+        let high_t = if high_infinite { 1.0 + far } else { high };
+        let (points, hole) = radial_support_polygons(shd, low_t, high_t, ratio, angle);
+        let clipped = clip_polygon_to_rect(convex_hull(points), local);
+        let clipped_hole = clip_polygon_to_rect(hole, local);
+        let area = (polygon_area(&clipped) - polygon_area(&clipped_hole))
+            .abs()
+            .min(local_area);
+        if area >= local_area * (1.0 - 1.0e-9) {
+            return None;
+        }
+        let support = radial_support_path(&clipped, &clipped_hole);
+        if !low_infinite && !high_infinite {
+            return Some(support);
+        }
+        if let Some(previous) = previous_area
+            && (previous - area).abs() <= local_area * 1.0e-6
+        {
+            return Some(support);
+        }
+        previous_area = Some(area);
+        last_support = support;
+        far *= 2.0;
+    }
+    Some(last_support)
 }
 
-fn ellipse_path(center: Point, rx: f64, ry: f64, angle: f64, reverse: bool) -> Path {
-    let mut path = Path::new();
-    append_ellipse(&mut path, center, rx, ry, angle, reverse);
+fn radial_support_polygons(
+    shd: &RadialShd,
+    low_t: f64,
+    high_t: f64,
+    ratio: f64,
+    angle: f64,
+) -> (Vec<Point>, Vec<Point>) {
+    let low = radial_ellipse_points(shd, low_t, ratio, angle);
+    let high = radial_ellipse_points(shd, high_t, ratio, angle);
+    let low_hull = convex_hull(low.clone());
+    let high_hull = convex_hull(high.clone());
+    let mut combined = low;
+    combined.extend(high);
+    let outer = convex_hull(combined);
+    let hole = intersect_convex_polygons(low_hull, high_hull);
+    (outer, hole)
+}
+
+fn radial_ellipse_points(shd: &RadialShd, t: f64, ratio: f64, angle: f64) -> Vec<Point> {
+    const ELLIPSE_SAMPLES: usize = 128;
+    let start = point_from_pos(shd.start_point);
+    let end = point_from_pos(shd.end_point);
+    let start_radius = shd.start_radius.max(0.0);
+    let end_radius = shd.end_radius.max(0.0);
+    let dr = end_radius - start_radius;
+    let center = Point::new(
+        start.x + (end.x - start.x) * t,
+        start.y + (end.y - start.y) * t,
+    );
+    let radius = start_radius + dr * t;
+    if radius <= 0.0 {
+        return vec![center];
+    }
+    let (sin_a, cos_a) = angle.to_radians().sin_cos();
+    let mut points = Vec::with_capacity(ELLIPSE_SAMPLES);
+    for step in 0..ELLIPSE_SAMPLES {
+        let theta = std::f64::consts::TAU * step as f64 / ELLIPSE_SAMPLES as f64;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let x = radius * cos_t;
+        let y = radius * ratio * sin_t;
+        points.push(Point::new(
+            center.x + cos_a * x - sin_a * y,
+            center.y + sin_a * x + cos_a * y,
+        ));
+    }
+    points
+}
+
+fn radial_support_path(outer: &[Point], hole: &[Point]) -> Path {
+    let mut path = polygon_path(outer);
+    if outer.len() < 3 || hole.len() < 3 {
+        return path;
+    }
+    let mut reversed = hole.to_vec();
+    reversed.reverse();
+    path.move_to(reversed[0]);
+    for point in &reversed[1..] {
+        path.line_to(*point);
+    }
+    path.close();
     path
 }
 
-fn append_ellipse(path: &mut Path, center: Point, rx: f64, ry: f64, angle: f64, reverse: bool) {
-    const STEPS: usize = 64;
-    let (sin_a, cos_a) = angle.to_radians().sin_cos();
-    for step in 0..=STEPS {
-        let mut t = std::f64::consts::TAU * step as f64 / STEPS as f64;
-        if reverse {
-            t = -t;
-        }
-        let (sin_t, cos_t) = t.sin_cos();
-        let x = rx * cos_t;
-        let y = ry * sin_t;
-        let point = Point::new(
-            center.x + cos_a * x - sin_a * y,
-            center.y + sin_a * x + cos_a * y,
+fn intersect_convex_polygons(subject: Vec<Point>, clip: Vec<Point>) -> Vec<Point> {
+    if subject.len() < 3 || clip.len() < 3 {
+        return Vec::new();
+    }
+    let mut output = subject;
+    for index in 0..clip.len() {
+        let a = clip[index];
+        let b = clip[(index + 1) % clip.len()];
+        output = clip_half_plane(
+            output,
+            |point| cross(a, b, point) >= -1.0e-9,
+            |p, q| segment_line_intersection(p, q, a, b),
         );
-        if step == 0 {
-            path.move_to(point);
-        } else {
-            path.line_to(point);
+        if output.len() < 3 {
+            return Vec::new();
         }
     }
+    output
+}
+
+fn segment_line_intersection(p: Point, q: Point, a: Point, b: Point) -> Point {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let denominator = (q.x - p.x) * dy - (q.y - p.y) * dx;
+    if denominator.abs() <= f64::EPSILON {
+        return p;
+    }
+    let t = ((a.x - p.x) * dy - (a.y - p.y) * dx) / denominator;
+    Point::new(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t)
+}
+
+fn convex_hull(mut points: Vec<Point>) -> Vec<Point> {
+    const EPSILON: f64 = 1.0e-9;
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    points.dedup_by(|a, b| (a.x - b.x).abs() <= EPSILON && (a.y - b.y).abs() <= EPSILON);
+    if points.len() <= 2 {
+        return points;
+    }
+    let mut lower: Vec<Point> = Vec::with_capacity(points.len());
+    for point in &points {
+        while lower.len() >= 2
+            && cross(lower[lower.len() - 2], *lower.last().unwrap(), *point) <= 0.0
+        {
+            lower.pop();
+        }
+        lower.push(*point);
+    }
+    let mut upper: Vec<Point> = Vec::with_capacity(points.len());
+    for point in points.iter().rev() {
+        while upper.len() >= 2
+            && cross(upper[upper.len() - 2], *upper.last().unwrap(), *point) <= 0.0
+        {
+            upper.pop();
+        }
+        upper.push(*point);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn cross(origin: Point, a: Point, b: Point) -> f64 {
+    (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x)
+}
+
+fn clip_polygon_to_rect(points: Vec<Point>, rect: Rect) -> Vec<Point> {
+    if points.len() < 3 {
+        return Vec::new();
+    }
+    let left = rect.x;
+    let right = rect.x + rect.width;
+    let top = rect.y;
+    let bottom = rect.y + rect.height;
+    let at_x = |a: Point, b: Point, x: f64| {
+        let dx = b.x - a.x;
+        if dx.abs() <= f64::EPSILON {
+            Point::new(x, a.y)
+        } else {
+            let t = (x - a.x) / dx;
+            Point::new(x, a.y + (b.y - a.y) * t)
+        }
+    };
+    let at_y = |a: Point, b: Point, y: f64| {
+        let dy = b.y - a.y;
+        if dy.abs() <= f64::EPSILON {
+            Point::new(a.x, y)
+        } else {
+            let t = (y - a.y) / dy;
+            Point::new(a.x + (b.x - a.x) * t, y)
+        }
+    };
+    let points = clip_half_plane(points, |p| p.x >= left, |a, b| at_x(a, b, left));
+    let points = clip_half_plane(points, |p| p.x <= right, |a, b| at_x(a, b, right));
+    let points = clip_half_plane(points, |p| p.y >= top, |a, b| at_y(a, b, top));
+    clip_half_plane(points, |p| p.y <= bottom, |a, b| at_y(a, b, bottom))
+}
+
+fn clip_half_plane(
+    points: Vec<Point>,
+    inside: impl Fn(Point) -> bool,
+    intersect: impl Fn(Point, Point) -> Point,
+) -> Vec<Point> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let mut output = Vec::with_capacity(points.len() + 1);
+    let mut previous = *points.last().unwrap();
+    let mut previous_inside = inside(previous);
+    for current in points {
+        let current_inside = inside(current);
+        if current_inside {
+            if !previous_inside {
+                output.push(intersect(previous, current));
+            }
+            output.push(current);
+        } else if previous_inside {
+            output.push(intersect(previous, current));
+        }
+        previous = current;
+        previous_inside = current_inside;
+    }
+    output
+}
+
+fn polygon_area(points: &[Point]) -> f64 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    let mut twice_area = 0.0;
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        twice_area += a.x * b.y - a.y * b.x;
+    }
+    twice_area * 0.5
+}
+
+fn polygon_path(points: &[Point]) -> Path {
+    let mut path = Path::new();
+    if points.len() < 3 {
+        return path;
+    }
+    path.move_to(points[0]);
+    for point in &points[1..] {
+        path.line_to(*point);
+    }
     path.close();
+    path
 }
 
 fn distribute_stops(mut stops: Vec<GradientStop>) -> Vec<GradientStop> {
@@ -3090,7 +3335,7 @@ mod tests {
     };
     use ofdbox_core::model::definition::{DeltaArray, StArray, StPos};
     use ofdbox_core::model::page::{
-        AxialShd, CgTransform, Color, ColorKind, MapType, TextCode, TextObject,
+        AxialShd, CgTransform, Color, ColorKind, MapType, RadialShd, TextCode, TextObject,
     };
     use ofdbox_folio_ir::{
         GradientExtend, GradientStop, ImageFormat, Matrix, PathSegment, Point, Rect, Rgba,
@@ -3266,10 +3511,68 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let clip = gradient_fill_clip(&color).expect("repeat gradient must be clipped");
+        let clip = gradient_fill_clip(&color, &Rect::new(0.0, 0.0, 100.0, 40.0))
+            .expect("repeat gradient must be clipped");
         let bounds = clip.bounds().expect("clip bounds");
         assert_eq!(bounds.x, 0.0);
         assert_eq!(bounds.width, 100.0);
+    }
+
+    #[test]
+    fn radial_extend_zero_subtracts_endpoint_intersection() {
+        let color = Color {
+            value: None,
+            index: None,
+            color_space: None,
+            alpha: 255,
+            kind: ColorKind::RadialShd(RadialShd {
+                map_type: MapType::Reflect,
+                map_unit: Some(3.0),
+                eccentricity: 0.0,
+                angle: 0.0,
+                start_point: StPos { x: 20.0, y: 29.0 },
+                start_radius: 8.0,
+                end_point: StPos { x: 33.0, y: 29.0 },
+                end_radius: 12.0,
+                extend: 0,
+                ..Default::default()
+            }),
+        };
+        let clip = gradient_fill_clip(&color, &Rect::new(0.0, 0.0, 66.0, 58.0))
+            .expect("radial gradient must be clipped");
+        let moves = clip
+            .segments()
+            .iter()
+            .filter(|segment| matches!(segment, PathSegment::MoveTo(_)))
+            .count();
+        assert_eq!(moves, 2);
+    }
+
+    #[test]
+    fn radial_extend_one_includes_start_extension() {
+        let color = Color {
+            value: None,
+            index: None,
+            color_space: None,
+            alpha: 255,
+            kind: ColorKind::RadialShd(RadialShd {
+                map_type: MapType::Repeat,
+                map_unit: Some(3.0),
+                eccentricity: 0.0,
+                angle: 0.0,
+                start_point: StPos { x: 20.0, y: 29.0 },
+                start_radius: 8.0,
+                end_point: StPos { x: 33.0, y: 29.0 },
+                end_radius: 12.0,
+                extend: 1,
+                ..Default::default()
+            }),
+        };
+        let clip = gradient_fill_clip(&color, &Rect::new(0.0, 0.0, 66.0, 58.0))
+            .expect("radial gradient must be clipped");
+        let bounds = clip.bounds().expect("clip bounds");
+        assert!(bounds.x < 0.01, "extension must reach the path boundary");
+        assert!((bounds.width - 45.0).abs() < 0.1);
     }
 
     #[test]

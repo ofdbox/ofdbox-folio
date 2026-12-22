@@ -203,6 +203,23 @@ pub struct LinearGradient {
     pub extend_end: bool,
 }
 
+/// Explicit parameterization of a two-point radial shading.
+///
+/// A point can lie on two members of the interpolated circle family. The
+/// parameter interval selects which members are painted; the highest valid
+/// parameter wins, matching the order in which a sweep of hollow circles is
+/// drawn. `color_frequency` is the number of color cycles per unit parameter
+/// for Repeat/Reflect mappings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadialShading {
+    /// Lowest allowed circle-family parameter.
+    pub parameter_start: f64,
+    /// Highest allowed circle-family parameter.
+    pub parameter_end: f64,
+    /// Number of base color cycles per unit parameter for Repeat/Reflect.
+    pub color_frequency: f64,
+}
+
 /// A radial gradient, supporting the two-point conical form and elliptical squash.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RadialGradient {
@@ -226,6 +243,9 @@ pub struct RadialGradient {
     pub eccentricity: f64,
     /// Angle between the ellipse major axis and the positive X axis, in degrees.
     pub angle: f64,
+    /// Optional explicit radial parameterization for renderers that can select
+    /// the correct root of the circle-family equation.
+    pub shading: Option<RadialShading>,
 }
 
 /// Blend mode used when compositing a group or painted element onto its backdrop.

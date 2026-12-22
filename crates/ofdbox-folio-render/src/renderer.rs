@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment,
-    RadialGradient, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint, StrokeStyle, TextElement,
-    apply_image_effects,
+    RadialGradient, RadialShading, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
+    StrokeStyle, TextElement, apply_image_effects,
 };
 use vello_cpu::filter_effects::{Filter, FilterFunction};
 use vello_cpu::kurbo::{
@@ -933,6 +933,10 @@ impl CpuRenderer {
         let transform = element.transform.then(parent);
         if let Some(paint) = &element.fill {
             if let Paint::RadialGradient(radial) = paint
+                && radial.shading.is_some()
+            {
+                draw_radial_shading(context, radial, &path, transform, element.rule);
+            } else if let Paint::RadialGradient(radial) = paint
                 && let Some(ellipse) = ellipse_transform(radial)
                 && let Some(inverse) = ellipse.invert()
             {
@@ -1277,6 +1281,214 @@ fn gradient_radial_transformed(radial: &RadialGradient, transform: Matrix) -> Gr
     value.extend = extend(radial.extend);
     value.stops = stops(&radial.stops);
     value
+}
+
+/// Renders a radial shading whose allowed circle-family parameter interval and
+/// color-cycle frequency are explicit. The backend's peniko gradient selects a
+/// root of the circle equation without knowing the OFD Extend interval, so this
+/// path evaluates the quadratic per pixel and keeps the largest allowed root.
+fn draw_radial_shading(
+    context: &mut RenderContext,
+    radial: &RadialGradient,
+    path: &BezPath,
+    transform: Matrix,
+    fill_rule: FillRule,
+) {
+    let Some(shading) = radial.shading.as_ref() else {
+        return;
+    };
+    let bounds = path.control_box();
+    let width = bounds.width();
+    let height = bounds.height();
+    if !(width.is_finite()
+        && height.is_finite()
+        && width > 0.0
+        && height > 0.0
+        && transform.a.is_finite()
+        && transform.b.is_finite()
+        && transform.c.is_finite()
+        && transform.d.is_finite())
+    {
+        return;
+    }
+    let scale = (transform.a * transform.a + transform.b * transform.b)
+        .sqrt()
+        .max((transform.c * transform.c + transform.d * transform.d).sqrt());
+    if !scale.is_finite() || scale <= 1.0e-6 {
+        return;
+    }
+    const MAX_IMAGE_DIMENSION: f64 = 4096.0;
+    let mut scale = scale;
+    let mut pixel_width = (width * scale).ceil().max(1.0);
+    let mut pixel_height = (height * scale).ceil().max(1.0);
+    let largest = pixel_width.max(pixel_height);
+    if largest > MAX_IMAGE_DIMENSION {
+        scale *= MAX_IMAGE_DIMENSION / largest;
+        pixel_width = (width * scale).ceil().max(1.0);
+        pixel_height = (height * scale).ceil().max(1.0);
+    }
+    let pixel_width = pixel_width as usize;
+    let pixel_height = pixel_height as usize;
+    if pixel_width == 0
+        || pixel_height == 0
+        || pixel_width > usize::from(u16::MAX)
+        || pixel_height > usize::from(u16::MAX)
+    {
+        return;
+    }
+    let pixel_scale_x = pixel_width as f64 / width;
+    let pixel_scale_y = pixel_height as f64 / height;
+    let mut pixmap = Pixmap::new(pixel_width as u16, pixel_height as u16);
+    for (index, pixel) in pixmap.data_mut().iter_mut().enumerate() {
+        let x = index % pixel_width;
+        let y = index / pixel_width;
+        let point = Point::new(
+            bounds.x0 + (x as f64 + 0.5) / pixel_scale_x,
+            bounds.y0 + (y as f64 + 0.5) / pixel_scale_y,
+        );
+        if let Some(color) = radial_pixel_color(
+            radial,
+            shading,
+            ofdbox_folio_ir::Point::new(point.x, point.y),
+        ) {
+            let alpha = u32::from(color.a);
+            if alpha != 0 {
+                pixel.r = ((u32::from(color.r) * alpha + 127) / 255) as u8;
+                pixel.g = ((u32::from(color.g) * alpha + 127) / 255) as u8;
+                pixel.b = ((u32::from(color.b) * alpha + 127) / 255) as u8;
+                pixel.a = color.a;
+            }
+        }
+    }
+    context.set_transform(affine(transform));
+    context.set_fill_rule(rule(fill_rule));
+    context.set_paint_transform(
+        Affine::translate((bounds.x0, bounds.y0))
+            .then_scale_non_uniform(width / pixel_width as f64, height / pixel_height as f64),
+    );
+    context.set_paint(Brush::Image(ImageBrush {
+        image: ImageSource::Pixmap(Arc::new(pixmap)),
+        sampler: ImageSampler {
+            alpha: 1.0,
+            ..Default::default()
+        },
+    }));
+    context.fill_path(path);
+    context.set_paint_transform(Affine::IDENTITY);
+}
+
+fn radial_pixel_color(
+    radial: &RadialGradient,
+    shading: &RadialShading,
+    mut point: ofdbox_folio_ir::Point,
+) -> Option<Rgba> {
+    let mut start_center = radial.start_center;
+    let mut end_center = radial.end_center;
+    if let Some(inverse) = ellipse_transform(radial).and_then(|ellipse| ellipse.invert()) {
+        point = inverse.apply(point);
+        start_center = inverse.apply(start_center);
+        end_center = inverse.apply(end_center);
+    }
+    let start_radius = radial.start_radius;
+    let end_radius = radial.end_radius;
+    let delta_radius = end_radius - start_radius;
+    let dx = end_center.x - start_center.x;
+    let dy = end_center.y - start_center.y;
+    let ax = point.x - start_center.x;
+    let ay = point.y - start_center.y;
+    let a = dx * dx + dy * dy - delta_radius * delta_radius;
+    let b = -2.0 * (ax * dx + ay * dy + start_radius * delta_radius);
+    let c = ax * ax + ay * ay - start_radius * start_radius;
+    let mut roots = [f64::NAN; 2];
+    let mut root_count = 0;
+    if a.abs() <= 1.0e-12 {
+        if b.abs() > 1.0e-12 {
+            roots[0] = -c / b;
+            root_count = 1;
+        }
+    } else {
+        let discriminant = b * b - 4.0 * a * c;
+        if discriminant >= 0.0 {
+            let square_root = discriminant.sqrt();
+            let q = -0.5 * (b + b.signum() * square_root);
+            if q.abs() > 1.0e-12 {
+                roots[0] = q / a;
+                roots[1] = c / q;
+                root_count = 2;
+            } else {
+                roots[0] = -b / (2.0 * a);
+                root_count = 1;
+            }
+        }
+    }
+    let mut best: Option<f64> = None;
+    for root in &roots[..root_count] {
+        if !root.is_finite()
+            || *root < shading.parameter_start - 1.0e-9
+            || *root > shading.parameter_end + 1.0e-9
+            || start_radius + delta_radius * root < -1.0e-9
+        {
+            continue;
+        }
+        if best.is_none_or(|current| *root > current) {
+            best = Some(*root);
+        }
+    }
+    let parameter = best?;
+    let frequency = if shading.color_frequency.is_finite() && shading.color_frequency > 0.0 {
+        shading.color_frequency
+    } else {
+        1.0
+    };
+    let phase = match radial.extend {
+        GradientExtend::Pad => parameter.clamp(0.0, 1.0),
+        GradientExtend::Repeat => {
+            let value = parameter * frequency;
+            value - value.floor()
+        }
+        GradientExtend::Reflect => {
+            let value = parameter * frequency;
+            let wrapped = value.rem_euclid(2.0);
+            if wrapped > 1.0 {
+                2.0 - wrapped
+            } else {
+                wrapped
+            }
+        }
+    };
+    Some(gradient_color_at(&radial.stops, phase))
+}
+
+fn gradient_color_at(stops: &[GradientStop], phase: f64) -> Rgba {
+    let Some(first) = stops.first() else {
+        return Rgba::new(0, 0, 0, 0);
+    };
+    if phase <= first.offset {
+        return first.color;
+    }
+    for pair in stops.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        if phase <= right.offset {
+            let span = right.offset - left.offset;
+            let mix = if span.abs() <= f64::EPSILON {
+                0.0
+            } else {
+                ((phase - left.offset) / span).clamp(0.0, 1.0)
+            };
+            let channel = |a: u8, b: u8| -> u8 {
+                (f64::from(a) + (f64::from(b) - f64::from(a)) * mix)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            return Rgba::new(
+                channel(left.color.r, right.color.r),
+                channel(left.color.g, right.color.g),
+                channel(left.color.b, right.color.b),
+                channel(left.color.a, right.color.a),
+            );
+        }
+    }
+    stops.last().map_or(first.color, |stop| stop.color)
 }
 
 /// Circle-to-ellipse transform: rotate by the major-axis angle and compress the minor axis by `sqrt(1 - e²)`.
