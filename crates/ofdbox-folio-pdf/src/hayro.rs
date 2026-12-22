@@ -3838,6 +3838,7 @@ fn shading_paint_dict(
                     extend_end: end_extend,
                     eccentricity: 0.0,
                     angle: 0.0,
+                    shading: None,
                 }),
                 path,
             )

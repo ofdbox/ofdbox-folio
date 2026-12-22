@@ -8,7 +8,8 @@ use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
 use ofdbox_folio_ir::{
     DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop, Group,
     ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, Metadata, Page, PageInfo, Paint,
-    Path, PathElement, Point, Rect, ResourceStore, Rgba, Rotation, Scene, Size,
+    Path, PathElement, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation,
+    Scene, Size,
 };
 use ofdbox_folio_pdf::{PdfBackend, PdfOptions, probe, write_fixed};
 
@@ -634,6 +635,57 @@ fn reads_gradient_shading() {
     let last = gradient.stops.last().expect("last stop");
     assert!(last.color.b > 240);
     assert!(last.color.r < 20);
+}
+
+#[test]
+fn writes_repeating_radial_shading_with_parameterization() {
+    let mut scene = scene();
+    let mut path = Path::new();
+    path.move_to(Point::new(0.0, 0.0));
+    path.line_to(Point::new(66.0, 0.0));
+    path.line_to(Point::new(66.0, 58.0));
+    path.line_to(Point::new(0.0, 58.0));
+    path.close();
+    scene.root.children.push(Element::Path(PathElement {
+        path: Arc::new(path),
+        transform: Matrix::IDENTITY,
+        fill: Some(Paint::RadialGradient(RadialGradient {
+            start_center: Point::new(20.0, 29.0),
+            start_radius: 8.0,
+            end_center: Point::new(33.0, 29.0),
+            end_radius: 12.0,
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Rgba::from_rgb(255, 255, 0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Rgba::from_rgb(0, 0, 255),
+                },
+            ],
+            extend: GradientExtend::Repeat,
+            extend_start: false,
+            extend_end: true,
+            eccentricity: 0.5,
+            angle: 0.0,
+            shading: Some(RadialShading {
+                parameter_start: 0.0,
+                parameter_end: 4.0,
+                color_frequency: 13.0 / 3.0,
+            }),
+        })),
+        stroke: None,
+        rule: FillRule::NonZero,
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ShadingType 3"));
+    assert!(text.contains("/FunctionType 4"));
+    assert!(text.contains("/Domain [0 1]"));
+    assert!(text.contains("/Extend [false false]"));
+    assert!(text.contains("4.3333 mul dup floor sub"));
+    assert!(text.contains("1 0 0 0.866"));
 }
 
 #[cfg(feature = "lopdf-pdf")]

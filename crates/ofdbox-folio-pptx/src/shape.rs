@@ -667,6 +667,7 @@ fn radial_gradient(stops: &[GradientStop], extent: Size, focus_x: f64, focus_y: 
         extend_end: true,
         eccentricity: 0.0,
         angle: 0.0,
+        shading: None,
     })
 }
 
