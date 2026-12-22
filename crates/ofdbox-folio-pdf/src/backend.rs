@@ -12,9 +12,10 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AssetId, Element, FixedDocument, FontAsset, Group, ImageAsset, ImageElement, ImageFormat,
-    LineCap, LineJoin, Matrix, OutlineItem, Page, Paint, Path, PathElement, PathSegment, Point,
-    Rgba, Scene, StrokeStyle, TextElement, apply_image_mask, subset_truetype,
+    AssetId, Element, FixedDocument, FontAsset, GradientExtend, GradientStop, Group, ImageAsset,
+    ImageElement, ImageFormat, LineCap, LineJoin, Matrix, OutlineItem, Page, Paint, Path,
+    PathElement, PathSegment, Point, RadialGradient, RadialShading, Rgba, Scene, StrokeStyle,
+    TextElement, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -622,7 +623,7 @@ impl Writer {
     }
 
     fn embed_gradient(&mut self, paint: &Paint) -> Result<ShadingResource, PdfError> {
-        let (stops, coords, shading_type, extend_start, extend_end) = match paint {
+        let (stops, mut coords, shading_type, extend_start, extend_end) = match paint {
             Paint::LinearGradient(gradient) => (
                 &gradient.stops,
                 format!(
@@ -662,48 +663,101 @@ impl Writer {
                 "gradient has no color stops".to_owned(),
             ));
         }
-        let mut functions = Vec::new();
-        for pair in stops.windows(2) {
-            let body = format!(
-                "<< /FunctionType 2 /Domain [0 1] /C0 [{} {} {}] /C1 [{} {} {}] /N 1 >>",
-                rgb_number(pair[0].color.r),
-                rgb_number(pair[0].color.g),
-                rgb_number(pair[0].color.b),
-                rgb_number(pair[1].color.r),
-                rgb_number(pair[1].color.g),
-                rgb_number(pair[1].color.b)
-            );
-            functions.push(self.writer.add(body.into_bytes()));
-        }
-        let function = if functions.len() == 1 {
-            format!("{} 0 R", functions[0])
+        let mut domain = String::new();
+        let mut extend = format!("[{extend_start} {extend_end}]");
+        let mut parameter_range = None;
+        let function = if let Paint::RadialGradient(gradient) = paint
+            && let Some(shading) = &gradient.shading
+            && gradient.extend != GradientExtend::Pad
+        {
+            // OFD radial gradients may allow parameters outside [0, 1] and
+            // repeat or reflect their colors. PDF's Extend entry can only pad
+            // the endpoint colors, so normalize the allowed parameter interval
+            // to [0, 1] and let the color function apply the cycle explicitly.
+            let (low, high) = radial_parameter_bounds(shading);
+            parameter_range = Some((low, high));
+            extend = "[false false]".to_owned();
+            domain = "/Domain [0 1]".to_owned();
+            let mut channel_functions = Vec::with_capacity(3);
+            for channel in 0..3 {
+                let code = radial_channel_code(
+                    stops,
+                    gradient.extend,
+                    shading.color_frequency,
+                    low,
+                    high,
+                    channel,
+                );
+                let dictionary = "/FunctionType 4 /Domain [0 1] /Range [0 1]";
+                channel_functions.push(self.writer.stream(dictionary, code.as_bytes()));
+            }
+            format!(
+                "[{} 0 R {} 0 R {} 0 R]",
+                channel_functions[0], channel_functions[1], channel_functions[2]
+            )
         } else {
-            let bounds = stops[1..stops.len() - 1]
-                .iter()
-                .map(|stop| number(stop.offset.clamp(0.0, 1.0)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let function_count = functions.len();
-            let functions = functions
-                .iter()
-                .map(|id| format!("{id} 0 R"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let encode = std::iter::repeat_n("0 1", function_count)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let id = self.writer.add(
-                format!(
-                    "<< /FunctionType 3 /Domain [0 1] /Functions [{functions}] /Bounds [{bounds}] /Encode [{encode}] >>"
-                )
-                .into_bytes(),
-            );
-            format!("{id} 0 R")
+            let mut functions = Vec::new();
+            for pair in stops.windows(2) {
+                let body = format!(
+                    "<< /FunctionType 2 /Domain [0 1] /C0 [{} {} {}] /C1 [{} {} {}] /N 1 >>",
+                    rgb_number(pair[0].color.r),
+                    rgb_number(pair[0].color.g),
+                    rgb_number(pair[0].color.b),
+                    rgb_number(pair[1].color.r),
+                    rgb_number(pair[1].color.g),
+                    rgb_number(pair[1].color.b)
+                );
+                functions.push(self.writer.add(body.into_bytes()));
+            }
+            if functions.len() == 1 {
+                format!("{} 0 R", functions[0])
+            } else {
+                let bounds = stops[1..stops.len() - 1]
+                    .iter()
+                    .map(|stop| number(stop.offset.clamp(0.0, 1.0)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let function_count = functions.len();
+                let functions = functions
+                    .iter()
+                    .map(|id| format!("{id} 0 R"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let encode = std::iter::repeat_n("0 1", function_count)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let id = self.writer.add(
+                    format!(
+                        "<< /FunctionType 3 /Domain [0 1] /Functions [{functions}] /Bounds [{bounds}] /Encode [{encode}] >>"
+                    )
+                    .into_bytes(),
+                );
+                format!("{id} 0 R")
+            }
         };
+        if let Paint::RadialGradient(gradient) = paint {
+            // The PDF shading itself can only describe circular contours. The
+            // ellipse transform is applied as a CTM when the shading is
+            // painted, so pre-transform the centers by its inverse and leave
+            // the radii untouched. This keeps every contour centered on the
+            // OFD centerline while the CTM turns it into an ellipse.
+            let inverse = radial_ellipse_transform_for_paint(paint).and_then(Matrix::invert);
+            coords = if let Some((low, high)) = parameter_range {
+                radial_reparameterized_coords(gradient, low, high, inverse)
+            } else {
+                radial_coords(
+                    gradient.start_center,
+                    gradient.start_radius,
+                    gradient.end_center,
+                    gradient.end_radius,
+                    inverse,
+                )
+            };
+        }
         let name_index = self.writer.objects.len() + 1;
         let object = self.writer.add(
             format!(
-                "<< /ShadingType {shading_type} /ColorSpace /DeviceRGB /Coords {coords} /Function {function} /Extend [{extend_start} {extend_end}] >>"
+                "<< /ShadingType {shading_type} /ColorSpace /DeviceRGB /Coords {coords} /Function {function} {domain} /Extend {extend} >>"
             )
             .into_bytes(),
         );
@@ -1314,6 +1368,9 @@ impl<'a> ContentBuilder<'a> {
                     ofdbox_folio_ir::FillRule::NonZero => self.raw("W n\n"),
                     ofdbox_folio_ir::FillRule::EvenOdd => self.raw("W* n\n"),
                 }
+                if let Some(transform) = radial_ellipse_transform_for_paint(paint) {
+                    self.matrix(transform);
+                }
                 self.raw(&format!("/{name} sh\n"));
             } else if let Some(color) = solid_paint(paint) {
                 self.path(&element.path);
@@ -1878,6 +1935,165 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>, PdfError> {
     encoder
         .finish()
         .map_err(|error| PdfError::Image(error.to_string()))
+}
+
+const RADIAL_PARAMETER_LIMIT: f64 = 1.0e5;
+
+/// OFD radial parameters can be unbounded when an extension side is enabled.
+/// PDF shadings need a finite parameter interval; the visual support is bounded
+/// by the page and clipping path, so a large finite limit is sufficient.
+fn radial_parameter_bounds(shading: &RadialShading) -> (f64, f64) {
+    let low = if shading.parameter_start.is_finite() {
+        shading.parameter_start
+    } else {
+        -RADIAL_PARAMETER_LIMIT
+    };
+    let high = if shading.parameter_end.is_finite() {
+        shading.parameter_end
+    } else {
+        RADIAL_PARAMETER_LIMIT
+    };
+    if high > low { (low, high) } else { (0.0, 1.0) }
+}
+
+fn radial_reparameterized_coords(
+    gradient: &RadialGradient,
+    low: f64,
+    high: f64,
+    inverse: Option<Matrix>,
+) -> String {
+    let dx = gradient.end_center.x - gradient.start_center.x;
+    let dy = gradient.end_center.y - gradient.start_center.y;
+    let dr = gradient.end_radius - gradient.start_radius;
+    let start_center = Point::new(
+        gradient.start_center.x + dx * low,
+        gradient.start_center.y + dy * low,
+    );
+    let start_radius = gradient.start_radius + dr * low;
+    let end_center = Point::new(
+        gradient.start_center.x + dx * high,
+        gradient.start_center.y + dy * high,
+    );
+    let end_radius = gradient.start_radius + dr * high;
+    radial_coords(start_center, start_radius, end_center, end_radius, inverse)
+}
+
+fn radial_coords(
+    start_center: Point,
+    start_radius: f64,
+    end_center: Point,
+    end_radius: f64,
+    inverse: Option<Matrix>,
+) -> String {
+    let start_center = inverse.map_or(start_center, |matrix| matrix.apply(start_center));
+    let end_center = inverse.map_or(end_center, |matrix| matrix.apply(end_center));
+    format!(
+        "[{} {} {} {} {} {}]",
+        number(start_center.x),
+        number(start_center.y),
+        number(start_radius.max(0.0)),
+        number(end_center.x),
+        number(end_center.y),
+        number(end_radius.max(0.0))
+    )
+}
+
+/// A Type 4 color function for one RGB channel. The input is normalized to
+/// [0, 1] over the OFD parameter interval and the function applies the
+/// repeat/reflect cycle before interpolating the gradient stops.
+fn radial_channel_code(
+    stops: &[GradientStop],
+    extend: GradientExtend,
+    frequency: f64,
+    low: f64,
+    high: f64,
+    channel_index: usize,
+) -> String {
+    let frequency = if frequency.is_finite() && frequency > 0.0 {
+        frequency
+    } else {
+        1.0
+    };
+    let mut code = String::from("{ ");
+    if (high - low - 1.0).abs() > f64::EPSILON || low.abs() > f64::EPSILON {
+        code.push_str(&format!("{} mul {} add ", number(high - low), number(low)));
+    }
+    match extend {
+        GradientExtend::Pad => {
+            code.push_str("dup 1 gt { pop 1 } { dup 0 lt { pop 0 } if } ifelse ");
+        }
+        GradientExtend::Repeat => {
+            code.push_str(&format!("{} mul dup floor sub ", number(frequency)));
+        }
+        GradientExtend::Reflect => {
+            code.push_str(&format!(
+                "{} mul dup 2 div floor 2 mul sub 1 sub abs 1 exch sub ",
+                number(frequency)
+            ));
+        }
+    }
+    append_radial_channel_code(&mut code, stops, channel_index);
+    code.push('}');
+    code
+}
+
+fn append_radial_channel_code(code: &mut String, stops: &[GradientStop], channel_index: usize) {
+    let Some(first) = stops.first() else {
+        code.push_str("pop 0");
+        return;
+    };
+    let value = |color: Rgba| -> f64 {
+        let channel = match channel_index {
+            0 => color.r,
+            1 => color.g,
+            _ => color.b,
+        };
+        f64::from(channel) / 255.0
+    };
+    code.push_str(&format!(
+        "dup {} le {{ pop {} }} {{ ",
+        number(first.offset),
+        number(value(first.color))
+    ));
+    for pair in stops.windows(2) {
+        let left = pair[0];
+        let right = pair[1];
+        let left_value = value(left.color);
+        let right_value = value(right.color);
+        let span = right.offset - left.offset;
+        code.push_str(&format!("dup {} le {{ ", number(right.offset)));
+        if span.abs() <= f64::EPSILON {
+            code.push_str(&format!("pop {} }} {{ ", number(left_value)));
+        } else {
+            let slope = (right_value - left_value) / span;
+            code.push_str(&format!(
+                "{} sub {} mul {} add }} {{ ",
+                number(left.offset),
+                number(slope),
+                number(left_value)
+            ));
+        }
+    }
+    let last = stops.last().expect("stops is not empty");
+    code.push_str(&format!("pop {}", number(value(last.color))));
+    for _ in 0..stops.len() - 1 {
+        code.push_str(" } ifelse");
+    }
+    code.push_str(" } ifelse");
+}
+
+fn radial_ellipse_transform_for_paint(paint: &Paint) -> Option<Matrix> {
+    let Paint::RadialGradient(gradient) = paint else {
+        return None;
+    };
+    let eccentricity = gradient.eccentricity;
+    if !(eccentricity.is_finite() && eccentricity > 1.0e-6) {
+        return None;
+    }
+    let ratio = (1.0 - eccentricity.clamp(0.0, 0.999).powi(2))
+        .max(1.0e-4)
+        .sqrt();
+    Some(Matrix::scale(1.0, ratio).then(Matrix::rotate(gradient.angle.to_radians())))
 }
 
 fn number(value: f64) -> String {

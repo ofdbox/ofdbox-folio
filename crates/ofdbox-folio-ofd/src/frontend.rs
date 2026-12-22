@@ -904,7 +904,7 @@ impl Builder<'_> {
             Some(ColorKind::GouraudShd(_) | ColorKind::LaGouraudShd(_)) => fill_color.as_ref(),
             _ => None,
         };
-        let fill_paint = if pattern.is_none() && mesh.is_none() {
+        let mut fill_paint = if pattern.is_none() && mesh.is_none() {
             fill_color.as_ref().and_then(|color| self.paint(color, id))
         } else {
             None
@@ -954,13 +954,24 @@ impl Builder<'_> {
             group.children = children;
             return Some(Element::Group(group));
         }
-        let gradient_clip = if fill_paint.is_some() {
+        let (gradient_clip, radial_bounds) = if fill_paint.is_some() {
             fill_color
                 .as_ref()
-                .and_then(|color| gradient_fill_clip(color, boundary))
+                .map(|color| gradient_fill(color, boundary))
+                .unwrap_or((None, None))
         } else {
-            None
+            (None, None)
         };
+        if let Some((low, high)) = radial_bounds
+            && let Some(Paint::RadialGradient(gradient)) = &mut fill_paint
+            && let Some(shading) = &mut gradient.shading
+        {
+            // Bound unbounded Extend sides to the finite parameter interval
+            // that the support clip covers so every backend, including PDF,
+            // can express the color cycle without an infinite Domain.
+            shading.parameter_start = low;
+            shading.parameter_end = high;
+        }
         if let Some(clip) = gradient_clip {
             let fill = Element::Path(PathElement {
                 path: Arc::new(path.clone()),
@@ -1974,6 +1985,14 @@ impl Builder<'_> {
                 }))
             }
             ColorKind::RadialShd(shd) => {
+                if !radial_eccentricity_is_drawable(shd.eccentricity) {
+                    self.diagnostic(
+                        DiagnosticCode::Paint,
+                        object_id,
+                        "radial gradient eccentricity must be less than 1.0",
+                    );
+                    return None;
+                }
                 let start_center = point_from_pos(shd.start_point);
                 let end_center = point_from_pos(shd.end_point);
                 let (parameter_start, parameter_end) = radial_parameter_range(shd);
@@ -2666,6 +2685,12 @@ fn gradient_axis(
     (start, Point::new(start.x + dx * unit, start.y + dy * unit))
 }
 
+/// OFD radial eccentricity is defined over [0, 1). Values at or above one do
+/// not describe a visible ellipse; writers such as Suwell omit the fill.
+fn radial_eccentricity_is_drawable(eccentricity: f64) -> bool {
+    eccentricity < 1.0
+}
+
 /// Parameter interval of the circle family that the OFD `Extend` flags allow.
 /// Radius zero is the natural end of a one-sided extension when the radii
 /// shrink in that direction.
@@ -2715,20 +2740,21 @@ fn radial_color_frequency(
 }
 
 /// OFD `Extend` controls where a gradient may paint, independently of `MapType`.
-/// Returns a clipping path that restricts the fill to the area the gradient covers.
-fn gradient_fill_clip(color: &Color, boundary: &Rect) -> Option<Path> {
+/// Returns the support clip and, for radial shadings, finite parameter bounds
+/// that cover every circle family member intersecting the path boundary.
+fn gradient_fill(color: &Color, boundary: &Rect) -> (Option<Path>, Option<(f64, f64)>) {
     match &color.kind {
         ColorKind::AxialShd(shd) => {
             let extend = shd.extend;
             if extend == 3 {
-                return None;
+                return (None, None);
             }
             let start = point_from_pos(shd.start_point);
             let end = point_from_pos(shd.end_point);
-            axial_clip_path(start, end, extend)
+            (axial_clip_path(start, end, extend), None)
         }
-        ColorKind::RadialShd(shd) => radial_support_clip(shd, boundary),
-        _ => None,
+        ColorKind::RadialShd(shd) => radial_support(shd, boundary),
+        _ => (None, None),
     }
 }
 
@@ -2780,14 +2806,14 @@ fn axial_clip_path(start: Point, end: Point, extend: i32) -> Option<Path> {
 /// the endpoint ellipses at parameters t0 and t1 is the convex hull of the two
 /// ellipses minus the intersection of their interiors. Extend moves those
 /// parameters beyond the nominal [0, 1] interval.
-fn radial_support_clip(shd: &RadialShd, boundary: &Rect) -> Option<Path> {
+fn radial_support(shd: &RadialShd, boundary: &Rect) -> (Option<Path>, Option<(f64, f64)>) {
     let local = Rect::new(0.0, 0.0, boundary.width, boundary.height);
     if !local.width.is_finite()
         || !local.height.is_finite()
         || local.width <= 0.0
         || local.height <= 0.0
     {
-        return None;
+        return (None, None);
     }
     let start_radius = shd.start_radius.max(0.0);
     let end_radius = shd.end_radius.max(0.0);
@@ -2817,10 +2843,12 @@ fn radial_support_clip(shd: &RadialShd, boundary: &Rect) -> Option<Path> {
     let mut far = 1.0;
     let mut previous_area: Option<f64> = None;
     let mut last_support = Path::new();
+    let mut last_bounds = (low, high);
     const MAX_GROWTH_STEPS: usize = 24;
     for _ in 0..=MAX_GROWTH_STEPS {
         let low_t = if low_infinite { -far } else { low };
         let high_t = if high_infinite { 1.0 + far } else { high };
+        let bounds = (low_t, high_t);
         let (points, hole) = radial_support_polygons(shd, low_t, high_t, ratio, angle);
         let clipped = clip_polygon_to_rect(convex_hull(points), local);
         let clipped_hole = clip_polygon_to_rect(hole, local);
@@ -2828,22 +2856,23 @@ fn radial_support_clip(shd: &RadialShd, boundary: &Rect) -> Option<Path> {
             .abs()
             .min(local_area);
         if area >= local_area * (1.0 - 1.0e-9) {
-            return None;
+            return (None, Some(bounds));
         }
         let support = radial_support_path(&clipped, &clipped_hole);
         if !low_infinite && !high_infinite {
-            return Some(support);
+            return (Some(support), Some(bounds));
         }
         if let Some(previous) = previous_area
             && (previous - area).abs() <= local_area * 1.0e-6
         {
-            return Some(support);
+            return (Some(support), Some(bounds));
         }
         previous_area = Some(area);
         last_support = support;
+        last_bounds = bounds;
         far *= 2.0;
     }
-    Some(last_support)
+    (Some(last_support), Some(last_bounds))
 }
 
 fn radial_support_polygons(
@@ -3329,9 +3358,9 @@ fn image_format_from_path(path: &str) -> ImageFormat {
 mod tests {
     use super::glyph_slots;
     use super::{
-        components_to_rgba, distribute_stops, gradient_axis, gradient_extend, gradient_fill_clip,
+        components_to_rgba, distribute_stops, gradient_axis, gradient_extend, gradient_fill,
         image_format_from_media, map_cg_glyph, matrix_from_array, parse_color_components,
-        parse_path_data, visible_page_box, wrap_bare_cff_font,
+        parse_path_data, radial_eccentricity_is_drawable, visible_page_box, wrap_bare_cff_font,
     };
     use ofdbox_core::model::definition::{DeltaArray, StArray, StPos};
     use ofdbox_core::model::page::{
@@ -3511,11 +3540,20 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let clip = gradient_fill_clip(&color, &Rect::new(0.0, 0.0, 100.0, 40.0))
+        let clip = gradient_fill(&color, &Rect::new(0.0, 0.0, 100.0, 40.0))
+            .0
             .expect("repeat gradient must be clipped");
         let bounds = clip.bounds().expect("clip bounds");
         assert_eq!(bounds.x, 0.0);
         assert_eq!(bounds.width, 100.0);
+    }
+
+    #[test]
+    fn radial_eccentricity_at_or_above_one_is_not_drawable() {
+        assert!(radial_eccentricity_is_drawable(0.0));
+        assert!(radial_eccentricity_is_drawable(0.9));
+        assert!(!radial_eccentricity_is_drawable(1.0));
+        assert!(!radial_eccentricity_is_drawable(1.2));
     }
 
     #[test]
@@ -3538,8 +3576,9 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let clip = gradient_fill_clip(&color, &Rect::new(0.0, 0.0, 66.0, 58.0))
-            .expect("radial gradient must be clipped");
+        let (clip, bounds) = gradient_fill(&color, &Rect::new(0.0, 0.0, 66.0, 58.0));
+        let clip = clip.expect("radial gradient must be clipped");
+        assert_eq!(bounds, Some((0.0, 1.0)));
         let moves = clip
             .segments()
             .iter()
@@ -3568,11 +3607,39 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let clip = gradient_fill_clip(&color, &Rect::new(0.0, 0.0, 66.0, 58.0))
-            .expect("radial gradient must be clipped");
+        let (clip, bounds) = gradient_fill(&color, &Rect::new(0.0, 0.0, 66.0, 58.0));
+        let clip = clip.expect("radial gradient must be clipped");
+        assert_eq!(bounds, Some((-2.0, 1.0)));
         let bounds = clip.bounds().expect("clip bounds");
         assert!(bounds.x < 0.01, "extension must reach the path boundary");
         assert!((bounds.width - 45.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn radial_unbounded_extend_gets_finite_parameter_bounds() {
+        let color = Color {
+            value: None,
+            index: None,
+            color_space: None,
+            alpha: 255,
+            kind: ColorKind::RadialShd(RadialShd {
+                map_type: MapType::Repeat,
+                map_unit: Some(3.0),
+                eccentricity: 0.0,
+                angle: 0.0,
+                start_point: StPos { x: 20.0, y: 29.0 },
+                start_radius: 8.0,
+                end_point: StPos { x: 33.0, y: 29.0 },
+                end_radius: 12.0,
+                extend: 2,
+                ..Default::default()
+            }),
+        };
+        let (_, bounds) = gradient_fill(&color, &Rect::new(0.0, 0.0, 66.0, 58.0));
+        let (low, high) = bounds.expect("radial bounds");
+        assert_eq!(low, 0.0);
+        assert!(high.is_finite());
+        assert!(high > 6.0);
     }
 
     #[test]
