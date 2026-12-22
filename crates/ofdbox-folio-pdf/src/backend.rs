@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AssetId, Element, FixedDocument, FontAsset, GradientExtend, GradientStop, Group, ImageAsset,
-    ImageElement, ImageFormat, LineCap, LineJoin, Matrix, OutlineItem, Page, Paint, Path,
-    PathElement, PathSegment, Point, RadialGradient, RadialShading, Rgba, Scene, StrokeStyle,
-    TextElement, apply_image_mask, subset_truetype,
+    ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, OutlineItem, Page,
+    Paint, Path, PathElement, PathSegment, Point, RadialGradient, RadialShading, Rgba, Scene,
+    StrokeStyle, TextElement, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -140,6 +140,7 @@ struct PdfPage {
     height: f64,
     content: u32,
     resources: String,
+    links: Vec<LinkArea>,
 }
 
 /// How many PDF points one millimeter equals.
@@ -233,10 +234,14 @@ impl Writer {
     /// format-neutral shared template page in Fixed IR.
     pub fn add_page(&mut self, page: &Page) -> Result<(), PdfError> {
         if page.templates.is_empty() {
-            self.add_scene(&page.content)
+            self.add_scene(&page.content)?;
         } else {
-            self.add_scene(&page.composed_scene())
+            self.add_scene(&page.composed_scene())?;
         }
+        if let Some(last) = self.pages.last_mut() {
+            last.links = page.links.clone();
+        }
+        Ok(())
     }
 
     /// Adds a page scene.
@@ -344,6 +349,7 @@ impl Writer {
             height,
             content,
             resources,
+            links: Vec::new(),
         });
         Ok(())
     }
@@ -359,21 +365,46 @@ impl Writer {
         self.write_to_unicode()?;
         validate_outline(&self.outlines, self.pages.len())?;
         let pages_id = self.writer.placeholder();
-        let mut kids = String::new();
         let mut page_ids = Vec::with_capacity(self.pages.len());
+        for _ in &self.pages {
+            page_ids.push(self.writer.placeholder());
+        }
+
+        // Link annotations reference page objects for internal destinations, so create them
+        // after the page IDs are known and before the page dictionaries are written.
+        let mut page_annots = Vec::with_capacity(self.pages.len());
         for page in &self.pages {
-            let page_id = self.writer.add(
-                format!(
-                    "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << {} >> >>",
-                    number(page.width),
-                    number(page.height),
-                    page.content,
-                    page.resources
-                )
-                .into_bytes(),
+            let mut annots = Vec::new();
+            for link in &page.links {
+                if let Some(annotation) =
+                    write_link_annotation(&mut self.writer, page, link, &page_ids)
+                {
+                    annots.push(annotation);
+                }
+            }
+            page_annots.push(annots);
+        }
+
+        let mut kids = String::new();
+        for (index, page) in self.pages.iter().enumerate() {
+            let mut dict = format!(
+                "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R /Resources << {} >>",
+                number(page.width),
+                number(page.height),
+                page.content,
+                page.resources
             );
-            page_ids.push(page_id);
-            kids.push_str(&format!("{page_id} 0 R "));
+            let annots = &page_annots[index];
+            if !annots.is_empty() {
+                dict.push_str(" /Annots [");
+                for annotation in annots {
+                    dict.push_str(&format!("{annotation} 0 R "));
+                }
+                dict.push(']');
+            }
+            dict.push_str(" >>");
+            self.writer.set(page_ids[index], dict.into_bytes());
+            kids.push_str(&format!("{} 0 R ", page_ids[index]));
         }
         self.writer.set(
             pages_id,
@@ -1788,6 +1819,57 @@ fn pdf_text_string(value: &str) -> String {
         text.push('>');
         text
     }
+}
+
+fn write_link_annotation(
+    writer: &mut PdfWriter,
+    page: &PdfPage,
+    link: &LinkArea,
+    page_ids: &[u32],
+) -> Option<u32> {
+    let target = match &link.target {
+        LinkTarget::Uri(uri) => format!("/A << /S /URI /URI {} >>", pdf_uri_string(uri)),
+        LinkTarget::Page(index) => {
+            let page_id = page_ids.get(*index)?;
+            format!("/Dest [{page_id} 0 R /Fit]")
+        }
+        LinkTarget::Anchor(_) => return None,
+        _ => return None,
+    };
+    let x0 = link.rect.x * MM_TO_PT;
+    let x1 = (link.rect.x + link.rect.width) * MM_TO_PT;
+    let y0 = page.height - (link.rect.y + link.rect.height) * MM_TO_PT;
+    let y1 = page.height - link.rect.y * MM_TO_PT;
+    if ![x0, x1, y0, y1].iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let (x0, x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    let (y0, y1) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    let body = format!(
+        "<< /Type /Annot /Subtype /Link /Rect [{} {} {} {}] /Border [0 0 0] /F 4 {} >>",
+        number(x0),
+        number(y0),
+        number(x1),
+        number(y1),
+        target
+    );
+    Some(writer.add(body.into_bytes()))
+}
+
+/// A PDF string containing an ASCII URI. Non-ASCII bytes are percent-encoded.
+fn pdf_uri_string(value: &str) -> String {
+    let mut text = String::from("(");
+    for byte in value.bytes() {
+        match byte {
+            b'(' => text.push_str("\\("),
+            b')' => text.push_str("\\)"),
+            b'\\' => text.push_str("\\\\"),
+            b' '..=b'~' => text.push(char::from(byte)),
+            byte => text.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    text.push(')');
+    text
 }
 
 fn paint_alpha(paint: &Paint) -> f32 {
