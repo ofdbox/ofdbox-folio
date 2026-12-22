@@ -957,10 +957,15 @@ impl CpuRenderer {
             }
         }
         if let Some(stroke) = &element.stroke {
-            context.set_transform(affine(transform));
-            context.set_paint(brush(&stroke.paint));
-            context.set_stroke(kurbo_stroke(&stroke.style));
-            context.stroke_path(&path);
+            let handled = radial_image_paint(&stroke.paint).is_some_and(|radial| {
+                draw_radial_stroke(context, radial, &path, &stroke.style, transform)
+            });
+            if !handled {
+                context.set_transform(affine(transform));
+                context.set_paint(brush(&stroke.paint));
+                context.set_stroke(kurbo_stroke(&stroke.style));
+                context.stroke_path(&path);
+            }
         }
         Ok(())
     }
@@ -999,22 +1004,69 @@ impl CpuRenderer {
         // un-scaled size and then be upscaled by the transform, which distorts outlines (a
         // hinted SimSun "M" snapped a point below the baseline). Render unhinted outlines and
         // let the transform scale them.
+        let fill_radial = element.fill.as_ref().and_then(radial_image_paint);
+        let stroke_radial = element
+            .stroke
+            .as_ref()
+            .and_then(|stroke| radial_image_paint(&stroke.paint));
+        let bounds = if fill_radial.is_some() || stroke_radial.is_some() {
+            text_image_bounds(element)
+        } else {
+            None
+        };
         if let Some(fill) = &element.fill {
-            context.set_paint(brush(fill));
-            let _ = context
-                .glyph_run(&mut self.resources, &font)
-                .font_size(element.font_size as f32)
-                .hint(false)
-                .fill_glyphs(glyphs.clone());
+            let mut image_painted = false;
+            if let Some(radial) = fill_radial
+                && let Some(bounds) = bounds
+                && let Some((image, paint_transform)) =
+                    radial_shading_image(radial, radial.shading.as_ref(), bounds, transform)
+            {
+                context.set_paint_transform(paint_transform);
+                context.set_paint(Brush::Image(image));
+                let _ = context
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(element.font_size as f32)
+                    .hint(false)
+                    .fill_glyphs(glyphs.clone());
+                context.set_paint_transform(Affine::IDENTITY);
+                image_painted = true;
+            }
+            if !image_painted {
+                context.set_paint(brush(fill));
+                let _ = context
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(element.font_size as f32)
+                    .hint(false)
+                    .fill_glyphs(glyphs.clone());
+            }
         }
         if let Some(stroke) = &element.stroke {
             context.set_paint(brush(&stroke.paint));
             context.set_stroke(kurbo_stroke(&stroke.style));
-            let _ = context
-                .glyph_run(&mut self.resources, &font)
-                .font_size(element.font_size as f32)
-                .hint(false)
-                .stroke_glyphs(glyphs);
+            let mut image_painted = false;
+            if let Some(radial) = stroke_radial
+                && let Some(bounds) = bounds
+                && let Some((image, paint_transform)) =
+                    radial_shading_image(radial, radial.shading.as_ref(), bounds, transform)
+            {
+                context.set_paint_transform(paint_transform);
+                context.set_paint(Brush::Image(image));
+                let _ = context
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(element.font_size as f32)
+                    .hint(false)
+                    .stroke_glyphs(glyphs.clone());
+                context.set_paint_transform(Affine::IDENTITY);
+                image_painted = true;
+            }
+            if !image_painted {
+                context.set_paint(brush(&stroke.paint));
+                let _ = context
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(element.font_size as f32)
+                    .hint(false)
+                    .stroke_glyphs(glyphs);
+            }
         }
         Ok(())
     }
@@ -1287,21 +1339,19 @@ fn gradient_radial_transformed(radial: &RadialGradient, transform: Matrix) -> Gr
     value
 }
 
-/// Renders a radial shading whose allowed circle-family parameter interval and
-/// color-cycle frequency are explicit. The backend's peniko gradient selects a
-/// root of the circle equation without knowing the OFD Extend interval, so this
-/// path evaluates the quadratic per pixel and keeps the largest allowed root.
-fn draw_radial_shading(
-    context: &mut RenderContext,
+/// Build an image brush and paint transform for a radial shading in `bounds`.
+fn radial_shading_image(
     radial: &RadialGradient,
-    path: &BezPath,
+    shading: Option<&RadialShading>,
+    bounds: KurboRect,
     transform: Matrix,
-    fill_rule: FillRule,
-) {
-    let Some(shading) = radial.shading.as_ref() else {
-        return;
+) -> Option<(ImageBrush<ImageSource>, Affine)> {
+    let fallback = RadialShading {
+        parameter_start: f64::NEG_INFINITY,
+        parameter_end: f64::INFINITY,
+        color_frequency: 1.0,
     };
-    let bounds = path.control_box();
+    let shading = shading.unwrap_or(&fallback);
     let width = bounds.width();
     let height = bounds.height();
     if !(width.is_finite()
@@ -1313,13 +1363,13 @@ fn draw_radial_shading(
         && transform.c.is_finite()
         && transform.d.is_finite())
     {
-        return;
+        return None;
     }
     let scale = (transform.a * transform.a + transform.b * transform.b)
         .sqrt()
         .max((transform.c * transform.c + transform.d * transform.d).sqrt());
     if !scale.is_finite() || scale <= 1.0e-6 {
-        return;
+        return None;
     }
     const MAX_IMAGE_DIMENSION: f64 = 4096.0;
     let mut scale = scale;
@@ -1338,7 +1388,7 @@ fn draw_radial_shading(
         || pixel_width > usize::from(u16::MAX)
         || pixel_height > usize::from(u16::MAX)
     {
-        return;
+        return None;
     }
     let pixel_scale_x = pixel_width as f64 / width;
     let pixel_scale_y = pixel_height as f64 / height;
@@ -1364,21 +1414,166 @@ fn draw_radial_shading(
             }
         }
     }
-    context.set_transform(affine(transform));
-    context.set_fill_rule(rule(fill_rule));
-    context.set_paint_transform(
+    Some((
+        ImageBrush {
+            image: ImageSource::Pixmap(Arc::new(pixmap)),
+            sampler: ImageSampler {
+                alpha: 1.0,
+                ..Default::default()
+            },
+        },
         Affine::translate((bounds.x0, bounds.y0))
             .then_scale_non_uniform(width / pixel_width as f64, height / pixel_height as f64),
-    );
-    context.set_paint(Brush::Image(ImageBrush {
-        image: ImageSource::Pixmap(Arc::new(pixmap)),
-        sampler: ImageSampler {
-            alpha: 1.0,
-            ..Default::default()
-        },
-    }));
+    ))
+}
+
+/// Renders a radial shading whose allowed circle-family parameter interval and
+/// color-cycle frequency are explicit. The backend's peniko gradient selects a
+/// root of the circle equation without knowing the OFD Extend interval, so this
+/// path evaluates the quadratic per pixel and keeps the largest allowed root.
+fn draw_radial_shading(
+    context: &mut RenderContext,
+    radial: &RadialGradient,
+    path: &BezPath,
+    transform: Matrix,
+    fill_rule: FillRule,
+) {
+    let Some(shading) = radial.shading.as_ref() else {
+        return;
+    };
+    let Some((image, paint_transform)) =
+        radial_shading_image(radial, Some(shading), path.control_box(), transform)
+    else {
+        return;
+    };
+    context.set_transform(affine(transform));
+    context.set_fill_rule(rule(fill_rule));
+    context.set_paint_transform(paint_transform);
+    context.set_paint(Brush::Image(image));
     context.fill_path(path);
     context.set_paint_transform(Affine::IDENTITY);
+}
+
+fn radial_image_paint(paint: &Paint) -> Option<&RadialGradient> {
+    let Paint::RadialGradient(radial) = paint else {
+        return None;
+    };
+    (radial.shading.is_some() || radial.eccentricity > 1.0e-6).then_some(radial)
+}
+
+fn stroke_image_bounds(path: &BezPath, style: &StrokeStyle) -> Option<KurboRect> {
+    if !(style.width.is_finite() && style.width > 0.0) {
+        return None;
+    }
+    let bounds = path.control_box();
+    let margin = style.width * (style.miter_limit.max(2.0) * 0.5 + 0.5);
+    if !(margin.is_finite() && margin > 0.0) {
+        return None;
+    }
+    let bounds = KurboRect::new(
+        bounds.x0 - margin,
+        bounds.y0 - margin,
+        bounds.x1 + margin,
+        bounds.y1 + margin,
+    );
+    (bounds.width().is_finite()
+        && bounds.height().is_finite()
+        && bounds.width() > 0.0
+        && bounds.height() > 0.0)
+        .then_some(bounds)
+}
+
+fn text_image_bounds(text: &TextElement) -> Option<KurboRect> {
+    if text.run.glyphs.is_empty() || !(text.font_size.is_finite() && text.font_size > 0.0) {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any = false;
+    if let Ok(face) = ttf_parser::Face::parse(text.font.data(), text.font.face_index()) {
+        let units = face.units_per_em();
+        if units > 0 {
+            let scale = text.font_size / f64::from(units);
+            for glyph in &text.run.glyphs {
+                let Ok(id) = u16::try_from(glyph.id) else {
+                    continue;
+                };
+                if let Some(rect) = face.glyph_bounding_box(ttf_parser::GlyphId(id)) {
+                    let x0 = glyph.x + f64::from(rect.x_min) * scale;
+                    let y0 = glyph.y - f64::from(rect.y_max) * scale;
+                    let x1 = glyph.x + f64::from(rect.x_max) * scale;
+                    let y1 = glyph.y - f64::from(rect.y_min) * scale;
+                    min_x = min_x.min(x0.min(x1));
+                    min_y = min_y.min(y0.min(y1));
+                    max_x = max_x.max(x0.max(x1));
+                    max_y = max_y.max(y0.max(y1));
+                    any = true;
+                }
+            }
+        }
+    }
+    if !any {
+        for glyph in &text.run.glyphs {
+            let advance = glyph.advance.abs().max(text.font_size * 0.5);
+            let x0 = glyph.x;
+            let y0 = glyph.y - text.font_size;
+            let x1 = glyph.x + advance;
+            let y1 = glyph.y + text.font_size * 0.25;
+            min_x = min_x.min(x0.min(x1));
+            min_y = min_y.min(y0.min(y1));
+            max_x = max_x.max(x0.max(x1));
+            max_y = max_y.max(y0.max(y1));
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let stroke_margin = text.stroke.as_ref().map_or(0.0, |stroke| {
+        if stroke.style.width.is_finite() && stroke.style.width > 0.0 {
+            stroke.style.width * (stroke.style.miter_limit.max(2.0) * 0.5 + 0.5)
+        } else {
+            0.0
+        }
+    });
+    let margin = text.font_size * 0.1 + stroke_margin;
+    let bounds = KurboRect::new(
+        min_x - margin,
+        min_y - margin,
+        max_x + margin,
+        max_y + margin,
+    );
+    (bounds.width().is_finite()
+        && bounds.height().is_finite()
+        && bounds.width() > 0.0
+        && bounds.height() > 0.0)
+        .then_some(bounds)
+}
+
+fn draw_radial_stroke(
+    context: &mut RenderContext,
+    radial: &RadialGradient,
+    path: &BezPath,
+    style: &StrokeStyle,
+    transform: Matrix,
+) -> bool {
+    let Some(bounds) = stroke_image_bounds(path, style) else {
+        return false;
+    };
+    let Some((image, paint_transform)) =
+        radial_shading_image(radial, radial.shading.as_ref(), bounds, transform)
+    else {
+        return false;
+    };
+    context.set_transform(affine(transform));
+    context.set_stroke(kurbo_stroke(style));
+    context.set_paint_transform(paint_transform);
+    context.set_paint(Brush::Image(image));
+    context.stroke_path(path);
+    context.set_paint_transform(Affine::IDENTITY);
+    true
 }
 
 fn radial_pixel_color(
@@ -1626,8 +1821,10 @@ mod tests {
     use super::{CpuRenderer, PixelRect, RasterTarget, image_tier};
     use crate::options::RenderOptions;
     use ofdbox_folio_ir::{
-        DiagnosticCode, Element, FillRule, Group, ImageAsset, ImageElement, ImageFormat, Matrix,
-        Paint, Path, PathElement, Point, Rect, Rgba, Scene, Size,
+        DiagnosticCode, Element, FillRule, FontAsset, Glyph, GlyphRun, GradientExtend,
+        GradientStop, Group, ImageAsset, ImageElement, ImageFormat, Matrix, Paint, Path,
+        PathElement, Point, RadialGradient, RadialShading, Rect, Rgba, Scene, Size, StrokePaint,
+        StrokeStyle, TextElement,
     };
     use std::sync::Arc;
 
@@ -1666,6 +1863,280 @@ mod tests {
             },
             diagnostics: Vec::new(),
         }
+    }
+
+    fn render_scene(scene: &Scene) -> (Vec<u8>, u32, u32) {
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::new(RenderOptions::default());
+        renderer.render_scene(scene, &mut target).expect("render");
+        (
+            target.data().to_vec(),
+            u32::from(target.width()),
+            u32::from(target.height()),
+        )
+    }
+
+    fn sample_pixel(pixels: &[u8], width: u32, height: u32, x_mm: f64, y_mm: f64) -> [u8; 4] {
+        let x = (x_mm / 25.4 * 96.0) as u32;
+        let y = (y_mm / 25.4 * 96.0) as u32;
+        let index = ((y.min(height - 1) * width + x.min(width - 1)) * 4) as usize;
+        [
+            pixels[index],
+            pixels[index + 1],
+            pixels[index + 2],
+            pixels[index + 3],
+        ]
+    }
+
+    fn stroke_radial_scene(
+        center_y: f64,
+        eccentricity: f64,
+        shading: Option<RadialShading>,
+    ) -> Scene {
+        let mut path = Path::new();
+        path.move_to(Point::new(1.0, center_y));
+        path.line_to(Point::new(9.0, center_y));
+        Scene {
+            size: Size::new(10.0, 10.0),
+            root: Group {
+                children: vec![Element::Path(PathElement {
+                    path: Arc::new(path),
+                    transform: Matrix::IDENTITY,
+                    fill: None,
+                    stroke: Some(StrokePaint {
+                        paint: Paint::RadialGradient(RadialGradient {
+                            start_center: Point::new(5.0, 5.0),
+                            start_radius: 1.0,
+                            end_center: Point::new(5.0, 5.0),
+                            end_radius: 4.0,
+                            stops: vec![
+                                GradientStop {
+                                    offset: 0.0,
+                                    color: Rgba::from_rgb(255, 0, 0),
+                                },
+                                GradientStop {
+                                    offset: 1.0,
+                                    color: Rgba::from_rgb(0, 0, 255),
+                                },
+                            ],
+                            extend: GradientExtend::Pad,
+                            extend_start: true,
+                            extend_end: true,
+                            eccentricity,
+                            angle: 0.0,
+                            shading,
+                        }),
+                        style: StrokeStyle {
+                            width: 2.0,
+                            ..Default::default()
+                        },
+                    }),
+                    rule: FillRule::NonZero,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn radial_text_scene(
+        shading: Option<RadialShading>,
+        eccentricity: f64,
+        stroke_only: bool,
+    ) -> Option<Scene> {
+        let font_data = std::fs::read("C:/Windows/Fonts/arial.ttf").ok()?;
+        let font = Arc::new(FontAsset::new(Arc::from(font_data.into_boxed_slice()), 0));
+        let face = ttf_parser::Face::parse(font.data(), font.face_index()).ok()?;
+        let glyph_id = face.glyph_index('A')?.0;
+        let run = Arc::new(GlyphRun::new(
+            "A".to_string(),
+            vec![Glyph {
+                id: u32::from(glyph_id),
+                x: 5.0,
+                y: 20.0,
+                advance: 7.0,
+            }],
+            Vec::new(),
+        ));
+        let paint = Paint::RadialGradient(RadialGradient {
+            start_center: Point::new(8.5, 17.5),
+            start_radius: 1.0,
+            end_center: Point::new(8.5, 17.5),
+            end_radius: 4.0,
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Rgba::from_rgb(255, 0, 0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Rgba::from_rgb(0, 0, 255),
+                },
+            ],
+            extend: GradientExtend::Pad,
+            extend_start: true,
+            extend_end: true,
+            eccentricity,
+            angle: 0.0,
+            shading,
+        });
+        let (fill, stroke) = if stroke_only {
+            (
+                None,
+                Some(StrokePaint {
+                    paint,
+                    style: StrokeStyle {
+                        width: 1.0,
+                        ..Default::default()
+                    },
+                }),
+            )
+        } else {
+            (Some(paint), None)
+        };
+        Some(Scene {
+            size: Size::new(30.0, 30.0),
+            root: Group {
+                children: vec![Element::Text(TextElement {
+                    font,
+                    font_size: 10.0,
+                    transform: Matrix::IDENTITY,
+                    run,
+                    fill,
+                    stroke,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        })
+    }
+
+    fn nonwhite_count(pixels: &[u8]) -> usize {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] != 255 || pixel[1] != 255 || pixel[2] != 255)
+            .count()
+    }
+
+    #[test]
+    fn text_fill_honors_radial_shading_range() {
+        let Some(full) = radial_text_scene(
+            Some(RadialShading {
+                parameter_start: 0.0,
+                parameter_end: 1.0,
+                color_frequency: 1.0,
+            }),
+            0.0,
+            false,
+        ) else {
+            return;
+        };
+        let Some(limited) = radial_text_scene(
+            Some(RadialShading {
+                parameter_start: 0.0,
+                parameter_end: 0.5,
+                color_frequency: 1.0,
+            }),
+            0.0,
+            false,
+        ) else {
+            return;
+        };
+        let (full_pixels, _, _) = render_scene(&full);
+        let (limited_pixels, _, _) = render_scene(&limited);
+        let full_count = nonwhite_count(&full_pixels);
+        let limited_count = nonwhite_count(&limited_pixels);
+        assert!(full_count > 0, "radial text fill was not painted");
+        assert!(
+            limited_count < full_count,
+            "radial shading range was ignored: {limited_count} vs {full_count}"
+        );
+    }
+
+    #[test]
+    fn text_fill_honors_radial_eccentricity() {
+        let shading = Some(RadialShading {
+            parameter_start: 0.0,
+            parameter_end: 1.0,
+            color_frequency: 1.0,
+        });
+        let Some(circular) = radial_text_scene(shading, 0.0, false) else {
+            return;
+        };
+        let Some(elliptical) = radial_text_scene(shading, 0.8, false) else {
+            return;
+        };
+        let (circular_pixels, _, _) = render_scene(&circular);
+        let (elliptical_pixels, _, _) = render_scene(&elliptical);
+        assert_ne!(circular_pixels, elliptical_pixels);
+    }
+
+    #[test]
+    fn text_stroke_honors_radial_shading_range() {
+        let Some(full) = radial_text_scene(
+            Some(RadialShading {
+                parameter_start: 0.0,
+                parameter_end: 1.0,
+                color_frequency: 1.0,
+            }),
+            0.0,
+            true,
+        ) else {
+            return;
+        };
+        let Some(limited) = radial_text_scene(
+            Some(RadialShading {
+                parameter_start: 0.0,
+                parameter_end: 0.5,
+                color_frequency: 1.0,
+            }),
+            0.0,
+            true,
+        ) else {
+            return;
+        };
+        let (full_pixels, _, _) = render_scene(&full);
+        let (limited_pixels, _, _) = render_scene(&limited);
+        let full_count = nonwhite_count(&full_pixels);
+        let limited_count = nonwhite_count(&limited_pixels);
+        assert!(full_count > 0, "radial text stroke was not painted");
+        assert!(
+            limited_count < full_count,
+            "radial shading range was ignored for text strokes: {limited_count} vs {full_count}"
+        );
+    }
+
+    #[test]
+    fn stroke_honors_radial_shading_parameter_range() {
+        let scene = stroke_radial_scene(
+            5.0,
+            0.0,
+            Some(RadialShading {
+                parameter_start: 0.0,
+                parameter_end: 0.5,
+                color_frequency: 1.0,
+            }),
+        );
+        let (pixels, width, height) = render_scene(&scene);
+        let center = sample_pixel(&pixels, width, height, 5.0, 5.0);
+        let inside = sample_pixel(&pixels, width, height, 7.0, 5.0);
+        let outside = sample_pixel(&pixels, width, height, 8.5, 5.0);
+        assert_eq!(center, [255, 255, 255, 255]);
+        assert_ne!(inside, [255, 255, 255, 255]);
+        assert_eq!(outside, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn stroke_honors_radial_eccentricity() {
+        let scene = stroke_radial_scene(8.0, 0.8, None);
+        let (pixels, width, height) = render_scene(&scene);
+        let center = sample_pixel(&pixels, width, height, 5.0, 8.0);
+        assert!(
+            center[2] > 200 && center[0] < 60,
+            "eccentricity was ignored for the radial stroke: {center:?}"
+        );
     }
 
     #[test]
