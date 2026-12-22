@@ -112,7 +112,7 @@ Known limits:
 - OFD without embedded fonts needs a caller-provided `FontProvider`; otherwise text is kept in the text layer but not drawn.
 - OFD template pages are flattened into page content.
 - The page cache accounts for page structure only; fonts and images are shared document resources.
-- The GPU backend covers solid fills, strokes, linear gradients, clipping, atlas-backed text and RGBA images; path radial gradients and blend modes are CPU-only, while text radial gradients are supported.
+- The GPU backend covers solid fills, strokes, linear gradients, path radial gradients, clipping, atlas-backed text, text radial gradients and RGBA images; blend modes use the CPU fallback.
 - OFD pattern and mesh fills are preserved by the reader and written natively by the OFD writer;
   PDF tiling patterns are approximate and mesh shadings are sampled into images.
 - DOCX is laid out eagerly when opened, so its page count and layout cost are paid up front; the page cache then caches laid-out pages instead of deferring parsing. PPTX is composed and typeset eagerly for the same reason.
