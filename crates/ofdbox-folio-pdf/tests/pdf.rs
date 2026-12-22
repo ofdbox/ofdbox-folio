@@ -3,14 +3,15 @@
 use std::io::Read as _;
 use std::sync::Arc;
 
+use ofdbox_folio_ir::{
+    AnnotationElement, AnnotationInfo, DocumentSource, Element, FillRule, FixedDocument,
+    GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LinearGradient,
+    LinkArea, LinkTarget, Matrix, Metadata, Page, PageInfo, Paint, Path, PathElement, Point,
+    RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, TemplateId,
+    TemplateLayer, TemplateZOrder,
+};
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
-use ofdbox_folio_ir::{
-    DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop, Group,
-    ImageAsset, ImageElement, ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata,
-    Page, PageInfo, Paint, Path, PathElement, Point, RadialGradient, RadialShading, Rect,
-    ResourceStore, Rgba, Rotation, Scene, Size, TemplateId, TemplateLayer, TemplateZOrder,
-};
 use ofdbox_folio_pdf::{PdfBackend, PdfOptions, probe, write_fixed};
 
 #[cfg(feature = "lopdf-pdf")]
@@ -92,6 +93,44 @@ fn count_paths(group: &Group) -> usize {
             _ => 0,
         })
         .sum()
+}
+
+#[test]
+fn writes_annotation_appearance_into_page_content() {
+    let mut appearance_path = Path::new();
+    appearance_path.move_to(Point::new(0.0, 0.0));
+    appearance_path.line_to(Point::new(20.0, 0.0));
+    appearance_path.line_to(Point::new(20.0, 10.0));
+    appearance_path.line_to(Point::new(0.0, 10.0));
+    appearance_path.close();
+    let appearance = Group {
+        children: vec![Element::Path(PathElement {
+            path: Arc::new(appearance_path),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(Rgba::from_rgb(0, 0, 255))),
+            stroke: None,
+            rule: FillRule::NonZero,
+        })],
+        ..Group::default()
+    };
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Annotation(AnnotationElement {
+            info: AnnotationInfo {
+                rect: Rect::new(30.0, 40.0, 20.0, 10.0),
+                flags: 1 << 2,
+                has_appearance: true,
+                ..AnnotationInfo::default()
+            },
+            appearance,
+            parameters: Vec::new(),
+        }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let mut document = open_reader(pdf, None).expect("open");
+    let page = document.load_page(0).expect("page");
+    assert_eq!(count_paths(&page.content.root), 1);
 }
 
 fn pdf_text(pdf: &[u8]) -> String {

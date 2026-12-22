@@ -146,6 +146,16 @@ pub struct AnnotationInfo {
     pub additional_actions: Vec<String>,
 }
 
+impl AnnotationInfo {
+    /// Whether screen renderers should draw this annotation's appearance.
+    ///
+    /// The existing annotation flag bits mark invisible, hidden and no-view annotations.
+    /// The print flag only controls printing and does not hide the annotation on screen.
+    pub fn is_visible_for_rendering(&self) -> bool {
+        self.flags & ((1 << 0) | (1 << 1) | (1 << 5)) == 0
+    }
+}
+
 /// Metadata for one optional content group.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptionalContentGroupInfo {

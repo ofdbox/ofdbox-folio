@@ -27,13 +27,14 @@ use ofdbox_core::model::page::{
 use ofdbox_core::model::res::{Charset, CompositeGraphicUnit, DrawParam, Res};
 use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
 use ofdbox_folio_ir::{
-    Clip, Cluster, Diagnostic, DiagnosticCode, Element, FillRule, FontAsset, FontProvider,
-    FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
-    ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, NativeFill, Page, PageInfo, Paint,
-    Path, PathElement, PathSegment, PatternFill, PatternReflect as IrPatternReflect, Point,
-    RadialGradient, RadialShading, Rect, Rgba, Rotation, Scene, Size, StrokePaint, StrokeStyle,
-    TemplateId, TemplateLayer, TemplateZOrder as IrTemplateZOrder, TextElement, TextItem,
-    TextLayer, TextLine, detect_image_format, image_dimensions,
+    AnnotationElement, Clip, Cluster, Diagnostic, DiagnosticCode, Element, FillRule, FontAsset,
+    FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset,
+    ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, NativeFill, Page,
+    PageInfo, Paint, Path, PathElement, PathSegment, PatternFill,
+    PatternReflect as IrPatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba, Rotation,
+    Scene, Size, StrokePaint, StrokeStyle, TemplateId, TemplateLayer,
+    TemplateZOrder as IrTemplateZOrder, TextElement, TextItem, TextLayer, TextLine,
+    detect_image_format, image_dimensions,
 };
 
 use crate::OfdError;
@@ -87,13 +88,21 @@ pub enum UnsupportedPolicy {
 pub fn build_page(
     document: &Loaded<Document>,
     page: &Loaded<PageModel>,
+    page_index: usize,
     options: &OfdReadOptions,
     store: &mut ofdbox_folio_ir::ResourceStore,
     font_cache: &mut HashMap<String, Option<ResolvedFont>>,
     font_provider: &mut Option<Box<dyn FontProvider>>,
 ) -> Result<Page, OfdError> {
-    let (scene, templates) =
-        build_scene(document, page, options, store, font_cache, font_provider)?;
+    let (scene, templates) = build_scene(
+        document,
+        page,
+        page_index,
+        options,
+        store,
+        font_cache,
+        font_provider,
+    )?;
     let size = scene.size;
     let info = PageInfo {
         media_box: Rect::new(0.0, 0.0, size.width, size.height),
@@ -115,6 +124,7 @@ pub fn build_page(
 fn build_scene(
     document: &Loaded<Document>,
     page: &Loaded<PageModel>,
+    page_index: usize,
     options: &OfdReadOptions,
     store: &mut ofdbox_folio_ir::ResourceStore,
     font_cache: &mut HashMap<String, Option<ResolvedFont>>,
@@ -186,6 +196,7 @@ fn build_scene(
     let mut builder = Builder {
         document,
         page_id: page_id.clone(),
+        page_index,
         store,
         resources: resources.clone(),
         templates: templates.clone(),
@@ -255,6 +266,7 @@ fn build_scene(
                 let (scene, template_diagnostics) = build_template_scene(
                     document,
                     page_id.as_deref(),
+                    page_index,
                     template,
                     &resources,
                     &templates,
@@ -315,6 +327,7 @@ fn page_content_root(children: Vec<Element>, physical: Rect, visible: Option<Rec
 fn build_template_scene(
     document: &Loaded<Document>,
     page_id: Option<&str>,
+    page_index: usize,
     template: &TemplateEntry,
     resources: &ResourceSet,
     templates: &HashMap<String, TemplateEntry>,
@@ -329,6 +342,7 @@ fn build_template_scene(
     let mut builder = Builder {
         document,
         page_id: page_id.map(str::to_owned),
+        page_index,
         store,
         resources: resources.clone(),
         templates: templates.clone(),
@@ -721,6 +735,7 @@ fn draw_param(param: &DrawParam) -> DrawParamResource {
 struct Builder<'a> {
     document: &'a Loaded<Document>,
     page_id: Option<String>,
+    page_index: usize,
     store: &'a mut ofdbox_folio_ir::ResourceStore,
     resources: ResourceSet,
     templates: HashMap<String, TemplateEntry>,
@@ -1828,23 +1843,49 @@ impl Builder<'_> {
             );
             return;
         };
-        let Some(page_id) = self.page_id.clone() else {
-            return;
-        };
         for entry in &index.data.pages {
-            if entry.page_id != page_id {
+            let matches_id = self.page_id.as_deref() == Some(entry.page_id.as_str());
+            let matches_path = crate::annotations::path_page_number(entry.file_loc.as_str())
+                == Some(self.page_index);
+            if !matches_id && !matches_path {
                 continue;
             }
             let Ok(page_annot) = index.context().load_page_annot(&entry.file_loc) else {
                 continue;
             };
             for annot in &page_annot.annots {
-                if !annot.visible || !annot.print {
-                    continue;
-                }
+                let info = crate::annotations::annotation_info(self.page_index, annot);
+                let mut children = Vec::new();
                 for object in &annot.appearance.page_block.objects {
-                    self.render_object(object, output);
+                    self.render_object(object, &mut children);
                 }
+                let mut appearance = Group {
+                    children,
+                    ..Group::default()
+                };
+                // OFD normally places appearance objects in annotation-local coordinates and
+                // positions them with `Appearance/@Boundary`. Some writers omit the boundary
+                // and leave the objects in page coordinates; normalize those to the same local
+                // model so renderers can use the annotation rectangle uniformly.
+                if annot.appearance.boundary.is_none() {
+                    appearance.transform = Matrix::translate(-info.rect.x, -info.rect.y);
+                }
+                let parameters = annot
+                    .parameters
+                    .as_ref()
+                    .map(|parameters| {
+                        parameters
+                            .parameters
+                            .iter()
+                            .map(|parameter| (parameter.name.clone(), parameter.value.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                output.push(Element::Annotation(AnnotationElement {
+                    info,
+                    appearance,
+                    parameters,
+                }));
             }
         }
     }
@@ -3421,6 +3462,11 @@ fn collect_text(
                     bbox,
                     baseline,
                 });
+            }
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                let transform = Matrix::translate(annotation.info.rect.x, annotation.info.rect.y)
+                    .then(transform);
+                collect_text(&annotation.appearance, transform, items, lines);
             }
             _ => {}
         }

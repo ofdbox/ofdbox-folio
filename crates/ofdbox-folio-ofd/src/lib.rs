@@ -380,6 +380,7 @@ impl DocumentSource for OfdDocument {
         let mut page = frontend::build_page(
             &self.document,
             &loaded,
+            index,
             &self.options,
             &mut self.store,
             &mut self.font_cache,

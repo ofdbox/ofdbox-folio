@@ -1825,10 +1825,10 @@ mod tests {
     use super::{CpuRenderer, PixelRect, RasterTarget, image_tier};
     use crate::options::RenderOptions;
     use ofdbox_folio_ir::{
-        DiagnosticCode, Element, FillRule, FontAsset, Glyph, GlyphRun, GradientExtend,
-        GradientStop, Group, ImageAsset, ImageElement, ImageFormat, Matrix, Paint, Path,
-        PathElement, Point, RadialGradient, RadialShading, Rect, Rgba, Scene, Size, StrokePaint,
-        StrokeStyle, TextElement,
+        AnnotationElement, AnnotationInfo, DiagnosticCode, Element, FillRule, FontAsset, Glyph,
+        GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
+        Matrix, Page, PageInfo, Paint, Path, PathElement, Point, RadialGradient, RadialShading,
+        Rect, Rgba, Rotation, Scene, Size, StrokePaint, StrokeStyle, TextElement,
     };
     use std::sync::Arc;
 
@@ -1968,6 +1968,78 @@ mod tests {
         assert_eq!(
             sample_pixel(pixels, width, height, 15.0, 5.0),
             [0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn render_page_draws_annotation_appearance_at_its_rect() {
+        let size = 20.0;
+        let mut content = solid_rect_scene_at(
+            size,
+            Rect::new(0.0, 0.0, size, size),
+            Rgba::from_rgb(255, 255, 255),
+        );
+        let appearance = solid_rect_scene_at(
+            10.0,
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rgba::from_rgb(0, 0, 255),
+        );
+        let hidden = solid_rect_scene_at(
+            size,
+            Rect::new(0.0, 0.0, size, size),
+            Rgba::from_rgb(0, 255, 0),
+        );
+        content
+            .root
+            .children
+            .push(Element::Annotation(AnnotationElement {
+                info: AnnotationInfo {
+                    rect: Rect::new(0.0, 0.0, size, size),
+                    flags: 1 << 1,
+                    has_appearance: true,
+                    ..AnnotationInfo::default()
+                },
+                appearance: hidden.root,
+                parameters: Vec::new(),
+            }));
+        content
+            .root
+            .children
+            .push(Element::Annotation(AnnotationElement {
+                info: AnnotationInfo {
+                    rect: Rect::new(10.0, 10.0, 10.0, 10.0),
+                    flags: 1 << 2,
+                    has_appearance: true,
+                    ..AnnotationInfo::default()
+                },
+                appearance: appearance.root,
+                parameters: Vec::new(),
+            }));
+        let page = Page {
+            info: PageInfo {
+                media_box: Rect::new(0.0, 0.0, size, size),
+                crop_box: Rect::new(0.0, 0.0, size, size),
+                rotation: Rotation::None,
+                label: None,
+            },
+            content,
+            text: Default::default(),
+            templates: Vec::new(),
+            links: Vec::new(),
+        };
+        let mut target = RasterTarget::from_size(page.display_size(), 96.0).expect("target");
+        let mut renderer = CpuRenderer::new(RenderOptions::default());
+        renderer.render_page(&page, &mut target).expect("render");
+        let pixels = target.data();
+        let width = u32::from(target.width());
+        let height = u32::from(target.height());
+        assert_eq!(
+            sample_pixel(pixels, width, height, 15.0, 15.0),
+            [0, 0, 255, 255]
+        );
+        assert_eq!(
+            sample_pixel(pixels, width, height, 5.0, 5.0),
+            [255, 255, 255, 255]
         );
     }
 

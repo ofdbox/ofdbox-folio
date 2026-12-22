@@ -193,6 +193,13 @@ fn can_flatten(group: &Group, page: Option<Rect>, options: &CompactOptions) -> b
     if group.opacity < 1.0 - f32::EPSILON {
         return false;
     }
+    if group
+        .children
+        .iter()
+        .any(|child| matches!(child, Element::Annotation(_)))
+    {
+        return false;
+    }
     match &group.clip {
         None => true,
         Some(clip) => {
@@ -221,6 +228,17 @@ fn bake_transform(element: &mut Element, parent: &Matrix) {
         Element::Path(path) => path.transform = path.transform.then(*parent),
         Element::Image(image) => image.transform = image.transform.then(*parent),
         Element::Group(group) => group.transform = group.transform.then(*parent),
+        Element::Annotation(annotation) => {
+            let rect = parent.transform_rect(annotation.info.rect);
+            let base = Matrix::translate(-rect.x, -rect.y)
+                .then(*parent)
+                .then(Matrix::translate(
+                    annotation.info.rect.x,
+                    annotation.info.rect.y,
+                ));
+            annotation.appearance.transform = annotation.appearance.transform.then(base);
+            annotation.info.rect = rect;
+        }
     }
 }
 

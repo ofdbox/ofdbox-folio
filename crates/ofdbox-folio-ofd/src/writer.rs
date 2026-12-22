@@ -4,13 +4,15 @@
 //! objects of `ofdbox-core`, and core then handles XML serialization and ZIP packaging. The
 //! output entry layout stays stable: `OFD.xml`, `Doc_0/Document.xml`,
 //! `Doc_0/Pages/Page_{n}/Content.xml`, `Doc_0/Tpls/Tpl_{n}/Content.xml` (template pages),
+//! `Doc_0/Annots/Annotations.xml` and `Doc_0/Annots/Page_{n}/Annotation.xml` (annotations),
 //! `Doc_0/PublicRes.xml` (fonts) and `Doc_0/DocumentRes.xml` (images), with fonts and images
 //! living under `Doc_0/Res/`. core fixes the ZIP timestamps and sorts entries by name, so
 //! identical input produces identical bytes.
 //!
 //! Template layers keep their background/foreground order as OFD template pages and page
 //! references. Nested template references are flattened into the referenced template's scene,
-//! since the IR represents each template as one layer.
+//! since the IR represents each template as one layer. Page annotations are written with their
+//! metadata, parameters and local appearance; annotation actions are not preserved.
 //!
 //! Currently covers paths, text, images, basic resources and gradients; group clipping and opacity
 //! are written out approximated in page coordinates, consistent with the old implementation.
@@ -20,6 +22,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use ofdbox_core::model::annotation::{
+    Annot, AnnotationType, Appearance, PageAnnot, Parameter, Parameters,
+};
+use ofdbox_core::model::annotations::{Annotations, AnnotationsPage};
 use ofdbox_core::model::definition::{
     Action, ActionEvent, ActionKind, Actions, ColorArray, DeltaArray, Dest, DestType, Goto,
     GotoKind, PageArea, StArray, StBox, StId, StLoc, StPos, StRefId,
@@ -28,20 +34,21 @@ use ofdbox_core::model::document::{OutlineElem, Outlines, PageEntry, PageZOrder,
 use ofdbox_core::model::page::{
     AxialShd, Cap, CellContent, CgTransform, Clip, ClipArea, ClipContent, ClipPath, Clips, Color,
     ColorKind, GouraudPoint, GouraudShd, GraphicObject, GraphicUnit, ImageContent, ImageObject,
-    Join, LaGouraudPoint, LaGouraudShd, Layer, LayerType, MapType, Page as OfdPage, PageContent,
-    PathContent, PathObject, PathRule, Pattern as OfdPattern, PatternReflect as OfdPatternReflect,
-    PatternRelativeTo, RadialShd, ShdSegment, Template, TemplateZOrder as OfdTemplateZOrder,
-    TextCode, TextContent, TextObject,
+    Join, LaGouraudPoint, LaGouraudShd, Layer, LayerType, MapType, Page as OfdPage, PageBlock,
+    PageContent, PathContent, PathObject, PathRule, Pattern as OfdPattern,
+    PatternReflect as OfdPatternReflect, PatternRelativeTo, RadialShd, ShdSegment, Template,
+    TemplateZOrder as OfdTemplateZOrder, TextCode, TextContent, TextObject,
 };
 use ofdbox_core::model::res::{Charset, Font, Fonts, MultiMedia, MultiMediaType, MultiMedias, Res};
 use ofdbox_core::model_xml;
 use ofdbox_core::store::{CreateOptions, ObjectContext, OfdFile, Storage, Stored};
 
 use ofdbox_folio_ir::{
-    Destination, Element, FillRule, FixedDocument, FontAsset, Glyph, GradientExtend, Group,
-    ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, Matrix, NativeFill, OutlineItem,
-    Page, Paint, Path, PathElement, PathSegment, Point, Rect, Rgba, StrokeStyle, TemplateLayer,
-    TemplateZOrder as IrTemplateZOrder, TextElement, extract_truetype_face, subset_truetype,
+    AnnotationElement, DateTime, Destination, Element, FillRule, FixedDocument, FontAsset, Glyph,
+    GradientExtend, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, Matrix,
+    NativeFill, OutlineItem, Page, Paint, Path, PathElement, PathSegment, Point, Rect, Rgba,
+    StrokeStyle, TemplateLayer, TemplateZOrder as IrTemplateZOrder, TextElement,
+    extract_truetype_face, subset_truetype,
 };
 
 use crate::OfdError;
@@ -87,6 +94,7 @@ pub fn write_fixed(
 
     let mut state = State {
         next_id: 1,
+        reserved: annotation_ids(document),
         fonts: HashMap::new(),
         font_entries: Vec::new(),
         font_glyphs: HashMap::new(),
@@ -170,13 +178,58 @@ pub fn write_fixed(
             bytes,
         });
     }
+
+    // Annotation metadata and appearances are written beside pages; page content already ignores
+    // annotation elements. Annotation IDs that fit the shared ID space are kept when possible.
+    let mut used_annotation_ids = HashSet::new();
+    let mut built_annotations = Vec::new();
+    for (page_index, page) in document.pages.iter().enumerate() {
+        let page_id = built_pages[page_index].id;
+        let mut annotations = Vec::new();
+        collect_annotations(&page.content.root, Matrix::IDENTITY, &mut annotations);
+        if annotations.is_empty() {
+            continue;
+        }
+        let mut models = Vec::with_capacity(annotations.len());
+        for (annotation, parent) in annotations {
+            let id = match annotation_id(annotation) {
+                Some(id) if used_annotation_ids.insert(id) => id,
+                _ => {
+                    let id = state.alloc();
+                    used_annotation_ids.insert(id);
+                    id
+                }
+            };
+            models.push(build_annotation(&mut state, annotation, parent, id));
+        }
+        let model = PageAnnot { annots: models };
+        let bytes = model_xml::to_bytes(&model).map_err(|error| {
+            OfdError::InvalidStructure(format!("failed to serialize annotations: {error}"))
+        })?;
+        built_annotations.push(BuiltAnnotationPage {
+            page_index,
+            page_id,
+            model,
+            bytes,
+        });
+    }
+
     // Global ID space: pages, layers, graphic units, fonts and image resources share it.
-    let max_unit_id = state.next_id.saturating_sub(1);
+    let max_annotation_id = built_annotations
+        .iter()
+        .flat_map(|page| page.model.annots.iter().map(|annot| annot.id.0))
+        .max()
+        .unwrap_or(0);
+    let max_unit_id = state.next_id.saturating_sub(1).max(max_annotation_id);
     let page_ids = built_pages.iter().map(|page| page.id).collect::<Vec<_>>();
-    let doc_id = options
-        .doc_id
-        .clone()
-        .unwrap_or_else(|| content_id(&options.creator, &built_pages, &built_templates));
+    let doc_id = options.doc_id.clone().unwrap_or_else(|| {
+        content_id(
+            &options.creator,
+            &built_pages,
+            &built_templates,
+            &built_annotations,
+        )
+    });
 
     let file = OfdFile::create_with(CreateOptions {
         storage: Storage::Memory,
@@ -222,6 +275,27 @@ pub fn write_fixed(
             id: id.to_string(),
             base_loc,
         });
+    }
+
+    if !built_annotations.is_empty() {
+        let annotations_loc = StLoc::new("Annots/Annotations.xml");
+        let annotations_location = doc.context().resolve(&annotations_loc)?;
+        let annotations_context =
+            ObjectContext::child(doc.context(), annotations_location.clone())?;
+        let mut index_pages = Vec::with_capacity(built_annotations.len());
+        for built in built_annotations {
+            let file_loc = StLoc::new(format!("Page_{}/Annotation.xml", built.page_index));
+            index_pages.push(AnnotationsPage {
+                page_id: built.page_id.to_string(),
+                file_loc: file_loc.clone(),
+            });
+            let location = annotations_context.resolve(&file_loc)?;
+            let page_context = ObjectContext::child(&annotations_context, location.clone())?;
+            Stored::new(built.model, page_context, location).save()?;
+        }
+        let annotations = Annotations { pages: index_pages };
+        Stored::new(annotations, annotations_context, annotations_location).save()?;
+        doc.data.annotations = Some(annotations_loc);
     }
 
     // Fonts: PublicRes.xml + Res/Font_{id}.{ext}.
@@ -336,6 +410,42 @@ fn template_key(template: &Arc<TemplateLayer>) -> TemplateKey {
     }
 }
 
+/// Largest annotation ID kept from the input. Leaving headroom avoids saturating the shared ID
+/// allocator if a malformed document contains an ID near `u32::MAX`.
+const MAX_PRESERVED_ANNOTATION_ID: u32 = u32::MAX - 1024;
+
+fn annotation_ids(document: &FixedDocument) -> HashSet<u32> {
+    let mut ids = HashSet::new();
+    for page in &document.pages {
+        collect_annotation_ids(&page.content.root, &mut ids);
+    }
+    ids
+}
+
+fn collect_annotation_ids(group: &Group, ids: &mut HashSet<u32>) {
+    for element in &group.children {
+        match element {
+            Element::Group(group) => collect_annotation_ids(group, ids),
+            Element::Annotation(annotation) => {
+                if let Some(id) = annotation_id(annotation) {
+                    ids.insert(id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn annotation_id(annotation: &AnnotationElement) -> Option<u32> {
+    annotation
+        .info
+        .name
+        .as_deref()?
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id > 0 && *id < MAX_PRESERVED_ANNOTATION_ID)
+}
+
 /// A page that has been built: model, serialized bytes and page ID.
 struct BuiltPage {
     id: u32,
@@ -349,6 +459,14 @@ struct BuiltTemplate {
     name: Option<String>,
     z_order: Option<PageZOrder>,
     model: OfdPage,
+    bytes: Vec<u8>,
+}
+
+/// A page annotation file that has been built or collected.
+struct BuiltAnnotationPage {
+    page_index: usize,
+    page_id: u32,
+    model: PageAnnot,
     bytes: Vec<u8>,
 }
 
@@ -402,8 +520,112 @@ fn build_page_model(
     }
 }
 
+fn collect_annotations<'a>(
+    group: &'a Group,
+    parent: Matrix,
+    output: &mut Vec<(&'a AnnotationElement, Matrix)>,
+) {
+    let transform = group.transform.then(parent);
+    for element in &group.children {
+        match element {
+            Element::Group(group) => collect_annotations(group, transform, output),
+            Element::Annotation(annotation) => output.push((annotation, transform)),
+            _ => {}
+        }
+    }
+}
+
+fn build_annotation(
+    state: &mut State,
+    annotation: &AnnotationElement,
+    parent: Matrix,
+    id: u32,
+) -> Annot {
+    let rect = parent.transform_rect(annotation.info.rect);
+    let base = Matrix::translate(-rect.x, -rect.y)
+        .then(parent)
+        .then(Matrix::translate(
+            annotation.info.rect.x,
+            annotation.info.rect.y,
+        ));
+    let objects =
+        annotation_appearance_objects(state, &annotation.appearance, rect.width, rect.height, base);
+    let parameters = (!annotation.parameters.is_empty()).then(|| Parameters {
+        parameters: annotation
+            .parameters
+            .iter()
+            .map(|(name, value)| Parameter {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect(),
+    });
+    let flags = annotation.info.flags;
+    Annot {
+        id: StId::new(id),
+        annot_type: annotation_type(&annotation.info.subtype),
+        creator: annotation.info.author.clone().unwrap_or_default(),
+        last_mod_date: annotation_date(annotation.info.modified_at),
+        visible: flags & (1 << 0) == 0 && flags & (1 << 1) == 0,
+        subtype: annotation.info.appearance_state.clone(),
+        print: flags & (1 << 2) != 0,
+        no_zoom: flags & (1 << 3) != 0,
+        no_rotate: flags & (1 << 4) != 0,
+        read_only: flags & (1 << 6) != 0,
+        remark: annotation.info.contents.clone(),
+        parameters,
+        appearance: Appearance {
+            boundary: Some(st_box(rect)),
+            page_block: PageBlock { objects },
+        },
+    }
+}
+
+fn annotation_type(subtype: &str) -> AnnotationType {
+    subtype
+        .parse()
+        .unwrap_or_else(|_| AnnotationType::Other(subtype.to_owned()))
+}
+
+fn annotation_date(value: Option<DateTime>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if value.hour == 0 && value.minute == 0 && value.second == 0 {
+        format!("{:04}-{:02}-{:02}", value.year, value.month, value.day)
+    } else {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            value.year, value.month, value.day, value.hour, value.minute, value.second
+        )
+    }
+}
+
+fn annotation_appearance_objects(
+    state: &mut State,
+    appearance: &Group,
+    width: f64,
+    height: f64,
+    parent: Matrix,
+) -> Vec<GraphicObject> {
+    let mut writer = PageWriter {
+        state,
+        objects: Vec::new(),
+        page_width: width.max(0.0),
+        page_height: height.max(0.0),
+        clips: Vec::new(),
+        opacity: 1.0,
+        silhouette: None,
+        shadow_shift: (0.0, 0.0),
+    };
+    writer.group(appearance, parent);
+    writer.objects
+}
+
 struct State {
     next_id: u32,
+    /// Annotation IDs kept from the input so metadata round-trips without collisions.
+    reserved: HashSet<u32>,
     fonts: HashMap<u64, u32>,
     font_entries: Vec<FontEntry>,
     /// Glyph IDs used per font, used to subset when writing out.
@@ -417,8 +639,11 @@ struct State {
 
 impl State {
     fn alloc(&mut self) -> u32 {
+        while self.reserved.contains(&self.next_id) {
+            self.next_id = self.next_id.saturating_add(1);
+        }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
 }
@@ -1357,7 +1582,12 @@ fn number(value: f64) -> String {
 }
 
 /// Content-digest DocID: FNV-1a over the generating tool name and the serialized page XML.
-fn content_id(creator: &str, pages: &[BuiltPage], templates: &[BuiltTemplate]) -> String {
+fn content_id(
+    creator: &str,
+    pages: &[BuiltPage],
+    templates: &[BuiltTemplate],
+    annotations: &[BuiltAnnotationPage],
+) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in creator
         .bytes()
@@ -1366,6 +1596,11 @@ fn content_id(creator: &str, pages: &[BuiltPage], templates: &[BuiltTemplate]) -
             templates
                 .iter()
                 .flat_map(|template| template.bytes.iter().copied()),
+        )
+        .chain(
+            annotations
+                .iter()
+                .flat_map(|annotation| annotation.bytes.iter().copied()),
         )
     {
         hash ^= u64::from(byte);
@@ -1447,11 +1682,12 @@ mod tests {
     use ofdbox_core::model::res::Res;
     use ofdbox_core::model_xml;
     use ofdbox_folio_ir::{
-        Clip, Cluster, Destination, DocumentSource, Element, FillRule, FixedDocument, FontAsset,
-        Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
-        ImageFormat, LinearGradient, Matrix, MeshFill, MeshPoint, NativeFill, OutlineItem, Page,
-        PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, Rect, Rgba,
-        Rotation, Scene, Shadow, Size, TemplateId, TemplateLayer, TemplateZOrder, TextElement,
+        AnnotationElement, AnnotationInfo, Clip, Cluster, DateTime, Destination, DocumentSource,
+        Element, FillRule, FixedDocument, FontAsset, Glyph, GlyphRun, GradientExtend, GradientStop,
+        Group, ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, MeshFill, MeshPoint,
+        NativeFill, OutlineItem, Page, PageInfo, Paint, Path, PathElement, PatternFill,
+        PatternReflect, Point, Rect, Rgba, Rotation, Scene, Shadow, Size, TemplateId,
+        TemplateLayer, TemplateZOrder, TextElement,
     };
     use std::io::{Cursor, Read};
     use std::sync::Arc;
@@ -2104,6 +2340,156 @@ mod tests {
         let boundary = clip.content.graphic.boundary;
         assert!((boundary.x - 10.0).abs() < 1e-6, "{boundary:?}");
         assert!((boundary.y - 20.0).abs() < 1e-6, "{boundary:?}");
+    }
+
+    #[test]
+    fn writes_and_reads_annotation_metadata_and_appearance() {
+        let mut page = sample_page();
+        let mut appearance_path = Path::new();
+        appearance_path.move_to(Point::new(0.0, 0.0));
+        appearance_path.line_to(Point::new(30.0, 0.0));
+        appearance_path.line_to(Point::new(30.0, 40.0));
+        appearance_path.line_to(Point::new(0.0, 40.0));
+        appearance_path.close();
+        let appearance = Group {
+            children: vec![Element::Path(PathElement {
+                path: Arc::new(appearance_path),
+                transform: Matrix::IDENTITY,
+                fill: Some(Paint::Color(Rgba::from_rgb(0, 0, 255))),
+                stroke: None,
+                rule: FillRule::NonZero,
+            })],
+            ..Group::default()
+        };
+        page.content
+            .root
+            .children
+            .push(Element::Annotation(AnnotationElement {
+                info: AnnotationInfo {
+                    page: Some(0),
+                    subtype: "Stamp".to_owned(),
+                    rect: Rect::new(10.0, 20.0, 30.0, 40.0),
+                    contents: Some("hello".to_owned()),
+                    author: Some("Test".to_owned()),
+                    name: Some("42".to_owned()),
+                    appearance_state: Some("SignatureInFile".to_owned()),
+                    flags: (1 << 2) | (1 << 6),
+                    has_appearance: true,
+                    modified_at: Some(DateTime {
+                        year: 2023,
+                        month: 6,
+                        day: 24,
+                        hour: 16,
+                        minute: 32,
+                        second: 3,
+                        utc_offset_minutes: 0,
+                    }),
+                    ..AnnotationInfo::default()
+                },
+                appearance,
+                parameters: vec![("Author".to_owned(), "root".to_owned())],
+            }));
+
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+        let names = entry_names(&bytes);
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "Doc_0/Annots/Annotations.xml")
+        );
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "Doc_0/Annots/Page_0/Annotation.xml")
+        );
+
+        let mut reader =
+            OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("open annotations");
+        assert_eq!(reader.info().annotations.len(), 1);
+        let info = &reader.info().annotations[0];
+        assert_eq!(info.page, Some(0));
+        assert_eq!(info.subtype, "Stamp");
+        assert_eq!(info.rect, Rect::new(10.0, 20.0, 30.0, 40.0));
+        assert_eq!(info.contents.as_deref(), Some("hello"));
+        assert_eq!(info.author.as_deref(), Some("Test"));
+        assert_eq!(info.name.as_deref(), Some("42"));
+        assert_eq!(info.appearance_state.as_deref(), Some("SignatureInFile"));
+        assert_eq!(info.flags, (1 << 2) | (1 << 6));
+        assert!(info.has_appearance);
+        assert_eq!(
+            info.modified_at,
+            Some(DateTime {
+                year: 2023,
+                month: 6,
+                day: 24,
+                hour: 16,
+                minute: 32,
+                second: 3,
+                utc_offset_minutes: 0,
+            })
+        );
+
+        let page = reader.load_page(0).expect("load page");
+        let annotation = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(|element| match element {
+                Element::Annotation(annotation) => Some(annotation),
+                _ => None,
+            })
+            .expect("annotation element");
+        assert_eq!(annotation.info.name.as_deref(), Some("42"));
+        assert_eq!(
+            annotation.parameters,
+            vec![("Author".to_owned(), "root".to_owned())]
+        );
+        assert_eq!(annotation.appearance.children.len(), 1);
+    }
+
+    #[test]
+    fn writes_and_reads_annotation_without_appearance() {
+        let mut page = sample_page();
+        page.content
+            .root
+            .children
+            .push(Element::Annotation(AnnotationElement {
+                info: AnnotationInfo {
+                    name: Some("7".to_owned()),
+                    page: Some(0),
+                    subtype: "Link".to_owned(),
+                    rect: Rect::new(50.0, 60.0, 10.0, 5.0),
+                    flags: (1 << 2) | (1 << 6),
+                    ..AnnotationInfo::default()
+                },
+                appearance: Group::default(),
+                parameters: Vec::new(),
+            }));
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+        let mut reader =
+            OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("open annotations");
+        assert_eq!(reader.info().annotations.len(), 1);
+        let info = &reader.info().annotations[0];
+        assert_eq!(info.name.as_deref(), Some("7"));
+        assert_eq!(info.subtype, "Link");
+        assert!(!info.has_appearance);
+        let page = reader.load_page(0).expect("load page");
+        let annotation = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(|element| match element {
+                Element::Annotation(annotation) => Some(annotation),
+                _ => None,
+            })
+            .expect("annotation element");
+        assert!(annotation.appearance.children.is_empty());
     }
 
     fn entry_names(bytes: &[u8]) -> Vec<String> {

@@ -2,7 +2,7 @@
 
 use std::io::{Cursor, Write};
 
-use ofdbox_folio_ir::DocumentSource;
+use ofdbox_folio_ir::{DocumentSource, Element, Matrix};
 use ofdbox_folio_ofd::{OfdDocument, OfdReadOptions};
 
 fn ofd_with_annotation(annotation_page_id: &str) -> Vec<u8> {
@@ -52,6 +52,7 @@ fn ofd_with_annotation(annotation_page_id: &str) -> Vec<u8> {
 <ofd:PageAnnot xmlns:ofd="http://www.ofdspec.org/2016">
   <ofd:Annot Type="Stamp" ID="42" Creator="Test" LastModDate="2023-06-24 16:32:03" Visible="false" Print="false" NoZoom="true" NoRotate="true" ReadOnly="true" Subtype="SignatureInFile">
     <ofd:Remark>hello</ofd:Remark>
+    <ofd:Parameters><ofd:Parameter Name="Author">root</ofd:Parameter></ofd:Parameters>
     <ofd:Appearance Boundary="10 20 30 40">
       <ofd:PathObject ID="43" Boundary="0 0 30 40" Fill="true" Stroke="false">
         <ofd:AbbreviatedData>M 0 0 L 30 0 L 30 40 L 0 40 C</ofd:AbbreviatedData>
@@ -124,8 +125,42 @@ fn reads_annotation_metadata_into_document_info() {
 }
 
 #[test]
+fn reads_annotation_elements_with_appearance() {
+    let mut document =
+        OfdDocument::open_bytes(ofd_with_annotation("1"), OfdReadOptions::default()).expect("open");
+    let page = document.load_page(0).expect("load page");
+    let annotations: Vec<_> = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(|element| match element {
+            Element::Annotation(annotation) => Some(annotation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(annotations.len(), 2);
+    assert_eq!(annotations[0].info.name.as_deref(), Some("42"));
+    assert_eq!(
+        annotations[0].parameters,
+        vec![("Author".to_owned(), "root".to_owned())]
+    );
+    assert_eq!(annotations[0].appearance.children.len(), 1);
+    assert_eq!(annotations[0].appearance.transform, Matrix::IDENTITY);
+    assert!(!annotations[0].info.is_visible_for_rendering());
+    assert_eq!(annotations[1].info.name.as_deref(), Some("44"));
+    assert!(annotations[1].parameters.is_empty());
+    assert_eq!(annotations[1].appearance.children.len(), 2);
+    assert_eq!(
+        annotations[1].appearance.transform,
+        Matrix::translate(-50.0, -60.0)
+    );
+    assert!(annotations[1].info.is_visible_for_rendering());
+}
+
+#[test]
 fn falls_back_to_page_number_when_annotation_page_id_does_not_match() {
-    let document = OfdDocument::open_bytes(
+    let mut document = OfdDocument::open_bytes(
         ofd_with_annotation("missing-page-id"),
         OfdReadOptions::default(),
     )
@@ -134,4 +169,14 @@ fn falls_back_to_page_number_when_annotation_page_id_does_not_match() {
     assert_eq!(info.annotations.len(), 2);
     assert_eq!(info.annotations[0].page, Some(0));
     assert_eq!(info.annotations[1].page, Some(0));
+    let page = document.load_page(0).expect("load page");
+    assert_eq!(
+        page.content
+            .root
+            .children
+            .iter()
+            .filter(|element| matches!(element, Element::Annotation(_)))
+            .count(),
+        2
+    );
 }

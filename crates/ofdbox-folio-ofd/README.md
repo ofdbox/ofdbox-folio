@@ -26,7 +26,7 @@ The writer consumes Fixed IR and emits an OFD 1.0 package (`Version="1.0"`). It 
 
 ### Package Coverage
 
-Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, transparency, axial/radial gradients, font names and embedded font bytes.
+Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, transparency, axial/radial gradients, font names and embedded font bytes. Page annotations round-trip as `Element::Annotation` entries with metadata, OFD `Parameters` and local appearance; the writer emits `Annots/Annotations.xml` and per-page annotation files.
 
 The object `Boundary` covers the whole page, with the actual position carried by the `CTM`; line position deltas come directly from glyph-local coordinates, avoiding the deviation introduced by font metrics.
 
@@ -40,8 +40,9 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
   Fixed IR group carries that native metadata; other pattern-like approximations remain vector
   fallbacks.
 - Group transparency is distributed to the alpha of child element colors, so independent layer semantics are not preserved.
-- OFD annotation metadata is exposed through `DocumentInfo`; annotation appearances are still
-  flattened into page content, and annotations are not yet written back.
+- OFD annotations round-trip metadata, parameters and local appearance as `Element::Annotation`;
+  annotation actions, forms and signatures are not preserved, and annotation parameters are not
+  exposed through `DocumentInfo`.
 
 ## See Also
 

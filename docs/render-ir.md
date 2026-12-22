@@ -54,6 +54,16 @@ and the wgpu `render_page`/`render_page_region` entry points use that composed s
 `Page.content` holds only the page body, so callers that render a `Scene` directly
 must use `page.composed_scene()` when templates are present.
 
+## Annotation Elements
+
+`Element::Annotation` stores annotation metadata, parameters and an appearance group
+in annotation-local coordinates. Renderers translate the appearance by the origin of
+`AnnotationInfo.rect` and skip annotations whose existing flag bits mark them
+invisible, hidden or no-view. The text layer follows the same rule, while the PDF
+writer emits the appearance into page content and the OFD writer emits the metadata
+and appearance as an annotation file. Annotation actions are not represented in the
+current IR.
+
 ## Planned Layers
 
 - `RenderPlan`: page-space commands and bounds (current); tile culling is implemented.
