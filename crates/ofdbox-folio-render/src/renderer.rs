@@ -1422,8 +1422,8 @@ fn radial_shading_image(
                 ..Default::default()
             },
         },
-        Affine::translate((bounds.x0, bounds.y0))
-            .then_scale_non_uniform(width / pixel_width as f64, height / pixel_height as f64),
+        Affine::scale_non_uniform(width / pixel_width as f64, height / pixel_height as f64)
+            .then_translate(Vec2::new(bounds.x0, bounds.y0)),
     ))
 }
 
@@ -2105,6 +2105,70 @@ mod tests {
         assert!(
             limited_count < full_count,
             "radial shading range was ignored for text strokes: {limited_count} vs {full_count}"
+        );
+    }
+
+    #[test]
+    fn fill_radial_shading_maps_to_the_path_bounds() {
+        let mut path = Path::new();
+        path.move_to(Point::new(60.0, 60.0));
+        path.line_to(Point::new(90.0, 60.0));
+        path.line_to(Point::new(90.0, 90.0));
+        path.line_to(Point::new(60.0, 90.0));
+        path.close();
+        let scene = Scene {
+            size: Size::new(100.0, 100.0),
+            root: Group {
+                children: vec![Element::Path(PathElement {
+                    path: Arc::new(path),
+                    transform: Matrix::IDENTITY,
+                    fill: Some(Paint::RadialGradient(RadialGradient {
+                        start_center: Point::new(75.0, 75.0),
+                        start_radius: 0.0,
+                        end_center: Point::new(75.0, 75.0),
+                        end_radius: 14.0,
+                        stops: vec![
+                            GradientStop {
+                                offset: 0.0,
+                                color: Rgba::from_rgb(255, 0, 0),
+                            },
+                            GradientStop {
+                                offset: 0.5,
+                                color: Rgba::from_rgb(0, 255, 0),
+                            },
+                            GradientStop {
+                                offset: 1.0,
+                                color: Rgba::from_rgb(0, 0, 255),
+                            },
+                        ],
+                        extend: GradientExtend::Pad,
+                        extend_start: true,
+                        extend_end: true,
+                        eccentricity: 0.0,
+                        angle: 0.0,
+                        shading: Some(RadialShading {
+                            parameter_start: 0.0,
+                            parameter_end: 1.0,
+                            color_frequency: 1.0,
+                        }),
+                    })),
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (pixels, width, height) = render_scene(&scene);
+        let center = sample_pixel(&pixels, width, height, 75.0, 75.0);
+        let edge = sample_pixel(&pixels, width, height, 88.0, 75.0);
+        assert!(
+            center[0] > 200 && center[2] < 60,
+            "the offset radial fill center was misplaced: {center:?}"
+        );
+        assert!(
+            edge[2] > 200 && edge[0] < 60,
+            "the offset radial fill edge was misplaced: {edge:?}"
         );
     }
 
