@@ -15,8 +15,9 @@ use wgpu_lib::util::DeviceExt;
 use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
 use ofdbox_folio_ir::{
-    FillRule, GradientExtend, ImageAsset, ImageElement, Matrix, Paint, Path, PathSegment, Point,
-    RadialGradient, Rgba, Scene, Size, apply_image_effects,
+    FillRule, GradientExtend, GradientStop, ImageAsset, ImageElement, LinearGradient, Matrix,
+    Paint, Path, PathSegment, Point, RadialGradient, RadialShading, Rgba, Scene, Size,
+    apply_image_effects,
 };
 
 use crate::RenderError;
@@ -35,7 +36,10 @@ struct DrawPath {
     start: u32,
     count: u32,
     rule: u32,
-    kind: u32,
+    /// 0 = fill, 1 = stroke.
+    geometry: u32,
+    /// 0 = solid, 1 = linear, 2 = radial.
+    paint: u32,
     color: [f32; 4],
     width: f32,
     clip_start: u32,
@@ -61,10 +65,10 @@ struct DrawPath {
     order: u32,
 }
 
-/// Paint fields shared by the GPU path and radial-gradient builders.
+/// Paint fields for GPU fill and stroke paths.
 #[derive(Clone, Copy)]
 struct PathPaint {
-    kind: u32,
+    paint: u32,
     color: [f32; 4],
     end_color: [f32; 4],
     gradient: [f32; 4],
@@ -79,7 +83,7 @@ struct PathPaint {
 impl Default for PathPaint {
     fn default() -> Self {
         Self {
-            kind: 0,
+            paint: 0,
             color: [0.0; 4],
             end_color: [0.0; 4],
             gradient: [0.0; 4],
@@ -349,7 +353,7 @@ impl Default for WgpuOptions {
 pub struct WgpuCapabilities {
     /// Solid-color paths.
     pub solid_paths: bool,
-    /// Strokes.
+    /// Solid and gradient path strokes.
     pub strokes: bool,
     /// Linear gradients.
     pub linear_gradients: bool,
@@ -1444,6 +1448,7 @@ impl WgpuBackend {
             let mut atlas = self.atlas.lock().unwrap_or_else(|error| error.into_inner());
             atlas.begin_frame();
             let mut instances = Vec::new();
+            let mut text_gradient_stops = Vec::new();
             for decoration in decorations {
                 match decoration {
                     Decoration::Text {
@@ -1486,6 +1491,7 @@ impl WgpuBackend {
                             &self.font_hashes,
                             &mut atlas,
                             &mut instances,
+                            &mut text_gradient_stops,
                         );
                         let end = u32::try_from(instances.len())
                             .map_err(|_| RenderError::Backend("too many text glyphs".into()))?;
@@ -1573,7 +1579,7 @@ impl WgpuBackend {
             atlas.end_frame();
             atlas.flush(&self.context.device, &self.context.queue, &mut encoder);
             if !instances.is_empty() {
-                let mut instance_data = Vec::with_capacity(instances.len() * 160);
+                let mut instance_data = Vec::with_capacity(instances.len() * 208);
                 for instance in &instances {
                     instance.write_bytes(&mut instance_data);
                 }
@@ -1597,6 +1603,26 @@ impl WgpuBackend {
                             contents: &params,
                             usage: wgpu_lib::BufferUsages::UNIFORM,
                         });
+                let text_stop_buffer = {
+                    let mut stop_data = Vec::with_capacity(text_gradient_stops.len().max(1) * 16);
+                    for value in &text_gradient_stops {
+                        for component in *value {
+                            stop_data.extend_from_slice(&component.to_ne_bytes());
+                        }
+                    }
+                    if stop_data.is_empty() {
+                        for component in [0.0_f32; 4] {
+                            stop_data.extend_from_slice(&component.to_ne_bytes());
+                        }
+                    }
+                    self.context
+                        .device
+                        .create_buffer_init(&wgpu_lib::util::BufferInitDescriptor {
+                            label: Some("ofdbox-text-gradient-stop-buffer"),
+                            contents: &stop_data,
+                            usage: wgpu_lib::BufferUsages::STORAGE,
+                        })
+                };
                 let bind_group =
                     self.context
                         .device
@@ -1623,6 +1649,10 @@ impl WgpuBackend {
                                 wgpu_lib::BindGroupEntry {
                                     binding: 4,
                                     resource: clip_buffer.as_entire_binding(),
+                                },
+                                wgpu_lib::BindGroupEntry {
+                                    binding: 5,
+                                    resource: text_stop_buffer.as_entire_binding(),
                                 },
                             ],
                         });
@@ -1810,7 +1840,7 @@ impl WgpuBackend {
                     let mut path_data = Vec::with_capacity(indices.len() * 176);
                     for index in indices {
                         let path = &paths[*index];
-                        for value in [path.start, path.count, path.rule, path.kind] {
+                        for value in [path.start, path.count, path.rule, path.geometry] {
                             path_data.extend_from_slice(&value.to_ne_bytes());
                         }
                         for value in path.color {
@@ -1841,7 +1871,7 @@ impl WgpuBackend {
                         for value in path.shading {
                             path_data.extend_from_slice(&value.to_ne_bytes());
                         }
-                        for value in [path.stop_start, path.stop_count, 0, 0] {
+                        for value in [path.stop_start, path.stop_count, path.paint, 0] {
                             path_data.extend_from_slice(&value.to_ne_bytes());
                         }
                     }
@@ -2198,7 +2228,7 @@ struct ClipDraw {
     rule: FillRule,
 }
 
-fn fill_path_paint(
+fn path_paint(
     paint: &Paint,
     transform: Matrix,
     scale: f64,
@@ -2210,7 +2240,7 @@ fn fill_path_paint(
         Paint::Color(color) => {
             let color = scaled_color(*color, opacity);
             PathPaint {
-                kind: 0,
+                paint: 0,
                 color,
                 end_color: color,
                 ..Default::default()
@@ -2219,18 +2249,16 @@ fn fill_path_paint(
         Paint::LinearGradient(linear) => {
             let start_color = linear.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
             let end_color = linear.stops.last().map_or(start_color, |stop| stop.color);
-            let start = transform.apply(linear.start);
-            let end = transform.apply(linear.end);
+            let (stop_start, stop_count) =
+                pack_gradient_stops(&linear.stops, opacity, gradient_stops);
             PathPaint {
-                kind: 2,
+                paint: 1,
                 color: scaled_color(start_color, opacity),
                 end_color: scaled_color(end_color, opacity),
-                gradient: [
-                    (start.x * scale - origin_px.0) as f32,
-                    (start.y * scale - origin_px.1) as f32,
-                    (end.x * scale - origin_px.0) as f32,
-                    (end.y * scale - origin_px.1) as f32,
-                ],
+                gradient: linear_axis(linear, transform, scale, origin_px),
+                shading: gradient_shading(linear.extend, None),
+                stop_start,
+                stop_count,
                 ..Default::default()
             }
         }
@@ -2249,17 +2277,40 @@ fn radial_path_paint(
     opacity: f32,
     gradient_stops: &mut Vec<[f32; 4]>,
 ) -> PathPaint {
-    let start = transform.apply(radial.start_center);
-    let end = transform.apply(radial.end_center);
+    let (start, end, matrix) = radial_transform_data(radial, transform, scale, origin_px);
+    let (stop_start, stop_count) = pack_gradient_stops(&radial.stops, opacity, gradient_stops);
+    let first = radial.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
+    let last = radial.stops.last().map_or(first, |stop| stop.color);
+    PathPaint {
+        paint: 2,
+        color: scaled_color(first, opacity),
+        end_color: scaled_color(last, opacity),
+        radial_start: start,
+        radial_end: end,
+        ellipse: matrix,
+        shading: gradient_shading(radial.extend, radial.shading.as_ref()),
+        stop_start,
+        stop_count,
+        ..Default::default()
+    }
+}
+
+fn pack_gradient_stops(
+    stops: &[GradientStop],
+    opacity: f32,
+    gradient_stops: &mut Vec<[f32; 4]>,
+) -> (u32, u32) {
     let stop_start = u32::try_from(gradient_stops.len()).unwrap_or(u32::MAX);
-    for stop in &radial.stops {
+    for stop in stops {
         let color = scaled_color(stop.color, opacity);
         gradient_stops.push([stop.offset as f32, color[0], color[1], color[2]]);
         gradient_stops.push([color[3], 0.0, 0.0, 0.0]);
     }
-    let first = radial.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
-    let last = radial.stops.last().map_or(first, |stop| stop.color);
-    let (parameter_start, parameter_end, frequency) = match &radial.shading {
+    (stop_start, u32::try_from(stops.len()).unwrap_or(u32::MAX))
+}
+
+fn gradient_shading(extend: GradientExtend, shading: Option<&RadialShading>) -> [f32; 4] {
+    let (parameter_start, parameter_end, frequency) = match shading {
         Some(shading) => (
             if shading.parameter_start.is_finite() {
                 shading.parameter_start
@@ -2279,36 +2330,56 @@ fn radial_path_paint(
         ),
         None => (-1.0e20, 1.0e20, 1.0),
     };
-    PathPaint {
-        kind: 3,
-        color: scaled_color(first, opacity),
-        end_color: scaled_color(last, opacity),
-        radial_start: [
+    [
+        parameter_start as f32,
+        parameter_end as f32,
+        frequency as f32,
+        gradient_extend_code(extend),
+    ]
+}
+
+fn linear_axis(
+    linear: &LinearGradient,
+    transform: Matrix,
+    scale: f64,
+    origin_px: (f64, f64),
+) -> [f32; 4] {
+    let start = transform.apply(linear.start);
+    let end = transform.apply(linear.end);
+    [
+        (start.x * scale - origin_px.0) as f32,
+        (start.y * scale - origin_px.1) as f32,
+        (end.x * scale - origin_px.0) as f32,
+        (end.y * scale - origin_px.1) as f32,
+    ]
+}
+
+fn radial_transform_data(
+    radial: &RadialGradient,
+    transform: Matrix,
+    scale: f64,
+    origin_px: (f64, f64),
+) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let start = transform.apply(radial.start_center);
+    let end = transform.apply(radial.end_center);
+    (
+        [
             (start.x * scale - origin_px.0) as f32,
             (start.y * scale - origin_px.1) as f32,
             radial.start_radius as f32,
             0.0,
         ],
-        radial_end: [
+        [
             (end.x * scale - origin_px.0) as f32,
             (end.y * scale - origin_px.1) as f32,
             radial.end_radius as f32,
             0.0,
         ],
-        ellipse: radial_path_matrix(radial, transform, scale),
-        shading: [
-            parameter_start as f32,
-            parameter_end as f32,
-            frequency as f32,
-            gradient_extend_code(radial.extend),
-        ],
-        stop_start,
-        stop_count: u32::try_from(radial.stops.len()).unwrap_or(u32::MAX),
-        ..Default::default()
-    }
+        gradient_path_matrix(radial, transform, scale),
+    )
 }
 
-fn radial_path_matrix(radial: &RadialGradient, transform: Matrix, scale: f64) -> [f32; 4] {
+fn gradient_path_matrix(radial: &RadialGradient, transform: Matrix, scale: f64) -> [f32; 4] {
     let linear = Matrix::new(transform.a, transform.b, transform.c, transform.d, 0.0, 0.0);
     let mut matrix = Matrix::scale(1.0 / scale, 1.0 / scale);
     if let Some(inverse) = linear.invert() {
@@ -2455,7 +2526,7 @@ fn collect_paths(
                     continue;
                 };
                 if viewport.intersects(bounds) {
-                    let paint = fill_path_paint(
+                    let paint = path_paint(
                         paint,
                         *transform,
                         scale,
@@ -2467,7 +2538,8 @@ fn collect_paths(
                         start,
                         count,
                         rule: u32::from(*rule == FillRule::EvenOdd),
-                        kind: paint.kind,
+                        geometry: 0,
+                        paint: paint.paint,
                         color: paint.color,
                         width: 0.0,
                         clip_start: frame.clip.map_or(0, |value| value.0),
@@ -2509,32 +2581,39 @@ fn collect_paths(
                     order += 1;
                     continue;
                 };
-                if let Paint::Color(color) = &stroke.paint {
-                    let width = (stroke.style.width * scale) as f32;
-                    let stroke_bounds = expand_bounds(bounds, width * 0.5);
-                    if viewport.intersects(stroke_bounds) {
-                        paths.push(DrawPath {
-                            start,
-                            count,
-                            rule: 0,
-                            kind: 1,
-                            color: scaled_color(*color, frame.opacity),
-                            width,
-                            clip_start: frame.clip.map_or(0, |value| value.0),
-                            clip_count: frame.clip.map_or(0, |value| value.1),
-                            clip_rule: frame.clip.map_or(0, |value| value.2),
-                            end_color: scaled_color(*color, frame.opacity),
-                            gradient: [0.0; 4],
-                            radial_start: [0.0; 4],
-                            radial_end: [0.0; 4],
-                            ellipse: [1.0, 0.0, 0.0, 1.0],
-                            shading: [0.0; 4],
-                            stop_start: 0,
-                            stop_count: 0,
-                            bbox: stroke_bounds,
-                            order,
-                        });
-                    }
+                let width = (stroke.style.width * scale) as f32;
+                let stroke_bounds = expand_bounds(bounds, width * 0.5);
+                if viewport.intersects(stroke_bounds) {
+                    let paint = path_paint(
+                        &stroke.paint,
+                        *transform,
+                        scale,
+                        origin_px,
+                        frame.opacity,
+                        &mut gradient_stops,
+                    );
+                    paths.push(DrawPath {
+                        start,
+                        count,
+                        rule: 0,
+                        geometry: 1,
+                        paint: paint.paint,
+                        color: paint.color,
+                        width,
+                        clip_start: frame.clip.map_or(0, |value| value.0),
+                        clip_count: frame.clip.map_or(0, |value| value.1),
+                        clip_rule: frame.clip.map_or(0, |value| value.2),
+                        end_color: paint.end_color,
+                        gradient: paint.gradient,
+                        radial_start: paint.radial_start,
+                        radial_end: paint.radial_end,
+                        ellipse: paint.ellipse,
+                        shading: paint.shading,
+                        stop_start: paint.stop_start,
+                        stop_count: paint.stop_count,
+                        bbox: stroke_bounds,
+                        order,
+                    });
                 }
                 order += 1;
             }
@@ -2766,6 +2845,106 @@ fn prepared_clip(
     ))
 }
 
+/// Paint data shared by every glyph of one text element.
+#[derive(Clone, Copy)]
+struct TextPaint {
+    color: [f32; 4],
+    end_color: [f32; 4],
+    gradient: [f32; 4],
+    radial_end: [f32; 4],
+    ellipse: [f32; 4],
+    shading: [f32; 4],
+    mode: f32,
+    stop_start: u32,
+    stop_count: u32,
+}
+
+impl Default for TextPaint {
+    fn default() -> Self {
+        Self {
+            color: [0.0; 4],
+            end_color: [0.0; 4],
+            gradient: [0.0; 4],
+            radial_end: [0.0; 4],
+            ellipse: [1.0, 0.0, 0.0, 1.0],
+            shading: [0.0; 4],
+            mode: 0.0,
+            stop_start: 0,
+            stop_count: 0,
+        }
+    }
+}
+
+fn text_paint(
+    paint: &Paint,
+    transform: Matrix,
+    scale: f64,
+    origin_px: (f64, f64),
+    opacity: f32,
+    gradient_stops: &mut Vec<[f32; 4]>,
+) -> Option<TextPaint> {
+    match paint {
+        Paint::Color(color) => {
+            let color = scaled_color(*color, opacity);
+            Some(TextPaint {
+                color,
+                end_color: color,
+                ..Default::default()
+            })
+        }
+        Paint::LinearGradient(linear) => {
+            let start_color = linear.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
+            let end_color = linear.stops.last().map_or(start_color, |stop| stop.color);
+            let (stop_start, stop_count) =
+                pack_gradient_stops(&linear.stops, opacity, gradient_stops);
+            Some(TextPaint {
+                color: scaled_color(start_color, opacity),
+                end_color: scaled_color(end_color, opacity),
+                gradient: linear_axis(linear, transform, scale, origin_px),
+                shading: gradient_shading(linear.extend, None),
+                mode: 1.0,
+                stop_start,
+                stop_count,
+                ..Default::default()
+            })
+        }
+        Paint::RadialGradient(radial) => {
+            let (start, end, matrix) = radial_transform_data(radial, transform, scale, origin_px);
+            let (stop_start, stop_count) =
+                pack_gradient_stops(&radial.stops, opacity, gradient_stops);
+            let first = radial.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
+            let last = radial.stops.last().map_or(first, |stop| stop.color);
+            Some(TextPaint {
+                color: scaled_color(first, opacity),
+                end_color: scaled_color(last, opacity),
+                gradient: start,
+                radial_end: end,
+                ellipse: matrix,
+                shading: gradient_shading(radial.extend, radial.shading.as_ref()),
+                mode: 2.0,
+                stop_start,
+                stop_count,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn first_paint_color(paint: &Paint) -> Rgba {
+    match paint {
+        Paint::Color(color) => *color,
+        Paint::LinearGradient(gradient) => gradient
+            .stops
+            .first()
+            .map_or(Rgba::BLACK, |stop| stop.color),
+        Paint::RadialGradient(gradient) => gradient
+            .stops
+            .first()
+            .map_or(Rgba::BLACK, |stop| stop.color),
+        _ => Rgba::BLACK,
+    }
+}
+
 /// Emit atlas-backed glyph quads for one text element.
 #[allow(clippy::too_many_arguments)]
 fn emit_text_instances(
@@ -2781,50 +2960,16 @@ fn emit_text_instances(
     font_hashes: &Mutex<HashMap<(usize, u32), u64>>,
     atlas: &mut GpuAtlas,
     instances: &mut Vec<GlyphInstance>,
+    gradient_stops: &mut Vec<[f32; 4]>,
 ) {
-    let (fill_color, end_fill_color, gradient, gradient_mode) = match text.fill.as_ref() {
-        Some(Paint::Color(color)) => (*color, *color, [0.0; 4], 0.0),
-        Some(Paint::LinearGradient(gradient)) => {
-            let start = gradient
-                .stops
-                .first()
-                .map_or(Rgba::BLACK, |stop| stop.color);
-            let end = gradient.stops.last().map_or(start, |stop| stop.color);
-            let a = world.apply(gradient.start);
-            let b = world.apply(gradient.end);
-            (
-                start,
-                end,
-                [
-                    (a.x * scale - origin_px.0) as f32,
-                    (a.y * scale - origin_px.1) as f32,
-                    (b.x * scale - origin_px.0) as f32,
-                    (b.y * scale - origin_px.1) as f32,
-                ],
-                1.0,
-            )
-        }
-        Some(Paint::RadialGradient(gradient)) => {
-            let start = gradient
-                .stops
-                .first()
-                .map_or(Rgba::BLACK, |stop| stop.color);
-            let end = gradient.stops.last().map_or(start, |stop| stop.color);
-            let center = world.apply(gradient.start_center);
-            (
-                start,
-                end,
-                [
-                    (center.x * scale - origin_px.0) as f32,
-                    (center.y * scale - origin_px.1) as f32,
-                    (gradient.start_radius * scale) as f32,
-                    0.0,
-                ],
-                2.0,
-            )
-        }
-        Some(_) | None => return,
+    let Some(paint) = text
+        .fill
+        .as_ref()
+        .and_then(|fill| text_paint(fill, world, scale, origin_px, opacity, gradient_stops))
+    else {
+        return;
     };
+    let fill_color = text.fill.as_ref().map_or(Rgba::BLACK, first_paint_color);
     let font_ptr = Arc::as_ptr(&text.font) as usize;
     let face_index = text.font.face_index();
     let font_key = {
@@ -2889,37 +3034,6 @@ fn emit_text_instances(
     let factor = scale * text.font_size / f64::from(pixel_size);
     let x_axis = (world.a * factor, world.b * factor);
     let y_axis = (world.c * factor, world.d * factor);
-    let color = scaled_color(fill_color, opacity);
-    let end_color = scaled_color(end_fill_color, opacity);
-    let gradient_ellipse = if let Some(Paint::RadialGradient(gradient)) = text.fill.as_ref() {
-        if gradient.eccentricity > 1e-6 {
-            let ratio = (1.0 - gradient.eccentricity.clamp(0.0, 0.999).powi(2))
-                .max(1e-4)
-                .sqrt();
-            let (sin, cos) = gradient.angle.to_radians().sin_cos();
-            [
-                cos as f32,
-                sin as f32,
-                (-sin * ratio) as f32,
-                (cos * ratio) as f32,
-            ]
-        } else {
-            [1.0, 0.0, 0.0, 1.0]
-        }
-    } else {
-        [1.0, 0.0, 0.0, 1.0]
-    };
-    let gradient_radial_end = if let Some(Paint::RadialGradient(gradient)) = text.fill.as_ref() {
-        let end = world.apply(gradient.end_center);
-        [
-            (end.x * scale - origin_px.0) as f32,
-            (end.y * scale - origin_px.1) as f32,
-            (gradient.end_radius * scale) as f32,
-            0.0,
-        ]
-    } else {
-        [0.0; 4]
-    };
     let font_key = font_key as usize;
     for glyph in &text.run.glyphs {
         let Ok(glyph_id) = u16::try_from(glyph.id) else {
@@ -3023,10 +3137,10 @@ fn emit_text_instances(
             uv0: [packed.u0, packed.v0],
             uv1: [packed.u1, packed.v1],
             _pad: [0.0; 2],
-            color,
-            gradient,
-            end_color,
-            mode: gradient_mode,
+            color: paint.color,
+            gradient: paint.gradient,
+            end_color: paint.end_color,
+            mode: paint.mode,
             _pad_a: 0.0,
             _pad_b: 0.0,
             _pad_c: 0.0,
@@ -3034,10 +3148,14 @@ fn emit_text_instances(
             clip_count: 0,
             clip_rule: 0,
             _clip_pad: 0,
-            ellipse: gradient_ellipse,
-            radial_end: gradient_radial_end,
+            ellipse: paint.ellipse,
+            radial_end: paint.radial_end,
             atlas_layer: packed.layer,
             _atlas_pad: [0; 3],
+            shading: paint.shading,
+            stop_start: paint.stop_start,
+            stop_count: paint.stop_count,
+            _gradient_pad: [0; 2],
         };
         instances.push(instance);
     }
@@ -3317,7 +3435,7 @@ impl ttf_parser::OutlineBuilder for GlyphPathBuilder {
 
 const SHADER: &str = r#"
 struct Edge { a: vec2f, b: vec2f };
-struct PathInfo { start: u32, count: u32, rule: u32, kind: u32, color: vec4f, width: f32, clip_start: u32, clip_count: u32, clip_rule: u32, end_color: vec4f, gradient: vec4f, bbox: vec4f, radial_start: vec4f, radial_end: vec4f, ellipse: vec4f, shading: vec4f, stop_start: u32, stop_count: u32, _pad0: u32, _pad1: u32 };
+struct PathInfo { start: u32, count: u32, rule: u32, geometry: u32, color: vec4f, width: f32, clip_start: u32, clip_count: u32, clip_rule: u32, end_color: vec4f, gradient: vec4f, bbox: vec4f, radial_start: vec4f, radial_end: vec4f, ellipse: vec4f, shading: vec4f, stop_start: u32, stop_count: u32, paint: u32, _pad: u32 };
 struct Params { width: u32, height: u32, count: u32, scale: f32 };
 
 @group(0) @binding(0) var<storage, read> edges: array<Edge>;
@@ -3439,7 +3557,7 @@ fn radial_parameter(info: PathInfo, p: vec2f) -> vec2f {
     return vec2f(best, 1.0);
 }
 
-fn radial_phase(info: PathInfo, parameter: f32) -> f32 {
+fn gradient_phase(info: PathInfo, parameter: f32) -> f32 {
     let extend = info.shading.w;
     let frequency = info.shading.z;
     if (extend < 0.5) {
@@ -3457,17 +3575,17 @@ fn radial_phase(info: PathInfo, parameter: f32) -> f32 {
 }
 
 fn paint_color(info: PathInfo, p: vec2f) -> vec4f {
-    if (info.kind == 2u) {
+    if (info.paint == 1u) {
         let axis = info.gradient.zw - info.gradient.xy;
-        let t = clamp(dot(p - info.gradient.xy, axis) / max(dot(axis, axis), 0.0001), 0.0, 1.0);
-        return mix(info.color, info.end_color, t);
+        let parameter = dot(p - info.gradient.xy, axis) / max(dot(axis, axis), 0.0001);
+        return gradient_color(info, gradient_phase(info, parameter));
     }
-    if (info.kind == 3u) {
+    if (info.paint >= 2u) {
         let solved = radial_parameter(info, p);
         if (solved.y < 0.5) {
             return vec4f(0.0);
         }
-        return gradient_color(info, radial_phase(info, solved.x));
+        return gradient_color(info, gradient_phase(info, solved.x));
     }
     return info.color;
 }
@@ -3508,7 +3626,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             continue;
         }
         var coverage = 0.0;
-        if (info.kind != 1u) {
+        if (info.geometry != 1u) {
             let offsets = array<vec2f, 4>(vec2f(0.25, 0.25), vec2f(0.75, 0.25), vec2f(0.25, 0.75), vec2f(0.75, 0.75));
             for (var si = 0u; si < 4u; si = si + 1u) {
                 let p = vec2f(f32(id.x), f32(id.y)) + offsets[si];
@@ -3605,8 +3723,8 @@ mod tests {
     use super::{CachedGlyph, GlyphCache, WgpuBackend, WgpuContext, WgpuTarget, collect_paths};
     use crate::prepared::PreparedScene;
     use ofdbox_folio_ir::{
-        BlendMode, Element, FillRule, GradientExtend, GradientStop, Group, Matrix, Paint, Path,
-        PathElement, Point, RadialGradient, RadialShading, Rgba, Scene, Size,
+        BlendMode, Element, FillRule, GradientExtend, GradientStop, Group, LinearGradient, Matrix,
+        Paint, Path, PathElement, Point, RadialGradient, RadialShading, Rgba, Scene, Size,
     };
 
     fn rectangle(x: f64, y: f64) -> PathElement {
@@ -4124,6 +4242,10 @@ mod tests {
                         color: Rgba::from_rgb(255, 0, 0),
                     },
                     ofdbox_folio_ir::GradientStop {
+                        offset: 0.5,
+                        color: Rgba::from_rgb(0, 255, 0),
+                    },
+                    ofdbox_folio_ir::GradientStop {
                         offset: 1.0,
                         color: Rgba::from_rgb(0, 0, 255),
                     },
@@ -4145,16 +4267,21 @@ mod tests {
         backend.render_to_target(&scene, &target).expect("render");
         let pixels = target.read_rgba(backend.context()).expect("read");
         let mut red = 0;
+        let mut green = 0;
         let mut blue = 0;
         for pixel in pixels.chunks(4) {
             if pixel[0] > 160 && pixel[2] < 100 {
                 red += 1;
+            }
+            if pixel[1] > 160 && pixel[0] < 100 && pixel[2] < 100 {
+                green += 1;
             }
             if pixel[2] > 160 && pixel[0] < 100 {
                 blue += 1;
             }
         }
         assert!(red > 5, "expected red gradient pixels, got {red}");
+        assert!(green > 5, "expected green gradient pixels, got {green}");
         assert!(blue > 5, "expected blue gradient pixels, got {blue}");
     }
 
@@ -4173,7 +4300,7 @@ mod tests {
         let mut element = text_element(&font, 'A', 5.0, 20.0);
         if let Element::Text(text) = &mut element {
             text.fill = Some(Paint::RadialGradient(ofdbox_folio_ir::RadialGradient {
-                start_center: Point::new(8.5, 16.0),
+                start_center: Point::new(8.5, 17.5),
                 start_radius: 2.5,
                 end_center: Point::new(9.5, 17.0),
                 end_radius: 3.5,
@@ -4548,6 +4675,183 @@ mod tests {
         assert!(
             middle[1] > 150 && middle[0] < 100,
             "the repeat frequency was ignored: {middle:?}"
+        );
+    }
+
+    #[test]
+    fn renders_linear_gradient_path_with_stops_and_repeat() {
+        let mut element = rectangle(0.0, 0.0);
+        element.fill = Some(Paint::LinearGradient(LinearGradient {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(5.0, 0.0),
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Rgba::from_rgb(255, 0, 0),
+                },
+                GradientStop {
+                    offset: 0.5,
+                    color: Rgba::from_rgb(0, 255, 0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Rgba::from_rgb(0, 0, 255),
+                },
+            ],
+            extend: GradientExtend::Repeat,
+            extend_start: true,
+            extend_end: true,
+        }));
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            root: Group {
+                children: vec![Element::Path(element)],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let Some((pixels, width, height)) = render_gpu_scene(&scene) else {
+            return;
+        };
+        let middle = sample_pixel(&pixels, width, height, 2.5, 5.0);
+        let repeated = sample_pixel(&pixels, width, height, 7.5, 5.0);
+        assert!(
+            middle[1] > 150 && middle[0] < 100,
+            "the middle stop was ignored: {middle:?}"
+        );
+        assert!(
+            repeated[1] > 150 && repeated[0] < 100,
+            "the repeated gradient was ignored: {repeated:?}"
+        );
+    }
+
+    #[test]
+    fn renders_linear_gradient_stroke() {
+        let mut path = Path::new();
+        path.move_to(Point::new(1.0, 5.0));
+        path.line_to(Point::new(9.0, 5.0));
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            root: Group {
+                children: vec![Element::Path(PathElement {
+                    path: std::sync::Arc::new(path),
+                    transform: Matrix::IDENTITY,
+                    fill: None,
+                    stroke: Some(ofdbox_folio_ir::StrokePaint {
+                        paint: Paint::LinearGradient(LinearGradient {
+                            start: Point::new(1.0, 0.0),
+                            end: Point::new(9.0, 0.0),
+                            stops: vec![
+                                GradientStop {
+                                    offset: 0.0,
+                                    color: Rgba::from_rgb(255, 0, 0),
+                                },
+                                GradientStop {
+                                    offset: 0.5,
+                                    color: Rgba::from_rgb(0, 255, 0),
+                                },
+                                GradientStop {
+                                    offset: 1.0,
+                                    color: Rgba::from_rgb(0, 0, 255),
+                                },
+                            ],
+                            extend: GradientExtend::Pad,
+                            extend_start: true,
+                            extend_end: true,
+                        }),
+                        style: ofdbox_folio_ir::StrokeStyle {
+                            width: 2.0,
+                            ..Default::default()
+                        },
+                    }),
+                    rule: FillRule::NonZero,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let Some((pixels, width, height)) = render_gpu_scene(&scene) else {
+            return;
+        };
+        let left = sample_pixel(&pixels, width, height, 2.0, 5.0);
+        let middle = sample_pixel(&pixels, width, height, 5.0, 5.0);
+        let right = sample_pixel(&pixels, width, height, 8.0, 5.0);
+        assert!(
+            left[0] > 150 && left[1] < 150,
+            "the stroke's start color was missing: {left:?}"
+        );
+        assert!(
+            middle[1] > 150 && middle[0] < 100,
+            "the stroke's middle stop was missing: {middle:?}"
+        );
+        assert!(
+            right[2] > 150 && right[1] < 150,
+            "the stroke's end color was missing: {right:?}"
+        );
+    }
+
+    #[test]
+    fn renders_radial_gradient_stroke() {
+        let mut path = Path::new();
+        path.move_to(Point::new(1.0, 5.0));
+        path.line_to(Point::new(9.0, 5.0));
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            root: Group {
+                children: vec![Element::Path(PathElement {
+                    path: std::sync::Arc::new(path),
+                    transform: Matrix::IDENTITY,
+                    fill: None,
+                    stroke: Some(ofdbox_folio_ir::StrokePaint {
+                        paint: Paint::RadialGradient(RadialGradient {
+                            start_center: Point::new(5.0, 5.0),
+                            start_radius: 0.5,
+                            end_center: Point::new(5.0, 5.0),
+                            end_radius: 4.0,
+                            stops: vec![
+                                GradientStop {
+                                    offset: 0.0,
+                                    color: Rgba::from_rgb(255, 0, 0),
+                                },
+                                GradientStop {
+                                    offset: 0.5,
+                                    color: Rgba::from_rgb(0, 255, 0),
+                                },
+                                GradientStop {
+                                    offset: 1.0,
+                                    color: Rgba::from_rgb(0, 0, 255),
+                                },
+                            ],
+                            extend: GradientExtend::Pad,
+                            extend_start: true,
+                            extend_end: true,
+                            eccentricity: 0.0,
+                            angle: 0.0,
+                            shading: None,
+                        }),
+                        style: ofdbox_folio_ir::StrokeStyle {
+                            width: 2.0,
+                            ..Default::default()
+                        },
+                    }),
+                    rule: FillRule::NonZero,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let Some((pixels, width, height)) = render_gpu_scene(&scene) else {
+            return;
+        };
+        let center = sample_pixel(&pixels, width, height, 5.0, 5.0);
+        let right = sample_pixel(&pixels, width, height, 8.5, 5.0);
+        assert!(
+            center[0] > 180 && center[2] < 100,
+            "the radial stroke center was missing: {center:?}"
+        );
+        assert!(
+            right[2] > 150 && right[0] < 100,
+            "the radial stroke edge was missing: {right:?}"
         );
     }
 
