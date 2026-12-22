@@ -1228,7 +1228,11 @@ fn rule(rule: FillRule) -> Fill {
 }
 
 fn kurbo_stroke(style: &StrokeStyle) -> Stroke {
-    let mut stroke = Stroke::new(style.width);
+    kurbo_stroke_scaled(style, 1.0)
+}
+
+pub(crate) fn kurbo_stroke_scaled(style: &StrokeStyle, scale: f64) -> Stroke {
+    let mut stroke = Stroke::new(style.width * scale);
     stroke.miter_limit = style.miter_limit;
     stroke.start_cap = match style.cap {
         LineCap::Butt => vello_cpu::kurbo::Cap::Butt,
@@ -1242,8 +1246,8 @@ fn kurbo_stroke(style: &StrokeStyle) -> Stroke {
         LineJoin::Bevel => vello_cpu::kurbo::Join::Bevel,
     };
     if !style.dash.is_empty() {
-        stroke.dash_pattern = style.dash.iter().copied().collect();
-        stroke.dash_offset = style.dash_offset;
+        stroke.dash_pattern = style.dash.iter().map(|value| *value * scale).collect();
+        stroke.dash_offset = style.dash_offset * scale;
     }
     stroke
 }
@@ -1524,7 +1528,7 @@ fn extend(extend: GradientExtend) -> Extend {
     }
 }
 
-fn to_bez_path(path: &Path) -> BezPath {
+pub(crate) fn to_bez_path(path: &Path) -> BezPath {
     let mut output = BezPath::new();
     let mut current = Point::ZERO;
     let mut subpath_start = Point::ZERO;
@@ -1585,6 +1589,36 @@ fn to_bez_path(path: &Path) -> BezPath {
         }
     }
     output
+}
+
+#[cfg(any(feature = "wgpu27", feature = "wgpu30"))]
+pub(crate) fn bez_to_path(bez: &BezPath) -> Path {
+    let mut path = Path::new();
+    for element in bez.elements() {
+        match *element {
+            vello_cpu::kurbo::PathEl::MoveTo(point) => {
+                path.move_to(ofdbox_folio_ir::Point::new(point.x, point.y));
+            }
+            vello_cpu::kurbo::PathEl::LineTo(point) => {
+                path.line_to(ofdbox_folio_ir::Point::new(point.x, point.y));
+            }
+            vello_cpu::kurbo::PathEl::QuadTo(control, to) => {
+                path.quadratic_to(
+                    ofdbox_folio_ir::Point::new(control.x, control.y),
+                    ofdbox_folio_ir::Point::new(to.x, to.y),
+                );
+            }
+            vello_cpu::kurbo::PathEl::CurveTo(control1, control2, to) => {
+                path.cubic_to(
+                    ofdbox_folio_ir::Point::new(control1.x, control1.y),
+                    ofdbox_folio_ir::Point::new(control2.x, control2.y),
+                    ofdbox_folio_ir::Point::new(to.x, to.y),
+                );
+            }
+            vello_cpu::kurbo::PathEl::ClosePath => path.close(),
+        }
+    }
+    path
 }
 
 #[cfg(test)]
