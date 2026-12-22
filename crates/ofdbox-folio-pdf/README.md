@@ -66,7 +66,7 @@ and resource tables.
 
 ### Writing Coverage
 
-Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines with both fill and stroke paints on failure), metadata and bookmarks. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP/GIF are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
+Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines with both fill and stroke paints on failure), metadata and bookmarks. Page template layers are composed into the written page content because PDF has no generic template page in Fixed IR. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP/GIF are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
 
 ## Known Limitations
 
