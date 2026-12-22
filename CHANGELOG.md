@@ -4,6 +4,26 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-23
+
+### Added
+
+- **GPU rendering**: path fills and path strokes support linear and radial
+  gradients, and text fills and strokes support solid, linear, and radial
+  paints. Text strokes use real stroked glyph outlines, including line caps,
+  joins, miter limits, dashes, and dash offsets, instead of a synthetic-bold
+  approximation.
+- **GPU rendering**: radial gradients honor explicit shading parameter
+  intervals, color-cycle frequency, and eccentricity.
+
+### Fixed
+
+- **CPU rendering**: path strokes, text fills, and text strokes honor radial
+  shading parameter intervals, color-cycle frequency, and eccentricity.
+- **CPU rendering**: sampled radial shading images now map to the painted
+  bounds, fixing shifted or missing gradients on paths and text away from the
+  page origin.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added
