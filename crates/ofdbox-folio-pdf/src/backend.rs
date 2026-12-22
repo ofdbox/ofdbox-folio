@@ -229,9 +229,14 @@ impl Writer {
         });
     }
 
-    /// Adds a page.
+    /// Adds a page. Template layers are composed into the page content because PDF has no
+    /// format-neutral shared template page in Fixed IR.
     pub fn add_page(&mut self, page: &Page) -> Result<(), PdfError> {
-        self.add_scene(&page.content)
+        if page.templates.is_empty() {
+            self.add_scene(&page.content)
+        } else {
+            self.add_scene(&page.composed_scene())
+        }
     }
 
     /// Adds a page scene.

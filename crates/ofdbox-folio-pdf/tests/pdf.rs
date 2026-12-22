@@ -9,7 +9,7 @@ use ofdbox_folio_ir::{
     DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop, Group,
     ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, Metadata, Page, PageInfo, Paint,
     Path, PathElement, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation,
-    Scene, Size,
+    Scene, Size, TemplateId, TemplateLayer, TemplateZOrder,
 };
 use ofdbox_folio_pdf::{PdfBackend, PdfOptions, probe, write_fixed};
 
@@ -80,6 +80,18 @@ fn rect_path(scene: &mut Scene) {
         stroke: None,
         rule: FillRule::NonZero,
     }));
+}
+
+fn count_paths(group: &Group) -> usize {
+    group
+        .children
+        .iter()
+        .map(|element| match element {
+            Element::Group(group) => count_paths(group),
+            Element::Path(_) => 1,
+            _ => 0,
+        })
+        .sum()
 }
 
 fn pdf_text(pdf: &[u8]) -> String {
@@ -489,6 +501,30 @@ fn generated_page_reads_back() {
     assert_eq!(info.rotation, Rotation::None);
     let page = document.load_page(0).expect("page");
     assert!(!page.content.root.children.is_empty());
+}
+
+#[test]
+fn writes_page_templates_into_page_content() {
+    let mut background = scene();
+    rect_path(&mut background);
+    let template = Arc::new(TemplateLayer {
+        id: TemplateId::new(1),
+        name: Some("Background".to_owned()),
+        z_order: TemplateZOrder::Background,
+        scene: background,
+    });
+    let mut content = scene();
+    rect_path(&mut content);
+    let mut page = page(content);
+    page.templates.push(Arc::clone(&template));
+    let mut document = FixedDocument::default();
+    document.pages.push(page);
+    document.templates.push(template);
+
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let mut reader = open_reader(pdf, None).expect("open");
+    let page = reader.load_page(0).expect("page");
+    assert_eq!(count_paths(&page.content.root), 2);
 }
 
 #[cfg(windows)]
