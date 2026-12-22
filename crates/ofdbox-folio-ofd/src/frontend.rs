@@ -3438,38 +3438,52 @@ fn collect_text(
 ) {
     let transform = group.transform.then(parent);
     for element in &group.children {
-        match element {
-            Element::Group(child) => collect_text(child, transform, items, lines),
-            Element::Text(text) => {
-                let item_transform = text.transform.then(transform);
-                let bbox = text_bbox(text, item_transform);
-                let index = items.len() as u32;
-                let baseline = text
-                    .run
-                    .glyphs
-                    .first()
-                    .map(|glyph| item_transform.apply(Point::new(0.0, glyph.y)).y)
-                    .unwrap_or(bbox.y);
-                items.push(TextItem {
-                    run: Arc::clone(&text.run),
-                    transform: item_transform,
-                    bbox,
-                    font: Arc::clone(&text.font),
-                    font_size: text.font_size,
-                });
-                lines.push(TextLine {
-                    items: index..index + 1,
-                    bbox,
-                    baseline,
-                });
-            }
-            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
-                let transform = Matrix::translate(annotation.info.rect.x, annotation.info.rect.y)
-                    .then(transform);
-                collect_text(&annotation.appearance, transform, items, lines);
-            }
-            _ => {}
+        collect_text_element(element, transform, items, lines);
+    }
+}
+
+fn collect_text_element(
+    element: &Element,
+    transform: Matrix,
+    items: &mut Vec<TextItem>,
+    lines: &mut Vec<TextLine>,
+) {
+    match element {
+        Element::Group(child) => collect_text(child, transform, items, lines),
+        Element::Text(text) => {
+            let item_transform = text.transform.then(transform);
+            let bbox = text_bbox(text, item_transform);
+            let index = items.len() as u32;
+            let baseline = text
+                .run
+                .glyphs
+                .first()
+                .map(|glyph| item_transform.apply(Point::new(0.0, glyph.y)).y)
+                .unwrap_or(bbox.y);
+            items.push(TextItem {
+                run: Arc::clone(&text.run),
+                transform: item_transform,
+                bbox,
+                font: Arc::clone(&text.font),
+                font_size: text.font_size,
+            });
+            lines.push(TextLine {
+                items: index..index + 1,
+                bbox,
+                baseline,
+            });
         }
+        Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+            let transform =
+                Matrix::translate(annotation.info.rect.x, annotation.info.rect.y).then(transform);
+            collect_text(&annotation.appearance, transform, items, lines);
+        }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_text_element(child, transform, items, lines);
+            }
+        }
+        _ => {}
     }
 }
 

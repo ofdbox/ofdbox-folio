@@ -64,6 +64,16 @@ writer emits the appearance into page content and the OFD writer emits the metad
 and appearance as an annotation file. Annotation actions are not represented in the
 current IR.
 
+## Optional Content Elements
+
+`Element::OptionalContent` wraps content controlled by one or more PDF optional
+content groups. Renderers draw the children, text extraction follows them and layout
+transforms apply to the children. The PDF reader only preserves content that is visible
+under the default configuration; the PDF writer creates OCGs and an all-on default
+configuration for the groups it encounters. Hidden content, group locking and alternate
+configurations are not represented. Formats without optional content, including OFD,
+flatten the children when writing.
+
 ## Planned Layers
 
 - `RenderPlan`: page-space commands and bounds (current); tile culling is implemented.

@@ -239,6 +239,11 @@ fn bake_transform(element: &mut Element, parent: &Matrix) {
             annotation.appearance.transform = annotation.appearance.transform.then(base);
             annotation.info.rect = rect;
         }
+        Element::OptionalContent(optional) => {
+            for child in &mut optional.children {
+                bake_transform(child, parent);
+            }
+        }
     }
 }
 

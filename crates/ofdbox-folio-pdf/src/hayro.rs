@@ -22,9 +22,9 @@ use ofdbox_folio_ir::{
     DocumentInfo, DocumentSource, DssCertificateInfo, Element, FillRule, FontAsset, FontProvider,
     FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
     ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata,
-    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect,
-    Rgba, Rotation, Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat,
-    StrokePaint, StrokeStyle, TextElement, TilingElement,
+    OptionalContentElement, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement,
+    Point, RadialGradient, Rect, Rgba, Rotation, Scene, Severity, SignatureInfo, Size, SoftMask,
+    SoftMaskMode, SourceFormat, StrokePaint, StrokeStyle, TextElement, TilingElement,
 };
 
 use ttf_parser::Face;
@@ -1745,8 +1745,6 @@ struct State {
     hidden_ocgs: Arc<HashSet<ObjectIdentifier>>,
     /// Document output intent profile for device colour conversion.
     output_intent: Option<Arc<ColorSpace>>,
-    /// Marked-content stack; `true` entries skip drawing until their `EMC`.
-    ocg_stack: Vec<bool>,
     /// Current fill colour space (0 = device gray, 1 = RGB, 3 = RGB blend, 4 = CMYK,
     /// plus the tint transform of a Separation space).
     fill_space: ColorSpace,
@@ -1945,7 +1943,6 @@ impl Default for State {
             smask_warned: false,
             hidden_ocgs: Arc::new(HashSet::new()),
             output_intent: None,
-            ocg_stack: Vec::new(),
             fill_space: ColorSpace::default(),
             stroke_space: ColorSpace::default(),
         }
@@ -6590,6 +6587,11 @@ fn collect_glyph_clips(element: &Element, transform: Matrix, clips: &mut Vec<Arc
                 collect_glyph_clips(child, combined, clips);
             }
         }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_glyph_clips(child, transform, clips);
+            }
+        }
         _ => {}
     }
 }
@@ -8431,6 +8433,54 @@ fn ocg_dict_hidden(
     !visible
 }
 
+fn ocg_dict_names(group: &Dict<'_>, depth: usize) -> Vec<String> {
+    if depth > 16 {
+        return Vec::new();
+    }
+    if let Some(name) = group
+        .get::<Object<'_>>(b"Name")
+        .and_then(|object| crate::hayro_catalog::pdf_object_text(&object))
+    {
+        return vec![name];
+    }
+    let Some(ocgs) = group.get::<Array<'_>>(b"OCGs") else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for member in ocgs.iter::<Dict<'_>>() {
+        for name in ocg_dict_names(&member, depth + 1) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn ocg_target_details(
+    target: Option<&Object<'_>>,
+    resources: &Resources<'_>,
+    hidden_ocgs: &HashSet<ObjectIdentifier>,
+) -> (bool, Vec<String>) {
+    match target {
+        Some(Object::Name(name)) => resources
+            .properties
+            .get::<Dict<'_>>(name.as_ref())
+            .map(|group| {
+                (
+                    ocg_dict_hidden(&group, hidden_ocgs, 0),
+                    ocg_dict_names(&group, 0),
+                )
+            })
+            .unwrap_or_default(),
+        Some(Object::Dict(group)) => (
+            ocg_dict_hidden(group, hidden_ocgs, 0),
+            ocg_dict_names(group, 0),
+        ),
+        _ => (false, Vec::new()),
+    }
+}
+
 fn ocg_visibility_expression(
     expression: &Array<'_>,
     hidden_ocgs: &HashSet<ObjectIdentifier>,
@@ -8461,6 +8511,16 @@ fn ocg_visibility_expression(
     }
 }
 
+struct MarkedContent {
+    hidden: bool,
+    ocg: Option<MarkedOptionalContent>,
+}
+
+struct MarkedOptionalContent {
+    start: usize,
+    groups: Vec<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute(
     data: &[u8],
@@ -8478,16 +8538,20 @@ fn execute(
     }
     let mut operations = UntypedIter::new(data);
     let mut stack: Vec<State> = Vec::new();
+    let mut marked: Vec<MarkedContent> = Vec::new();
     let mut path = Path::new();
     let mut current = Point::default();
     while let Some(instruction) = operations.next() {
         let operator = &**instruction.operator;
         let operands: Vec<&Object<'_>> = instruction.operands().collect();
-        if state.ocg_stack.iter().any(|hidden| *hidden) {
+        if marked.iter().any(|entry| entry.hidden) {
             match operator {
-                b"BDC" | b"BMC" => state.ocg_stack.push(true),
+                b"BDC" | b"BMC" => marked.push(MarkedContent {
+                    hidden: true,
+                    ocg: None,
+                }),
                 b"EMC" => {
-                    state.ocg_stack.pop();
+                    marked.pop();
                 }
                 _ => {}
             }
@@ -8495,23 +8559,43 @@ fn execute(
         }
         if matches!(operator, b"BDC" | b"BMC") {
             let target = operands.get(1).copied();
-            let hidden = operator == b"BDC"
+            let (hidden, groups) = if operator == b"BDC"
                 && operands.first().is_some_and(
                     |object| matches!(object, Object::Name(tag) if tag.as_ref() == b"OC"),
-                )
-                && match target {
-                    Some(Object::Name(name)) => resources
-                        .properties
-                        .get::<Dict<'_>>(name.as_ref())
-                        .is_some_and(|group| ocg_dict_hidden(&group, &state.hidden_ocgs, 0)),
-                    Some(Object::Dict(group)) => ocg_dict_hidden(group, &state.hidden_ocgs, 0),
-                    _ => false,
-                };
-            state.ocg_stack.push(hidden);
+                ) {
+                ocg_target_details(target, resources, &state.hidden_ocgs)
+            } else {
+                (false, Vec::new())
+            };
+            if hidden {
+                marked.push(MarkedContent {
+                    hidden: true,
+                    ocg: None,
+                });
+                continue;
+            }
+            let ocg = (!groups.is_empty()).then_some(MarkedOptionalContent {
+                start: scene.root.children.len(),
+                groups,
+            });
+            marked.push(MarkedContent { hidden: false, ocg });
             continue;
         }
         if operator == b"EMC" {
-            state.ocg_stack.pop();
+            if let Some(entry) = marked.pop()
+                && let Some(ocg) = entry.ocg
+            {
+                let children = scene.root.children.split_off(ocg.start);
+                if !children.is_empty() {
+                    scene
+                        .root
+                        .children
+                        .push(Element::OptionalContent(OptionalContentElement {
+                            groups: ocg.groups,
+                            children,
+                        }));
+                }
+            }
             continue;
         }
         match operator {

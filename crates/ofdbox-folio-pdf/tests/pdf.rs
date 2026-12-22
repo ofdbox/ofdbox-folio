@@ -6,9 +6,9 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AnnotationElement, AnnotationInfo, DocumentSource, Element, FillRule, FixedDocument,
     GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LinearGradient,
-    LinkArea, LinkTarget, Matrix, Metadata, Page, PageInfo, Paint, Path, PathElement, Point,
-    RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, TemplateId,
-    TemplateLayer, TemplateZOrder,
+    LinkArea, LinkTarget, Matrix, Metadata, OptionalContentElement, Page, PageInfo, Paint, Path,
+    PathElement, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene,
+    Size, TemplateId, TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -131,6 +131,102 @@ fn writes_annotation_appearance_into_page_content() {
     let mut document = open_reader(pdf, None).expect("open");
     let page = document.load_page(0).expect("page");
     assert_eq!(count_paths(&page.content.root), 1);
+}
+
+#[test]
+fn writes_optional_content_groups() {
+    let mut inner = scene();
+    rect_path(&mut inner);
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::OptionalContent(OptionalContentElement {
+            groups: vec!["Layer 1".to_owned()],
+            children: inner.root.children,
+        }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/OCProperties"));
+    assert!(text.contains("/Type /OCG"));
+    assert!(text.contains("(Layer 1)"));
+    assert!(text.contains("/Properties"));
+    assert!(text.contains("/OC /OC0 BDC"));
+    assert!(text.contains("\nEMC\n"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf.clone(), None).expect("open");
+        let groups = &reader.info().optional_content_groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Layer 1");
+        let page = reader.load_page(0).expect("page");
+        let optional = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(|element| match element {
+                Element::OptionalContent(optional) => Some(optional),
+                _ => None,
+            })
+            .expect("optional content");
+        assert_eq!(optional.groups, vec!["Layer 1".to_owned()]);
+        assert_eq!(optional.children.len(), 1);
+
+        let mut hidden = open_reader(pdf, None).expect("open");
+        assert!(hidden.set_optional_content_group_visibility("Layer 1", false));
+        let page = hidden.load_page(0).expect("page");
+        assert!(
+            !page
+                .content
+                .root
+                .children
+                .iter()
+                .any(|element| matches!(element, Element::OptionalContent(_)))
+        );
+        assert_eq!(count_paths(&page.content.root), 0);
+    }
+}
+
+#[test]
+fn writes_optional_content_memberships() {
+    let mut inner = scene();
+    rect_path(&mut inner);
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::OptionalContent(OptionalContentElement {
+            groups: vec!["One".to_owned(), "Two".to_owned()],
+            children: inner.root.children,
+        }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Type /OCMD"));
+    assert!(text.contains("/P /AnyOn"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let groups = &reader.info().optional_content_groups;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "One");
+        assert_eq!(groups[1].name, "Two");
+        let page = reader.load_page(0).expect("page");
+        let optional = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(|element| match element {
+                Element::OptionalContent(optional) => Some(optional),
+                _ => None,
+            })
+            .expect("optional content");
+        assert_eq!(optional.groups, vec!["One".to_owned(), "Two".to_owned()]);
+        assert_eq!(optional.children.len(), 1);
+    }
 }
 
 fn pdf_text(pdf: &[u8]) -> String {
