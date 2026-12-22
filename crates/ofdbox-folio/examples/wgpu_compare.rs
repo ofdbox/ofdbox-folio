@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut cpu_target = RasterTarget::from_size(size, dpi)?;
     let mut cpu = CpuRenderer::new(RenderOptions::default());
-    cpu.render_scene(&page.content, &mut cpu_target)?;
+    cpu.render_page(&page, &mut cpu_target)?;
 
     let context = WgpuContext::new_blocking()?;
     let backend = WgpuBackend::new(context)?;

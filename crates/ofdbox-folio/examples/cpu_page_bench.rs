@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for index in 0..count {
         let page = document.page(index)?;
         let mut target = RasterTarget::from_size(page.display_size(), 96.0)?;
-        renderer.render_scene(&page.content, &mut target)?;
+        renderer.render_page(&page, &mut target)?;
         if index % 20 == 0 {
             eprintln!("page {index}");
         }

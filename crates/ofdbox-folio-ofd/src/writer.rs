@@ -3,9 +3,14 @@
 //! Pages, graphic units, resources and the outline are first mapped to the structured model
 //! objects of `ofdbox-core`, and core then handles XML serialization and ZIP packaging. The
 //! output entry layout stays stable: `OFD.xml`, `Doc_0/Document.xml`,
-//! `Doc_0/Pages/Page_{n}/Content.xml`, `Doc_0/PublicRes.xml` (fonts) and
-//! `Doc_0/DocumentRes.xml` (images), with fonts and images living under `Doc_0/Res/`. core fixes
-//! the ZIP timestamps and sorts entries by name, so identical input produces identical bytes.
+//! `Doc_0/Pages/Page_{n}/Content.xml`, `Doc_0/Tpls/Tpl_{n}/Content.xml` (template pages),
+//! `Doc_0/PublicRes.xml` (fonts) and `Doc_0/DocumentRes.xml` (images), with fonts and images
+//! living under `Doc_0/Res/`. core fixes the ZIP timestamps and sorts entries by name, so
+//! identical input produces identical bytes.
+//!
+//! Template layers keep their background/foreground order as OFD template pages and page
+//! references. Nested template references are flattened into the referenced template's scene,
+//! since the IR represents each template as one layer.
 //!
 //! Currently covers paths, text, images, basic resources and gradients; group clipping and opacity
 //! are written out approximated in page coordinates, consistent with the old implementation.
@@ -19,13 +24,14 @@ use ofdbox_core::model::definition::{
     Action, ActionEvent, ActionKind, Actions, ColorArray, DeltaArray, Dest, DestType, Goto,
     GotoKind, PageArea, StArray, StBox, StId, StLoc, StPos, StRefId,
 };
-use ofdbox_core::model::document::{OutlineElem, Outlines, PageEntry};
+use ofdbox_core::model::document::{OutlineElem, Outlines, PageEntry, PageZOrder, TemplatePage};
 use ofdbox_core::model::page::{
     AxialShd, Cap, CellContent, CgTransform, Clip, ClipArea, ClipContent, ClipPath, Clips, Color,
     ColorKind, GouraudPoint, GouraudShd, GraphicObject, GraphicUnit, ImageContent, ImageObject,
     Join, LaGouraudPoint, LaGouraudShd, Layer, LayerType, MapType, Page as OfdPage, PageContent,
     PathContent, PathObject, PathRule, Pattern as OfdPattern, PatternReflect as OfdPatternReflect,
-    PatternRelativeTo, RadialShd, ShdSegment, TextCode, TextContent, TextObject,
+    PatternRelativeTo, RadialShd, ShdSegment, Template, TemplateZOrder as OfdTemplateZOrder,
+    TextCode, TextContent, TextObject,
 };
 use ofdbox_core::model::res::{Charset, Font, Fonts, MultiMedia, MultiMediaType, MultiMedias, Res};
 use ofdbox_core::model_xml;
@@ -34,8 +40,8 @@ use ofdbox_core::store::{CreateOptions, ObjectContext, OfdFile, Storage, Stored}
 use ofdbox_folio_ir::{
     Destination, Element, FillRule, FixedDocument, FontAsset, Glyph, GradientExtend, Group,
     ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, Matrix, NativeFill, OutlineItem,
-    Page, Paint, Path, PathElement, PathSegment, Point, Rect, Rgba, StrokeStyle, TextElement,
-    extract_truetype_face, subset_truetype,
+    Page, Paint, Path, PathElement, PathSegment, Point, Rect, Rgba, StrokeStyle, TemplateLayer,
+    TemplateZOrder as IrTemplateZOrder, TextElement, extract_truetype_face, subset_truetype,
 };
 
 use crate::OfdError;
@@ -89,38 +95,72 @@ pub fn write_fixed(
         image_entries: Vec::new(),
     };
 
+    // Template pages are registered in the shared ID space and written to Tpls/Tpl_n.
+    // Page-level template references keep their independent background/foreground order.
+    let mut templates = Vec::new();
+    let mut template_ids = HashMap::new();
+    for template in document
+        .templates
+        .iter()
+        .chain(document.pages.iter().flat_map(|page| page.templates.iter()))
+    {
+        if template_ids.contains_key(&template_key(template)) {
+            continue;
+        }
+        let ofd_id = state.alloc();
+        template_ids.insert(template_key(template), ofd_id);
+        templates.push((ofd_id, Arc::clone(template)));
+    }
+
+    let mut built_templates = Vec::with_capacity(templates.len());
+    for (ofd_id, template) in &templates {
+        let model = build_page_model(
+            &mut state,
+            &template.scene.root,
+            template.scene.size.width,
+            template.scene.size.height,
+            Vec::new(),
+            None,
+        );
+        let bytes = model_xml::to_bytes(&model).map_err(|error| {
+            OfdError::InvalidStructure(format!("failed to serialize template: {error}"))
+        })?;
+        built_templates.push(BuiltTemplate {
+            id: *ofd_id,
+            name: template.name.clone(),
+            z_order: Some(ofd_page_z_order(template.z_order)),
+            model,
+            bytes,
+        });
+    }
+
     // Build all page models first: DocID needs the serialized page bytes, and core's package
     // creation requires the page area to be known up front.
     let mut built_pages = Vec::with_capacity(document.pages.len());
     for page in &document.pages {
         let page_id = state.alloc();
-        let layer_id = state.alloc();
         let size = page_size(page);
-        let mut writer = PageWriter {
-            state: &mut state,
-            objects: Vec::new(),
-            page_width: size.width,
-            page_height: size.height,
-            clips: Vec::new(),
-            opacity: 1.0,
-            silhouette: None,
-            shadow_shift: (0.0, 0.0),
-        };
-        writer.group(&page.content.root, Matrix::IDENTITY);
-        let model = OfdPage {
-            templates: Vec::new(),
-            page_res: Vec::new(),
-            area: Some(page_area_value(size)),
-            content: Some(PageContent {
-                layers: vec![Layer {
-                    id: StId::new(layer_id),
-                    layer_type: LayerType::Body,
-                    draw_param: None,
-                    objects: writer.objects,
-                }],
-            }),
-            actions: None,
-        };
+        let templates = page
+            .templates
+            .iter()
+            .map(|template| Template {
+                template_id: StRefId::new(
+                    template_ids
+                        .get(&template_key(template))
+                        .copied()
+                        .unwrap_or_default(),
+                ),
+                z_order: ofd_template_z_order(template.z_order),
+            })
+            .collect();
+        let model = build_page_model(
+            &mut state,
+            &page.content.root,
+            size.width,
+            size.height,
+            templates,
+            Some(page_area_value(size)),
+        );
         let bytes = model_xml::to_bytes(&model).map_err(|error| {
             OfdError::InvalidStructure(format!("failed to serialize page: {error}"))
         })?;
@@ -136,7 +176,7 @@ pub fn write_fixed(
     let doc_id = options
         .doc_id
         .clone()
-        .unwrap_or_else(|| content_id(&options.creator, &built_pages));
+        .unwrap_or_else(|| content_id(&options.creator, &built_pages, &built_templates));
 
     let file = OfdFile::create_with(CreateOptions {
         storage: Storage::Memory,
@@ -156,6 +196,19 @@ pub fn write_fixed(
     let mut doc = file.document(0)?;
     doc.data.common_data.max_unit_id = StId::new(max_unit_id);
     doc.data.common_data.page_area = page_area;
+
+    for (index, template) in built_templates.into_iter().enumerate() {
+        let base_loc = StLoc::new(format!("Tpls/Tpl_{index}/Content.xml"));
+        let location = doc.context().resolve(&base_loc)?;
+        let template_context = ObjectContext::child(doc.context(), location.clone())?;
+        Stored::new(template.model, template_context, location).save()?;
+        doc.data.common_data.template_pages.push(TemplatePage {
+            id: StId::new(template.id),
+            name: template.name,
+            z_order: template.z_order,
+            base_loc,
+        });
+    }
 
     // Register pages manually: `add_page` starts at Page_1 and its page ID is not controllable,
     // so here we keep starting at Page_0.
@@ -265,11 +318,88 @@ pub fn write_fixed(
     Ok(file.to_bytes()?)
 }
 
+/// Identity used to deduplicate template layers while writing.
+///
+/// Assigned IDs identify the same shared template across pages. Layers without an assigned ID
+/// are kept distinct by allocation address, so they do not collapse into one template page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TemplateKey {
+    Id(u64),
+    Layer(usize),
+}
+
+fn template_key(template: &Arc<TemplateLayer>) -> TemplateKey {
+    if template.id.get() == 0 {
+        TemplateKey::Layer(Arc::as_ptr(template) as usize)
+    } else {
+        TemplateKey::Id(template.id.get())
+    }
+}
+
 /// A page that has been built: model, serialized bytes and page ID.
 struct BuiltPage {
     id: u32,
     model: OfdPage,
     bytes: Vec<u8>,
+}
+
+/// A template page that has been built: model, serialized bytes and template ID.
+struct BuiltTemplate {
+    id: u32,
+    name: Option<String>,
+    z_order: Option<PageZOrder>,
+    model: OfdPage,
+    bytes: Vec<u8>,
+}
+
+fn ofd_page_z_order(z_order: IrTemplateZOrder) -> PageZOrder {
+    match z_order {
+        IrTemplateZOrder::Background => PageZOrder::Background,
+        IrTemplateZOrder::Foreground => PageZOrder::Foreground,
+    }
+}
+
+fn ofd_template_z_order(z_order: IrTemplateZOrder) -> OfdTemplateZOrder {
+    match z_order {
+        IrTemplateZOrder::Background => OfdTemplateZOrder::Background,
+        IrTemplateZOrder::Foreground => OfdTemplateZOrder::Foreground,
+    }
+}
+
+fn build_page_model(
+    state: &mut State,
+    root: &Group,
+    width: f64,
+    height: f64,
+    templates: Vec<Template>,
+    area: Option<PageArea>,
+) -> OfdPage {
+    let layer_id = state.alloc();
+    let mut writer = PageWriter {
+        state,
+        objects: Vec::new(),
+        page_width: width,
+        page_height: height,
+        clips: Vec::new(),
+        opacity: 1.0,
+        silhouette: None,
+        shadow_shift: (0.0, 0.0),
+    };
+    writer.group(root, Matrix::IDENTITY);
+    OfdPage {
+        templates,
+        page_res: Vec::new(),
+        area,
+        content: Some(PageContent {
+            layers: vec![Layer {
+                id: StId::new(layer_id),
+                layer_type: LayerType::Body,
+                draw_param: None,
+                objects: writer.objects,
+            }],
+        }),
+        actions: None,
+    }
 }
 
 struct State {
@@ -1227,11 +1357,16 @@ fn number(value: f64) -> String {
 }
 
 /// Content-digest DocID: FNV-1a over the generating tool name and the serialized page XML.
-fn content_id(creator: &str, pages: &[BuiltPage]) -> String {
+fn content_id(creator: &str, pages: &[BuiltPage], templates: &[BuiltTemplate]) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in creator
         .bytes()
         .chain(pages.iter().flat_map(|page| page.bytes.iter().copied()))
+        .chain(
+            templates
+                .iter()
+                .flat_map(|template| template.bytes.iter().copied()),
+        )
     {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
@@ -1316,7 +1451,7 @@ mod tests {
         Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
         ImageFormat, LinearGradient, Matrix, MeshFill, MeshPoint, NativeFill, OutlineItem, Page,
         PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, Rect, Rgba,
-        Rotation, Scene, Shadow, Size, TextElement,
+        Rotation, Scene, Shadow, Size, TemplateId, TemplateLayer, TemplateZOrder, TextElement,
     };
     use std::io::{Cursor, Read};
     use std::sync::Arc;
@@ -1364,6 +1499,42 @@ mod tests {
             stroke: None,
         }));
         page
+    }
+
+    #[test]
+    fn writes_and_reads_template_layers() {
+        let background = Arc::new(TemplateLayer {
+            id: TemplateId::new(7),
+            name: Some("Background".to_owned()),
+            z_order: TemplateZOrder::Background,
+            scene: sample_page().content,
+        });
+        let foreground = Arc::new(TemplateLayer {
+            id: TemplateId::new(8),
+            name: Some("Watermark".to_owned()),
+            z_order: TemplateZOrder::Foreground,
+            scene: sample_page().content,
+        });
+        let mut page = sample_page();
+        page.templates.push(Arc::clone(&background));
+        page.templates.push(Arc::clone(&foreground));
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        document.templates.push(background);
+        document.templates.push(foreground);
+
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+        let mut reader =
+            OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("open template OFD");
+        let page = reader.load_page(0).expect("load page");
+        assert_eq!(page.templates.len(), 2);
+        assert_eq!(page.templates[0].name.as_deref(), Some("Background"));
+        assert_eq!(page.templates[0].z_order, TemplateZOrder::Background);
+        assert_eq!(page.templates[1].name.as_deref(), Some("Watermark"));
+        assert_eq!(page.templates[1].z_order, TemplateZOrder::Foreground);
+        assert!(!page.templates[0].scene.root.children.is_empty());
+        assert!(!page.templates[1].scene.root.children.is_empty());
+        assert_eq!(page.content.root.children.len(), 1);
     }
 
     fn has_native_fill(element: &Element) -> bool {

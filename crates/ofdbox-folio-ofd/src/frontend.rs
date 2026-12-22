@@ -8,6 +8,10 @@
 //! defaults to 0.353 and `Visible` defaults to true). The strongly typed model collapses
 //! "absent" into the default value, so here we compare against the default value to restore the
 //! `Some`/`None` semantics of the old `*View` API.
+//!
+//! Template pages referenced by a page become `Page.templates` layers instead of being
+//! flattened into page content. Nested template references are resolved inside the referenced
+//! template's scene, because Fixed IR models one template layer per page reference.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -28,7 +32,8 @@ use ofdbox_folio_ir::{
     ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, NativeFill, Page, PageInfo, Paint,
     Path, PathElement, PathSegment, PatternFill, PatternReflect as IrPatternReflect, Point,
     RadialGradient, RadialShading, Rect, Rgba, Rotation, Scene, Size, StrokePaint, StrokeStyle,
-    TextElement, TextItem, TextLayer, TextLine, detect_image_format, image_dimensions,
+    TemplateId, TemplateLayer, TemplateZOrder as IrTemplateZOrder, TextElement, TextItem,
+    TextLayer, TextLine, detect_image_format, image_dimensions,
 };
 
 use crate::OfdError;
@@ -87,8 +92,8 @@ pub fn build_page(
     font_cache: &mut HashMap<String, Option<ResolvedFont>>,
     font_provider: &mut Option<Box<dyn FontProvider>>,
 ) -> Result<Page, OfdError> {
-    let scene = build_scene(document, page, options, store, font_cache, font_provider)?;
-    let text = build_text_layer(&scene);
+    let (scene, templates) =
+        build_scene(document, page, options, store, font_cache, font_provider)?;
     let size = scene.size;
     let info = PageInfo {
         media_box: Rect::new(0.0, 0.0, size.width, size.height),
@@ -96,13 +101,15 @@ pub fn build_page(
         rotation: Rotation::None,
         label: None,
     };
-    Ok(Page {
+    let mut page = Page {
         info,
         content: scene,
-        text,
-        templates: Vec::new(),
+        text: TextLayer::default(),
+        templates,
         links: Vec::new(),
-    })
+    };
+    page.text = build_text_layer(&page.composed_scene());
+    Ok(page)
 }
 
 fn build_scene(
@@ -112,7 +119,7 @@ fn build_scene(
     store: &mut ofdbox_folio_ir::ResourceStore,
     font_cache: &mut HashMap<String, Option<ResolvedFont>>,
     font_provider: &mut Option<Box<dyn FontProvider>>,
-) -> Result<Scene, OfdError> {
+) -> Result<(Scene, Vec<Arc<TemplateLayer>>), OfdError> {
     let common = &document.data.common_data;
 
     // Template pages: `CommonData/TemplatePage` is indexed by numeric ID; an in-page `Template`
@@ -127,7 +134,9 @@ fn build_scene(
         templates.insert(
             id.clone(),
             TemplateEntry {
-                id,
+                id: id.clone(),
+                numeric_id: template.id.0,
+                name: template.name.clone(),
                 z_order: template.z_order.clone().unwrap_or_default(),
                 content: Rc::new(content),
             },
@@ -178,9 +187,9 @@ fn build_scene(
         document,
         page_id: page_id.clone(),
         store,
-        resources,
-        templates,
-        default_color_space,
+        resources: resources.clone(),
+        templates: templates.clone(),
+        default_color_space: default_color_space.clone(),
         font_cache,
         font_provider,
         diagnostics: Vec::new(),
@@ -196,40 +205,99 @@ fn build_scene(
         );
     }
     let mut children = Vec::new();
-    let mut visited_templates = HashSet::new();
-    let references = page.data.templates.as_slice();
-    builder.render_templates(
-        references,
-        TemplateOrder::Background,
-        &mut children,
-        &mut visited_templates,
-    );
-    builder.render_templates(
-        references,
-        TemplateOrder::Body,
-        &mut children,
-        &mut visited_templates,
-    );
     if let Some(content) = &page.data.content {
         builder.render_layers(content, &mut children);
     }
-    builder.render_templates(
-        references,
-        TemplateOrder::Foreground,
-        &mut children,
-        &mut visited_templates,
-    );
     if options.draw_annotations {
         builder.render_annotations(&mut children);
     }
-    if options.unsupported == UnsupportedPolicy::Error
-        && let Some(diagnostic) = builder.diagnostics.first()
-    {
-        return Err(OfdError::Unsupported(diagnostic.message.clone()));
-    }
+    let mut diagnostics = std::mem::take(&mut builder.diagnostics);
+    drop(builder);
     if visible.is_none() {
         children.clear();
     }
+
+    // Template references are kept as reusable layers instead of being flattened into each
+    // page's content. Nested template pages are resolved into the referenced template's scene.
+    let mut template_layers = Vec::new();
+    if visible.is_some() {
+        let size = Size::new(physical.width, physical.height);
+        let mut cache = HashMap::new();
+        for reference in &page.data.templates {
+            if reference.template_id.0 == 0 {
+                continue;
+            }
+            let id = reference.template_id.to_string();
+            let Some(template) = templates.get(&id) else {
+                let mut diagnostic = Diagnostic::warning(
+                    DiagnosticCode::UnsupportedObject,
+                    format!("template page is missing: {id}"),
+                );
+                diagnostic.location = Some(ofdbox_folio_ir::Location {
+                    page: None,
+                    block: None,
+                    item: None,
+                    object: Some(id.clone()),
+                });
+                diagnostics.push(diagnostic);
+                continue;
+            };
+            let reference_order = match &reference.z_order {
+                TemplateZOrder::Background => template_page_order(&template.z_order),
+                other => template_ref_order(other),
+            };
+            let z_order = if reference_order == TemplateOrder::Foreground {
+                IrTemplateZOrder::Foreground
+            } else {
+                IrTemplateZOrder::Background
+            };
+            if !cache.contains_key(&id) {
+                let (scene, template_diagnostics) = build_template_scene(
+                    document,
+                    page_id.as_deref(),
+                    template,
+                    &resources,
+                    &templates,
+                    default_color_space.as_deref(),
+                    store,
+                    font_cache,
+                    font_provider,
+                    physical,
+                    visible,
+                    size,
+                );
+                diagnostics.extend(template_diagnostics);
+                cache.insert(id.clone(), scene);
+            }
+            let Some(scene) = cache.get(&id) else {
+                continue;
+            };
+            template_layers.push(Arc::new(TemplateLayer {
+                id: TemplateId::new(u64::from(template.numeric_id)),
+                name: template.name.clone(),
+                z_order,
+                scene: scene.clone(),
+            }));
+        }
+    }
+    if options.unsupported == UnsupportedPolicy::Error
+        && let Some(diagnostic) = diagnostics.first()
+    {
+        return Err(OfdError::Unsupported(diagnostic.message.clone()));
+    }
+    let root = page_content_root(children, physical, visible);
+    Ok((
+        Scene {
+            size: Size::new(physical.width, physical.height),
+            root,
+            diagnostics,
+        },
+        template_layers,
+    ))
+}
+
+/// Builds the root group that applies the page origin and visible-area clip.
+fn page_content_root(children: Vec<Element>, physical: Rect, visible: Option<Rect>) -> Group {
     let mut root = Group::new(Matrix::translate(-physical.x, -physical.y));
     root.children = children;
     if let Some(visible) = visible
@@ -240,11 +308,51 @@ fn build_scene(
             rule: FillRule::NonZero,
         }));
     }
-    Ok(Scene {
-        size: Size::new(physical.width, physical.height),
-        root,
-        diagnostics: builder.diagnostics,
-    })
+    root
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_template_scene(
+    document: &Loaded<Document>,
+    page_id: Option<&str>,
+    template: &TemplateEntry,
+    resources: &ResourceSet,
+    templates: &HashMap<String, TemplateEntry>,
+    default_color_space: Option<&str>,
+    store: &mut ofdbox_folio_ir::ResourceStore,
+    font_cache: &mut HashMap<String, Option<ResolvedFont>>,
+    font_provider: &mut Option<Box<dyn FontProvider>>,
+    physical: Rect,
+    visible: Option<Rect>,
+    size: Size,
+) -> (Scene, Vec<Diagnostic>) {
+    let mut builder = Builder {
+        document,
+        page_id: page_id.map(str::to_owned),
+        store,
+        resources: resources.clone(),
+        templates: templates.clone(),
+        default_color_space: default_color_space.map(str::to_owned),
+        font_cache,
+        font_provider,
+        diagnostics: Vec::new(),
+        depth: 0,
+        composites: HashSet::new(),
+        layer_draw_param: None,
+    };
+    let mut children = Vec::new();
+    let mut visited = HashSet::new();
+    builder.render_template(template, &mut children, &mut visited);
+    let diagnostics = builder.diagnostics;
+    let root = page_content_root(children, physical, visible);
+    (
+        Scene {
+            size,
+            root,
+            diagnostics: diagnostics.clone(),
+        },
+        diagnostics,
+    )
 }
 
 /// An all-zero `StBox` is equivalent to "not declared" (the model expresses absent attributes with default values).
@@ -285,7 +393,7 @@ fn visible_page_box(physical: Rect, application: Option<Rect>) -> Option<Rect> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ResourceSet {
     fonts: HashMap<String, FontResource>,
     images: HashMap<String, MediaResource>,
@@ -378,6 +486,7 @@ struct MediaResource {
     res: Rc<Loaded<Res>>,
 }
 
+#[derive(Clone)]
 struct ColorSpaceResource {
     kind: String,
     /// Bits per component; the standard allows 1/2/4/8/16, defaulting to 8.
@@ -3218,6 +3327,8 @@ fn average_color(triangle: &[MeshPoint; 3]) -> Rgba {
 #[derive(Clone)]
 struct TemplateEntry {
     id: String,
+    numeric_id: u32,
+    name: Option<String>,
     z_order: PageZOrder,
     content: Rc<Loaded<PageModel>>,
 }

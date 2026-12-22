@@ -29,7 +29,7 @@ The dependency direction never reverses: `ofdbox-folio-ir` has no format depende
 - `Scene`: the page content tree (`Text`, `Image`, `Path`, `Group`, `Clip`) consumed by rendering and writing;
 - `TextLayer`: text in logical reading order plus character/glyph-cluster mapping, for selection, copying and search;
 - `PageInfo`: media and crop box, rotation and page labels;
-- link areas and template layers.
+- link areas and template layers (`Page::composed_scene` layers background templates, page content and foreground templates for rendering).
 
 The document keeps what pages share (`resources`, `templates`, `outline`, `metadata`, `report`, `engine`), while pages stay independently loadable and cacheable. `FixedDocument` is layout's complete output; `Page` is the reader's unit of loading.
 

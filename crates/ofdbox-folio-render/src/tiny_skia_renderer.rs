@@ -106,7 +106,11 @@ impl TinySkiaRenderer {
         page: &Page,
         target: &mut RasterTarget,
     ) -> Result<(), RenderError> {
-        self.render_scene(&page.content, target)
+        if page.templates.is_empty() {
+            self.render_scene(&page.content, target)
+        } else {
+            self.render_scene(&page.composed_scene(), target)
+        }
     }
 
     /// Renders a scene into a raster target.

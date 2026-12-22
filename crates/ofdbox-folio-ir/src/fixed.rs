@@ -97,6 +97,37 @@ impl Page {
         self.links.iter().find(|link| link.rect.contains(point))
     }
 
+    /// Build the fully layered scene for rendering.
+    ///
+    /// Background templates are drawn first, then the page content, then
+    /// foreground templates. Template transforms and group attributes are
+    /// preserved by wrapping each template scene's root group.
+    pub fn composed_scene(&self) -> Scene {
+        if self.templates.is_empty() {
+            return self.content.clone();
+        }
+        let mut children = Vec::new();
+        for template in &self.templates {
+            if template.z_order == TemplateZOrder::Background {
+                children.push(Element::Group(template.scene.root.clone()));
+            }
+        }
+        children.push(Element::Group(self.content.root.clone()));
+        for template in &self.templates {
+            if template.z_order == TemplateZOrder::Foreground {
+                children.push(Element::Group(template.scene.root.clone()));
+            }
+        }
+        Scene {
+            size: self.content.size,
+            root: Group {
+                children,
+                ..Group::default()
+            },
+            diagnostics: self.content.diagnostics.clone(),
+        }
+    }
+
     /// Roughly estimate the number of bytes the page structure occupies, for the reader's cache budget.
     ///
     /// Font and image bytes are document-level shared resources and are not counted

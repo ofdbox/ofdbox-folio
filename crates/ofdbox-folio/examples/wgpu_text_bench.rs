@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let started = Instant::now();
     for (x, y, target) in &targets {
-        backend.render_region(&page.content, target, (f64::from(*x), f64::from(*y)))?;
+        backend.render_page_region(&page, target, (f64::from(*x), f64::from(*y)))?;
     }
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
     println!(

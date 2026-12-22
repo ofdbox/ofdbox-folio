@@ -355,7 +355,11 @@ impl CpuRenderer {
         page: &Page,
         target: &mut RasterTarget,
     ) -> Result<(), RenderError> {
-        self.render_scene(&page.content, target)
+        if page.templates.is_empty() {
+            self.render_scene(&page.content, target)
+        } else {
+            self.render_scene(&page.composed_scene(), target)
+        }
     }
 
     /// Renders a scene into the target.
@@ -1874,6 +1878,97 @@ mod tests {
             u32::from(target.width()),
             u32::from(target.height()),
         )
+    }
+
+    fn solid_rect_scene_at(size: f64, rect: Rect, color: Rgba) -> Scene {
+        let mut path = Path::new();
+        path.move_to(Point::new(rect.x, rect.y));
+        path.line_to(Point::new(rect.x + rect.width, rect.y));
+        path.line_to(Point::new(rect.x + rect.width, rect.y + rect.height));
+        path.line_to(Point::new(rect.x, rect.y + rect.height));
+        path.close();
+        Scene {
+            size: Size::new(size, size),
+            root: Group {
+                children: vec![Element::Path(PathElement {
+                    path: Arc::new(path),
+                    transform: Matrix::IDENTITY,
+                    fill: Some(Paint::Color(color)),
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn render_page_draws_templates_around_page_content() {
+        use ofdbox_folio_ir::{
+            Page, PageInfo, Rotation, TemplateId, TemplateLayer, TemplateZOrder,
+        };
+
+        let size = 20.0;
+        let background = solid_rect_scene_at(
+            size,
+            Rect::new(0.0, 0.0, size, size),
+            Rgba::from_rgb(0, 0, 255),
+        );
+        let content = solid_rect_scene_at(
+            size,
+            Rect::new(10.0, 10.0, 10.0, 10.0),
+            Rgba::from_rgb(255, 0, 0),
+        );
+        let foreground = solid_rect_scene_at(
+            size,
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rgba::from_rgb(0, 255, 0),
+        );
+        let page = Page {
+            info: PageInfo {
+                media_box: Rect::new(0.0, 0.0, size, size),
+                crop_box: Rect::new(0.0, 0.0, size, size),
+                rotation: Rotation::None,
+                label: None,
+            },
+            content,
+            text: Default::default(),
+            templates: vec![
+                Arc::new(TemplateLayer {
+                    id: TemplateId::new(1),
+                    name: Some("background".to_owned()),
+                    z_order: TemplateZOrder::Background,
+                    scene: background,
+                }),
+                Arc::new(TemplateLayer {
+                    id: TemplateId::new(2),
+                    name: Some("foreground".to_owned()),
+                    z_order: TemplateZOrder::Foreground,
+                    scene: foreground,
+                }),
+            ],
+            links: Vec::new(),
+        };
+        let mut target = RasterTarget::from_size(page.display_size(), 96.0).expect("target");
+        let mut renderer = CpuRenderer::new(RenderOptions::default());
+        renderer.render_page(&page, &mut target).expect("render");
+        let pixels = target.data();
+        let width = u32::from(target.width());
+        let height = u32::from(target.height());
+
+        assert_eq!(
+            sample_pixel(pixels, width, height, 15.0, 15.0),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            sample_pixel(pixels, width, height, 5.0, 5.0),
+            [0, 255, 0, 255]
+        );
+        assert_eq!(
+            sample_pixel(pixels, width, height, 15.0, 5.0),
+            [0, 0, 255, 255]
+        );
     }
 
     fn sample_pixel(pixels: &[u8], width: u32, height: u32, x_mm: f64, y_mm: f64) -> [u8; 4] {

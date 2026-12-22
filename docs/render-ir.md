@@ -45,6 +45,15 @@ This avoids requiring `DocumentSource: Send` or `Page: Send`. The facade exposes
 not already in the page cache, so the snapshot-only path does not keep a second
 Page copy. A small snapshot LRU is kept per document.
 
+## Template Layers
+
+A page can carry shared template layers in `Page.templates`. `Page::composed_scene()`
+draws background templates first, then the page body, then foreground templates.
+`PageSnapshot::from_page`, `CpuRenderer::render_page`, `TinySkiaRenderer::render_page`
+and the wgpu `render_page`/`render_page_region` entry points use that composed scene.
+`Page.content` holds only the page body, so callers that render a `Scene` directly
+must use `page.composed_scene()` when templates are present.
+
 ## Planned Layers
 
 - `RenderPlan`: page-space commands and bounds (current); tile culling is implemented.

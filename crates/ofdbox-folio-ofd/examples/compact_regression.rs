@@ -82,16 +82,17 @@ fn run() -> Result<usize, Box<dyn std::error::Error>> {
         println!("{path}");
         for index in 0..document.page_count() {
             let page = document.load_page(index)?;
+            let scene = page.composed_scene();
             if inspect {
-                inspect_scene(&page.content.root, index);
+                inspect_scene(&scene.root, index);
             }
             let size = page.display_size();
             let mut renderer = CpuRenderer::new(RenderOptions::default());
             let mut original = RasterTarget::from_size(size, dpi)?;
             let start = Instant::now();
-            renderer.render_scene(&page.content, &mut original)?;
+            renderer.render_scene(&scene, &mut original)?;
             let original_time = start.elapsed();
-            let (compacted, stats) = page.content.compact_with(&CompactOptions::for_level(level));
+            let (compacted, stats) = scene.compact_with(&CompactOptions::for_level(level));
             let mut merged = RasterTarget::from_size(size, dpi)?;
             let start = Instant::now();
             renderer.render_scene(&compacted, &mut merged)?;
