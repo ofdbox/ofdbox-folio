@@ -29,7 +29,7 @@ once when opened.
 | IR capability | OFD | PDF | PPTX | DOCX |
 | --- | --- | --- | --- | --- |
 | `TemplateLayer` | Yes: referenced template pages become `Page.templates`, and the writer emits `TemplatePage` entries | Partial: Form XObjects render into page content but are not exposed as template layers; `Page.templates` are composed into the written page content | Partial: layouts and masters are resolved into slide content, not template layers | N/A |
-| `TilingElement` / pattern fills | Yes: native `Pattern` read and write | Partial: PatternType 1 is expanded into `TilingElement`; the writer does not emit native patterns | No: pattern fills are not drawn | N/A |
+| `TilingElement` / pattern fills | Yes: native `Pattern` read and write | Partial: PatternType 1 is expanded into `TilingElement`; the writer does not emit native patterns | Partial: preset pattern fills are approximated by a blended solid colour | N/A |
 | `NativeFill::Mesh` / mesh fills | Yes: native mesh read and write | Partial: mesh shadings are sampled into images on read | No | N/A |
 | Blend modes, soft masks, knockout and isolated groups | Partial: OFD has no equivalent group state; the writer distributes group opacity to child alpha | Yes (read/render): parsed into Fixed IR, CPU and tiny-skia render them, wgpu falls back to CPU; the writer preserves constant alpha but not the full group state | Partial: shape fill and line transparency; full group state is not modelled | N/A |
 | `AnnotationInfo` | Partial: appearance groups are rendered into page content; metadata is not exposed on `DocumentInfo` | Yes (read): metadata, appearance selection, link areas and widget drawing; link areas with URI or internal-page targets are written back, while anchor targets are skipped | No | No |
@@ -51,8 +51,8 @@ prioritized format/IR items to the current code.
 | P1: optional content group metadata and visibility | PDF read coverage exists; content association and writeback are open. OFD has no OCG equivalent |
 | P1: transparency group attributes | PDF read and CPU/tiny-skia rendering are covered; complete PDF writeback and other formats are open |
 | P2: PDF tiling/mesh native IR and cross-format `NativeFill` | PDF tiling is represented as an expanded `TilingElement`; mesh shadings are sampled; native pattern/mesh writing is open |
-| P2: PPTX pattern fills | Not drawn yet |
-| P3: PPTX effects, charts and tables | Charts and tables are typeset; inner shadows, glows, reflections, soft edges and pattern fills are open; tables other than the built-in Medium Style 2 - Accent 1 use a plain grid |
+| P2: PPTX pattern fills | Approximated by a blended solid colour; the preset cell geometry is not drawn yet |
+| P3: PPTX effects, charts and tables | Charts and tables are typeset; shape inner shadows, glows, reflections and soft edges are approximated with composed layers; text glows are approximated as a zero-offset shadow and other text effects are not drawn; pattern fills are approximated by a blended solid colour; tables other than the built-in Medium Style 2 - Accent 1 use a plain grid |
 | P3: PDF residuals and DOCX layout fidelity | PDF residuals are tracked in the PDF adapter notes; DOCX layout remains approximate |
 | P4: AcroForm and signatures | Existing-PDF AcroForm filling and RSA/ECDSA P-256 CMS verification are present; broader signature algorithms, external revocation and full CAdES/RFC 3161 coverage are open |
 | P5: colour management | Reader-side colour conversion exists for PDF; ICC/CMYK/spot roundtrip is not preserved |
