@@ -69,6 +69,16 @@ impl TextPipeline {
                     },
                     count: None,
                 },
+                wgpu_lib::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu_lib::ShaderStages::FRAGMENT,
+                    ty: wgpu_lib::BindingType::Buffer {
+                        ty: wgpu_lib::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         #[cfg(feature = "wgpu30")]
@@ -150,6 +160,11 @@ struct Instance {
     _atlas_pad0: u32,
     _atlas_pad1: u32,
     _atlas_pad2: u32,
+    shading: vec4f,
+    stop_start: u32,
+    stop_count: u32,
+    _gradient_pad0: u32,
+    _gradient_pad1: u32,
 };
 struct Params { size: vec2f, _pad: vec2f };
 struct VOut {
@@ -166,6 +181,9 @@ struct VOut {
     @location(9) ellipse: vec4f,
     @location(10) radial_end: vec4f,
     @location(11) @interpolate(flat) atlas_layer: u32,
+    @location(12) shading: vec4f,
+    @location(13) @interpolate(flat) stop_start: u32,
+    @location(14) @interpolate(flat) stop_count: u32,
 };
 
 @group(0) @binding(0) var<storage, read> instances: array<Instance>;
@@ -173,6 +191,7 @@ struct VOut {
 @group(0) @binding(2) var atlas_sampler: sampler;
 @group(0) @binding(3) var<uniform> params: Params;
 @group(0) @binding(4) var<storage, read> clip_edges: array<vec4f>;
+@group(0) @binding(5) var<storage, read> gradient_stops: array<vec4f>;
 
 fn inside_range(p: vec2f, start: u32, count: u32, rule: u32) -> bool {
     var winding: i32 = 0;
@@ -190,6 +209,113 @@ fn inside_range(p: vec2f, start: u32, count: u32, rule: u32) -> bool {
     }
     if (rule != 0u) { return (winding & 1) != 0; }
     return winding != 0;
+}
+
+fn gradient_stop_offset(start: u32, index: u32) -> f32 {
+    return gradient_stops[start + index * 2u].x;
+}
+
+fn gradient_stop_color(start: u32, index: u32) -> vec4f {
+    let color = gradient_stops[start + index * 2u];
+    let alpha = gradient_stops[start + index * 2u + 1u];
+    return vec4f(color.y, color.z, color.w, alpha.x);
+}
+
+fn gradient_color(start: u32, count: u32, phase: f32) -> vec4f {
+    if (count == 0u) {
+        return vec4f(0.0);
+    }
+    var previous_offset = gradient_stop_offset(start, 0u);
+    var previous_color = gradient_stop_color(start, 0u);
+    if (phase <= previous_offset) {
+        return previous_color;
+    }
+    for (var i = 1u; i < count; i = i + 1u) {
+        let offset = gradient_stop_offset(start, i);
+        let color = gradient_stop_color(start, i);
+        if (phase <= offset) {
+            let span = offset - previous_offset;
+            if (span > 0.0000001) {
+                let t = clamp((phase - previous_offset) / span, 0.0, 1.0);
+                return mix(previous_color, color, t);
+            }
+            return previous_color;
+        }
+        previous_offset = offset;
+        previous_color = color;
+    }
+    return previous_color;
+}
+
+fn gradient_phase(parameter: f32, frequency: f32, extend: f32) -> f32 {
+    if (extend < 0.5) {
+        return clamp(parameter, 0.0, 1.0);
+    }
+    let value = parameter * frequency;
+    if (extend < 1.5) {
+        return value - floor(value);
+    }
+    let wrapped = value - 2.0 * floor(value * 0.5);
+    if (wrapped > 1.0) {
+        return 2.0 - wrapped;
+    }
+    return wrapped;
+}
+
+fn radial_parameter(start: vec4f, end: vec4f, matrix: vec4f, shading: vec4f, p: vec2f) -> vec2f {
+    let point = p - start.xy;
+    let delta = vec2f(
+        matrix.x * point.x + matrix.z * point.y,
+        matrix.y * point.x + matrix.w * point.y,
+    );
+    let center = end.xy - start.xy;
+    let center_delta = vec2f(
+        matrix.x * center.x + matrix.z * center.y,
+        matrix.y * center.x + matrix.w * center.y,
+    );
+    let r0 = start.z;
+    let r1 = end.z;
+    let dr = r1 - r0;
+    let a = dot(center_delta, center_delta) - dr * dr;
+    let b = -2.0 * (dot(delta, center_delta) + r0 * dr);
+    let c = dot(delta, delta) - r0 * r0;
+    var roots = array<f32, 2>(0.0, 0.0);
+    var root_count = 0u;
+    if (abs(a) <= 0.0000001) {
+        if (abs(b) > 0.0000001) {
+            roots[0] = -c / b;
+            root_count = 1u;
+        }
+    } else {
+        let discriminant = b * b - 4.0 * a * c;
+        if (discriminant >= 0.0) {
+            let square_root = sqrt(discriminant);
+            let q = -0.5 * (b + sign(b) * square_root);
+            if (abs(q) > 0.0000001) {
+                roots[0] = q / a;
+                roots[1] = c / q;
+                root_count = 2u;
+            } else {
+                roots[0] = -b / (2.0 * a);
+                root_count = 1u;
+            }
+        }
+    }
+    var best = 0.0;
+    var found = false;
+    for (var i = 0u; i < root_count; i = i + 1u) {
+        let root = roots[i];
+        if (root >= shading.x - 0.000001 && root <= shading.y + 0.000001 && r0 + dr * root >= -0.000001) {
+            if (!found || root > best) {
+                best = root;
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        return vec2f(0.0, 0.0);
+    }
+    return vec2f(best, 1.0);
 }
 
 @vertex
@@ -216,49 +342,29 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     out.ellipse = instance.ellipse;
     out.radial_end = instance.radial_end;
     out.atlas_layer = instance.atlas_layer;
+    out.shading = instance.shading;
+    out.stop_start = instance.stop_start;
+    out.stop_count = instance.stop_count;
     return out;
 }
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
-    var t = 0.0;
-    if (in.mode > 1.5) {
-        let c0 = in.gradient.xy;
-        let r0 = max(in.gradient.z, 0.0001);
-        let c1 = in.radial_end.xy;
-        let r1 = max(in.radial_end.z, 0.0001);
-        let d = in.page - c0;
-        let local = vec2f(
-            in.ellipse.x * d.x + in.ellipse.z * d.y,
-            in.ellipse.y * d.x + in.ellipse.w * d.y,
-        );
-        let cd = c1 - c0;
-        let dr = r1 - r0;
-        let a = dot(cd, cd) - dr * dr;
-        let b = 2.0 * (dot(d, cd) - r0 * dr);
-        let c = dot(d, d) - r0 * r0;
-        if (abs(a) < 0.00001) {
-            if (abs(b) < 0.00001) {
-                t = length(local) / r0;
-            } else {
-                t = -c / b;
-            }
-        } else {
-            let disc = max(b * b - 4.0 * a * c, 0.0);
-            let root = sqrt(disc);
-            let t1 = (-b - root) / (2.0 * a);
-            let t2 = (-b + root) / (2.0 * a);
-            t = select(t2, t1, t1 >= 0.0);
-        }
-        t = clamp(t, 0.0, 1.0);
-    } else if (in.mode > 0.5) {
-        if (in.clip_count > 0u && !inside_range(in.page, in.clip_start, in.clip_count, in.clip_rule)) {
+    if (in.clip_count > 0u && !inside_range(in.page, in.clip_start, in.clip_count, in.clip_rule)) {
         discard;
     }
-    let axis = in.gradient.zw - in.gradient.xy;
-        t = clamp(dot(in.page - in.gradient.xy, axis) / max(dot(axis, axis), 0.0001), 0.0, 1.0);
+    var color = in.color;
+    if (in.mode > 1.5) {
+        let solved = radial_parameter(in.gradient, in.radial_end, in.ellipse, in.shading, in.page);
+        if (solved.y < 0.5) {
+            return vec4f(0.0);
+        }
+        color = gradient_color(in.stop_start, in.stop_count, gradient_phase(solved.x, in.shading.z, in.shading.w));
+    } else if (in.mode > 0.5) {
+        let axis = in.gradient.zw - in.gradient.xy;
+        let parameter = dot(in.page - in.gradient.xy, axis) / max(dot(axis, axis), 0.0001);
+        color = gradient_color(in.stop_start, in.stop_count, gradient_phase(parameter, in.shading.z, in.shading.w));
     }
-    let color = mix(in.color, in.end_color, t);
     let alpha = textureSample(atlas, atlas_sampler, in.uv, in.atlas_layer).r * color.a;
     return vec4f(color.rgb, alpha);
 }

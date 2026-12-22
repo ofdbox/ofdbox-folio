@@ -893,7 +893,7 @@ pub(crate) struct GlyphInstance {
     pub _pad: [f32; 2],
     /// Straight-alpha text color.
     pub color: [f32; 4],
-    /// Gradient start/end in page pixels.
+    /// Linear gradient endpoints, or the radial start center and radius.
     pub gradient: [f32; 4],
     /// Gradient end color.
     pub end_color: [f32; 4],
@@ -907,17 +907,24 @@ pub(crate) struct GlyphInstance {
     pub clip_count: u32,
     pub clip_rule: u32,
     pub _clip_pad: u32,
-    /// 2x2 gradient-space transform for elliptical radial gradients.
+    /// 2x2 inverse transform from page pixels to gradient space.
     pub ellipse: [f32; 4],
     /// End center/radius for two-point radial gradients.
     pub radial_end: [f32; 4],
     /// Atlas array layer.
     pub atlas_layer: u32,
     pub _atlas_pad: [u32; 3],
+    /// `[parameter_start, parameter_end, frequency, extend]`.
+    pub shading: [f32; 4],
+    /// First stop in the text gradient-stop buffer.
+    pub stop_start: u32,
+    /// Number of color stops in the text gradient-stop buffer.
+    pub stop_count: u32,
+    pub _gradient_pad: [u32; 2],
 }
 
 impl GlyphInstance {
-    /// Serialize for the GPU instance buffer (160 bytes).
+    /// Serialize for the GPU instance buffer (208 bytes).
     pub(crate) fn write_bytes(self, out: &mut Vec<u8>) {
         for value in self
             .origin
@@ -953,6 +960,17 @@ impl GlyphInstance {
             self._atlas_pad[0],
             self._atlas_pad[1],
             self._atlas_pad[2],
+        ] {
+            out.extend_from_slice(&value.to_ne_bytes());
+        }
+        for value in self.shading {
+            out.extend_from_slice(&value.to_ne_bytes());
+        }
+        for value in [
+            self.stop_start,
+            self.stop_count,
+            self._gradient_pad[0],
+            self._gradient_pad[1],
         ] {
             out.extend_from_slice(&value.to_ne_bytes());
         }
