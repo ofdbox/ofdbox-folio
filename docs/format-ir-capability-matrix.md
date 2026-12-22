@@ -1,0 +1,81 @@
+# Format and IR capability matrix
+
+This is the baseline inventory for the format and IR work. It records what each adapter reads into
+IR, renders, and writes back, and where coverage is approximate. Update it when a capability lands.
+
+Status terms:
+
+- **Yes**: covered by the reader, renderer, or writer named in the column.
+- **Partial**: covered with documented limits.
+- **No**: not implemented or deliberately not preserved.
+- **N/A**: the format has no equivalent feature.
+
+## Format flows
+
+| Format | Reader output | Render | Writer input | Primary automated coverage |
+| --- | --- | --- | --- | --- |
+| OFD | Fixed IR, lazy pages | CPU, tiny-skia, wgpu | Fixed IR → OFD | `ofdbox-folio-ofd` unit and integration tests, `ofdbox-folio-render` tests |
+| PDF | Fixed IR, lazy pages | CPU, tiny-skia, wgpu | Fixed IR → PDF; existing-PDF AcroForm fill with `lopdf-pdf` | `ofdbox-folio-pdf/tests/hayro_pdf.rs`, `pdf.rs`, renderer tests |
+| PPTX | Composed IR → Fixed IR, eager | CPU, tiny-skia, wgpu | None yet | `ofdbox-folio-pptx/tests/pptx.rs`, `ofdbox-folio/tests/pptx.rs` |
+| DOCX | Flow IR → layout → Fixed IR, eager | CPU, tiny-skia, wgpu | Flow IR → DOCX | `ofdbox-folio-docx/tests/docx.rs`, `writer.rs`, layout tests |
+| Markdown | Flow IR → layout → Fixed IR | CPU, tiny-skia, wgpu | None | layout and facade tests |
+
+OFD and PDF are the fixed-layout readers and also the only fixed-layout writers. PPTX reading resolves
+layouts, masters, and themes into slide content; DOCX reading produces Flow IR and pages are laid out
+once when opened.
+
+## IR capability usage
+
+| IR capability | OFD | PDF | PPTX | DOCX |
+| --- | --- | --- | --- | --- |
+| `TemplateLayer` | Yes: referenced template pages become `Page.templates`, and the writer emits `TemplatePage` entries | Partial: Form XObjects render into page content but are not exposed as template layers | Partial: layouts and masters are resolved into slide content, not template layers | N/A |
+| `TilingElement` / pattern fills | Yes: native `Pattern` read and write | Partial: PatternType 1 is expanded into `TilingElement`; the writer does not emit native patterns | No: pattern fills are not drawn | N/A |
+| `NativeFill::Mesh` / mesh fills | Yes: native mesh read and write | Partial: mesh shadings are sampled into images on read | No | N/A |
+| Blend modes, soft masks, knockout and isolated groups | Partial: OFD has no equivalent group state; the writer distributes group opacity to child alpha | Yes (read/render): parsed into Fixed IR, CPU and tiny-skia render them, wgpu falls back to CPU; the writer preserves constant alpha but not the full group state | Partial: shape fill and line transparency; full group state is not modelled | N/A |
+| `AnnotationInfo` | Partial: appearance groups are rendered into page content; metadata is not exposed on `DocumentInfo` | Yes (read): metadata, appearance selection, link areas and widget drawing | No | No |
+| Form fields | N/A: OFD has no AcroForm equivalent | Yes (read): field metadata and widget appearances; existing-PDF writeback through `fill_acroform` with `lopdf-pdf`; Fixed IR writer does not create forms | No | No |
+| Signatures | No: OFD signature entries are not exposed | Partial: metadata, CMS digest checks, RSA/ECDSA P-256 CMS and certificate-chain checks, and embedded DSS CRL/OCSP checks; general signing and writeback are not implemented | No | No |
+| Optional content groups | N/A | Partial: default visibility, group metadata and configuration selection on read; content-to-group membership is not retained and the writer does not emit OCGs | No | No |
+| ICC, CMYK and spot colour | Partial: the reader resolves colour spaces for rendering; the writer emits RGB | Partial: the reader converts ICC/CMYK/spot colours and output intents for rendering; the writer does not preserve colour management data | Partial: theme colours resolve to RGB | Partial: theme colours resolve to RGB |
+
+## Planned-capability coverage
+
+The capability plan is tracked in [development-plan.md](development-plan.md). This table maps the
+prioritized format/IR items to the current code.
+
+| Plan item | Current state |
+| --- | --- |
+| P0: capability matrix and regression baseline | This document; existing format tests; in-memory OFD template roundtrip test |
+| P1: OFD template layers | Preserved by the reader as `Page.templates`, composed by `Page::composed_scene`, and written back as OFD template pages; nested references are flattened inside the referenced template scene |
+| P1: OFD annotations, forms and signatures | Annotation appearances are still flattened into page content; metadata and writeback are open |
+| P1: optional content group metadata and visibility | PDF read coverage exists; content association and writeback are open. OFD has no OCG equivalent |
+| P1: transparency group attributes | PDF read and CPU/tiny-skia rendering are covered; complete PDF writeback and other formats are open |
+| P2: PDF tiling/mesh native IR and cross-format `NativeFill` | PDF tiling is represented as an expanded `TilingElement`; mesh shadings are sampled; native pattern/mesh writing is open |
+| P2: PPTX pattern fills | Not drawn yet |
+| P3: PPTX effects, charts and tables | Charts and tables are typeset; inner shadows, glows, reflections, soft edges and pattern fills are open; tables other than the built-in Medium Style 2 - Accent 1 use a plain grid |
+| P3: PDF residuals and DOCX layout fidelity | PDF residuals are tracked in the PDF adapter notes; DOCX layout remains approximate |
+| P4: AcroForm and signatures | Existing-PDF AcroForm filling and RSA/ECDSA P-256 CMS verification are present; broader signature algorithms, external revocation and full CAdES/RFC 3161 coverage are open |
+| P5: colour management | Reader-side colour conversion exists for PDF; ICC/CMYK/spot roundtrip is not preserved |
+
+## Fixtures and roundtrip tests
+
+Most tests build minimal OFD, PDF, DOCX or PPTX packages in memory, so the repository does not need
+large binary fixtures and tests stay deterministic. The template work added an in-memory OFD
+writer/reader roundtrip test in `crates/ofdbox-folio-ofd/src/writer.rs`; it checks that a referenced
+template becomes a `TemplatePage`, a page template reference, and a `Page.templates` layer after
+reading, while the page body is not duplicated.
+
+There is no in-repo corpus fixture for a third-party OFD template, OCG content association, a native
+PDF tiling pattern written by the PDF writer, or writeback of PDF transparency groups. Those remain
+candidates for the next round of regression fixtures.
+
+## Verification
+
+Run the workspace suite before changing this baseline:
+
+```text
+cargo test --workspace --locked
+```
+
+Feature-specific renderer checks are part of CI. See `.github/workflows/ci.yml` for the exact wgpu,
+tiny-skia, documentation, MSRV and package commands.
