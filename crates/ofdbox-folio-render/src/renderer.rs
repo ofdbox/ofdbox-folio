@@ -1827,8 +1827,9 @@ mod tests {
     use ofdbox_folio_ir::{
         AnnotationElement, AnnotationInfo, DiagnosticCode, Element, FillRule, FontAsset, Glyph,
         GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
-        Matrix, Page, PageInfo, Paint, Path, PathElement, Point, RadialGradient, RadialShading,
-        Rect, Rgba, Rotation, Scene, Size, StrokePaint, StrokeStyle, TextElement,
+        Matrix, OptionalContentElement, Page, PageInfo, Paint, Path, PathElement, Point,
+        RadialGradient, RadialShading, Rect, Rgba, Rotation, Scene, Size, StrokePaint, StrokeStyle,
+        TextElement,
     };
     use std::sync::Arc;
 
@@ -2039,6 +2040,36 @@ mod tests {
         );
         assert_eq!(
             sample_pixel(pixels, width, height, 5.0, 5.0),
+            [255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn render_scene_draws_optional_content_children() {
+        let mut scene = solid_rect_scene_at(
+            20.0,
+            Rect::new(0.0, 0.0, 20.0, 20.0),
+            Rgba::from_rgb(255, 255, 255),
+        );
+        let blue = solid_rect_scene_at(
+            20.0,
+            Rect::new(5.0, 5.0, 10.0, 10.0),
+            Rgba::from_rgb(0, 0, 255),
+        );
+        scene
+            .root
+            .children
+            .push(Element::OptionalContent(OptionalContentElement {
+                groups: vec!["Layer".to_owned()],
+                children: blue.root.children,
+            }));
+        let (pixels, width, height) = render_scene(&scene);
+        assert_eq!(
+            sample_pixel(&pixels, width, height, 10.0, 10.0),
+            [0, 0, 255, 255]
+        );
+        assert_eq!(
+            sample_pixel(&pixels, width, height, 2.0, 2.0),
             [255, 255, 255, 255]
         );
     }

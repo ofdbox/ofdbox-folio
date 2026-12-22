@@ -338,6 +338,7 @@ fn find_path(element: &Element) -> Option<&PathElement> {
     match element {
         Element::Path(path) => Some(path),
         Element::Group(group) => group.children.iter().find_map(find_path),
+        Element::OptionalContent(optional) => optional.children.iter().find_map(find_path),
         _ => None,
     }
 }
@@ -346,6 +347,7 @@ fn find_text(element: &Element) -> Option<&TextElement> {
     match element {
         Element::Text(text) => Some(text),
         Element::Group(group) => group.children.iter().find_map(find_text),
+        Element::OptionalContent(optional) => optional.children.iter().find_map(find_text),
         _ => None,
     }
 }
@@ -355,6 +357,11 @@ fn collect_texts<'a>(element: &'a Element, texts: &mut Vec<&'a TextElement>) {
         Element::Text(text) => texts.push(text),
         Element::Group(group) => {
             for child in &group.children {
+                collect_texts(child, texts);
+            }
+        }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
                 collect_texts(child, texts);
             }
         }
@@ -372,6 +379,10 @@ fn path_clip_depth(element: &Element, clips: usize) -> Option<usize> {
                 .iter()
                 .find_map(|child| path_clip_depth(child, clips))
         }
+        Element::OptionalContent(optional) => optional
+            .children
+            .iter()
+            .find_map(|child| path_clip_depth(child, clips)),
         _ => None,
     }
 }
@@ -380,6 +391,7 @@ fn count_paths(element: &Element) -> usize {
     match element {
         Element::Path(_) => 1,
         Element::Group(group) => group.children.iter().map(count_paths).sum(),
+        Element::OptionalContent(optional) => optional.children.iter().map(count_paths).sum(),
         _ => 0,
     }
 }
@@ -390,6 +402,7 @@ fn find_tiling(element: &Element) -> Option<&TilingElement> {
             .tiling
             .as_deref()
             .or_else(|| group.children.iter().find_map(find_tiling)),
+        Element::OptionalContent(optional) => optional.children.iter().find_map(find_tiling),
         _ => None,
     }
 }
@@ -406,6 +419,10 @@ fn tiling_clip_depth(element: &Element, clips: usize) -> Option<usize> {
                 .iter()
                 .find_map(|child| tiling_clip_depth(child, clips))
         }
+        Element::OptionalContent(optional) => optional
+            .children
+            .iter()
+            .find_map(|child| tiling_clip_depth(child, clips)),
         _ => None,
     }
 }
@@ -414,6 +431,7 @@ fn find_image(element: &Element) -> Option<&ImageElement> {
     match element {
         Element::Image(image) => Some(image),
         Element::Group(group) => group.children.iter().find_map(find_image),
+        Element::OptionalContent(optional) => optional.children.iter().find_map(find_image),
         _ => None,
     }
 }
@@ -426,6 +444,7 @@ fn first_clip_bounds(element: &Element) -> Option<Rect> {
             }
             group.children.iter().find_map(first_clip_bounds)
         }
+        Element::OptionalContent(optional) => optional.children.iter().find_map(first_clip_bounds),
         _ => None,
     }
 }

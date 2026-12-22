@@ -1077,6 +1077,11 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
                 Matrix::translate(annotation.info.rect.x, annotation.info.rect.y).then(transform);
             walk_group(&annotation.appearance, transform, commands);
         }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                walk_element(child, transform, commands);
+            }
+        }
         _ => {}
     }
 }
@@ -1176,55 +1181,80 @@ fn hash_group(group: &Group, hasher: &mut impl Hasher) {
         .hash(hasher);
     group.children.len().hash(hasher);
     for element in &group.children {
-        match element {
-            Element::Group(child) => {
-                1_u8.hash(hasher);
-                hash_group(child, hasher);
-            }
-            Element::Path(path) => {
-                2_u8.hash(hasher);
-                (Arc::as_ptr(&path.path) as usize).hash(hasher);
-                for value in [
-                    path.transform.a,
-                    path.transform.b,
-                    path.transform.c,
-                    path.transform.d,
-                    path.transform.e,
-                    path.transform.f,
-                ] {
-                    value.to_bits().hash(hasher);
-                }
-            }
-            Element::Text(text) => {
-                3_u8.hash(hasher);
-                (Arc::as_ptr(&text.font) as usize).hash(hasher);
-                (Arc::as_ptr(&text.run) as usize).hash(hasher);
-                text.font_size.to_bits().hash(hasher);
-                for value in [
-                    text.transform.a,
-                    text.transform.b,
-                    text.transform.c,
-                    text.transform.d,
-                    text.transform.e,
-                    text.transform.f,
-                ] {
-                    value.to_bits().hash(hasher);
-                }
-            }
-            Element::Image(image) => {
-                4_u8.hash(hasher);
-                (Arc::as_ptr(&image.image) as usize).hash(hasher);
-                for value in [
-                    image.rect.x,
-                    image.rect.y,
-                    image.rect.width,
-                    image.rect.height,
-                ] {
-                    value.to_bits().hash(hasher);
-                }
-            }
-            _ => 0_u8.hash(hasher),
+        hash_element(element, hasher);
+    }
+}
+
+fn hash_element(element: &Element, hasher: &mut impl Hasher) {
+    match element {
+        Element::Group(child) => {
+            1_u8.hash(hasher);
+            hash_group(child, hasher);
         }
+        Element::Path(path) => {
+            2_u8.hash(hasher);
+            (Arc::as_ptr(&path.path) as usize).hash(hasher);
+            for value in [
+                path.transform.a,
+                path.transform.b,
+                path.transform.c,
+                path.transform.d,
+                path.transform.e,
+                path.transform.f,
+            ] {
+                value.to_bits().hash(hasher);
+            }
+        }
+        Element::Text(text) => {
+            3_u8.hash(hasher);
+            (Arc::as_ptr(&text.font) as usize).hash(hasher);
+            (Arc::as_ptr(&text.run) as usize).hash(hasher);
+            text.font_size.to_bits().hash(hasher);
+            for value in [
+                text.transform.a,
+                text.transform.b,
+                text.transform.c,
+                text.transform.d,
+                text.transform.e,
+                text.transform.f,
+            ] {
+                value.to_bits().hash(hasher);
+            }
+        }
+        Element::Image(image) => {
+            4_u8.hash(hasher);
+            (Arc::as_ptr(&image.image) as usize).hash(hasher);
+            for value in [
+                image.rect.x,
+                image.rect.y,
+                image.rect.width,
+                image.rect.height,
+            ] {
+                value.to_bits().hash(hasher);
+            }
+        }
+        Element::Annotation(annotation) => {
+            5_u8.hash(hasher);
+            for value in [
+                annotation.info.rect.x,
+                annotation.info.rect.y,
+                annotation.info.rect.width,
+                annotation.info.rect.height,
+            ] {
+                value.to_bits().hash(hasher);
+            }
+            annotation.info.flags.hash(hasher);
+            annotation.info.opacity.map(f32::to_bits).hash(hasher);
+            hash_group(&annotation.appearance, hasher);
+        }
+        Element::OptionalContent(optional) => {
+            6_u8.hash(hasher);
+            optional.groups.hash(hasher);
+            for child in &optional.children {
+                hash_element(child, hasher);
+            }
+        }
+        _ => 0_u8.hash(hasher),
     }
 }
 

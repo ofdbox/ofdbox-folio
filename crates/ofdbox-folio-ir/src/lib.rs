@@ -34,9 +34,9 @@ pub use composed::{
 };
 pub use fixed::{
     AnnotationElement, Clip, Destination, Element, EngineInfo, FixedDocument, FontFingerprint,
-    Group, ImageElement, LinkArea, MeshFill, MeshPoint, NativeFill, OutlineItem, Page, PageInfo,
-    PathElement, PatternFill, PatternReflect, Scene, SoftMask, SoftMaskMode, TemplateLayer,
-    TemplateZOrder, TextElement, TilingElement, ValidationError,
+    Group, ImageElement, LinkArea, MeshFill, MeshPoint, NativeFill, OptionalContentElement,
+    OutlineItem, Page, PageInfo, PathElement, PatternFill, PatternReflect, Scene, SoftMask,
+    SoftMaskMode, TemplateLayer, TemplateZOrder, TextElement, TilingElement, ValidationError,
 };
 pub use flow::{
     Align, Attachment, Block, Border, BorderStyle, Cell, CellBorders, Column, ColumnWidth, Field,

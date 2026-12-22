@@ -396,6 +396,8 @@ pub enum Element {
     Image(ImageElement),
     /// An annotation and its appearance.
     Annotation(AnnotationElement),
+    /// Content controlled by optional content groups.
+    OptionalContent(OptionalContentElement),
 }
 
 /// An annotation and the appearance that draws it.
@@ -412,6 +414,15 @@ pub struct AnnotationElement {
     pub appearance: Group,
     /// Format-neutral annotation parameters, in document order.
     pub parameters: Vec<(String, String)>,
+}
+
+/// Content associated with optional content groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptionalContentElement {
+    /// Display names of the optional content groups that control this content.
+    pub groups: Vec<String>,
+    /// Content controlled by the groups.
+    pub children: Vec<Element>,
 }
 
 /// A path element.
@@ -574,30 +585,35 @@ fn scene_bytes(scene: &Scene) -> usize {
 
 fn group_bytes(group: &Group) -> usize {
     let clip = group.clip.as_ref().map_or(0, |clip| path_bytes(&clip.path));
-    clip + group
-        .children
-        .iter()
-        .map(|element| match element {
-            Element::Group(group) => std::mem::size_of::<Group>() + group_bytes(group),
-            Element::Path(path) => std::mem::size_of::<PathElement>() + path_bytes(&path.path),
-            Element::Text(text) => {
-                std::mem::size_of::<TextElement>()
-                    + text.run.text.len()
-                    + text.run.glyphs.len() * std::mem::size_of::<crate::text::Glyph>()
-                    + text.run.clusters.len() * std::mem::size_of::<crate::text::Cluster>()
-            }
-            Element::Image(_) => std::mem::size_of::<ImageElement>(),
-            Element::Annotation(annotation) => {
-                std::mem::size_of::<AnnotationElement>()
-                    + group_bytes(&annotation.appearance)
-                    + annotation
-                        .parameters
-                        .iter()
-                        .map(|(name, value)| name.len() + value.len())
-                        .sum::<usize>()
-            }
-        })
-        .sum::<usize>()
+    clip + group.children.iter().map(element_bytes).sum::<usize>()
+}
+
+fn element_bytes(element: &Element) -> usize {
+    match element {
+        Element::Group(group) => std::mem::size_of::<Group>() + group_bytes(group),
+        Element::Path(path) => std::mem::size_of::<PathElement>() + path_bytes(&path.path),
+        Element::Text(text) => {
+            std::mem::size_of::<TextElement>()
+                + text.run.text.len()
+                + text.run.glyphs.len() * std::mem::size_of::<crate::text::Glyph>()
+                + text.run.clusters.len() * std::mem::size_of::<crate::text::Cluster>()
+        }
+        Element::Image(_) => std::mem::size_of::<ImageElement>(),
+        Element::Annotation(annotation) => {
+            std::mem::size_of::<AnnotationElement>()
+                + group_bytes(&annotation.appearance)
+                + annotation
+                    .parameters
+                    .iter()
+                    .map(|(name, value)| name.len() + value.len())
+                    .sum::<usize>()
+        }
+        Element::OptionalContent(optional) => {
+            std::mem::size_of::<OptionalContentElement>()
+                + optional.groups.iter().map(String::len).sum::<usize>()
+                + optional.children.iter().map(element_bytes).sum::<usize>()
+        }
+    }
 }
 
 fn path_bytes(path: &Path) -> usize {

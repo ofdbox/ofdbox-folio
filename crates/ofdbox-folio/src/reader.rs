@@ -12,7 +12,7 @@ use ofdbox_folio_ir::{FontError, FontRequest};
 
 use ofdbox_folio_ir::{
     AttachmentId, AttachmentInfo, Diagnostic, DiagnosticCode, DocumentError, DocumentInfo,
-    DocumentSource, FixedDocument, FixedDocumentSource, FlowDocument, FontProvider, Group,
+    DocumentSource, Element, FixedDocument, FixedDocumentSource, FlowDocument, FontProvider, Group,
     Metadata, OutlineItem, Page, PageInfo, Point, Scene, SearchHit, SearchQuery, Selection,
     Severity, Size, SourceFormat, TextElement, TextPosition, TextRange,
 };
@@ -227,14 +227,14 @@ pub struct PageSelection {
 }
 
 fn collect_page_assets(page: &Page) -> Vec<(u64, usize)> {
-    fn walk(group: &Group, assets: &mut HashMap<u64, usize>) {
-        for element in &group.children {
+    fn walk_elements(elements: &[Element], assets: &mut HashMap<u64, usize>) {
+        for element in elements {
             match element {
-                ofdbox_folio_ir::Element::Group(child) => walk(child, assets),
-                ofdbox_folio_ir::Element::Text(TextElement { font, .. }) => {
+                Element::Group(child) => walk_elements(&child.children, assets),
+                Element::Text(TextElement { font, .. }) => {
                     assets.entry(font.id().get()).or_insert(font.data().len());
                 }
-                ofdbox_folio_ir::Element::Image(image) => {
+                Element::Image(image) => {
                     assets
                         .entry(image.image.id().get())
                         .or_insert(image.image.encoded.len());
@@ -242,13 +242,19 @@ fn collect_page_assets(page: &Page) -> Vec<(u64, usize)> {
                         assets.entry(mask.id().get()).or_insert(mask.encoded.len());
                     }
                 }
-                ofdbox_folio_ir::Element::Path(_) => {}
+                Element::Annotation(annotation) => {
+                    walk_elements(&annotation.appearance.children, assets);
+                }
+                Element::OptionalContent(optional) => {
+                    walk_elements(&optional.children, assets);
+                }
+                Element::Path(_) => {}
                 _ => {}
             }
         }
     }
     let mut assets = HashMap::new();
-    walk(&page.content.root, &mut assets);
+    walk_elements(&page.content.root.children, &mut assets);
     assets.into_iter().collect()
 }
 

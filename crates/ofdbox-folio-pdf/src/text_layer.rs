@@ -28,27 +28,41 @@ fn collect_text(
 ) {
     let transform = group.transform.then(parent);
     for element in &group.children {
-        match element {
-            Element::Group(child) => collect_text(child, transform, items, lines),
-            Element::Text(text) => {
-                let item_transform = text.transform.then(transform);
-                let bbox = text_bbox(&text.run, text.font_size, item_transform);
-                let index = items.len() as u32;
-                items.push(TextItem {
-                    run: Arc::clone(&text.run),
-                    transform: item_transform,
-                    bbox,
-                    font: Arc::clone(&text.font),
-                    font_size: text.font_size,
-                });
-                lines.push(TextLine {
-                    items: index..index + 1,
-                    bbox,
-                    baseline: bbox.bottom(),
-                });
-            }
-            _ => {}
+        collect_text_element(element, transform, items, lines);
+    }
+}
+
+fn collect_text_element(
+    element: &Element,
+    transform: Matrix,
+    items: &mut Vec<TextItem>,
+    lines: &mut Vec<TextLine>,
+) {
+    match element {
+        Element::Group(child) => collect_text(child, transform, items, lines),
+        Element::Text(text) => {
+            let item_transform = text.transform.then(transform);
+            let bbox = text_bbox(&text.run, text.font_size, item_transform);
+            let index = items.len() as u32;
+            items.push(TextItem {
+                run: Arc::clone(&text.run),
+                transform: item_transform,
+                bbox,
+                font: Arc::clone(&text.font),
+                font_size: text.font_size,
+            });
+            lines.push(TextLine {
+                items: index..index + 1,
+                bbox,
+                baseline: bbox.bottom(),
+            });
         }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_text_element(child, transform, items, lines);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -424,15 +424,24 @@ fn annotation_ids(document: &FixedDocument) -> HashSet<u32> {
 
 fn collect_annotation_ids(group: &Group, ids: &mut HashSet<u32>) {
     for element in &group.children {
-        match element {
-            Element::Group(group) => collect_annotation_ids(group, ids),
-            Element::Annotation(annotation) => {
-                if let Some(id) = annotation_id(annotation) {
-                    ids.insert(id);
-                }
+        collect_annotation_id_element(element, ids);
+    }
+}
+
+fn collect_annotation_id_element(element: &Element, ids: &mut HashSet<u32>) {
+    match element {
+        Element::Group(group) => collect_annotation_ids(group, ids),
+        Element::Annotation(annotation) => {
+            if let Some(id) = annotation_id(annotation) {
+                ids.insert(id);
             }
-            _ => {}
         }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_annotation_id_element(child, ids);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -527,11 +536,24 @@ fn collect_annotations<'a>(
 ) {
     let transform = group.transform.then(parent);
     for element in &group.children {
-        match element {
-            Element::Group(group) => collect_annotations(group, transform, output),
-            Element::Annotation(annotation) => output.push((annotation, transform)),
-            _ => {}
+        collect_annotation_element(element, transform, output);
+    }
+}
+
+fn collect_annotation_element<'a>(
+    element: &'a Element,
+    parent: Matrix,
+    output: &mut Vec<(&'a AnnotationElement, Matrix)>,
+) {
+    match element {
+        Element::Group(group) => collect_annotations(group, parent, output),
+        Element::Annotation(annotation) => output.push((annotation, parent)),
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_annotation_element(child, parent, output);
+            }
         }
+        _ => {}
     }
 }
 
@@ -862,13 +884,25 @@ impl PageWriter<'_> {
 
     fn children(&mut self, group: &Group, transform: Matrix) {
         for element in &group.children {
-            match element {
-                Element::Group(child) => self.group(child, transform),
-                Element::Path(path) => self.path(path, transform),
-                Element::Text(text) => self.text(text, transform),
-                Element::Image(image) => self.image(image, transform),
-                _ => {}
+            self.element(element, transform);
+        }
+    }
+
+    fn element(&mut self, element: &Element, transform: Matrix) {
+        match element {
+            Element::Group(child) => self.group(child, transform),
+            Element::Path(path) => self.path(path, transform),
+            Element::Text(text) => self.text(text, transform),
+            Element::Image(image) => self.image(image, transform),
+            // OFD has no optional-content representation, so optional content is flattened into
+            // ordinary page objects. OFD annotations are written by the annotation pass instead.
+            Element::OptionalContent(optional) => {
+                for child in &optional.children {
+                    self.element(child, transform);
+                }
             }
+            Element::Annotation(_) => {}
+            _ => {}
         }
     }
 
@@ -1685,8 +1719,8 @@ mod tests {
         AnnotationElement, AnnotationInfo, Clip, Cluster, DateTime, Destination, DocumentSource,
         Element, FillRule, FixedDocument, FontAsset, Glyph, GlyphRun, GradientExtend, GradientStop,
         Group, ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, MeshFill, MeshPoint,
-        NativeFill, OutlineItem, Page, PageInfo, Paint, Path, PathElement, PatternFill,
-        PatternReflect, Point, Rect, Rgba, Rotation, Scene, Shadow, Size, TemplateId,
+        NativeFill, OptionalContentElement, OutlineItem, Page, PageInfo, Paint, Path, PathElement,
+        PatternFill, PatternReflect, Point, Rect, Rgba, Rotation, Scene, Shadow, Size, TemplateId,
         TemplateLayer, TemplateZOrder, TextElement,
     };
     use std::io::{Cursor, Read};
@@ -2490,6 +2524,24 @@ mod tests {
             })
             .expect("annotation element");
         assert!(annotation.appearance.children.is_empty());
+    }
+
+    #[test]
+    fn flattens_optional_content_in_ofd_output() {
+        let mut page = sample_page();
+        let children = std::mem::take(&mut page.content.root.children);
+        page.content
+            .root
+            .children
+            .push(Element::OptionalContent(OptionalContentElement {
+                groups: vec!["Layer".to_owned()],
+                children,
+            }));
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+        let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
+        assert!(content.contains("PathObject"));
     }
 
     fn entry_names(bytes: &[u8]) -> Vec<String> {

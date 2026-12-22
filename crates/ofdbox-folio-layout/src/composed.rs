@@ -585,6 +585,11 @@ fn apply_transform(element: &mut Element, transform: Matrix) {
             annotation.appearance.transform = annotation.appearance.transform.then(base);
             annotation.info.rect = rect;
         }
+        Element::OptionalContent(optional) => {
+            for child in &mut optional.children {
+                apply_transform(child, transform);
+            }
+        }
         _ => {}
     }
 }
@@ -604,6 +609,11 @@ fn rehome_element(store: &mut ResourceStore, element: &mut Element) {
         }
         Element::Annotation(annotation) => {
             for child in &mut annotation.appearance.children {
+                rehome_element(store, child);
+            }
+        }
+        Element::OptionalContent(optional) => {
+            for child in &mut optional.children {
                 rehome_element(store, child);
             }
         }
@@ -859,6 +869,7 @@ fn element_bounds(element: &Element) -> Option<Rect> {
                     .transform_rect(local),
             )
         }
+        Element::OptionalContent(optional) => group_bounds(&optional.children),
         _ => None,
     }
 }

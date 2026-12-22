@@ -26,11 +26,12 @@ The dependency direction never reverses: `ofdbox-folio-ir` has no format depende
 
 `FixedDocument` is the immutable, cacheable page model produced by layout or by reading a fixed-layout format. A `Page` carries:
 
-- `Scene`: the page content tree (`Text`, `Image`, `Path`, `Group`, `Annotation`, `Clip`) consumed by rendering and writing;
+- `Scene`: the page content tree (`Text`, `Image`, `Path`, `Group`, `Annotation`, `OptionalContent`, `Clip`) consumed by rendering and writing;
 - `TextLayer`: text in logical reading order plus character/glyph-cluster mapping, for selection, copying and search;
 - `PageInfo`: media and crop box, rotation and page labels;
 - link areas and template layers (`Page::composed_scene` layers background templates, page content and foreground templates for rendering);
-- annotation elements inside the content tree carry annotation metadata, format-neutral parameters and a local appearance; renderers position the appearance at the annotation rectangle and writers can round-trip it.
+- annotation elements inside the content tree carry annotation metadata, format-neutral parameters and a local appearance; renderers position the appearance at the annotation rectangle and writers can round-trip it;
+- optional-content elements retain PDF group names and wrap the controlled children; the PDF writer emits OCGs and a default all-on configuration, while formats without optional content flatten the children.
 
 The document keeps what pages share (`resources`, `templates`, `outline`, `metadata`, `report`, `engine`), while pages stay independently loadable and cacheable. `FixedDocument` is layout's complete output; `Page` is the reader's unit of loading.
 

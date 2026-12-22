@@ -2342,6 +2342,12 @@ fn shift_element_y(element: &mut Element, dy: f64) {
         Element::Path(path) => path.transform.f += dy,
         Element::Text(text) => text.transform.f += dy,
         Element::Image(image) => image.transform.f += dy,
+        Element::Annotation(annotation) => annotation.info.rect.y += dy,
+        Element::OptionalContent(optional) => {
+            for child in &mut optional.children {
+                shift_element_y(child, dy);
+            }
+        }
         _ => {}
     }
 }

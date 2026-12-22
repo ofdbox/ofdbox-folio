@@ -60,13 +60,14 @@ metadata (sub-filter, signed time, byte range coverage, reason, location, contac
 and DocMDP/FieldMDP permissions), optional content group and
 configuration metadata, membership dictionaries (`/OCGs`, `/P`, `/VE`), group lock
 state, configuration `/Order` display order, default visibility and individual group
-toggles.
+toggles. Visible marked content associated with an optional content group is retained
+as `Element::OptionalContent`; hidden content is skipped.
 `PdfDocument` implements `DocumentSource` and provides page sizes, text layers, font names
 and resource tables.
 
 ### Writing Coverage
 
-Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines with both fill and stroke paints on failure), metadata and bookmarks. Link areas with URI or internal page targets are written as PDF link annotations; anchor targets are skipped because the PDF writer has no anchor-to-page map. Page template layers are composed into the written page content because PDF has no generic template page in Fixed IR. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP/GIF are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
+Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines with both fill and stroke paints on failure), metadata and bookmarks. Link areas with URI or internal page targets are written as PDF link annotations; anchor targets are skipped because the PDF writer has no anchor-to-page map. `Element::OptionalContent` content is written inside optional content groups with a default all-on configuration. Page template layers are composed into the written page content because PDF has no generic template page in Fixed IR. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP/GIF are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
 
 ## Known Limitations
 
@@ -169,7 +170,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   metadata on `DocumentInfo` and selectable through the hayro document API; optional-content
   membership dictionaries (`/OCGs`, `/P`, `/VE`) are evaluated and individual group
   visibility can be toggled through the hayro document API, but viewer UI toggles are
-  not exposed.
+  not exposed. Only content visible under the default configuration is retained in
+  Fixed IR and written back; hidden content, group locking and alternate configurations
+  are not round-tripped.
 - Page labels follow `/PageLabels` number trees (`/Nums` and `/Kids`).
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.

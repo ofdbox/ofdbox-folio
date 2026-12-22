@@ -7,15 +7,16 @@
 //! JPEG is embedded as-is with DCTDecode; other images are decoded and embedded
 //! with FlateDecode.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AnnotationElement, AssetId, Element, FixedDocument, FontAsset, GradientExtend, GradientStop,
     Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix,
-    OutlineItem, Page, Paint, Path, PathElement, PathSegment, Point, RadialGradient, RadialShading,
-    Rgba, Scene, StrokeStyle, TextElement, apply_image_mask, subset_truetype,
+    OptionalContentElement, OutlineItem, Page, Paint, Path, PathElement, PathSegment, Point,
+    RadialGradient, RadialShading, Rgba, Scene, StrokeStyle, TextElement, apply_image_mask,
+    subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -197,6 +198,9 @@ pub struct Writer {
     font_cache: HashMap<AssetId, FontResource>,
     font_glyphs: HashMap<AssetId, HashSet<u16>>,
     font_assets: HashMap<AssetId, Arc<FontAsset>>,
+    ocg_objects: HashMap<String, u32>,
+    ocg_order: Vec<String>,
+    ocg_memberships: HashMap<Vec<String>, u32>,
 }
 
 impl Writer {
@@ -212,6 +216,9 @@ impl Writer {
             font_cache: HashMap::new(),
             font_glyphs: HashMap::new(),
             font_assets: HashMap::new(),
+            ocg_objects: HashMap::new(),
+            ocg_order: Vec::new(),
+            ocg_memberships: HashMap::new(),
         }
     }
 
@@ -322,6 +329,32 @@ impl Writer {
             alphas.insert(alpha, name);
         }
 
+        let mut optional_memberships = BTreeSet::new();
+        let mut optional_names = BTreeSet::new();
+        collect_optional_content_children(
+            &scene.root.children,
+            &mut optional_memberships,
+            &mut optional_names,
+        );
+        for name in &optional_names {
+            self.ensure_ocg(name);
+        }
+        let mut optional_content = HashMap::new();
+        let mut optional_properties = String::new();
+        for (index, groups) in optional_memberships.into_iter().enumerate() {
+            if groups.is_empty() {
+                continue;
+            }
+            let object = if groups.len() == 1 {
+                self.ensure_ocg(&groups[0])
+            } else {
+                self.ensure_ocg_membership(&groups)
+            };
+            let name = format!("OC{index}");
+            optional_properties.push_str(&format!("/{name} {object} 0 R "));
+            optional_content.insert(groups, name);
+        }
+
         let mut resources = Vec::new();
         if !xobjects.is_empty() {
             resources.push(format!("/XObject << {} >>", xobjects.trim_end()));
@@ -335,9 +368,16 @@ impl Writer {
         if !ext_gstates.is_empty() {
             resources.push(format!("/ExtGState << {} >>", ext_gstates.trim_end()));
         }
+        if !optional_properties.is_empty() {
+            resources.push(format!(
+                "/Properties << {} >>",
+                optional_properties.trim_end()
+            ));
+        }
         let resources = resources.join(" ");
 
-        let mut content = ContentBuilder::new(&images, &gradients, &fonts, &alphas);
+        let mut content =
+            ContentBuilder::new(&images, &gradients, &fonts, &alphas, &optional_content);
         content.raw(&format!("q\n{scale} 0 0 -{scale} 0 {height} cm\n"));
         content.group(&scene.root, 1.0);
         content.raw("Q\n");
@@ -441,6 +481,18 @@ impl Writer {
         let mut catalog = format!("<< /Type /Catalog /Pages {pages_id} 0 R");
         if let Some(outlines) = outlines_id {
             catalog.push_str(&format!(" /Outlines {outlines} 0 R /PageMode /UseOutlines"));
+        }
+        if !self.ocg_order.is_empty() {
+            let references = self
+                .ocg_order
+                .iter()
+                .filter_map(|name| self.ocg_objects.get(name))
+                .map(|id| format!("{id} 0 R"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            catalog.push_str(&format!(
+                " /OCProperties << /OCGs [{references}] /D << /Name (Default) /Order [{references}] /ON [{references}] /OFF [] >> >>"
+            ));
         }
         catalog.push_str(" >>");
         let catalog_id = self.writer.add(catalog.into_bytes());
@@ -591,6 +643,42 @@ impl Writer {
         let value = number(f64::from(alpha) / 255.0);
         self.writer
             .add(format!("<< /Type /ExtGState /ca {value} /CA {value} >>").into_bytes())
+    }
+
+    fn ensure_ocg(&mut self, name: &str) -> u32 {
+        if let Some(id) = self.ocg_objects.get(name) {
+            return *id;
+        }
+        let id = self
+            .writer
+            .add(format!("<< /Type /OCG /Name {} >>", pdf_text_string(name)).into_bytes());
+        self.ocg_objects.insert(name.to_owned(), id);
+        self.ocg_order.push(name.to_owned());
+        id
+    }
+
+    fn ensure_ocg_membership(&mut self, groups: &[String]) -> u32 {
+        if let Some(id) = self.ocg_memberships.get(groups) {
+            return *id;
+        }
+        let ids = groups
+            .iter()
+            .map(|name| self.ensure_ocg(name))
+            .collect::<Vec<_>>();
+        let references = ids
+            .iter()
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let id = self.writer.add(
+            format!(
+                "<< /Type /OCMD /OCGs [{}] /P /AnyOn >>",
+                references.trim_end()
+            )
+            .into_bytes(),
+        );
+        self.ocg_memberships.insert(groups.to_vec(), id);
+        id
     }
 
     fn embed_font(&mut self, font: &FontAsset, name: String) -> Result<FontResource, PdfError> {
@@ -1236,7 +1324,11 @@ fn detect_format(data: &[u8]) -> Option<ImageFormat> {
 }
 
 fn collect_images(group: &Group, images: &mut HashMap<AssetId, Arc<ImageAsset>>) {
-    for element in &group.children {
+    collect_images_children(&group.children, images);
+}
+
+fn collect_images_children(children: &[Element], images: &mut HashMap<AssetId, Arc<ImageAsset>>) {
+    for element in children {
         match element {
             Element::Group(group) => collect_images(group, images),
             Element::Image(image) => {
@@ -1246,6 +1338,9 @@ fn collect_images(group: &Group, images: &mut HashMap<AssetId, Arc<ImageAsset>>)
             }
             Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
                 collect_images(&annotation.appearance, images);
+            }
+            Element::OptionalContent(optional) => {
+                collect_images_children(&optional.children, images);
             }
             Element::Path(_) | Element::Text(_) | Element::Annotation(_) => {}
             _ => {}
@@ -1258,7 +1353,15 @@ fn collect_fonts(
     fonts: &mut HashMap<AssetId, Arc<FontAsset>>,
     glyphs: &mut HashMap<AssetId, HashSet<u16>>,
 ) {
-    for element in &group.children {
+    collect_fonts_children(&group.children, fonts, glyphs);
+}
+
+fn collect_fonts_children(
+    children: &[Element],
+    fonts: &mut HashMap<AssetId, Arc<FontAsset>>,
+    glyphs: &mut HashMap<AssetId, HashSet<u16>>,
+) {
+    for element in children {
         match element {
             Element::Group(group) => collect_fonts(group, fonts, glyphs),
             Element::Text(text) => {
@@ -1275,6 +1378,9 @@ fn collect_fonts(
             Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
                 collect_fonts(&annotation.appearance, fonts, glyphs);
             }
+            Element::OptionalContent(optional) => {
+                collect_fonts_children(&optional.children, fonts, glyphs);
+            }
             Element::Path(_) | Element::Image(_) | Element::Annotation(_) => {}
             _ => {}
         }
@@ -1283,7 +1389,11 @@ fn collect_fonts(
 
 fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
     let opacity = inherited * group.opacity.clamp(0.0, 1.0);
-    for element in &group.children {
+    collect_alphas_children(&group.children, opacity, alphas);
+}
+
+fn collect_alphas_children(children: &[Element], opacity: f32, alphas: &mut HashSet<u8>) {
+    for element in children {
         match element {
             Element::Group(group) => collect_alphas(group, opacity, alphas),
             Element::Path(path) => {
@@ -1308,13 +1418,20 @@ fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
             Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
                 collect_alphas(&annotation.appearance, opacity, alphas);
             }
+            Element::OptionalContent(optional) => {
+                collect_alphas_children(&optional.children, opacity, alphas);
+            }
             _ => {}
         }
     }
 }
 
 fn collect_gradients(group: &Group, gradients: &mut HashMap<String, Paint>) {
-    for element in &group.children {
+    collect_gradients_children(&group.children, gradients);
+}
+
+fn collect_gradients_children(children: &[Element], gradients: &mut HashMap<String, Paint>) {
+    for element in children {
         match element {
             Element::Group(group) => collect_gradients(group, gradients),
             Element::Path(path) => {
@@ -1326,9 +1443,41 @@ fn collect_gradients(group: &Group, gradients: &mut HashMap<String, Paint>) {
                         .or_insert_with(|| paint.clone());
                 }
             }
-            Element::Image(_) | Element::Text(_) => {}
             Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
                 collect_gradients(&annotation.appearance, gradients);
+            }
+            Element::OptionalContent(optional) => {
+                collect_gradients_children(&optional.children, gradients);
+            }
+            Element::Image(_) | Element::Text(_) => {}
+            _ => {}
+        }
+    }
+}
+
+fn collect_optional_content_children(
+    children: &[Element],
+    memberships: &mut BTreeSet<Vec<String>>,
+    names: &mut BTreeSet<String>,
+) {
+    for element in children {
+        match element {
+            Element::Group(group) => {
+                collect_optional_content_children(&group.children, memberships, names);
+            }
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                collect_optional_content_children(
+                    &annotation.appearance.children,
+                    memberships,
+                    names,
+                );
+            }
+            Element::OptionalContent(optional) => {
+                if !optional.groups.is_empty() {
+                    memberships.insert(optional.groups.clone());
+                    names.extend(optional.groups.iter().cloned());
+                }
+                collect_optional_content_children(&optional.children, memberships, names);
             }
             _ => {}
         }
@@ -1343,6 +1492,7 @@ struct ContentBuilder<'a> {
     gradients: &'a HashMap<String, ShadingResource>,
     fonts: &'a HashMap<AssetId, FontResource>,
     alphas: &'a HashMap<u8, String>,
+    optional_content: &'a HashMap<Vec<String>, String>,
 }
 
 impl<'a> ContentBuilder<'a> {
@@ -1351,6 +1501,7 @@ impl<'a> ContentBuilder<'a> {
         gradients: &'a HashMap<String, ShadingResource>,
         fonts: &'a HashMap<AssetId, FontResource>,
         alphas: &'a HashMap<u8, String>,
+        optional_content: &'a HashMap<Vec<String>, String>,
     ) -> Self {
         Self {
             content: String::new(),
@@ -1360,6 +1511,7 @@ impl<'a> ContentBuilder<'a> {
             gradients,
             fonts,
             alphas,
+            optional_content,
         }
     }
 
@@ -1383,18 +1535,41 @@ impl<'a> ContentBuilder<'a> {
             }
         }
         for child in &group.children {
-            match child {
-                Element::Group(child) => self.group(child, opacity),
-                Element::Path(path) => self.path_element(path, opacity),
-                Element::Image(image) => self.image_element(image, opacity),
-                Element::Text(text) => self.text_element(text, opacity),
-                Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
-                    self.annotation(annotation, opacity);
-                }
-                _ => {}
-            }
+            self.element(child, opacity);
         }
         self.raw("Q\n");
+    }
+
+    fn elements(&mut self, children: &[Element], opacity: f32) {
+        for child in children {
+            self.element(child, opacity);
+        }
+    }
+
+    fn element(&mut self, child: &Element, opacity: f32) {
+        match child {
+            Element::Group(group) => self.group(group, opacity),
+            Element::Path(path) => self.path_element(path, opacity),
+            Element::Image(image) => self.image_element(image, opacity),
+            Element::Text(text) => self.text_element(text, opacity),
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                self.annotation(annotation, opacity);
+            }
+            Element::OptionalContent(optional) => {
+                self.optional_content(optional, opacity);
+            }
+            _ => {}
+        }
+    }
+
+    fn optional_content(&mut self, optional: &OptionalContentElement, opacity: f32) {
+        if let Some(name) = self.optional_content.get(&optional.groups) {
+            self.raw(&format!("/OC /{name} BDC\n"));
+            self.elements(&optional.children, opacity);
+            self.raw("EMC\n");
+        } else {
+            self.elements(&optional.children, opacity);
+        }
     }
 
     fn annotation(&mut self, annotation: &AnnotationElement, opacity: f32) {
