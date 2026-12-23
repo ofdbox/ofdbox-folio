@@ -14,9 +14,9 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AnnotationElement, AssetId, BlendMode, Element, FixedDocument, FontAsset, GradientExtend,
     GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea,
-    LinkTarget, Matrix, OptionalContentElement, OutlineItem, Page, Paint, Path, PathElement,
-    PathSegment, Point, RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode,
-    StrokeStyle, TextElement, apply_image_mask, subset_truetype,
+    LinkTarget, Matrix, NativeFill, OptionalContentElement, OutlineItem, Page, Paint, Path,
+    PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
+    Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -407,8 +407,8 @@ impl Writer {
         collect_form_groups(&scene.root, &mut form_groups);
         let mut masks = Vec::new();
         collect_masks(&scene.root, &mut masks);
-        let mut tiling_groups = Vec::new();
-        collect_tiling_groups(&scene.root, &mut tiling_groups);
+        let mut pattern_groups = Vec::new();
+        collect_pattern_groups(&scene.root, &mut pattern_groups);
         let form_keys = form_groups
             .iter()
             .map(|form| group_key(form.group))
@@ -424,7 +424,7 @@ impl Writer {
             .iter()
             .map(|mask| (mask.owner_key, mask.name.clone()))
             .collect::<HashMap<_, _>>();
-        let patterns = tiling_groups
+        let patterns = pattern_groups
             .iter()
             .enumerate()
             .map(|(index, group)| (group_key(group), format!("P{index}")))
@@ -523,46 +523,71 @@ impl Writer {
             ext_gstates.push_str(&format!("/{} {ext} 0 R ", mask.name));
         }
         let mut pattern_resources = String::new();
-        for group in &tiling_groups {
+        for group in &pattern_groups {
             let Some(name) = patterns.get(&group_key(group)) else {
                 continue;
             };
-            let Some(tiling) = &group.tiling else {
+            let (content, dict) = if let Some(tiling) = &group.tiling {
+                let mut builder = ContentBuilder::new(&content_resources);
+                builder.raw("q\n");
+                builder.elements(&tiling.children, 1.0);
+                builder.raw("Q\n");
+                let content = builder.into_bytes();
+                let bounds = tiling.bbox.unwrap_or_else(|| {
+                    Rect::new(
+                        0.0,
+                        0.0,
+                        tiling.cell_width.max(1.0),
+                        tiling.cell_height.max(1.0),
+                    )
+                });
+                let mut dict = format!(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType {} /BBox [{} {} {} {}] /XStep {} /YStep {} /Matrix [{} {} {} {} {} {}]",
+                    tiling.tiling_type,
+                    number(bounds.x),
+                    number(bounds.y),
+                    number(bounds.right()),
+                    number(bounds.bottom()),
+                    number(tiling.cell_width),
+                    number(tiling.cell_height),
+                    matrix_number(tiling.transform.a),
+                    matrix_number(tiling.transform.b),
+                    matrix_number(tiling.transform.c),
+                    matrix_number(tiling.transform.d),
+                    matrix_number(tiling.transform.e),
+                    matrix_number(tiling.transform.f),
+                );
+                if tiling.isolated {
+                    dict.push_str(" /Group << /S /Transparency /CS /DeviceRGB /I true >>");
+                }
+                dict.push_str(" /Filter /FlateDecode");
+                (content, dict)
+            } else if let Some(pattern) = native_pattern_fill(group) {
+                let mut builder = ContentBuilder::new(&content_resources);
+                builder.raw("q\n");
+                builder.elements(&pattern.children, 1.0);
+                builder.raw("Q\n");
+                let content = builder.into_bytes();
+                let matrix = pattern.transform.unwrap_or(Matrix::IDENTITY);
+                let x_step = pattern.x_step.unwrap_or(pattern.width);
+                let y_step = pattern.y_step.unwrap_or(pattern.height);
+                let dict = format!(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {} {}] /XStep {} /YStep {} /Matrix [{} {} {} {} {} {}] /Filter /FlateDecode",
+                    number(pattern.width),
+                    number(pattern.height),
+                    number(x_step),
+                    number(y_step),
+                    matrix_number(matrix.a),
+                    matrix_number(matrix.b),
+                    matrix_number(matrix.c),
+                    matrix_number(matrix.d),
+                    matrix_number(matrix.e),
+                    matrix_number(matrix.f),
+                );
+                (content, dict)
+            } else {
                 continue;
             };
-            let mut builder = ContentBuilder::new(&content_resources);
-            builder.raw("q\n");
-            builder.elements(&tiling.children, 1.0);
-            builder.raw("Q\n");
-            let content = builder.into_bytes();
-            let bounds = tiling.bbox.unwrap_or_else(|| {
-                Rect::new(
-                    0.0,
-                    0.0,
-                    tiling.cell_width.max(1.0),
-                    tiling.cell_height.max(1.0),
-                )
-            });
-            let mut dict = format!(
-                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType {} /BBox [{} {} {} {}] /XStep {} /YStep {} /Matrix [{} {} {} {} {} {}]",
-                tiling.tiling_type,
-                number(bounds.x),
-                number(bounds.y),
-                number(bounds.right()),
-                number(bounds.bottom()),
-                number(tiling.cell_width),
-                number(tiling.cell_height),
-                matrix_number(tiling.transform.a),
-                matrix_number(tiling.transform.b),
-                matrix_number(tiling.transform.c),
-                matrix_number(tiling.transform.d),
-                matrix_number(tiling.transform.e),
-                matrix_number(tiling.transform.f),
-            );
-            if tiling.isolated {
-                dict.push_str(" /Group << /S /Transparency /CS /DeviceRGB /I true >>");
-            }
-            dict.push_str(" /Filter /FlateDecode");
             let object = self.writer.stream(&dict, &deflate(&content)?);
             pattern_resources.push_str(&format!("/{name} {object} 0 R "));
         }
@@ -1554,6 +1579,9 @@ fn collect_images(group: &Group, images: &mut HashMap<AssetId, Arc<ImageAsset>>)
     if let Some(tiling) = &group.tiling {
         collect_images_children(&tiling.children, images);
     }
+    if let Some(pattern) = native_pattern(group) {
+        collect_images_children(&pattern.children, images);
+    }
     if let Some(mask) = &group.mask {
         collect_images(&mask.group, images);
     }
@@ -1588,6 +1616,9 @@ fn collect_fonts(
     collect_fonts_children(&group.children, fonts, glyphs);
     if let Some(tiling) = &group.tiling {
         collect_fonts_children(&tiling.children, fonts, glyphs);
+    }
+    if let Some(pattern) = native_pattern(group) {
+        collect_fonts_children(&pattern.children, fonts, glyphs);
     }
     if let Some(mask) = &group.mask {
         collect_fonts(&mask.group, fonts, glyphs);
@@ -1630,9 +1661,15 @@ fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
     if pattern_fill_tiling(group).is_some() {
         insert_alpha(alphas, opacity);
     }
+    if let Some(pattern) = native_pattern_fill(group) {
+        insert_alpha(alphas, opacity * pattern.alpha.clamp(0.0, 1.0));
+    }
     collect_alphas_children(&group.children, opacity, alphas);
     if let Some(tiling) = &group.tiling {
         collect_alphas_children(&tiling.children, 1.0, alphas);
+    }
+    if let Some(pattern) = native_pattern(group) {
+        collect_alphas_children(&pattern.children, 1.0, alphas);
     }
     if let Some(mask) = &group.mask {
         collect_alphas(&mask.group, 1.0, alphas);
@@ -1678,6 +1715,9 @@ fn collect_gradients(group: &Group, gradients: &mut HashMap<String, Paint>) {
     if let Some(tiling) = &group.tiling {
         collect_gradients_children(&tiling.children, gradients);
     }
+    if let Some(pattern) = native_pattern(group) {
+        collect_gradients_children(&pattern.children, gradients);
+    }
     if let Some(mask) = &group.mask {
         collect_gradients(&mask.group, gradients);
     }
@@ -1715,6 +1755,9 @@ fn collect_optional_content_group(
 ) {
     if let Some(tiling) = &group.tiling {
         collect_optional_content_children(&tiling.children, memberships, names);
+    }
+    if let Some(pattern) = native_pattern(group) {
+        collect_optional_content_children(&pattern.children, memberships, names);
     }
     if let Some(mask) = &group.mask {
         collect_optional_content_group(&mask.group, memberships, names);
@@ -1776,6 +1819,9 @@ fn collect_blend_modes(group: &Group, modes: &mut HashSet<BlendMode>) {
     if let Some(tiling) = &group.tiling {
         collect_blend_modes_children(&tiling.children, modes);
     }
+    if let Some(pattern) = native_pattern(group) {
+        collect_blend_modes_children(&pattern.children, modes);
+    }
     if let Some(mask) = &group.mask {
         collect_blend_modes(&mask.group, modes);
     }
@@ -1829,6 +1875,11 @@ fn collect_form_group<'a>(
     }
     if let Some(tiling) = &group.tiling {
         for element in &tiling.children {
+            collect_form_group_element(element, 1.0, visited, output);
+        }
+    }
+    if let Some(pattern) = native_pattern(group) {
+        for element in &pattern.children {
             collect_form_group_element(element, 1.0, visited, output);
         }
     }
@@ -1898,6 +1949,11 @@ fn collect_mask_group<'a>(
             collect_mask_element(element, visited, output);
         }
     }
+    if let Some(pattern) = native_pattern(group) {
+        for element in &pattern.children {
+            collect_mask_element(element, visited, output);
+        }
+    }
 }
 
 fn collect_mask_element<'a>(
@@ -1919,12 +1975,12 @@ fn collect_mask_element<'a>(
     }
 }
 
-fn collect_tiling_groups<'a>(root: &'a Group, output: &mut Vec<&'a Group>) {
+fn collect_pattern_groups<'a>(root: &'a Group, output: &mut Vec<&'a Group>) {
     let mut visited = HashSet::new();
-    collect_tiling_group(root, &mut visited, output);
+    collect_pattern_group(root, &mut visited, output);
 }
 
-fn collect_tiling_group<'a>(
+fn collect_pattern_group<'a>(
     group: &'a Group,
     visited: &mut HashSet<usize>,
     output: &mut Vec<&'a Group>,
@@ -1932,35 +1988,40 @@ fn collect_tiling_group<'a>(
     if !visited.insert(group_key(group)) {
         return;
     }
-    if group.tiling.is_some() {
+    if group.tiling.is_some() || native_pattern(group).is_some() {
         output.push(group);
     }
     for element in &group.children {
-        collect_tiling_element(element, visited, output);
+        collect_pattern_element(element, visited, output);
     }
     if let Some(tiling) = &group.tiling {
         for element in &tiling.children {
-            collect_tiling_element(element, visited, output);
+            collect_pattern_element(element, visited, output);
+        }
+    }
+    if let Some(pattern) = native_pattern(group) {
+        for element in &pattern.children {
+            collect_pattern_element(element, visited, output);
         }
     }
     if let Some(mask) = &group.mask {
-        collect_tiling_group(&mask.group, visited, output);
+        collect_pattern_group(&mask.group, visited, output);
     }
 }
 
-fn collect_tiling_element<'a>(
+fn collect_pattern_element<'a>(
     element: &'a Element,
     visited: &mut HashSet<usize>,
     output: &mut Vec<&'a Group>,
 ) {
     match element {
-        Element::Group(group) => collect_tiling_group(group, visited, output),
+        Element::Group(group) => collect_pattern_group(group, visited, output),
         Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
-            collect_tiling_group(&annotation.appearance, visited, output);
+            collect_pattern_group(&annotation.appearance, visited, output);
         }
         Element::OptionalContent(optional) => {
             for child in &optional.children {
-                collect_tiling_element(child, visited, output);
+                collect_pattern_element(child, visited, output);
             }
         }
         _ => {}
@@ -1996,6 +2057,49 @@ fn pattern_fill_tiling(group: &Group) -> Option<&Group> {
     };
     (tiling_group.transform == Matrix::IDENTITY && tiling_group.tiling.is_some())
         .then_some(tiling_group)
+}
+
+fn native_pattern(group: &Group) -> Option<&PatternFill> {
+    match group.native_fill.as_deref()? {
+        NativeFill::Pattern(pattern) => Some(pattern),
+        NativeFill::Mesh(_) => None,
+    }
+}
+
+/// Returns the pattern when a group can be written as a native object-relative tiling pattern.
+///
+/// PDF tiling patterns tile by translation only and are anchored in the object's user space.
+/// Reflective patterns and OFD patterns that are relative to the page keep using the
+/// approximation children.
+fn native_pattern_fill(group: &Group) -> Option<&PatternFill> {
+    if group.transform != Matrix::IDENTITY
+        || group.clip.is_none()
+        || group.isolated
+        || group.knockout
+        || group.blend != BlendMode::Normal
+        || group.mask.is_some()
+        || group.shadow.is_some()
+        || group.tiling.is_some()
+    {
+        return None;
+    }
+    let pattern = native_pattern(group)?;
+    let x_step = pattern.x_step.unwrap_or(pattern.width);
+    let y_step = pattern.y_step.unwrap_or(pattern.height);
+    if !(pattern.width > 0.0
+        && pattern.height > 0.0
+        && x_step >= pattern.width
+        && y_step >= pattern.height
+        && pattern.width.is_finite()
+        && pattern.height.is_finite()
+        && x_step.is_finite()
+        && y_step.is_finite())
+        || pattern.reflect != PatternReflect::Normal
+        || pattern.relative_to_page
+    {
+        return None;
+    }
+    Some(pattern)
 }
 
 fn transparency_group_entry(isolated: bool, knockout: bool) -> String {
@@ -2137,7 +2241,15 @@ impl<'a> ContentBuilder<'a> {
         if let Some(tiling_group) = pattern_fill_tiling(group)
             && let Some(name) = self.resources.patterns.get(&group_key(tiling_group))
         {
-            self.pattern_fill(group, name, inherited);
+            let opacity = inherited * group.opacity.clamp(0.0, 1.0);
+            self.pattern_fill(group, name, opacity);
+            return;
+        }
+        if let Some(pattern) = native_pattern_fill(group)
+            && let Some(name) = self.resources.patterns.get(&group_key(group))
+        {
+            let opacity = inherited * group.opacity.clamp(0.0, 1.0) * pattern.alpha.clamp(0.0, 1.0);
+            self.pattern_fill(group, name, opacity);
             return;
         }
         if let Some(form) = self.resources.forms.get(&group_key(group)) {
@@ -2147,11 +2259,10 @@ impl<'a> ContentBuilder<'a> {
         self.group_contents(group, inherited, true);
     }
 
-    fn pattern_fill(&mut self, group: &Group, pattern: &str, inherited: f32) {
+    fn pattern_fill(&mut self, group: &Group, pattern: &str, opacity: f32) {
         let Some(clip) = &group.clip else {
             return;
         };
-        let opacity = inherited * group.opacity.clamp(0.0, 1.0);
         self.raw("q\n");
         self.apply_alpha(opacity);
         self.raw("/Pattern cs\n");

@@ -67,7 +67,7 @@ and resource tables.
 
 ### Writing Coverage
 
-Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines with both fill and stroke paints on failure), metadata and bookmarks. Link areas with URI or internal page targets are written as PDF link annotations; anchor targets are skipped because the PDF writer has no anchor-to-page map. `Element::OptionalContent` content is written inside optional content groups with a default all-on configuration. Groups with non-normal blend modes, isolation, knockout or soft masks are written as Form XObjects with `/Group` transparency attributes and ExtGState blend/mask resources. PatternType 1 tiling pattern fills are written as native `/Pattern` resources with their BBox, steps, matrix, tiling type, optional isolated group and fill alpha. Page template layers are composed into the written page content because PDF has no generic template page in Fixed IR. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP/GIF are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
+Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines with both fill and stroke paints on failure), metadata and bookmarks. Link areas with URI or internal page targets are written as PDF link annotations; anchor targets are skipped because the PDF writer has no anchor-to-page map. `Element::OptionalContent` content is written inside optional content groups with a default all-on configuration. Groups with non-normal blend modes, isolation, knockout or soft masks are written as Form XObjects with `/Group` transparency attributes and ExtGState blend/mask resources. PatternType 1 tiling pattern fills are written as native `/Pattern` resources with their BBox, steps, matrix, tiling type, optional isolated group and fill alpha. `NativeFill::Pattern` fills are written natively when they are object-relative, non-reflective and clipped; page-relative or reflective patterns keep using their approximation children. Page template layers are composed into the written page content because PDF has no generic template page in Fixed IR. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP/GIF are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
 
 ## Known Limitations
 
@@ -175,9 +175,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   are not round-tripped.
 - The PDF writer emits non-normal blend modes, isolated groups, knockout groups and
   soft masks as Form XObjects. Group opacity is still distributed to child alpha.
-- Native tiling pattern output covers `TilingElement` fills with a surrounding clip path.
-  Tiling groups without a clipped fill path, `NativeFill::Pattern` fills and mesh shadings
-  are written from their approximation children rather than as native resources.
+- Native tiling pattern output covers `TilingElement` fills with a surrounding clip path and
+  object-relative, non-reflective `NativeFill::Pattern` fills with a clip path. Unclipped
+  tiling groups, page-relative/reflective `NativeFill::Pattern` fills and mesh shadings are
+  written from their approximation children rather than as native resources.
 - Page labels follow `/PageLabels` number trees (`/Nums` and `/Kids`).
 - TIFF/CCITT image resources are still unsupported when writing; CCITT read from PDF is
   decoded to PNG first.

@@ -4,11 +4,12 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationElement, AnnotationInfo, BlendMode, DocumentSource, Element, FillRule, FixedDocument,
-    GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LinearGradient,
-    LinkArea, LinkTarget, Matrix, Metadata, OptionalContentElement, Page, PageInfo, Paint, Path,
-    PathElement, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene,
-    Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
+    AnnotationElement, AnnotationInfo, BlendMode, Clip, DocumentSource, Element, FillRule,
+    FixedDocument, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
+    LinearGradient, LinkArea, LinkTarget, Matrix, Metadata, NativeFill, OptionalContentElement,
+    Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient,
+    RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode,
+    TemplateId, TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -1675,6 +1676,147 @@ fn opens_permission_only_encrypted_pdf() {
     let bytes = include_bytes!("fixtures/encrypted_owner.pdf").to_vec();
     let document = open_reader(bytes, None).expect("open");
     assert_eq!(document.info().page_count, 1);
+}
+
+#[test]
+fn writes_native_pattern_fill() {
+    let mut scene = scene();
+    scene.root.children.push(native_pattern_group(
+        test_pattern(false, 1.0),
+        1.0,
+        Rgba::from_rgb(0, 255, 0),
+    ));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Type /Pattern"));
+    assert!(text.contains("/PatternType 1"));
+    assert!(text.contains("/BBox [0 0 10 10]"));
+    assert!(text.contains("/XStep 20"));
+    assert!(text.contains("/YStep 15"));
+    assert!(text.contains("/Matrix [1 0 0 1 5 5]"));
+    assert!(text.contains("/Pattern <<"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let pixels = target.data().as_chunks::<4>().0;
+        let red = pixels
+            .iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80 && pixel[3] > 0)
+            .count();
+        let green = pixels
+            .iter()
+            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80 && pixel[3] > 0)
+            .count();
+        assert!(red > 0, "native pattern fill should paint its red cell");
+        assert_eq!(green, 0, "approximation children must not be painted");
+    }
+}
+
+#[test]
+fn writes_native_pattern_fill_alpha() {
+    let mut scene = scene();
+    scene.root.children.push(native_pattern_group(
+        test_pattern(false, 0.5),
+        0.5,
+        Rgba::from_rgb(0, 255, 0),
+    ));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/PatternType 1"));
+    assert!(text.contains("/ExtGState <<"));
+    assert!(text.contains("/ca 0.25"));
+}
+
+#[test]
+fn relative_to_page_pattern_falls_back_to_children() {
+    let mut scene = scene();
+    scene.root.children.push(native_pattern_group(
+        test_pattern(true, 1.0),
+        1.0,
+        Rgba::from_rgb(0, 255, 0),
+    ));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/PatternType 1"));
+    assert!(!text.contains("/Pattern <<"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let pixels = target.data().as_chunks::<4>().0;
+        let red = pixels
+            .iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80 && pixel[3] > 0)
+            .count();
+        let green = pixels
+            .iter()
+            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80 && pixel[3] > 0)
+            .count();
+        assert!(green > 0, "approximation children should paint");
+        assert_eq!(red, 0, "page-relative native pattern must not be used");
+    }
+}
+
+fn test_pattern(relative_to_page: bool, alpha: f32) -> PatternFill {
+    PatternFill {
+        children: vec![path_rect(0.0, 0.0, 10.0, 10.0, Rgba::from_rgb(255, 0, 0))],
+        width: 10.0,
+        height: 10.0,
+        x_step: Some(20.0),
+        y_step: Some(15.0),
+        reflect: PatternReflect::Normal,
+        relative_to_page,
+        transform: Some(Matrix::translate(5.0, 5.0)),
+        alpha,
+    }
+}
+
+fn native_pattern_group(pattern: PatternFill, opacity: f32, approximation: Rgba) -> Element {
+    let mut clip = Path::new();
+    clip.move_to(Point::new(0.0, 0.0));
+    clip.line_to(Point::new(100.0, 0.0));
+    clip.line_to(Point::new(100.0, 100.0));
+    clip.line_to(Point::new(0.0, 100.0));
+    clip.close();
+    Element::Group(Group {
+        clip: Some(Arc::new(Clip {
+            path: Arc::new(clip),
+            rule: FillRule::NonZero,
+        })),
+        opacity,
+        native_fill: Some(Arc::new(NativeFill::Pattern(pattern))),
+        children: vec![path_rect(0.0, 0.0, 100.0, 100.0, approximation)],
+        ..Group::default()
+    })
+}
+
+#[test]
+fn reflective_pattern_falls_back_to_children() {
+    let mut pattern = test_pattern(false, 1.0);
+    pattern.reflect = PatternReflect::Row;
+    let mut scene = scene();
+    scene.root.children.push(native_pattern_group(
+        pattern,
+        1.0,
+        Rgba::from_rgb(0, 255, 0),
+    ));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/PatternType 1"));
+    assert!(!text.contains("/Pattern <<"));
 }
 
 #[test]
