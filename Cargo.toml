@@ -36,7 +36,7 @@ ofdbox-crypto = ">=0.0.2, <0.1"
 quick-xml = "0.42"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 lopdf = { version = "0.45", features = ["wasm_js"] }
-vello_cpu = "0.3.0"
+vello_cpu = { git = "https://github.com/ofdbox/vello.git", branch = "feat/custom-paint-shader" }
 tiny-skia = "0.11"
 skrifa = "0.44"
 ttf-parser = "0.25"
