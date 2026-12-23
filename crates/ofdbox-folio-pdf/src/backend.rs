@@ -168,7 +168,8 @@ struct PdfAnnotation {
 /// A group that must be written as a Form XObject to preserve its transparency-group state.
 struct FormGroup<'a> {
     group: &'a Group,
-    inherited_opacity: f32,
+    content_opacity: f32,
+    opacity: f32,
     name: String,
 }
 
@@ -191,6 +192,7 @@ struct FormUse {
     name: String,
     blend: Option<String>,
     mask: Option<String>,
+    opacity: Option<u8>,
 }
 
 /// Form XObject content built before the page resource dictionary is finalised.
@@ -485,12 +487,16 @@ impl Writer {
                     .then(|| blends.get(&form.group.blend).cloned())
                     .flatten();
                 let mask = mask_names.get(&key).cloned();
+                let alpha = (form.opacity < 1.0)
+                    .then(|| alpha_byte(form.opacity))
+                    .filter(|alpha| *alpha < 255);
                 (
                     key,
                     FormUse {
                         name: form.name.clone(),
                         blend,
                         mask,
+                        opacity: alpha,
                     },
                 )
             })
@@ -564,7 +570,7 @@ impl Writer {
         let mut built_forms = Vec::with_capacity(form_groups.len());
         for form in &form_groups {
             let mut builder = ContentBuilder::new(&content_resources);
-            builder.group_contents(form.group, form.inherited_opacity, false);
+            builder.group_contents_at(form.group, form.content_opacity, false);
             let content = builder.into_bytes();
             let bounds = group_element_bounds(form.group)
                 .map(|bounds| expand_rect(bounds, 1.0))
@@ -2089,27 +2095,53 @@ fn collect_fonts_children(
 }
 
 fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
-    let opacity = inherited * group.opacity.clamp(0.0, 1.0);
+    collect_alphas_group(group, inherited, false, alphas);
+}
+
+fn painted_as_pattern_or_mesh(group: &Group) -> bool {
+    pattern_fill_tiling(group).is_some()
+        || native_pattern_fill(group).is_some()
+        || native_mesh_fill(group).is_some()
+}
+
+fn collect_alphas_group(group: &Group, inherited: f32, force_form: bool, alphas: &mut HashSet<u8>) {
+    let opacity = group.opacity.clamp(0.0, 1.0);
+    let direct_opacity = inherited * opacity;
     if pattern_fill_tiling(group).is_some() {
-        insert_alpha(alphas, opacity);
+        insert_alpha(alphas, direct_opacity);
     }
     if let Some(pattern) = native_pattern_fill(group) {
-        insert_alpha(alphas, opacity * pattern.alpha.clamp(0.0, 1.0));
+        insert_alpha(alphas, direct_opacity * pattern.alpha.clamp(0.0, 1.0));
     }
     if let Some(mesh) = native_mesh_fill(group) {
-        let opacity = opacity * mesh.alpha.clamp(0.0, 1.0);
+        let mesh_opacity = direct_opacity * mesh.alpha.clamp(0.0, 1.0);
         if let Some(alpha) = mesh_uniform_alpha(mesh) {
-            insert_alpha(alphas, opacity * f32::from(alpha) / 255.0);
+            insert_alpha(alphas, mesh_opacity * f32::from(alpha) / 255.0);
         } else {
-            insert_alpha(alphas, opacity);
+            insert_alpha(alphas, mesh_opacity);
         }
         if mesh.extend
             && let Some(back) = mesh.back_color
         {
-            insert_alpha(alphas, opacity * f32::from(back.a) / 255.0);
+            insert_alpha(alphas, mesh_opacity * f32::from(back.a) / 255.0);
         }
     }
-    collect_alphas_children(&group.children, opacity, alphas);
+    let needs_form = force_form
+        || group.isolated
+        || group.knockout
+        || group.blend != BlendMode::Normal
+        || group.mask.is_some()
+        || opacity < 1.0;
+    let form_painted = needs_form && !painted_as_pattern_or_mesh(group);
+    if form_painted && opacity < 1.0 {
+        insert_alpha(alphas, opacity);
+    }
+    let children_opacity = if form_painted {
+        inherited
+    } else {
+        direct_opacity
+    };
+    collect_alphas_children(&group.children, children_opacity, alphas);
     if let Some(tiling) = &group.tiling {
         collect_alphas_children(&tiling.children, 1.0, alphas);
     }
@@ -2117,14 +2149,14 @@ fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
         collect_alphas_children(&pattern.children, 1.0, alphas);
     }
     if let Some(mask) = &group.mask {
-        collect_alphas(&mask.group, 1.0, alphas);
+        collect_alphas_group(&mask.group, 1.0, true, alphas);
     }
 }
 
 fn collect_alphas_children(children: &[Element], opacity: f32, alphas: &mut HashSet<u8>) {
     for element in children {
         match element {
-            Element::Group(group) => collect_alphas(group, opacity, alphas),
+            Element::Group(group) => collect_alphas_group(group, opacity, false, alphas),
             Element::Path(path) => {
                 if let Some(paint) = &path.fill {
                     insert_alpha(alphas, opacity * paint_alpha(paint));
@@ -2302,19 +2334,25 @@ fn collect_form_group<'a>(
     if !visited.insert(group_key(group)) {
         return;
     }
-    if force
-        || group.isolated
-        || group.knockout
-        || group.blend != BlendMode::Normal
-        || group.mask.is_some()
-    {
+    let opacity = group.opacity.clamp(0.0, 1.0);
+    let needs_form = !painted_as_pattern_or_mesh(group)
+        && (force
+            || group.isolated
+            || group.knockout
+            || group.blend != BlendMode::Normal
+            || group.mask.is_some()
+            || opacity < 1.0);
+    if needs_form {
         output.push(FormGroup {
             group,
-            inherited_opacity,
+            content_opacity: inherited_opacity,
+            opacity,
             name: String::new(),
         });
     }
-    let child_opacity = inherited_opacity * group.opacity.clamp(0.0, 1.0);
+    // Opacity of a group that becomes a form is applied when the form is painted;
+    // its content is rendered at the inherited opacity.
+    let child_opacity = inherited_opacity;
     for element in &group.children {
         collect_form_group_element(element, child_opacity, visited, output);
     }
@@ -3008,6 +3046,11 @@ impl<'a> ContentBuilder<'a> {
 
     fn form_invocation(&mut self, form: &FormUse) {
         self.raw("q\n");
+        if let Some(opacity) = form.opacity
+            && let Some(name) = self.resources.alphas.get(&opacity)
+        {
+            self.raw(&format!("/{name} gs\n"));
+        }
         if let Some(blend) = &form.blend {
             self.raw(&format!("/{blend} gs\n"));
         }
@@ -3020,6 +3063,10 @@ impl<'a> ContentBuilder<'a> {
 
     fn group_contents(&mut self, group: &Group, inherited: f32, apply_blend: bool) {
         let opacity = inherited * group.opacity.clamp(0.0, 1.0);
+        self.group_contents_at(group, opacity, apply_blend);
+    }
+
+    fn group_contents_at(&mut self, group: &Group, opacity: f32, apply_blend: bool) {
         self.raw("q\n");
         if apply_blend
             && group.blend != BlendMode::Normal
