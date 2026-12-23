@@ -1238,6 +1238,70 @@ fn writes_group_opacity() {
 }
 
 #[test]
+fn writes_group_opacity_as_transparency_layer() {
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(path_rect(0.0, 0.0, 100.0, 100.0, Rgba::from_rgb(255, 0, 0)));
+    let mut inner = Group::new(Matrix::IDENTITY);
+    inner.opacity = 0.5;
+    inner
+        .children
+        .push(path_rect(10.0, 10.0, 50.0, 50.0, Rgba::from_rgb(0, 0, 255)));
+    inner
+        .children
+        .push(path_rect(30.0, 30.0, 50.0, 50.0, Rgba::from_rgb(0, 0, 255)));
+    scene.root.children.push(Element::Group(inner));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Subtype /Form"), "{text}");
+    assert!(text.contains("/Group << /S /Transparency"), "{text}");
+    assert!(text.contains("/ca 0.5"), "{text}");
+    assert!(!text.contains("/ca 0.25"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let width = usize::from(target.width());
+        let pixel = |x_mm: f64, y_mm: f64| {
+            let x = (x_mm / 25.4 * 96.0) as usize;
+            let y = (y_mm / 25.4 * 96.0) as usize;
+            let index = (y * width + x) * 4;
+            let data = target.data();
+            [
+                data[index],
+                data[index + 1],
+                data[index + 2],
+                data[index + 3],
+            ]
+        };
+        let background = pixel(5.0, 5.0);
+        assert!(
+            background[0] > 240 && background[1] < 20 && background[2] < 20,
+            "background should be red: {background:?}"
+        );
+        let single = pixel(20.0, 20.0);
+        let overlap = pixel(45.0, 45.0);
+        for color in [single, overlap] {
+            assert!(
+                (100..=160).contains(&color[0])
+                    && color[1] < 20
+                    && (100..=160).contains(&color[2])
+                    && color[3] > 200,
+                "group opacity should blend blue over red once: {color:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn writes_metadata_and_outlines() {
     let mut document = fixed(scene());
     document.pages.push(document.pages[0].clone());

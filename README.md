@@ -112,7 +112,7 @@ Known limits:
 - OFD without embedded fonts needs a caller-provided `FontProvider`; otherwise text is kept in the text layer but not drawn.
 - OFD annotations round-trip metadata, parameters and appearance through `Element::Annotation`, and OFD signature metadata is exposed through `DocumentInfo.signatures`; annotation actions, forms and signature writeback are not preserved.
 - PDF optional content: visible group membership round-trips through `Element::OptionalContent` and the PDF writer emits OCGs with a default all-on configuration; hidden content, locked state and alternate configurations are not preserved. OFD and other formats without optional content flatten the children.
-- PDF transparency groups: the writer round-trips non-normal blend modes, isolation, knockout and soft masks as Form XObjects; group opacity is still distributed to child alpha.
+- PDF transparency groups: the writer round-trips non-normal blend modes, isolation, knockout and soft masks as Form XObjects and preserves group opacity through the nonstroking alpha constant on transparency-group forms.
 - The page cache accounts for page structure only; fonts and images are shared document resources.
 - The GPU backend covers solid fills, solid and gradient strokes for paths and text, linear and radial gradients for paths and text fills, clipping, atlas-backed text and RGBA images; blend modes use the CPU fallback.
 - OFD pattern and mesh fills are preserved by the reader and written natively by the OFD writer;

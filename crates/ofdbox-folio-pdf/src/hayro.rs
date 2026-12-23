@@ -9322,6 +9322,13 @@ fn execute(
                                 .as_ref()
                                 .and_then(|group| group.get::<Object<'_>>(b"I"))
                                 .is_some_and(|flag| matches!(flag, Object::Boolean(true)));
+                        let group_alpha = state.fill_alpha;
+                        if transparency_group {
+                            // A transparency group starts from alpha 1; the current
+                            // nonstroking alpha applies when the group is composited.
+                            state.fill_alpha = 1.0;
+                            state.stroke_alpha = 1.0;
+                        }
                         let before = scene.root.children.len();
                         if let Ok(data) = stream.decoded_data() {
                             execute(
@@ -9336,12 +9343,17 @@ fn execute(
                                 depth + 1,
                             );
                         }
-                        if isolated || knockout {
+                        if isolated || knockout || (transparency_group && group_alpha < 1.0) {
                             let children = scene.root.children.split_off(before);
                             if !children.is_empty() {
                                 scene.root.children.push(Element::Group(Group {
                                     isolated,
                                     knockout,
+                                    opacity: if transparency_group {
+                                        group_alpha.clamp(0.0, 1.0)
+                                    } else {
+                                        1.0
+                                    },
                                     children,
                                     ..Group::default()
                                 }));
