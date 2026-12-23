@@ -74,6 +74,15 @@ configuration for the groups it encounters. Hidden content, group locking and al
 configurations are not represented. Formats without optional content, including OFD,
 flatten the children when writing.
 
+## Transparency Groups
+
+`Group` carries blend, isolation, knockout and soft-mask state. Renderers composite the
+group as a unit and the text/layout layers traverse it as a group. The PDF writer emits
+groups with non-normal blend modes, isolation, knockout or soft masks as Form XObjects
+with `/Group` transparency attributes and ExtGState blend/mask resources. Group opacity
+is still distributed to child alpha. OFD has no equivalent group state, so its writer
+distributes opacity to child alpha.
+
 ## Planned Layers
 
 - `RenderPlan`: page-space commands and bounds (current); tile culling is implemented.

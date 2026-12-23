@@ -4,15 +4,17 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationElement, AnnotationInfo, DocumentSource, Element, FillRule, FixedDocument,
+    AnnotationElement, AnnotationInfo, BlendMode, DocumentSource, Element, FillRule, FixedDocument,
     GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LinearGradient,
     LinkArea, LinkTarget, Matrix, Metadata, OptionalContentElement, Page, PageInfo, Paint, Path,
     PathElement, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene,
-    Size, TemplateId, TemplateLayer, TemplateZOrder,
+    Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
 use ofdbox_folio_pdf::{PdfBackend, PdfOptions, probe, write_fixed};
+#[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+use ofdbox_folio_render::{CpuRenderer, RasterTarget};
 
 #[cfg(feature = "lopdf-pdf")]
 type TestReader = ofdbox_folio_pdf::PdfDocument;
@@ -93,6 +95,42 @@ fn count_paths(group: &Group) -> usize {
             _ => 0,
         })
         .sum()
+}
+
+fn any_group(group: &Group, predicate: &impl Fn(&Group) -> bool) -> bool {
+    predicate(group)
+        || group
+            .children
+            .iter()
+            .any(|element| any_group_element(element, predicate))
+}
+
+fn any_group_element(element: &Element, predicate: &impl Fn(&Group) -> bool) -> bool {
+    match element {
+        Element::Group(group) => any_group(group, predicate),
+        Element::Annotation(annotation) => any_group(&annotation.appearance, predicate),
+        Element::OptionalContent(optional) => optional
+            .children
+            .iter()
+            .any(|child| any_group_element(child, predicate)),
+        _ => false,
+    }
+}
+
+fn path_rect(x: f64, y: f64, width: f64, height: f64, color: Rgba) -> Element {
+    let mut path = Path::new();
+    path.move_to(Point::new(x, y));
+    path.line_to(Point::new(x + width, y));
+    path.line_to(Point::new(x + width, y + height));
+    path.line_to(Point::new(x, y + height));
+    path.close();
+    Element::Path(PathElement {
+        path: Arc::new(path),
+        transform: Matrix::IDENTITY,
+        fill: Some(Paint::Color(color)),
+        stroke: None,
+        rule: FillRule::NonZero,
+    })
 }
 
 #[test]
@@ -226,6 +264,329 @@ fn writes_optional_content_memberships() {
             .expect("optional content");
         assert_eq!(optional.groups, vec!["One".to_owned(), "Two".to_owned()]);
         assert_eq!(optional.children.len(), 1);
+    }
+}
+
+#[test]
+fn writes_group_blend_mode() {
+    let mut inner = scene();
+    rect_path(&mut inner);
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(Group {
+        blend: BlendMode::Multiply,
+        transform: Matrix::translate(5.0, 5.0),
+        children: inner.root.children,
+        ..Group::default()
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Subtype /Form"));
+    assert!(text.contains("/Group << /S /Transparency"));
+    assert!(text.contains("/BM /Multiply"));
+    assert!(text.contains("/BM1 gs"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        assert!(any_group(&page.content.root, &|group| {
+            group.blend == BlendMode::Multiply
+        }));
+    }
+}
+
+#[test]
+fn writes_isolated_knockout_groups() {
+    let mut inner = scene();
+    rect_path(&mut inner);
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(Group {
+        blend: BlendMode::Multiply,
+        isolated: true,
+        knockout: true,
+        children: inner.root.children,
+        ..Group::default()
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Subtype /Form"));
+    assert!(text.contains("/S /Transparency"));
+    assert!(text.contains("/I true"));
+    assert!(text.contains("/K true"));
+    assert!(text.contains("/BM /Multiply"));
+    assert!(text.contains("/BM1 gs"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        assert!(any_group(&page.content.root, &|group| {
+            group.isolated && group.knockout
+        }));
+        assert!(any_group(&page.content.root, &|group| {
+            group.blend == BlendMode::Multiply
+        }));
+    }
+}
+
+#[test]
+fn writes_nested_transparency_group_bounds() {
+    let inner = Group {
+        transform: Matrix::translate(150.0, 150.0),
+        isolated: true,
+        children: vec![path_rect(0.0, 0.0, 10.0, 10.0, Rgba::from_rgb(0, 0, 255))],
+        ..Group::default()
+    };
+    let outer = Group {
+        transform: Matrix::new(0.5, 0.0, 0.0, 0.5, 0.0, 0.0),
+        isolated: true,
+        children: vec![Element::Group(inner)],
+        ..Group::default()
+    };
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(outer));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.matches("/Subtype /Form").count() >= 2);
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let blue = target
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[2] > 200 && pixel[0] < 50 && pixel[1] < 50 && pixel[3] > 0)
+            .count();
+        assert!(blue > 0, "nested form content was clipped");
+    }
+}
+
+#[test]
+fn writes_soft_mask_group() {
+    let mask = Group {
+        isolated: true,
+        children: vec![path_rect(
+            0.0,
+            0.0,
+            50.0,
+            100.0,
+            Rgba::from_rgba8(255, 255, 255, 255),
+        )],
+        ..Group::default()
+    };
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(Group {
+        children: vec![path_rect(0.0, 0.0, 100.0, 100.0, Rgba::from_rgb(0, 0, 255))],
+        mask: Some(Arc::new(SoftMask {
+            group: Arc::new(mask),
+            mode: SoftMaskMode::Alpha,
+        })),
+        ..Group::default()
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Subtype /Form"));
+    assert!(text.contains("/SMask"));
+    assert!(text.contains("/S /Alpha"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        assert!(any_group(&page.content.root, &|group| {
+            group.mask.is_some()
+        }));
+        assert!(any_group(&page.content.root, &|group| {
+            group
+                .mask
+                .as_ref()
+                .is_some_and(|mask| mask.mode == SoftMaskMode::Alpha)
+        }));
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let total = target.data().len() / 4;
+        let blue = target
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[2] > 200 && pixel[0] < 50 && pixel[1] < 50 && pixel[3] > 0)
+            .count();
+        assert!(
+            blue > total / 4 && blue < total * 3 / 4,
+            "masked content should cover roughly half the page: {blue}/{total}"
+        );
+    }
+}
+
+#[test]
+fn writes_luminosity_soft_mask_group() {
+    let mask = Group {
+        isolated: true,
+        children: vec![
+            path_rect(0.0, 0.0, 50.0, 100.0, Rgba::from_rgb(255, 255, 255)),
+            path_rect(50.0, 0.0, 50.0, 100.0, Rgba::from_rgb(0, 0, 0)),
+        ],
+        ..Group::default()
+    };
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(Group {
+        children: vec![path_rect(0.0, 0.0, 100.0, 100.0, Rgba::from_rgb(0, 0, 255))],
+        mask: Some(Arc::new(SoftMask {
+            group: Arc::new(mask),
+            mode: SoftMaskMode::Luminosity,
+        })),
+        ..Group::default()
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Subtype /Form"));
+    assert!(text.contains("/SMask"));
+    assert!(text.contains("/S /Luminosity"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        assert!(any_group(&page.content.root, &|group| {
+            group
+                .mask
+                .as_ref()
+                .is_some_and(|mask| mask.mode == SoftMaskMode::Luminosity)
+        }));
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let total = target.data().len() / 4;
+        let blue = target
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[2] > 200 && pixel[0] < 50 && pixel[1] < 50 && pixel[3] > 0)
+            .count();
+        assert!(
+            blue > total / 4 && blue < total * 3 / 4,
+            "luminosity mask should keep roughly half the page: {blue}/{total}"
+        );
+    }
+}
+
+#[test]
+fn writes_transformed_soft_mask_group() {
+    let mask = Group {
+        isolated: true,
+        children: vec![path_rect(
+            0.0,
+            0.0,
+            20.0,
+            40.0,
+            Rgba::from_rgba8(255, 255, 255, 255),
+        )],
+        ..Group::default()
+    };
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(Group {
+        transform: Matrix::translate(20.0, 20.0),
+        children: vec![path_rect(0.0, 0.0, 40.0, 40.0, Rgba::from_rgb(0, 0, 255))],
+        mask: Some(Arc::new(SoftMask {
+            group: Arc::new(mask),
+            mode: SoftMaskMode::Alpha,
+        })),
+        ..Group::default()
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let total = target.data().len() / 4;
+        let blue = target
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[2] > 200 && pixel[0] < 50 && pixel[1] < 50 && pixel[3] > 0)
+            .count();
+        assert!(
+            blue > 0 && blue < total / 4,
+            "transformed mask should keep a small visible region: {blue}/{total}"
+        );
+    }
+}
+
+#[test]
+fn writes_soft_mask_group_with_image() {
+    let mask_image = plain_image(ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(solid_png(1, 1, [255, 255, 255, 255])),
+        1,
+        1,
+    ));
+    let mask = Group {
+        isolated: true,
+        children: vec![Element::Image(ImageElement {
+            image: mask_image,
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            transform: Matrix::IDENTITY,
+            alpha: 1.0,
+        })],
+        ..Group::default()
+    };
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(Group {
+        children: vec![path_rect(0.0, 0.0, 100.0, 100.0, Rgba::from_rgb(0, 0, 255))],
+        mask: Some(Arc::new(SoftMask {
+            group: Arc::new(mask),
+            mode: SoftMaskMode::Alpha,
+        })),
+        ..Group::default()
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Subtype /Image"));
+    assert!(text.contains("/SMask"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let total = target.data().len() / 4;
+        let blue = target
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[2] > 200 && pixel[0] < 50 && pixel[1] < 50 && pixel[3] > 0)
+            .count();
+        assert!(
+            blue > total * 3 / 4,
+            "image-based mask should keep most of the page: {blue}/{total}"
+        );
     }
 }
 
