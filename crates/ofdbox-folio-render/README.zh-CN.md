@@ -27,7 +27,7 @@ let rgba = target.read_rgba(backend.context())?;
 
 ### CPU Renderer
 
-CPU 渲染器基于 `vello_cpu`，只消费 Fixed IR，不感知源文档格式。它把 Fixed IR 场景（路径、文本与图片）按指定 DPI 画进 RGBA8 目标，支持整页与分块区域渲染以便增量刷新，并按字节预算缓存解码后的图片，超预算后淘汰最久未使用的条目；配合 `CacheBudget` 时还受共享预算约束。需要 OFD 专属参数选择的径向渐变会注册为 `CustomShader` 涂层，由 `vello_cpu` 直接按覆盖像素求值，并复用现有的变换、裁剪、图层与瓦片渲染路径；不会分配整对象的回退图片。
+CPU 渲染器基于 `vello_cpu`，只消费 Fixed IR，不感知源文档格式。它把 Fixed IR 场景（路径、文本与图片）按指定 DPI 画进 RGBA8 目标，支持整页与分块区域渲染以便增量刷新，并按字节预算缓存解码后的图片，超预算后淘汰最久未使用的条目；配合 `CacheBudget` 时还受共享预算约束。
 
 ### GPU Backend
 
