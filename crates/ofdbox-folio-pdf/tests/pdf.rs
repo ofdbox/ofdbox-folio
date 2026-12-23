@@ -1,6 +1,6 @@
 //! PDF read/write integration tests.
 
-use std::io::Read as _;
+use std::io::{Cursor, Read as _};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
@@ -831,6 +831,45 @@ fn writes_image_xobject() {
     assert!(text.contains("/XObject"));
     assert!(text.contains("/Im1"));
     assert!(text.contains("/Im1 Do"));
+}
+
+#[test]
+fn writes_tiff_image_xobject() {
+    let mut tiff_bytes = Vec::new();
+    {
+        let mut encoder =
+            tiff::encoder::TiffEncoder::new(Cursor::new(&mut tiff_bytes)).expect("tiff encoder");
+        encoder
+            .write_image::<tiff::encoder::colortype::RGBA8>(2, 2, &[0, 0, 255, 255].repeat(4))
+            .expect("tiff data");
+    }
+    let image = plain_image(ImageAsset::new(
+        ImageFormat::Tiff,
+        Arc::from(tiff_bytes),
+        2,
+        2,
+    ));
+    let mut content = scene();
+    content
+        .root
+        .children
+        .push(Element::Image(image_element(image)));
+    let pdf = write_fixed(&fixed(content), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Im1"));
+    assert!(text.contains("/Filter /FlateDecode"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, _, _) = render_pdf(pdf);
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(
+            chunks
+                .iter()
+                .any(|pixel| pixel[0] < 80 && pixel[1] < 80 && pixel[2] > 200 && pixel[3] > 0),
+            "decoded TIFF pixels should render"
+        );
+    }
 }
 
 #[test]
