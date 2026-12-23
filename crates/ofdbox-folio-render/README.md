@@ -29,7 +29,7 @@ let rgba = target.read_rgba(backend.context())?;
 
 ### CPU Renderer
 
-The CPU renderer is built on `vello_cpu` and consumes Fixed IR only; it is unaware of the source document format. It draws Fixed IR scenes (paths, text and images) into RGBA8 targets at a chosen DPI, supports whole-page and tile-sized region rendering for incremental display, and caches decoded images under a byte budget, evicting the least recently used entry once it is exceeded. With `CacheBudget` the decoded-image cache is additionally bounded by the budget shared with other renderers.
+The CPU renderer is built on `vello_cpu` and consumes Fixed IR only; it is unaware of the source document format. It draws Fixed IR scenes (paths, text and images) into RGBA8 targets at a chosen DPI, supports whole-page and tile-sized region rendering for incremental display, and caches decoded images under a byte budget, evicting the least recently used entry once it is exceeded. With `CacheBudget` the decoded-image cache is additionally bounded by the budget shared with other renderers. When a radial shading cannot be painted directly by `vello_cpu`, the CPU renderer evaluates its fallback gradient image only for the visible part of the current target; tile renders do not allocate a full-object bitmap, and the full-image sampling grid is preserved so region and whole-page renders agree.
 
 ### tiny-skia Backend
 
