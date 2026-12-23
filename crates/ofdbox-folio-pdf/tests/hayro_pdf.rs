@@ -3920,6 +3920,91 @@ fn applies_color_key_mask_to_jpeg_images() {
 }
 
 #[test]
+fn applies_color_key_mask_to_cmyk_jpeg_images() {
+    fn render_with_mask(draw_image: bool, mask: bool) -> Vec<u8> {
+        let (mut document, pages_id, pages) = blank_document(1);
+        let mut image_dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 8,
+            "Height" => 8,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceCMYK",
+            "Filter" => "DCTDecode"
+        };
+        if mask {
+            image_dict.set(
+                "Mask",
+                Object::Array(vec![
+                    Object::Integer(120),
+                    Object::Integer(136),
+                    Object::Integer(120),
+                    Object::Integer(136),
+                    Object::Integer(120),
+                    Object::Integer(136),
+                    Object::Integer(120),
+                    Object::Integer(136),
+                ]),
+            );
+        }
+        let image_id = document.add_object(Stream::new(
+            image_dict,
+            include_bytes!("fixtures/cmyk8.jpg").to_vec(),
+        ));
+        let content = if draw_image {
+            b"1 0 0 rg 0 0 200 400 re f q 80 0 0 80 60 160 cm /Im1 Do Q".to_vec()
+        } else {
+            b"1 0 0 rg 0 0 200 400 re f".to_vec()
+        };
+        let content_id = document.add_object(Stream::new(dictionary! {}, content));
+        let page = document
+            .objects
+            .get_mut(&pages[0])
+            .expect("page")
+            .as_dict_mut()
+            .expect("page dict");
+        page.set("Contents", content_id);
+        page.set(
+            "Resources",
+            dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+            },
+        );
+        let bytes = finish(&mut document, pages_id, dictionary! {});
+        let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        target.data().to_vec()
+    }
+
+    let baseline = render_with_mask(false, false);
+    let unmasked = render_with_mask(true, false);
+    let masked = render_with_mask(true, true);
+    let changed = |left: &[u8], right: &[u8]| {
+        left.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(right.as_chunks::<4>().0)
+            .filter(|(left, right)| left != right)
+            .count()
+    };
+    let image_pixels = changed(&baseline, &unmasked);
+    assert!(
+        image_pixels > 5000,
+        "CMYK JPEG without a mask should paint gray pixels: {image_pixels}"
+    );
+    assert_eq!(
+        changed(&baseline, &masked),
+        0,
+        "fully color-keyed CMYK JPEG should be transparent"
+    );
+}
+
+#[test]
 fn clips_shadings_to_bbox() {
     let (mut document, pages_id, pages) = blank_document(1);
     let function_id = document.add_object(dictionary! {

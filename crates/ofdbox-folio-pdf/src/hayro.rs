@@ -7575,7 +7575,7 @@ fn soft_mask_asset(stream: &Stream<'_>) -> Option<ImageAsset> {
     ))
 }
 
-/// Decodes a stencil `/Mask` into a grayscale asset the renderer multiplies in.
+/// Decodes an image color-key `/Mask` array into a grayscale asset the renderer multiplies in.
 fn color_key_mask_asset(
     stream: &Stream<'_>,
     dict: &Dict<'_>,
@@ -7613,6 +7613,10 @@ fn color_key_mask_asset(
             ),
             jpeg_decoder::PixelFormat::RGB24 => (
                 3usize,
+                pixels.into_iter().map(u16::from).collect::<Vec<_>>(),
+            ),
+            jpeg_decoder::PixelFormat::CMYK32 => (
+                4usize,
                 pixels.into_iter().map(u16::from).collect::<Vec<_>>(),
             ),
             _ => return None,
