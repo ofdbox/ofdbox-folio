@@ -21,10 +21,11 @@ use ofdbox_folio_ir::{
     AssetId, AttachmentId, BlendMode, Clip, Cluster, DateTime, Diagnostic, DiagnosticCode,
     DocumentInfo, DocumentSource, DssCertificateInfo, Element, FillRule, FontAsset, FontProvider,
     FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
-    ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, Metadata,
-    OptionalContentElement, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement,
-    Point, RadialGradient, Rect, Rgba, Rotation, Scene, Severity, SignatureInfo, Size, SoftMask,
-    SoftMaskMode, SourceFormat, StrokePaint, StrokeStyle, TextElement, TilingElement,
+    ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill,
+    MeshPoint, Metadata, NativeFill, OptionalContentElement, Page as FixedPage, PageError,
+    PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene,
+    Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat, StrokePaint, StrokeStyle,
+    TextElement, TilingElement,
 };
 
 use ttf_parser::Face;
@@ -3862,12 +3863,20 @@ fn matrix_from_dict(dict: &Dict<'_>, key: &[u8]) -> Matrix {
         .unwrap_or(Matrix::IDENTITY)
 }
 
+/// A sampled PDF shading plus any native mesh preserved for writeback.
+struct RasterShading {
+    image: Arc<ImageAsset>,
+    rect: Rect,
+    transform: Matrix,
+    mesh: Option<MeshFill>,
+}
+
 /// Samples a type-1 (function) shading into a small image.
 fn shading_type1_dict(
     shading: &Dict<'_>,
     next_asset_id: &Cell<u64>,
     output_intent: Option<&ColorSpace>,
-) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+) -> Option<RasterShading> {
     let kind = shading
         .get::<Object<'_>>(b"ShadingType")
         .and_then(|object| number_of(&object))? as i64;
@@ -3921,18 +3930,20 @@ fn shading_type1_dict(
         domain[0],
         domain[3],
     );
-    Some((
+    Some(RasterShading {
         image,
-        Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-        local.then(matrix),
-    ))
+        rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+        transform: local.then(matrix),
+        mesh: None,
+    })
 }
 
 fn shading_raster_object(
     object: &Object<'_>,
     next_asset_id: &Cell<u64>,
     output_intent: Option<&ColorSpace>,
-) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    keep_native_mesh: bool,
+) -> Option<RasterShading> {
     let (dict, stream) = match object {
         Object::Dict(dictionary) => (dictionary, None),
         Object::Stream(stream) => (stream.dict(), Some(stream)),
@@ -3942,10 +3953,22 @@ fn shading_raster_object(
         .get::<Object<'_>>(b"ShadingType")
         .and_then(|object| number_of(&object))? as i64;
     if kind == 4 || kind == 5 {
-        return shading_mesh_stream(stream?, kind, next_asset_id, output_intent);
+        return shading_mesh_stream(
+            stream?,
+            kind,
+            next_asset_id,
+            output_intent,
+            keep_native_mesh,
+        );
     }
     if kind == 6 || kind == 7 {
-        return shading_patch_mesh_stream(stream?, kind, next_asset_id, output_intent);
+        return shading_patch_mesh_stream(
+            stream?,
+            kind,
+            next_asset_id,
+            output_intent,
+            keep_native_mesh,
+        );
     }
     shading_type1_dict(dict, next_asset_id, output_intent)
 }
@@ -4018,7 +4041,8 @@ fn shading_mesh_stream(
     kind: i64,
     next_asset_id: &Cell<u64>,
     output_intent: Option<&ColorSpace>,
-) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    keep_native_mesh: bool,
+) -> Option<RasterShading> {
     let dict = stream.dict();
     let bits_coordinate = dict
         .get::<Object<'_>>(b"BitsPerCoordinate")
@@ -4188,95 +4212,7 @@ fn shading_mesh_stream(
             }
         }
     }
-    if triangles.is_empty() {
-        return None;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for triangle in &triangles {
-        for vertex in triangle {
-            min_x = min_x.min(vertex.point.x);
-            min_y = min_y.min(vertex.point.y);
-            max_x = max_x.max(vertex.point.x);
-            max_y = max_y.max(vertex.point.y);
-        }
-    }
-    let width = max_x - min_x;
-    let height = max_y - min_y;
-    if !(width > 0.0 && height > 0.0) {
-        return None;
-    }
-    let (image_width, image_height) = if width >= height {
-        (
-            128_u32,
-            ((128.0 * height / width).round() as u32).clamp(1, 128),
-        )
-    } else {
-        (
-            ((128.0 * width / height).round() as u32).clamp(1, 128),
-            128_u32,
-        )
-    };
-    let mut rgba = vec![0_u8; (image_width * image_height * 4) as usize];
-    for py in 0..image_height {
-        for px in 0..image_width {
-            let x = min_x + (f64::from(px) + 0.5) / f64::from(image_width) * width;
-            let y = max_y - (f64::from(py) + 0.5) / f64::from(image_height) * height;
-            for triangle in &triangles {
-                let [a, b, c] = triangle;
-                let denominator = (b.point.y - c.point.y) * (a.point.x - c.point.x)
-                    + (c.point.x - b.point.x) * (a.point.y - c.point.y);
-                if denominator.abs() < 1.0e-12 {
-                    continue;
-                }
-                let wa = ((b.point.y - c.point.y) * (x - c.point.x)
-                    + (c.point.x - b.point.x) * (y - c.point.y))
-                    / denominator;
-                let wb = ((c.point.y - a.point.y) * (x - c.point.x)
-                    + (a.point.x - c.point.x) * (y - c.point.y))
-                    / denominator;
-                let wc = 1.0 - wa - wb;
-                if wa < -1.0e-6 || wb < -1.0e-6 || wc < -1.0e-6 {
-                    continue;
-                }
-                let interpolate = |channel: fn(Rgba) -> u8| {
-                    let value = wa * f64::from(channel(a.color))
-                        + wb * f64::from(channel(b.color))
-                        + wc * f64::from(channel(c.color));
-                    value.round().clamp(0.0, 255.0) as u8
-                };
-                let start = ((py * image_width + px) * 4) as usize;
-                rgba[start] = interpolate(|color| color.r);
-                rgba[start + 1] = interpolate(|color| color.g);
-                rgba[start + 2] = interpolate(|color| color.b);
-                rgba[start + 3] = 255;
-                break;
-            }
-        }
-    }
-    let png = encode_png_rgba(image_width, image_height, &rgba);
-    let id = next_asset_id.get() + 1;
-    next_asset_id.set(id);
-    let image = Arc::new(
-        ImageAsset::new(ImageFormat::Png, Arc::from(png), image_width, image_height)
-            .with_id(AssetId::new(id)),
-    );
-    let matrix = matrix_from_dict(dict, b"Matrix");
-    let local = Matrix::new(
-        width / f64::from(image_width),
-        0.0,
-        0.0,
-        -height / f64::from(image_height),
-        min_x,
-        max_y,
-    );
-    Some((
-        image,
-        Rect::new(0.0, 0.0, f64::from(image_width), f64::from(image_height)),
-        local.then(matrix),
-    ))
+    mesh_image(triangles, dict, next_asset_id, keep_native_mesh)
 }
 
 #[derive(Clone, Copy)]
@@ -4663,7 +4599,8 @@ fn shading_patch_mesh_stream(
     kind: i64,
     next_asset_id: &Cell<u64>,
     output_intent: Option<&ColorSpace>,
-) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    keep_native_mesh: bool,
+) -> Option<RasterShading> {
     let dict = stream.dict();
     let bits_coordinate = dict
         .get::<Object<'_>>(b"BitsPerCoordinate")
@@ -4759,14 +4696,18 @@ fn shading_patch_mesh_stream(
         tessellate_patch(&patch, &mut triangles);
         previous = Some(patch);
     }
-    mesh_image(triangles, dict, next_asset_id)
+    mesh_image(triangles, dict, next_asset_id, keep_native_mesh)
 }
+
+/// Maximum triangles kept as native mesh IR for writeback.
+const MAX_NATIVE_MESH_TRIANGLES: usize = 8192;
 
 fn mesh_image(
     triangles: Vec<[MeshVertex; 3]>,
     dict: &Dict<'_>,
     next_asset_id: &Cell<u64>,
-) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+    keep_native_mesh: bool,
+) -> Option<RasterShading> {
     if triangles.is_empty() {
         return None;
     }
@@ -4851,11 +4792,34 @@ fn mesh_image(
         min_x,
         max_y,
     );
-    Some((
+    let mesh = (keep_native_mesh && triangles.len() <= MAX_NATIVE_MESH_TRIANGLES).then(|| {
+        let mut points = Vec::with_capacity(triangles.len() * 3);
+        let mut indices = Vec::with_capacity(triangles.len());
+        for triangle in &triangles {
+            let base = points.len();
+            for vertex in triangle {
+                points.push(MeshPoint {
+                    position: matrix.apply(vertex.point),
+                    color: Rgba::new(vertex.color.r, vertex.color.g, vertex.color.b, 255),
+                });
+            }
+            indices.push([base, base + 1, base + 2]);
+        }
+        MeshFill {
+            points,
+            triangles: Some(indices),
+            vertices_per_row: None,
+            back_color: None,
+            extend: false,
+            alpha: 1.0,
+        }
+    });
+    Some(RasterShading {
         image,
-        Rect::new(0.0, 0.0, f64::from(image_width), f64::from(image_height)),
-        local.then(matrix),
-    ))
+        rect: Rect::new(0.0, 0.0, f64::from(image_width), f64::from(image_height)),
+        transform: local.then(matrix),
+        mesh,
+    })
 }
 
 fn shading_type1(
@@ -4863,9 +4827,59 @@ fn shading_type1(
     name: &[u8],
     next_asset_id: &Cell<u64>,
     output_intent: Option<&ColorSpace>,
-) -> Option<(Arc<ImageAsset>, Rect, Matrix)> {
+) -> Option<RasterShading> {
     let object = shadings.get::<Object<'_>>(name)?;
-    shading_raster_object(&object, next_asset_id, output_intent)
+    shading_raster_object(&object, next_asset_id, output_intent, true)
+}
+
+fn mesh_bounds_clip(mesh: &MeshFill) -> Option<Arc<Clip>> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for point in &mesh.points {
+        if !point.position.x.is_finite() || !point.position.y.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(point.position.x);
+        min_y = min_y.min(point.position.y);
+        max_x = max_x.max(point.position.x);
+        max_y = max_y.max(point.position.y);
+    }
+    if !(max_x > min_x && max_y > min_y) {
+        return None;
+    }
+    let mut path = Path::new();
+    path.move_to(Point::new(min_x, min_y));
+    path.line_to(Point::new(max_x, min_y));
+    path.line_to(Point::new(max_x, max_y));
+    path.line_to(Point::new(min_x, max_y));
+    path.close();
+    Some(Arc::new(Clip {
+        path: Arc::new(path),
+        rule: FillRule::NonZero,
+    }))
+}
+
+fn native_mesh_element(
+    mut mesh: MeshFill,
+    approximation: Element,
+    ctm: Matrix,
+    alpha: f32,
+) -> Element {
+    for point in &mut mesh.points {
+        point.position = ctm.apply(point.position);
+    }
+    mesh.alpha = alpha;
+    let Some(clip) = mesh_bounds_clip(&mesh) else {
+        return approximation;
+    };
+    Element::Group(Group {
+        clip: Some(clip),
+        native_fill: Some(Arc::new(NativeFill::Mesh(mesh))),
+        children: vec![approximation],
+        ..Group::default()
+    })
 }
 
 fn shading_type1_pattern(
@@ -4888,10 +4902,16 @@ fn shading_type1_pattern(
         Object::Stream(stream) => stream.dict(),
         _ => return None,
     };
-    let (image, rect, transform) = shading_raster_object(
+    let RasterShading {
+        image,
+        rect,
+        transform,
+        ..
+    } = shading_raster_object(
         &shading_object,
         next_asset_id,
         state.output_intent.as_deref(),
+        false,
     )?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
     let transform = transform.then(pattern_matrix).then(state.ctm);
@@ -9303,7 +9323,12 @@ fn execute(
             }
             b"sh" => {
                 if let Some(Object::Name(name)) = operands.first().copied() {
-                    if let Some((image, rect, transform)) = shading_type1(
+                    if let Some(RasterShading {
+                        image,
+                        rect,
+                        transform,
+                        mesh,
+                    }) = shading_type1(
                         &resources.shadings,
                         name.as_ref(),
                         next_asset_id,
@@ -9315,6 +9340,11 @@ fn execute(
                             transform: transform.then(state.ctm),
                             alpha: state.fill_alpha,
                         });
+                        let element = if let Some(mesh) = mesh {
+                            native_mesh_element(mesh, element, state.ctm, state.fill_alpha)
+                        } else {
+                            element
+                        };
                         let element = if let Some(clip) =
                             shading_bbox_clip(&resources.shadings, name.as_ref(), state.ctm)
                         {

@@ -354,6 +354,11 @@ pub struct MeshPoint {
 pub struct MeshFill {
     /// Mesh vertices.
     pub points: Vec<MeshPoint>,
+    /// Explicit triangle vertex indices into [`Self::points`].
+    ///
+    /// When present, these triangles define the mesh instead of
+    /// [`Self::vertices_per_row`] or the ribbon triangulation.
+    pub triangles: Option<Vec<[usize; 3]>>,
     /// Row width for a lattice-Gouraud mesh; `None` for a triangle ribbon.
     pub vertices_per_row: Option<usize>,
     /// Optional background color for the extended region.

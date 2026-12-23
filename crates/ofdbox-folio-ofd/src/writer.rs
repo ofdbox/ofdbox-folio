@@ -712,10 +712,9 @@ impl PageWriter<'_> {
             && let Some(clip) = &group.clip
             && self.silhouette.is_none()
             && group.shadow.is_none()
+            && let Some(color) = self.native_color(native, self.opacity * group.opacity)
         {
-            if let Some(color) = self.native_color(native, self.opacity * group.opacity) {
-                self.native_path(&clip.path, clip.rule, transform, color);
-            }
+            self.native_path(&clip.path, clip.rule, transform, color);
             return;
         }
         let clipped = group.clip.is_some();
@@ -786,6 +785,11 @@ impl PageWriter<'_> {
                 })
             }
             NativeFill::Mesh(mesh) => {
+                if mesh.triangles.is_some() {
+                    // OFD GouraudShd points do not preserve explicit triangle lists; fall
+                    // back to the approximation children instead of dropping content.
+                    return None;
+                }
                 let color = |point: &ofdbox_folio_ir::MeshPoint| solid_color(point.color, 1.0);
                 let back_color = mesh
                     .back_color
@@ -1902,6 +1906,7 @@ mod tests {
                                     color: Rgba::from_rgb(0, 0, 255),
                                 },
                             ],
+                            triangles: None,
                             vertices_per_row: None,
                             back_color: None,
                             extend: false,
@@ -1923,6 +1928,77 @@ mod tests {
             OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("read mesh");
         let page = reader.load_page(0).expect("mesh page");
         assert!(has_native_fill(&Element::Group(page.content.root)));
+    }
+
+    #[test]
+    fn explicit_triangle_mesh_falls_back_to_approximation_children() {
+        let mut shape = Path::new();
+        shape.move_to(Point::new(10.0, 10.0));
+        shape.line_to(Point::new(90.0, 10.0));
+        shape.line_to(Point::new(90.0, 90.0));
+        shape.line_to(Point::new(10.0, 90.0));
+        shape.close();
+        let shape = Arc::new(shape);
+        let mesh_page = Page::new(
+            sample_page().info,
+            Scene {
+                size: Size::new(100.0, 100.0),
+                root: Group {
+                    children: vec![Element::Group(Group {
+                        clip: Some(Arc::new(Clip {
+                            path: Arc::clone(&shape),
+                            rule: FillRule::NonZero,
+                        })),
+                        native_fill: Some(Arc::new(NativeFill::Mesh(MeshFill {
+                            points: vec![
+                                MeshPoint {
+                                    position: Point::new(10.0, 10.0),
+                                    color: Rgba::from_rgb(255, 0, 0),
+                                },
+                                MeshPoint {
+                                    position: Point::new(90.0, 10.0),
+                                    color: Rgba::from_rgb(0, 255, 0),
+                                },
+                                MeshPoint {
+                                    position: Point::new(90.0, 90.0),
+                                    color: Rgba::from_rgb(0, 0, 255),
+                                },
+                                MeshPoint {
+                                    position: Point::new(10.0, 90.0),
+                                    color: Rgba::from_rgb(255, 255, 0),
+                                },
+                            ],
+                            triangles: Some(vec![[1, 2, 3], [1, 3, 0]]),
+                            vertices_per_row: None,
+                            back_color: None,
+                            extend: false,
+                            alpha: 1.0,
+                        }))),
+                        children: vec![Element::Path(PathElement {
+                            path: Arc::clone(&shape),
+                            transform: Matrix::IDENTITY,
+                            fill: Some(Paint::Color(Rgba::from_rgb(0, 128, 0))),
+                            stroke: None,
+                            rule: FillRule::NonZero,
+                        })],
+                        ..Group::default()
+                    })],
+                    ..Group::default()
+                },
+                diagnostics: Vec::new(),
+            },
+        );
+        let mut document = FixedDocument::default();
+        document.pages.push(mesh_page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write mesh");
+        let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
+        assert!(!content.contains("GouraudShd"), "{content}");
+        assert!(content.contains("PathObject"), "{content}");
+        let mut reader =
+            OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("read mesh");
+        let page = reader.load_page(0).expect("mesh page");
+        assert!(!page.content.root.children.is_empty());
+        assert!(!has_native_fill(&Element::Group(page.content.root)));
     }
 
     #[test]

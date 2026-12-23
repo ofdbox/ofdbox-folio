@@ -1386,6 +1386,7 @@ impl Builder<'_> {
                     color: point.color,
                 })
                 .collect(),
+            triangles: None,
             vertices_per_row,
             back_color,
             extend,

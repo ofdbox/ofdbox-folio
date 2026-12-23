@@ -38,7 +38,8 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
 
 - Native OFD `Pattern` and Gouraud/mesh fills are preserved from the reader and written when the
   Fixed IR group carries that native metadata; other pattern-like approximations remain vector
-  fallbacks.
+  fallbacks. Mesh fills with explicit triangle lists (for example preserved from PDF) are written
+  from their approximation children because OFD Gouraud points do not preserve those triangles.
 - Group transparency is distributed to the alpha of child element colors, so independent layer semantics are not preserved.
 - OFD annotations round-trip metadata, parameters and local appearance as `Element::Annotation`;
   annotation actions, forms and signature writeback are not preserved, and annotation parameters are not

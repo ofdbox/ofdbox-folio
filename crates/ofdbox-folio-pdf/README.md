@@ -32,9 +32,11 @@ character spacing, horizontal scaling and rise); images (including CCITT G3/G4, 
 calibrated/ICC matrix colour, color-key `/Mask` arrays and `/SMask`/`/Mask`
 (including soft-mask `/Decode` mapping);
 `sh` and PatternType 2 shadings: axial/radial gradients, type-1 function shadings
-sampled into a 32x32 image (Type 0 sampled or Type 4 calculator functions), and mesh
-shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 64x64
-image, with shading
+sampled into a 64x64 image (Type 0 sampled or Type 4 calculator functions), and mesh
+shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 128x128
+image, with meshes of up to 8192 triangles also retained as explicit-triangle
+`NativeFill::Mesh` metadata for writeback (patch meshes are retained as their
+tessellated triangles), with shading
 matrices, linear and concentric radial `/Extend` bounds, `/BBox` clipping for
 sampled/Type 2/3 shadings and shading patterns, and sampled/stitching functions;
 tiling patterns and PatternType 2 gradient patterns for fills and strokes; Lab, CalGray/CalRGB,
@@ -67,7 +69,7 @@ and resource tables.
 
 ### Writing Coverage
 
-Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines with both fill and stroke paints on failure), metadata and bookmarks. Link areas with URI or internal page targets are written as PDF link annotations; anchor targets are skipped because the PDF writer has no anchor-to-page map. `Element::OptionalContent` content is written inside optional content groups with a default all-on configuration. Groups with non-normal blend modes, isolation, knockout or soft masks are written as Form XObjects with `/Group` transparency attributes and ExtGState blend/mask resources. PatternType 1 tiling pattern fills are written as native `/Pattern` resources with their BBox, steps, matrix, tiling type, optional isolated group and fill alpha. `NativeFill::Pattern` fills are written natively when they are object-relative and clipped, including reflected super-cells; page-relative patterns keep using their approximation children. `NativeFill::Mesh` fills with uniform vertex alpha are written as native Type 4 Gouraud shadings with their background extension and alpha; varying-alpha meshes keep using their approximation children. Page template layers are composed into the written page content because PDF has no generic template page in Fixed IR. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP/GIF are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
+Paths, clipping, images, gradients, transparency groups, text (embedding subsetted TrueType fonts, degrading to glyph outlines with both fill and stroke paints on failure), metadata and bookmarks. Link areas with URI or internal page targets are written as PDF link annotations; anchor targets are skipped because the PDF writer has no anchor-to-page map. `Element::OptionalContent` content is written inside optional content groups with a default all-on configuration. Groups with non-normal blend modes, isolation, knockout or soft masks are written as Form XObjects with `/Group` transparency attributes and ExtGState blend/mask resources. PatternType 1 tiling pattern fills are written as native `/Pattern` resources with their BBox, steps, matrix, tiling type, optional isolated group and fill alpha. `NativeFill::Pattern` fills are written natively when they are object-relative and clipped, including reflected super-cells; page-relative patterns keep using their approximation children. `NativeFill::Mesh` fills with uniform vertex alpha are written as native Type 4 Gouraud shadings, including explicit triangle lists, with their background extension and alpha; varying-alpha meshes keep using their approximation children. Page template layers are composed into the written page content because PDF has no generic template page in Fixed IR. JPEG is embedded as-is with `DCTDecode`, while PNG/JBIG2/BMP/GIF are decoded and embedded with `FlateDecode`. With the `lopdf-pdf` feature, `fill_acroform` and `fill_acroform_with_password` rewrite existing PDFs with updated AcroForm values, regenerated normal appearances for text and choice widgets and generated press states for buttons without appearance states, clearing `/NeedAppearances`; `PdfDocument::fill_form`, `set_form_field_value` and `save_to_bytes` expose the same editing flow on an open document.
 
 ## Known Limitations
 
@@ -83,7 +85,12 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   one tile at the first visible cell), and the wgpu renderer falls back to CPU for tiling
   patterns. ShadingType 1 is sampled at
   64x64 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
-  per sample); mesh shadings (types 4-7) are sampled into a 128x128 image. Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
+  per sample); mesh shadings (types 4-7) are sampled into a 128x128 image, and meshes of
+  at most 8192 triangles also retain an explicit-triangle `NativeFill::Mesh` for writeback.
+  Larger meshes, Type 1 function shadings and mesh shading patterns remain sampled-only.
+  Patch meshes (types 6-7) are preserved as tessellated triangles and written back as Type 4
+  shadings rather than patch shadings.
+  Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
   honor all `/Extend` combinations with circle or ring paths (unbounded regions use a fixed
   large radius); non-extended non-concentric radial shadings use the convex hull of the two
   circles, one-sided non-concentric extensions whose radius decreases use the convex hull of
@@ -177,7 +184,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   soft masks as Form XObjects. Group opacity is still distributed to child alpha.
 - Native tiling pattern output covers `TilingElement` fills with a surrounding clip path and
   object-relative `NativeFill::Pattern` fills with a clip path, including reflected
-  super-cells. Native mesh output covers `NativeFill::Mesh` fills with uniform vertex alpha.
+  super-cells. Native mesh output covers `NativeFill::Mesh` fills with uniform vertex alpha,
+  including explicit triangle lists.
   Unclipped tiling groups, page-relative `NativeFill::Pattern` fills and varying-alpha mesh
   fills are written from their approximation children rather than as native resources.
 - Page labels follow `/PageLabels` number trees (`/Nums` and `/Kids`).
