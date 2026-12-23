@@ -502,6 +502,8 @@ fn writes_soft_mask_group() {
         mask: Some(Arc::new(SoftMask {
             group: Arc::new(mask),
             mode: SoftMaskMode::Alpha,
+            backdrop: None,
+            transfer: None,
         })),
         ..Group::default()
     }));
@@ -560,6 +562,8 @@ fn writes_luminosity_soft_mask_group() {
         mask: Some(Arc::new(SoftMask {
             group: Arc::new(mask),
             mode: SoftMaskMode::Luminosity,
+            backdrop: None,
+            transfer: None,
         })),
         ..Group::default()
     }));
@@ -600,6 +604,79 @@ fn writes_luminosity_soft_mask_group() {
 }
 
 #[test]
+fn writes_luminosity_soft_mask_backdrop_and_transfer() {
+    let mask = Group {
+        isolated: true,
+        children: vec![path_rect(0.0, 0.0, 50.0, 100.0, Rgba::from_rgb(0, 0, 0))],
+        ..Group::default()
+    };
+    let invert = (0..=255).map(|value| 255 - value as u8).collect::<Vec<_>>();
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(Group {
+        children: vec![path_rect(0.0, 0.0, 100.0, 100.0, Rgba::from_rgb(0, 0, 255))],
+        mask: Some(Arc::new(SoftMask {
+            group: Arc::new(mask),
+            mode: SoftMaskMode::Luminosity,
+            backdrop: Some(Rgba::WHITE),
+            transfer: Some(invert.clone()),
+        })),
+        ..Group::default()
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/S /Luminosity"), "{text}");
+    assert!(text.contains("/BC [1 1 1]"), "{text}");
+    assert!(text.contains("/TR "), "{text}");
+    assert!(text.contains("/FunctionType 0"), "{text}");
+    assert!(text.contains("/Size [256]"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mask = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(|element| match element {
+                Element::Group(group) => group.mask.clone(),
+                _ => None,
+            })
+            .expect("soft mask");
+        assert_eq!(mask.backdrop, Some(Rgba::WHITE));
+        assert_eq!(mask.transfer.as_deref(), Some(invert.as_slice()));
+
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let width = usize::from(target.width());
+        let pixels = target.data().as_chunks::<4>().0;
+        let mut left = 0;
+        let mut right = 0;
+        for (index, pixel) in pixels.iter().enumerate() {
+            if pixel[2] > 200 && pixel[0] < 50 && pixel[1] < 50 && pixel[3] > 0 {
+                if index % width < width / 2 {
+                    left += 1;
+                } else {
+                    right += 1;
+                }
+            }
+        }
+        assert!(
+            left > pixels.len() / 4,
+            "inverted white-backdrop mask should keep the black left half"
+        );
+        assert_eq!(
+            right, 0,
+            "inverted white-backdrop mask should hide the right half"
+        );
+    }
+}
+
+#[test]
 fn writes_transformed_soft_mask_group() {
     let mask = Group {
         isolated: true,
@@ -619,6 +696,8 @@ fn writes_transformed_soft_mask_group() {
         mask: Some(Arc::new(SoftMask {
             group: Arc::new(mask),
             mode: SoftMaskMode::Alpha,
+            backdrop: None,
+            transfer: None,
         })),
         ..Group::default()
     }));
@@ -672,6 +751,8 @@ fn writes_soft_mask_group_with_image() {
         mask: Some(Arc::new(SoftMask {
             group: Arc::new(mask),
             mode: SoftMaskMode::Alpha,
+            backdrop: None,
+            transfer: None,
         })),
         ..Group::default()
     }));

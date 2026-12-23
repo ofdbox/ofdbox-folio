@@ -181,6 +181,8 @@ struct MaskGroup<'a> {
     owner_transform: Matrix,
     mask_group: &'a Group,
     mode: SoftMaskMode,
+    backdrop: Option<Rgba>,
+    transfer: Option<Vec<u8>>,
     name: String,
 }
 
@@ -618,10 +620,37 @@ impl Writer {
                 SoftMaskMode::Alpha => "Alpha",
                 SoftMaskMode::Luminosity => "Luminosity",
             };
-            let ext = self.writer.add(
-                format!("<< /Type /ExtGState /SMask << /S /{mode} /G {object} 0 R >> >>")
-                    .into_bytes(),
-            );
+            let mut smask = format!("/S /{mode} /G {object} 0 R");
+            if mask.mode == SoftMaskMode::Luminosity
+                && let Some(backdrop) = mask.backdrop
+            {
+                smask.push_str(&format!(
+                    " /BC [{} {} {}]",
+                    rgb_number(backdrop.r),
+                    rgb_number(backdrop.g),
+                    rgb_number(backdrop.b)
+                ));
+            }
+            if let Some(transfer) = mask
+                .transfer
+                .as_ref()
+                .filter(|table| table.len() == 256)
+                .filter(|table| {
+                    table
+                        .iter()
+                        .enumerate()
+                        .any(|(index, value)| usize::from(*value) != index)
+                })
+            {
+                let function = self.writer.stream(
+                    "/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [256] /BitsPerSample 8 /Encode [0 255] /Decode [0 1] /Filter /FlateDecode",
+                    &deflate(transfer)?,
+                );
+                smask.push_str(&format!(" /TR {function} 0 R"));
+            }
+            let ext = self
+                .writer
+                .add(format!("<< /Type /ExtGState /SMask << {smask} >> >>").into_bytes());
             ext_gstates.push_str(&format!("/{} {ext} 0 R ", mask.name));
         }
         let mut pattern_resources = String::new();
@@ -2353,6 +2382,8 @@ fn collect_mask_group<'a>(
             owner_transform: group.transform,
             mask_group: &mask.group,
             mode: mask.mode,
+            backdrop: mask.backdrop,
+            transfer: mask.transfer.clone(),
             name: String::new(),
         });
         collect_mask_group(&mask.group, visited, output);

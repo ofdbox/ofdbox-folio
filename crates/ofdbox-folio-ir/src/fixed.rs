@@ -275,6 +275,10 @@ pub struct SoftMask {
     pub group: Arc<Group>,
     /// Conversion applied to the rendered group.
     pub mode: SoftMaskMode,
+    /// Opaque backdrop colour for a luminosity mask; `None` means black.
+    pub backdrop: Option<Rgba>,
+    /// Optional 256-entry lookup table applied to derived mask values; `None` means identity.
+    pub transfer: Option<Vec<u8>>,
 }
 
 /// A PatternType 1 tiling pattern cell and its replication parameters.

@@ -6228,6 +6228,10 @@ fn clips_both_extend_non_concentric_radial_shading_to_cone() {
 }
 
 fn soft_mask_document(mode: &str, mask_content: &[u8]) -> Vec<u8> {
+    soft_mask_document_with(mode, mask_content, dictionary! {})
+}
+
+fn soft_mask_document_with(mode: &str, mask_content: &[u8], extra: lopdf::Dictionary) -> Vec<u8> {
     let (mut document, pages_id, pages) = blank_document(1);
     let mask_form_id = document.add_object(Stream::new(
         dictionary! {
@@ -6241,12 +6245,16 @@ fn soft_mask_document(mode: &str, mask_content: &[u8]) -> Vec<u8> {
         },
         mask_content.to_vec(),
     ));
+    let mut smask = dictionary! {
+        "S" => mode,
+        "G" => Object::Reference(mask_form_id)
+    };
+    for (key, value) in extra {
+        smask.set(key, value);
+    }
     let ext_id = document.add_object(dictionary! {
         "Type" => "ExtGState",
-        "SMask" => dictionary! {
-            "S" => mode,
-            "G" => Object::Reference(mask_form_id)
-        }
+        "SMask" => smask
     });
     let content_id = document.add_object(Stream::new(
         dictionary! {},
@@ -6269,7 +6277,10 @@ fn soft_mask_document(mode: &str, mask_content: &[u8]) -> Vec<u8> {
 }
 
 fn render_soft_mask_pixel(mode: &str, mask_content: &[u8], x: usize, y: usize) -> [u8; 3] {
-    let bytes = soft_mask_document(mode, mask_content);
+    render_soft_mask_pixel_from_bytes(soft_mask_document(mode, mask_content), x, y)
+}
+
+fn render_soft_mask_pixel_from_bytes(bytes: Vec<u8>, x: usize, y: usize) -> [u8; 3] {
     let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
     let page = reader.load_page(0).expect("page");
     let mut target = RasterTarget::from_size(page.content.size, 72.0).expect("target");
@@ -6309,6 +6320,34 @@ fn applies_luminosity_soft_masks_to_painted_content() {
     assert!(
         outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
         "paint outside the luminosity mask should be masked out: {outside:?}"
+    );
+}
+
+#[test]
+fn applies_soft_mask_backdrop_and_transfer_function() {
+    let bytes = soft_mask_document_with(
+        "Luminosity",
+        b"0 g 0 0 30 60 re f",
+        dictionary! {
+            "BC" => vec![1.into(), 1.into(), 1.into()],
+            "TR" => dictionary! {
+                "FunctionType" => 2,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![1.into()],
+                "C1" => vec![0.into()],
+                "N" => 1
+            }
+        },
+    );
+    let inside = render_soft_mask_pixel_from_bytes(bytes.clone(), 15, 15);
+    assert!(
+        inside[0] > 200 && inside[1] < 80 && inside[2] < 80,
+        "inverted black content inside the mask should paint red: {inside:?}"
+    );
+    let outside = render_soft_mask_pixel_from_bytes(bytes, 45, 15);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "inverted white backdrop outside the mask should hide the paint: {outside:?}"
     );
 }
 

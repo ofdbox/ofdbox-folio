@@ -6931,23 +6931,57 @@ fn build_soft_mask(
         b"Luminosity" => SoftMaskMode::Luminosity,
         _ => return Err("ExtGState /SMask has an unsupported /S subtype"),
     };
-    if let Some(transfer) = mask.get::<Object<'_>>(b"TR")
-        && !matches!(&transfer, Object::Name(name) if name.as_ref() == b"Identity")
-    {
-        return Err("ExtGState /SMask transfer functions (/TR) are not implemented");
-    }
-    if let Some(backdrop) = mask.get::<Array<'_>>(b"BC") {
-        let values: Vec<f64> = backdrop
-            .iter::<Object<'_>>()
-            .filter_map(|object| match object {
-                Object::Number(number) => Some(number.as_f64()),
-                _ => None,
-            })
-            .collect();
-        if values.iter().any(|value| value.abs() > 1.0e-9) {
-            return Err("non-black ExtGState /SMask backdrops (/BC) are not implemented");
+    let transfer = match mask.get::<Object<'_>>(b"TR") {
+        None => None,
+        Some(Object::Name(name)) if name.as_ref() == b"Identity" => None,
+        Some(Object::Name(_)) => {
+            return Err("ExtGState /SMask has an unsupported /TR name");
         }
-    }
+        Some(object) => {
+            let mut table = Vec::with_capacity(256);
+            for index in 0..256 {
+                let position = f64::from(index) / 255.0;
+                let values = sample_function_at(&object, position)
+                    .ok_or("ExtGState /SMask transfer function (/TR) could not be sampled")?;
+                let value = values
+                    .first()
+                    .copied()
+                    .ok_or("ExtGState /SMask transfer function (/TR) has no output")?
+                    .clamp(0.0, 1.0);
+                table.push((value * 255.0).round() as u8);
+            }
+            if table
+                .iter()
+                .enumerate()
+                .all(|(index, value)| usize::from(*value) == index)
+            {
+                None
+            } else {
+                Some(table)
+            }
+        }
+    };
+    let backdrop = if mode == SoftMaskMode::Luminosity {
+        let values: Vec<f64> = mask
+            .get::<Array<'_>>(b"BC")
+            .map(|backdrop| {
+                backdrop
+                    .iter::<Object<'_>>()
+                    .filter_map(|object| match object {
+                        Object::Number(number) => Some(number.as_f64()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if values.is_empty() {
+            None
+        } else {
+            rgba_from_components(&values).filter(|color| *color != Rgba::BLACK)
+        }
+    } else {
+        None
+    };
     let stream = mask
         .get::<Stream<'_>>(b"G")
         .ok_or("ExtGState /SMask has no /G form XObject")?;
@@ -7032,6 +7066,8 @@ fn build_soft_mask(
             ..Group::default()
         }),
         mode,
+        backdrop,
+        transfer,
     }))
 }
 

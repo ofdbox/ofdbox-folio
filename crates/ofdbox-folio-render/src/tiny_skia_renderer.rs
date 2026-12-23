@@ -699,8 +699,12 @@ impl TinySkiaRenderer {
     ) -> Result<Mask, RenderError> {
         let prepared = PreparedScene::from_commands(mask.commands.clone());
         let mut target = RasterTarget::from_pixels(width, height, 25.4)?;
+        let backdrop = (mask.mode == SoftMaskMode::Luminosity)
+            .then_some(mask.backdrop)
+            .flatten()
+            .map(|color| Rgba::from_rgb(color.r, color.g, color.b));
         let background = self.options.background;
-        self.options.background = Rgba::TRANSPARENT;
+        self.options.background = backdrop.unwrap_or(Rgba::TRANSPARENT);
         let result = self.render_prepared_with(&prepared, &mut target, device, None);
         self.options.background = background;
         result?;
@@ -709,7 +713,11 @@ impl TinySkiaRenderer {
             let coverage = match mask.mode {
                 SoftMaskMode::Alpha => pixel[3],
                 SoftMaskMode::Luminosity => {
-                    let alpha = f64::from(pixel[3]) / 255.0;
+                    let alpha = if backdrop.is_some() {
+                        1.0
+                    } else {
+                        f64::from(pixel[3]) / 255.0
+                    };
                     let luminance = (0.3 * f64::from(pixel[0])
                         + 0.59 * f64::from(pixel[1])
                         + 0.11 * f64::from(pixel[2]))
@@ -718,6 +726,12 @@ impl TinySkiaRenderer {
                     (luminance * 255.0).round().clamp(0.0, 255.0) as u8
                 }
             };
+            let coverage = mask.transfer.as_ref().map_or(coverage, |table| {
+                table
+                    .get(usize::from(coverage))
+                    .copied()
+                    .unwrap_or(coverage)
+            });
             data.push(coverage);
         }
         Mask::from_vec(
@@ -1304,6 +1318,8 @@ mod tests {
             mask: Some(Arc::new(SoftMask {
                 group: Arc::new(mask),
                 mode: SoftMaskMode::Alpha,
+                backdrop: None,
+                transfer: None,
             })),
             children: vec![rect_element(0.0, 0.0, 20.0, 20.0)],
             ..Group::default()
@@ -1325,6 +1341,59 @@ mod tests {
         assert!(
             outside[0] > 200 && outside[1] > 200 && outside[2] > 200,
             "masked-out area should stay white: {outside:?}"
+        );
+    }
+
+    #[test]
+    fn applies_soft_mask_backdrop_and_transfer() {
+        let mut path = Path::new();
+        path.move_to(Point::new(0.0, 0.0));
+        path.line_to(Point::new(10.0, 0.0));
+        path.line_to(Point::new(10.0, 20.0));
+        path.line_to(Point::new(0.0, 20.0));
+        path.close();
+        let black = Element::Path(PathElement {
+            path: Arc::new(path),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(Rgba::from_rgb(0, 0, 0))),
+            stroke: None,
+            rule: FillRule::NonZero,
+        });
+        let mask = Group {
+            isolated: true,
+            children: vec![black],
+            ..Group::default()
+        };
+        let masked = Element::Group(Group {
+            mask: Some(Arc::new(SoftMask {
+                group: Arc::new(mask),
+                mode: SoftMaskMode::Luminosity,
+                backdrop: Some(Rgba::WHITE),
+                transfer: Some((0..=255).map(|value| 255 - value as u8).collect()),
+            })),
+            children: vec![rect_element(0.0, 0.0, 20.0, 20.0)],
+            ..Group::default()
+        });
+        let scene = scene(vec![masked]);
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = TinySkiaRenderer::with_defaults();
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let pixel = |x_mm: f64, y_mm: f64| {
+            let x = (x_mm / 25.4 * 96.0) as usize;
+            let y = (y_mm / 25.4 * 96.0) as usize;
+            let index = (y * width + x) * 4;
+            &target.data()[index..index + 4]
+        };
+        let inside = pixel(5.0, 10.0);
+        assert!(
+            inside[0] > 200 && inside[1] < 40,
+            "inverted black mask content should keep red: {inside:?}"
+        );
+        let outside = pixel(15.0, 10.0);
+        assert!(
+            outside[0] > 200 && outside[1] > 200 && outside[2] > 200,
+            "inverted white backdrop should hide the paint: {outside:?}"
         );
     }
 
