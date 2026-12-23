@@ -4,12 +4,13 @@ use std::io::{Cursor, Read as _};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationElement, AnnotationInfo, BlendMode, Clip, DocumentSource, Element, FillRule,
-    FixedDocument, GradientExtend, GradientStop, Group, ImageAsset, ImageEffect, ImageElement,
-    ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata,
-    NativeFill, OptionalContentElement, Page, PageInfo, Paint, Path, PathElement, PatternFill,
-    PatternReflect, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation,
-    Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
+    AnnotationElement, AnnotationInfo, Attachment, AttachmentId, AttachmentInfo, BlendMode, Clip,
+    DateTime, DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop,
+    Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea,
+    LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentElement, Page,
+    PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient,
+    RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode,
+    TemplateId, TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -1650,6 +1651,72 @@ fn reads_attachments() {
         .load_attachment(attachments[0].id)
         .expect("attachment");
     assert_eq!(&data[..], b"hello");
+}
+
+#[test]
+fn writes_attachments() {
+    let created = DateTime {
+        year: 2026,
+        month: 1,
+        day: 1,
+        hour: 12,
+        minute: 0,
+        second: 0,
+        utc_offset_minutes: 480,
+    };
+    let mut document = fixed(scene());
+    document.attachments.push(Attachment {
+        info: AttachmentInfo {
+            id: AttachmentId::new(1),
+            name: "说明.txt".to_owned(),
+            format: Some("text/plain".to_owned()),
+            size: 5,
+            created: Some(created),
+        },
+        bytes: Arc::from(&b"hello"[..]),
+    });
+    document.attachments.push(Attachment {
+        info: AttachmentInfo {
+            id: AttachmentId::new(2),
+            name: "notes.bin".to_owned(),
+            format: None,
+            size: 3,
+            created: None,
+        },
+        bytes: Arc::from(&b"abc"[..]),
+    });
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/EmbeddedFiles"));
+    assert!(text.contains("/Type /EmbeddedFile"));
+    assert!(text.contains("/Type /Filespec"));
+
+    let mut reader = open_reader(pdf, None).expect("open");
+    let attachments = reader.info().attachments.clone();
+    assert_eq!(attachments.len(), 2, "attachments: {attachments:?}");
+    let unicode = attachments
+        .iter()
+        .find(|attachment| attachment.name == "说明.txt")
+        .expect("unicode attachment");
+    assert_eq!(unicode.format.as_deref(), Some("text/plain"));
+    assert_eq!(unicode.size, 5);
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    assert_eq!(unicode.created, Some(created));
+    assert_eq!(
+        &reader.load_attachment(unicode.id).expect("unicode")[..],
+        b"hello"
+    );
+    let binary = attachments
+        .iter()
+        .find(|attachment| attachment.name == "notes.bin")
+        .expect("binary attachment");
+    assert_eq!(binary.format.as_deref(), Some("bin"));
+    assert_eq!(binary.size, 3);
+    assert_eq!(binary.created, None);
+    assert_eq!(
+        &reader.load_attachment(binary.id).expect("binary")[..],
+        b"abc"
+    );
 }
 
 #[test]
