@@ -1804,19 +1804,92 @@ fn native_pattern_group(pattern: PatternFill, opacity: f32, approximation: Rgba)
 }
 
 #[test]
-fn reflective_pattern_falls_back_to_children() {
-    let mut pattern = test_pattern(false, 1.0);
-    pattern.reflect = PatternReflect::Row;
+fn writes_reflective_pattern_fill() {
+    let pattern = PatternFill {
+        children: vec![
+            path_rect(0.0, 0.0, 10.0, 5.0, Rgba::from_rgb(255, 0, 0)),
+            path_rect(0.0, 5.0, 10.0, 5.0, Rgba::from_rgb(0, 0, 255)),
+        ],
+        width: 10.0,
+        height: 10.0,
+        x_step: Some(20.0),
+        y_step: Some(15.0),
+        reflect: PatternReflect::Row,
+        relative_to_page: false,
+        transform: Some(Matrix::translate(5.0, 5.0)),
+        alpha: 1.0,
+    };
     let mut scene = scene();
     scene.root.children.push(native_pattern_group(
         pattern,
         1.0,
-        Rgba::from_rgb(0, 255, 0),
+        Rgba::from_rgb(255, 0, 255),
     ));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
-    assert!(!text.contains("/PatternType 1"));
-    assert!(!text.contains("/Pattern <<"));
+    assert!(text.contains("/PatternType 1"));
+    assert!(text.contains("/BBox [0 0 10 25]"));
+    assert!(text.contains("/XStep 20"));
+    assert!(text.contains("/YStep 30"));
+    assert!(text.contains("/Matrix [1 0 0 1 5 5]"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, width, height) = render_pdf(pdf);
+        let at = |x: f64, y: f64| {
+            let px = (x / 100.0 * width as f64) as usize;
+            let py = (y / 100.0 * height as f64) as usize;
+            let index = (py * width + px) * 4;
+            [
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            ]
+        };
+        let normal_red = at(10.0, 7.5);
+        let normal_blue = at(10.0, 12.5);
+        let gap = at(10.0, 17.5);
+        let mirrored_blue = at(10.0, 22.5);
+        let mirrored_red = at(10.0, 27.5);
+        assert!(
+            normal_red[0] > 200 && normal_red[1] < 80 && normal_red[2] < 80,
+            "normal row top half: {normal_red:?}"
+        );
+        assert!(
+            normal_blue[2] > 200 && normal_blue[0] < 80 && normal_blue[1] < 80,
+            "normal row bottom half: {normal_blue:?}"
+        );
+        assert!(
+            gap[0] > 240 && gap[1] > 240 && gap[2] > 240,
+            "gap between reflected rows: {gap:?}"
+        );
+        assert!(
+            mirrored_blue[2] > 200 && mirrored_blue[0] < 80 && mirrored_blue[1] < 80,
+            "mirrored row top half: {mirrored_blue:?}"
+        );
+        assert!(
+            mirrored_red[0] > 200 && mirrored_red[1] < 80 && mirrored_red[2] < 80,
+            "mirrored row bottom half: {mirrored_red:?}"
+        );
+    }
+}
+
+#[test]
+fn writes_row_and_column_reflective_pattern() {
+    let mut pattern = test_pattern(false, 1.0);
+    pattern.reflect = PatternReflect::RowAndColumn;
+    let mut scene = scene();
+    scene.root.children.push(native_pattern_group(
+        pattern,
+        1.0,
+        Rgba::from_rgb(255, 0, 255),
+    ));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/BBox [0 0 30 25]"));
+    assert!(text.contains("/XStep 40"));
+    assert!(text.contains("/YStep 30"));
 }
 
 #[test]
