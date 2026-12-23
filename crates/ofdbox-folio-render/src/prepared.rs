@@ -45,6 +45,10 @@ pub struct RenderMask {
     pub commands: Vec<RenderCommand>,
     /// How rendered pixels are converted into coverage.
     pub mode: SoftMaskMode,
+    /// Opaque backdrop colour for luminosity masks; `None` means black.
+    pub backdrop: Option<Rgba>,
+    /// Optional 256-entry transfer table; `None` means identity.
+    pub transfer: Option<Vec<u8>>,
 }
 
 /// A tiling pattern cell flattened in pattern space for device-aware expansion.
@@ -978,6 +982,8 @@ fn walk_group_body(group: &Group, transform: Matrix, commands: &mut Vec<RenderCo
         RenderMask {
             commands: mask_commands,
             mode: mask.mode,
+            backdrop: mask.backdrop,
+            transfer: mask.transfer.clone(),
         }
     });
     let clip = group.clip.as_ref().map(|clip| RenderClip {

@@ -903,8 +903,12 @@ impl CpuRenderer {
     ) -> Result<Mask, RenderError> {
         let prepared = PreparedScene::from_commands(mask.commands.clone());
         let mut target = RasterTarget::from_pixels(u32::from(width), u32::from(height), 25.4)?;
+        let backdrop = (mask.mode == SoftMaskMode::Luminosity)
+            .then_some(mask.backdrop)
+            .flatten()
+            .map(|color| Rgba::from_rgb(color.r, color.g, color.b));
         let background = self.options.background;
-        self.options.background = Rgba::TRANSPARENT;
+        self.options.background = backdrop.unwrap_or(Rgba::TRANSPARENT);
         let result = self.render_prepared_with(&prepared, &mut target, device, None);
         self.options.background = background;
         result?;
@@ -913,7 +917,11 @@ impl CpuRenderer {
             let coverage = match mask.mode {
                 SoftMaskMode::Alpha => pixel[3],
                 SoftMaskMode::Luminosity => {
-                    let alpha = f64::from(pixel[3]) / 255.0;
+                    let alpha = if backdrop.is_some() {
+                        1.0
+                    } else {
+                        f64::from(pixel[3]) / 255.0
+                    };
                     let luminance = (0.3 * f64::from(pixel[0])
                         + 0.59 * f64::from(pixel[1])
                         + 0.11 * f64::from(pixel[2]))
@@ -922,6 +930,12 @@ impl CpuRenderer {
                     (luminance * 255.0).round().clamp(0.0, 255.0) as u8
                 }
             };
+            let coverage = mask.transfer.as_ref().map_or(coverage, |table| {
+                table
+                    .get(usize::from(coverage))
+                    .copied()
+                    .unwrap_or(coverage)
+            });
             data.push(coverage);
         }
         Ok(Mask::from_parts(data, width, height))

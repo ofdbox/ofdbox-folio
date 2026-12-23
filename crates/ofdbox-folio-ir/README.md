@@ -32,7 +32,7 @@ The dependency direction never reverses: `ofdbox-folio-ir` has no format depende
 - link areas and template layers (`Page::composed_scene` layers background templates, page content and foreground templates for rendering);
 - annotation elements inside the content tree carry annotation metadata, format-neutral parameters and a local appearance; renderers position the appearance at the annotation rectangle and writers can round-trip it;
 - optional-content elements retain PDF group names and wrap the controlled children; the PDF writer emits OCGs and a default all-on configuration, while formats without optional content flatten the children;
-- group elements carry blend, isolation, knockout and soft-mask state; renderers composite them as a unit, and the PDF writer preserves non-normal blend modes, isolation, knockout and soft masks as Form XObjects (group opacity remains distributed to child alpha).
+- group elements carry blend, isolation, knockout and soft-mask state; soft masks retain optional luminosity `/BC` backdrops and `/TR` transfer lookup tables, renderers composite them as a unit, and the PDF writer preserves non-normal blend modes, isolation, knockout and soft masks as Form XObjects (group opacity remains distributed to child alpha).
 
 The document keeps what pages share (`resources`, `templates`, `outline`, `metadata`, `report`, `engine`), while pages stay independently loadable and cacheable. `FixedDocument` is layout's complete output; `Page` is the reader's unit of loading.
 
