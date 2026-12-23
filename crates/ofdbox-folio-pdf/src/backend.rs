@@ -12,12 +12,12 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationElement, AssetId, BlendMode, Element, FixedDocument, FontAsset, GradientExtend,
-    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea,
-    LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentElement, OutlineItem, Page,
-    Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient,
-    RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
-    apply_image_mask, subset_truetype,
+    AnnotationElement, AssetId, Attachment, BlendMode, DateTime, Element, FixedDocument, FontAsset,
+    GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
+    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentElement,
+    OutlineItem, Page, Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point,
+    RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement,
+    apply_image_effects, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -118,6 +118,9 @@ pub fn write_fixed(document: &FixedDocument, options: &PdfOptions) -> Result<Vec
         producer: Some("OFDBox Folio".to_owned()),
     });
     writer.outlines = outline_tree(&document.outline);
+    for attachment in &document.attachments {
+        writer.add_attachment(attachment.clone());
+    }
     for page in &document.pages {
         writer.add_page(page)?;
     }
@@ -237,6 +240,7 @@ pub struct Writer {
     ocg_objects: HashMap<String, u32>,
     ocg_order: Vec<String>,
     ocg_memberships: HashMap<Vec<String>, u32>,
+    attachments: Vec<Attachment>,
 }
 
 impl Writer {
@@ -255,12 +259,18 @@ impl Writer {
             ocg_objects: HashMap::new(),
             ocg_order: Vec::new(),
             ocg_memberships: HashMap::new(),
+            attachments: Vec::new(),
         }
     }
 
     /// Sets the document metadata.
     pub fn set_metadata(&mut self, metadata: PdfMetadata) {
         self.metadata = metadata;
+    }
+
+    /// Adds an embedded document attachment.
+    pub fn add_attachment(&mut self, attachment: Attachment) {
+        self.attachments.push(attachment);
     }
 
     /// Adds a bookmark; the page index is zero-based.
@@ -806,6 +816,52 @@ impl Writer {
             Some(root)
         };
 
+        let mut attachment_entries = String::new();
+        if !self.attachments.is_empty() {
+            let mut attachments = std::mem::take(&mut self.attachments);
+            attachments.sort_by(|left, right| {
+                left.info
+                    .name
+                    .cmp(&right.info.name)
+                    .then_with(|| left.info.id.cmp(&right.info.id))
+            });
+            let mut used_keys = HashSet::new();
+            for attachment in &attachments {
+                let display_name = &attachment.info.name;
+                let mut tree_key = display_name.clone();
+                let mut suffix = 1;
+                while !used_keys.insert(tree_key.clone()) {
+                    tree_key = format!("{display_name} ({suffix})");
+                    suffix += 1;
+                }
+                let mut params = format!("<< /Size {}", attachment.bytes.len());
+                if let Some(created) = attachment.info.created {
+                    params.push_str(&format!(" /CreationDate ({})", pdf_date(created)));
+                }
+                params.push_str(" >>");
+                let mut dict = format!("/Type /EmbeddedFile /Params {params}");
+                if let Some(format) = attachment
+                    .info
+                    .format
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|format| !format.is_empty())
+                {
+                    dict.push_str(&format!(" /Subtype {}", pdf_name(format)));
+                }
+                dict.push_str(" /Filter /FlateDecode");
+                let stream = self.writer.stream(&dict, &deflate(&attachment.bytes)?);
+                let name = pdf_text_string(display_name);
+                let spec = self.writer.add(
+                    format!(
+                        "<< /Type /Filespec /F {name} /UF {name} /EF << /F {stream} 0 R >> /Params {params} >>"
+                    )
+                    .into_bytes(),
+                );
+                attachment_entries.push_str(&format!("{} {spec} 0 R ", pdf_text_string(&tree_key)));
+            }
+        }
+
         let info_id = self.metadata_info();
         let mut catalog = format!("<< /Type /Catalog /Pages {pages_id} 0 R");
         if let Some(outlines) = outlines_id {
@@ -821,6 +877,12 @@ impl Writer {
                 .join(" ");
             catalog.push_str(&format!(
                 " /OCProperties << /OCGs [{references}] /D << /Name (Default) /Order [{references}] /ON [{references}] /OFF [] >> >>"
+            ));
+        }
+        if !attachment_entries.is_empty() {
+            catalog.push_str(&format!(
+                " /Names << /EmbeddedFiles << /Names [{}] >> >>",
+                attachment_entries.trim_end()
             ));
         }
         catalog.push_str(" >>");
@@ -3317,6 +3379,35 @@ fn pdf_text_string(value: &str) -> String {
         text.push('>');
         text
     }
+}
+
+fn pdf_date(value: DateTime) -> String {
+    let offset = value.utc_offset_minutes;
+    let sign = if offset < 0 { '-' } else { '+' };
+    let absolute = offset.unsigned_abs();
+    format!(
+        "D:{:04}{:02}{:02}{:02}{:02}{:02}{sign}{:02}'{:02}'",
+        value.year,
+        value.month,
+        value.day,
+        value.hour,
+        value.minute,
+        value.second,
+        absolute / 60,
+        absolute % 60,
+    )
+}
+
+fn pdf_name(value: &str) -> String {
+    let mut name = String::from("/");
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("#{byte:02X}"));
+        }
+    }
+    name
 }
 
 fn write_link_annotation(
