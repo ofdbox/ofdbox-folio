@@ -11,6 +11,8 @@ use ofdbox_core::model::document::Document;
 use ofdbox_core::model::ofd::Ofd;
 use ofdbox_core::model::page::Page;
 use ofdbox_core::model::res::Res;
+use ofdbox_core::model::signature::Signature;
+use ofdbox_core::model::signatures::Signatures;
 use ofdbox_core::model_xml;
 use ofdbox_core::store::OfdFile;
 
@@ -147,6 +149,14 @@ impl PackageReader {
         self.parse_with(entry, model_xml::from_bytes::<Attachments>)
     }
 
+    pub(crate) fn parse_signatures(&self, entry: &str) -> Result<Signatures, OfdError> {
+        self.parse_with(entry, model_xml::from_bytes::<Signatures>)
+    }
+
+    pub(crate) fn parse_signature(&self, entry: &str) -> Result<Signature, OfdError> {
+        self.parse_with(entry, model_xml::from_bytes::<Signature>)
+    }
+
     pub(crate) fn parse_page_annot(&self, entry: &str) -> Result<PageAnnot, OfdError> {
         self.parse_with(entry, model_xml::from_bytes::<PageAnnot>)
     }
@@ -232,6 +242,26 @@ impl Ctx {
             Self::child(Rc::clone(&self.reader), &entry),
             entry,
         )))
+    }
+
+    pub(crate) fn load_signatures(&self, loc: &StLoc) -> Result<Rc<Loaded<Signatures>>, OfdError> {
+        let entry = self.resolve(loc)?;
+        let data = self.reader.parse_signatures(entry.as_str())?;
+        Ok(Rc::new(Loaded::new(
+            data,
+            Self::child(Rc::clone(&self.reader), &entry),
+            entry,
+        )))
+    }
+
+    pub(crate) fn load_signature(&self, loc: &StLoc) -> Result<Loaded<Signature>, OfdError> {
+        let entry = self.resolve(loc)?;
+        let data = self.reader.parse_signature(entry.as_str())?;
+        Ok(Loaded::new(
+            data,
+            Self::child(Rc::clone(&self.reader), &entry),
+            entry,
+        ))
     }
 
     pub(crate) fn load_page_annot(&self, loc: &StLoc) -> Result<PageAnnot, OfdError> {

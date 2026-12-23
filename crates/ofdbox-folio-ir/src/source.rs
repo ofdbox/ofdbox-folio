@@ -310,6 +310,13 @@ pub struct SignatureInfo {
     pub doc_mdp_permission: Option<i64>,
     /// FieldMDP transform parameters (`/Reference` TransformMethod `FieldMDP`).
     pub field_mdp: Option<FieldMdpInfo>,
+    /// Format-specific signature attributes, in document order.
+    ///
+    /// PDF signatures leave this empty. OFD signatures expose the attributes that do not
+    /// have format-neutral fields, such as the signature type, provider, references, stamp
+    /// annotations and signed-value location. Keys are namespaced (for example
+    /// `ofd.provider`).
+    pub attributes: Vec<(String, String)>,
 }
 
 /// Field-level signature transform parameters.

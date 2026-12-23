@@ -58,7 +58,7 @@ assert_eq!(Twips::from_pt(12.0), Twips::new(240));
 
 `DocumentSource` is the trait every format adapter implements; the façade owns caching, selection, search and hit-testing on top of it:
 
-- `info()` returns document-level `DocumentInfo`: format, metadata, page count, outline and attachment metadata;
+- `info()` returns document-level `DocumentInfo`: format, metadata, page count, outline and attachment metadata, annotations, signatures and optional-content metadata. Signature fields that are format-specific without a format-neutral slot are exposed in `SignatureInfo::attributes`;
 - `page_info(index)` returns page geometry without loading page content;
 - `load_page(index)` parses and returns one `Page`;
 - `load_attachment(id)` returns attachment bytes;

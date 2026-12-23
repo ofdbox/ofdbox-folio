@@ -150,44 +150,51 @@ fn union(left: Rect, right: Rect) -> Rect {
     Rect::new(x, y, right_edge - x, bottom_edge - y)
 }
 
-fn parse_ofd_date(value: &str) -> Option<DateTime> {
+pub(crate) fn parse_ofd_date(value: &str) -> Option<DateTime> {
     let text = value.trim();
     let bytes = text.as_bytes();
+    if bytes.len() >= 14 && bytes[..14].iter().all(|byte| byte.is_ascii_digit()) {
+        let year = i32::try_from(number_from(text, 0, 4)?).ok()?;
+        let month = number_from(text, 4, 2)?;
+        let day = number_from(text, 6, 2)?;
+        let hour = number_from(text, 8, 2)?;
+        let minute = number_from(text, 10, 2)?;
+        let second = number_from(text, 12, 2)?;
+        return checked_datetime(year, month, day, hour, minute, second);
+    }
     if bytes.len() < 10 {
         return None;
     }
-    let number = |start: usize, length: usize| -> Option<u32> {
-        if start + length > bytes.len() {
-            return None;
-        }
-        let mut value = 0_u32;
-        for &byte in &bytes[start..start + length] {
-            if !byte.is_ascii_digit() {
-                return None;
-            }
-            value = value * 10 + u32::from(byte - b'0');
-        }
-        Some(value)
-    };
     if !matches!(bytes[4], b'-' | b'/') || !matches!(bytes[7], b'-' | b'/') {
         return None;
     }
-    let year = i32::try_from(number(0, 4)?).ok()?;
-    let month = u8::try_from(number(5, 2)?).ok()?;
-    let day = u8::try_from(number(8, 2)?).ok()?;
+    let year = i32::try_from(number_from(text, 0, 4)?).ok()?;
+    let month = number_from(text, 5, 2)?;
+    let day = number_from(text, 8, 2)?;
     let time = text
         .get(10..)
         .map(|value| value.trim_start_matches([' ', 'T']))
         .unwrap_or_default();
     let (hour, minute, second) = if time.len() >= 8 && matches!(time.as_bytes()[2], b':') {
         (
-            u8::try_from(number_from(time, 0, 2)?).ok()?,
-            u8::try_from(number_from(time, 3, 2)?).ok()?,
-            u8::try_from(number_from(time, 6, 2)?).ok()?,
+            number_from(time, 0, 2)?,
+            number_from(time, 3, 2)?,
+            number_from(time, 6, 2)?,
         )
     } else {
         (0, 0, 0)
     };
+    checked_datetime(year, month, day, hour, minute, second)
+}
+
+fn checked_datetime(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<DateTime> {
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
@@ -198,11 +205,11 @@ fn parse_ofd_date(value: &str) -> Option<DateTime> {
     }
     Some(DateTime {
         year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
+        month: u8::try_from(month).ok()?,
+        day: u8::try_from(day).ok()?,
+        hour: u8::try_from(hour).ok()?,
+        minute: u8::try_from(minute).ok()?,
+        second: u8::try_from(second).ok()?,
         utc_offset_minutes: 0,
     })
 }
