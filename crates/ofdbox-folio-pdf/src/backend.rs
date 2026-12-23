@@ -16,8 +16,8 @@ use ofdbox_folio_ir::{
     GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea,
     LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentElement, OutlineItem, Page,
     Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient,
-    RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_mask,
-    subset_truetype,
+    RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
+    apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -1229,14 +1229,18 @@ impl Writer {
         // A JPEG with a mask cannot take the DCTDecode passthrough or the mask would be lost; decode it and write an SMask instead. CMYK JPEGs are also decoded here because not every PDF consumer applies Adobe's inverted CMYK convention consistently.
         if format == ImageFormat::Jpeg
             && image.mask.is_none()
+            && image.effects.is_empty()
             && jpeg_components(&image.encoded) != Some(4)
         {
             return self.embed_jpeg(image, name);
         }
-        if format == ImageFormat::Jpeg2000 && image.mask.is_none() {
+        if format == ImageFormat::Jpeg2000 && image.mask.is_none() && image.effects.is_empty() {
             return self.embed_jpeg2000(image, name);
         }
-        let decoded = decode_rgba(image, self.options.max_image_pixels)?;
+        let mut decoded = decode_rgba(image, self.options.max_image_pixels)?;
+        if !image.effects.is_empty() {
+            apply_image_effects(&mut decoded.rgba, &image.effects);
+        }
         let mut rgb = Vec::with_capacity(decoded.rgba.len() / 4 * 3);
         let mut alpha = Vec::with_capacity(decoded.rgba.len() / 4);
         let mut has_alpha = false;
@@ -1363,6 +1367,7 @@ fn decode_rgba(image: &ImageAsset, max_pixels: u64) -> Result<DecodedImage, PdfE
     let mut decoded = match format {
         ImageFormat::Png => decode_png(&image.encoded, max_pixels)?,
         ImageFormat::Jpeg => decode_jpeg(&image.encoded, max_pixels)?,
+        ImageFormat::Jpeg2000 => decode_jpeg2000(&image.encoded, max_pixels)?,
         ImageFormat::Gif => decode_gif(&image.encoded, max_pixels)?,
         ImageFormat::Jbig2 => decode_jbig2(&image.encoded)?,
         ImageFormat::Bmp => decode_bmp(&image.encoded)?,
@@ -1628,6 +1633,79 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, PdfError> {
         height,
         rgba,
     })
+}
+
+fn decode_jpeg2000(data: &[u8], max_pixels: u64) -> Result<DecodedImage, PdfError> {
+    let image = hayro_jpeg2000::Image::new(data, &hayro_jpeg2000::DecodeSettings::default())
+        .map_err(|error| PdfError::Image(error.to_string()))?;
+    let width = image.width();
+    let height = image.height();
+    if width == 0 || height == 0 {
+        return Err(PdfError::Image(
+            "JPEG 2000 image has empty dimensions".to_owned(),
+        ));
+    }
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(PdfError::Image(
+            "image pixel count exceeds the limit".to_owned(),
+        ));
+    }
+    let channels = usize::from(image.color_space().num_channels());
+    let has_alpha = image.has_alpha();
+    let samples = {
+        let mut context = hayro_jpeg2000::DecoderContext::default();
+        image
+            .decode(&mut context)
+            .map_err(|error| PdfError::Image(error.to_string()))?
+            .data_u8()
+    };
+    let rgba = jpeg2000_to_rgba(&samples, channels, has_alpha);
+    if rgba.len() != width as usize * height as usize * 4 {
+        return Err(PdfError::Image(
+            "JPEG 2000 image has an unsupported channel layout".to_owned(),
+        ));
+    }
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
+fn jpeg2000_to_rgba(samples: &[u8], channels: usize, has_alpha: bool) -> Vec<u8> {
+    if channels == 0 || !samples.chunks_exact(channels).remainder().is_empty() {
+        return Vec::new();
+    }
+    let color_channels = channels.saturating_sub(usize::from(has_alpha));
+    let mut rgba = Vec::with_capacity(samples.len() / channels * 4);
+    for pixel in samples.chunks_exact(channels) {
+        let alpha = if has_alpha {
+            pixel[color_channels]
+        } else {
+            255
+        };
+        let (red, green, blue) = match color_channels {
+            1 => {
+                let value = pixel[0];
+                (value, value, value)
+            }
+            3 => (pixel[0], pixel[1], pixel[2]),
+            4 => {
+                let c = u16::from(pixel[0]);
+                let m = u16::from(pixel[1]);
+                let y = u16::from(pixel[2]);
+                let k = u16::from(pixel[3]);
+                (
+                    ((255 - c) * (255 - k) / 255) as u8,
+                    ((255 - m) * (255 - k) / 255) as u8,
+                    ((255 - y) * (255 - k) / 255) as u8,
+                )
+            }
+            _ => return Vec::new(),
+        };
+        rgba.extend_from_slice(&[red, green, blue, alpha]);
+    }
+    rgba
 }
 
 fn decode_tiff(data: &[u8], max_pixels: u64) -> Result<DecodedImage, PdfError> {

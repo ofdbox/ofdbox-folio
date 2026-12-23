@@ -21,7 +21,7 @@ jpeg-decoder.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 justbig2.workspace = true
-hayro-jpeg2000 = { workspace = true, optional = true }
+hayro-jpeg2000.workspace = true
 kurbo.workspace = true
 lopdf = { workspace = true, optional = true }
 png.workspace = true
@@ -36,7 +36,7 @@ memmap2 = { workspace = true, optional = true }
 default = ["hayro-syntax"]
 # The reader built on `lopdf`; opt in when the hayro reader is not wanted.
 lopdf-pdf = ["dep:lopdf"]
-hayro-syntax = ["dep:hayro-syntax", "dep:self_cell", "dep:memmap2", "dep:hayro-jpeg2000"]
+hayro-syntax = ["dep:hayro-syntax", "dep:self_cell", "dep:memmap2"]
 
 [dev-dependencies]
 flate2.workspace = true
