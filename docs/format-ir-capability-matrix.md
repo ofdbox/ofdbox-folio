@@ -31,7 +31,7 @@ once when opened.
 | `TemplateLayer` | Yes: referenced template pages become `Page.templates`, and the writer emits `TemplatePage` entries | Partial: Form XObjects render into page content but are not exposed as template layers; `Page.templates` are composed into the written page content | Partial: layouts and masters are resolved into slide content, not template layers | N/A |
 | `TilingElement` / pattern fills | Yes: native `Pattern` read and write | Partial: PatternType 1 is expanded into `TilingElement`; the writer does not emit native patterns | Partial: preset pattern fills are approximated by a blended solid colour | N/A |
 | `NativeFill::Mesh` / mesh fills | Yes: native mesh read and write | Partial: mesh shadings are sampled into images on read | No | N/A |
-| Blend modes, soft masks, knockout and isolated groups | Partial: OFD has no equivalent group state; the writer distributes group opacity to child alpha | Yes (read/render): parsed into Fixed IR, CPU and tiny-skia render them, wgpu falls back to CPU; the writer preserves constant alpha but not the full group state | Partial: shape fill and line transparency; full group state is not modelled | N/A |
+| Blend modes, soft masks, knockout and isolated groups | Partial: OFD has no equivalent group state; the writer distributes group opacity to child alpha | Yes (read/render/write): parsed into Fixed IR, CPU and tiny-skia render them, wgpu falls back to CPU. The PDF writer emits non-normal blend modes, isolated groups, knockout groups and soft masks as Form XObjects with transparency `/Group` attributes and ExtGState resources; group opacity is still distributed to child alpha | Partial: shape fill and line transparency; full group state is not modelled | N/A |
 | `AnnotationInfo` | Partial: page annotations are `Element::Annotation` values with metadata, parameters and local appearance; renderers, PDF export and OFD writeback use them, but annotation actions are not retained and `DocumentInfo` omits parameters | Yes (read): metadata, appearance selection, link areas and widget drawing; link areas with URI or internal-page targets are written back, while anchor targets are skipped | No | No |
 | Form fields | N/A: OFD has no AcroForm equivalent | Yes (read): field metadata and widget appearances; existing-PDF writeback through `fill_acroform` with `lopdf-pdf`; Fixed IR writer does not create forms | No | No |
 | Signatures | Partial: `DocumentInfo.signatures` exposes signature ID, provider, type, method, signing time, references, stamp annotations, seal location and `SignedValue` bytes; format-specific fields use `SignatureInfo::attributes`. Rewriting the package invalidates signatures, so writeback is not implemented | Partial: metadata, CMS digest checks, RSA/ECDSA P-256 CMS and certificate-chain checks, and embedded DSS CRL/OCSP checks; general signing and writeback are not implemented | No | No |
@@ -49,7 +49,7 @@ prioritized format/IR items to the current code.
 | P1: OFD template layers | Preserved by the reader as `Page.templates`, composed by `Page::composed_scene`, and written back as OFD template pages; nested references are flattened inside the referenced template scene |
 | P1: OFD annotations, forms and signatures | Annotation metadata, parameters and local appearance round-trip as `Element::Annotation`; OFD signature metadata is exposed through `DocumentInfo.signatures` and `SignatureInfo::attributes`. Annotation actions, the `DocumentInfo` annotation-parameter view and signature writeback remain open; OFD forms are not represented |
 | P1: optional content group metadata and visibility | PDF visible content-to-group membership is retained as `Element::OptionalContent`, and the writer emits OCGs with a default all-on configuration. Hidden content, locked state and alternate configurations are not round-tripped; OFD has no OCG equivalent |
-| P1: transparency group attributes | PDF read and CPU/tiny-skia rendering are covered; complete PDF writeback and other formats are open |
+| P1: transparency group attributes | PDF read/render and writeback for non-normal blend modes, isolation, knockout and soft masks are covered; group opacity remains distributed to child alpha and OFD has no equivalent group state |
 | P2: PDF tiling/mesh native IR and cross-format `NativeFill` | PDF tiling is represented as an expanded `TilingElement`; mesh shadings are sampled; native pattern/mesh writing is open |
 | P2: PPTX pattern fills | Approximated by a blended solid colour; the preset cell geometry is not drawn yet |
 | P3: PPTX effects, charts and tables | Charts and tables are typeset; shape inner shadows, glows, reflections and soft edges are approximated with composed layers; text glows are approximated as a zero-offset shadow and other text effects are not drawn; pattern fills are approximated by a blended solid colour; tables other than the built-in Medium Style 2 - Accent 1 use a plain grid |
@@ -68,12 +68,14 @@ roundtrip test for metadata, parameters and appearance, reader tests for annotat
 PageID fallback, and renderer/PDF tests for annotation appearance placement. OFD signature coverage
 adds a reader test for the signature index, provider, references, stamp annotations and
 `SignedValue` bytes. Optional content adds PDF writer/reader tests for single-group and membership
-content, visibility toggling, and OFD flattening of optional content.
+content, visibility toggling, and OFD flattening of optional content. Transparency coverage adds
+PDF writer/reader tests for non-normal blend modes, isolated and knockout groups, nested Form
+XObject bounds, and alpha/luminosity soft masks.
 
 There is no in-repo corpus fixture for a third-party OFD template, annotation actions, a
 third-party signed OFD package, hidden OCG content, a native PDF tiling pattern written by the PDF
-writer, or writeback of PDF transparency groups. Those remain candidates for the next round of
-regression fixtures.
+writer, or a third-party soft-masked PDF. Those remain candidates for the next round of regression
+fixtures.
 
 ## Verification
 

@@ -12,11 +12,11 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationElement, AssetId, Element, FixedDocument, FontAsset, GradientExtend, GradientStop,
-    Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix,
-    OptionalContentElement, OutlineItem, Page, Paint, Path, PathElement, PathSegment, Point,
-    RadialGradient, RadialShading, Rgba, Scene, StrokeStyle, TextElement, apply_image_mask,
-    subset_truetype,
+    AnnotationElement, AssetId, BlendMode, Element, FixedDocument, FontAsset, GradientExtend,
+    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea,
+    LinkTarget, Matrix, OptionalContentElement, OutlineItem, Page, Paint, Path, PathElement,
+    PathSegment, Point, RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode,
+    StrokeStyle, TextElement, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -142,6 +142,41 @@ struct PdfPage {
     content: u32,
     resources: String,
     links: Vec<LinkArea>,
+}
+
+/// A group that must be written as a Form XObject to preserve its transparency-group state.
+struct FormGroup<'a> {
+    group: &'a Group,
+    inherited_opacity: f32,
+    name: String,
+}
+
+/// A soft-mask group that needs its own Form XObject and ExtGState.
+///
+/// The mask group is defined in the masked group's local space; `owner_transform` maps it
+/// into the parent space where the soft-mask form is painted.
+struct MaskGroup<'a> {
+    owner_key: usize,
+    owner_transform: Matrix,
+    mask_group: &'a Group,
+    mode: SoftMaskMode,
+    name: String,
+}
+
+/// The page-level name and ExtGState resources used to paint a form group.
+struct FormUse {
+    name: String,
+    blend: Option<String>,
+    mask: Option<String>,
+}
+
+/// Form XObject content built before the page resource dictionary is finalised.
+struct BuiltForm {
+    name: String,
+    content: Vec<u8>,
+    bounds: Rect,
+    isolated: bool,
+    knockout: bool,
 }
 
 /// How many PDF points one millimeter equals.
@@ -329,13 +364,26 @@ impl Writer {
             alphas.insert(alpha, name);
         }
 
+        let mut collected_blends = HashSet::new();
+        collect_blend_modes(&scene.root, &mut collected_blends);
+        let mut ordered_blends = collected_blends.into_iter().collect::<Vec<_>>();
+        ordered_blends.sort_by_key(|mode| blend_mode_name(*mode).unwrap_or(""));
+        let mut blends = HashMap::new();
+        for (index, mode) in ordered_blends.into_iter().enumerate() {
+            let Some(name) = blend_mode_name(mode) else {
+                continue;
+            };
+            let resource = format!("BM{}", index + 1);
+            let object = self
+                .writer
+                .add(format!("<< /Type /ExtGState /BM /{name} >>").into_bytes());
+            ext_gstates.push_str(&format!("/{resource} {object} 0 R "));
+            blends.insert(mode, resource);
+        }
+
         let mut optional_memberships = BTreeSet::new();
         let mut optional_names = BTreeSet::new();
-        collect_optional_content_children(
-            &scene.root.children,
-            &mut optional_memberships,
-            &mut optional_names,
-        );
+        collect_optional_content_group(&scene.root, &mut optional_memberships, &mut optional_names);
         for name in &optional_names {
             self.ensure_ocg(name);
         }
@@ -353,6 +401,137 @@ impl Writer {
             let name = format!("OC{index}");
             optional_properties.push_str(&format!("/{name} {object} 0 R "));
             optional_content.insert(groups, name);
+        }
+
+        let mut form_groups = Vec::new();
+        collect_form_groups(&scene.root, &mut form_groups);
+        let mut masks = Vec::new();
+        collect_masks(&scene.root, &mut masks);
+        let form_keys = form_groups
+            .iter()
+            .map(|form| group_key(form.group))
+            .collect::<HashSet<_>>();
+        masks.retain(|mask| form_keys.contains(&group_key(mask.mask_group)));
+        for (index, form) in form_groups.iter_mut().enumerate() {
+            form.name = format!("Fm{index}");
+        }
+        for (index, mask) in masks.iter_mut().enumerate() {
+            mask.name = format!("SM{index}");
+        }
+        let mask_names = masks
+            .iter()
+            .map(|mask| (mask.owner_key, mask.name.clone()))
+            .collect::<HashMap<_, _>>();
+        let forms = form_groups
+            .iter()
+            .map(|form| {
+                let key = group_key(form.group);
+                let blend = (form.group.blend != BlendMode::Normal)
+                    .then(|| blends.get(&form.group.blend).cloned())
+                    .flatten();
+                let mask = mask_names.get(&key).cloned();
+                (
+                    key,
+                    FormUse {
+                        name: form.name.clone(),
+                        blend,
+                        mask,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let mut built_forms = Vec::with_capacity(form_groups.len());
+        for form in &form_groups {
+            let mut builder = ContentBuilder::new(
+                &images,
+                &gradients,
+                &fonts,
+                &alphas,
+                &blends,
+                &optional_content,
+                &forms,
+            );
+            builder.group_contents(form.group, form.inherited_opacity, false);
+            let content = builder.into_bytes();
+            let bounds = group_element_bounds(form.group)
+                .map(|bounds| expand_rect(bounds, 1.0))
+                .unwrap_or_else(|| {
+                    Rect::new(
+                        0.0,
+                        0.0,
+                        scene.size.width.max(1.0),
+                        scene.size.height.max(1.0),
+                    )
+                });
+            built_forms.push(BuiltForm {
+                name: form.name.clone(),
+                content,
+                bounds,
+                isolated: form.group.isolated,
+                knockout: form.group.knockout,
+            });
+        }
+        for mask in &masks {
+            let Some(mask_form) = forms.get(&group_key(mask.mask_group)) else {
+                continue;
+            };
+            // Soft masks are defined in the masked group's local space. The SMask form is
+            // painted in the parent space, so apply the owner transform before invoking the
+            // mask group form.
+            let mut builder = ContentBuilder::new(
+                &images,
+                &gradients,
+                &fonts,
+                &alphas,
+                &blends,
+                &optional_content,
+                &forms,
+            );
+            builder.raw("q\n");
+            builder.matrix(mask.owner_transform);
+            builder.form_invocation(mask_form);
+            builder.raw("Q\n");
+            let content = builder.into_bytes();
+            let bounds = group_element_bounds(mask.mask_group)
+                .map(|bounds| mask.owner_transform.transform_rect(bounds))
+                .map(|bounds| expand_rect(bounds, 1.0))
+                .unwrap_or_else(|| {
+                    Rect::new(
+                        0.0,
+                        0.0,
+                        scene.size.width.max(1.0),
+                        scene.size.height.max(1.0),
+                    )
+                });
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /FormType 1 /BBox [{} {} {} {}] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Filter /FlateDecode",
+                number(bounds.x),
+                number(bounds.y),
+                number(bounds.right()),
+                number(bounds.bottom()),
+            );
+            let object = self.writer.stream(&dict, &deflate(&content)?);
+            let mode = match mask.mode {
+                SoftMaskMode::Alpha => "Alpha",
+                SoftMaskMode::Luminosity => "Luminosity",
+            };
+            let ext = self.writer.add(
+                format!("<< /Type /ExtGState /SMask << /S /{mode} /G {object} 0 R >> >>")
+                    .into_bytes(),
+            );
+            ext_gstates.push_str(&format!("/{} {ext} 0 R ", mask.name));
+        }
+        for form in &built_forms {
+            let group = transparency_group_entry(form.isolated, form.knockout);
+            let dict = format!(
+                "/Type /XObject /Subtype /Form /FormType 1 /BBox [{} {} {} {}] {group} /Filter /FlateDecode",
+                number(form.bounds.x),
+                number(form.bounds.y),
+                number(form.bounds.right()),
+                number(form.bounds.bottom()),
+            );
+            let object = self.writer.stream(&dict, &deflate(&form.content)?);
+            xobjects.push_str(&format!("/{} {object} 0 R ", form.name));
         }
 
         let mut resources = Vec::new();
@@ -376,8 +555,15 @@ impl Writer {
         }
         let resources = resources.join(" ");
 
-        let mut content =
-            ContentBuilder::new(&images, &gradients, &fonts, &alphas, &optional_content);
+        let mut content = ContentBuilder::new(
+            &images,
+            &gradients,
+            &fonts,
+            &alphas,
+            &blends,
+            &optional_content,
+            &forms,
+        );
         content.raw(&format!("q\n{scale} 0 0 -{scale} 0 {height} cm\n"));
         content.group(&scene.root, 1.0);
         content.raw("Q\n");
@@ -1325,6 +1511,9 @@ fn detect_format(data: &[u8]) -> Option<ImageFormat> {
 
 fn collect_images(group: &Group, images: &mut HashMap<AssetId, Arc<ImageAsset>>) {
     collect_images_children(&group.children, images);
+    if let Some(mask) = &group.mask {
+        collect_images(&mask.group, images);
+    }
 }
 
 fn collect_images_children(children: &[Element], images: &mut HashMap<AssetId, Arc<ImageAsset>>) {
@@ -1354,6 +1543,9 @@ fn collect_fonts(
     glyphs: &mut HashMap<AssetId, HashSet<u16>>,
 ) {
     collect_fonts_children(&group.children, fonts, glyphs);
+    if let Some(mask) = &group.mask {
+        collect_fonts(&mask.group, fonts, glyphs);
+    }
 }
 
 fn collect_fonts_children(
@@ -1390,6 +1582,9 @@ fn collect_fonts_children(
 fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
     let opacity = inherited * group.opacity.clamp(0.0, 1.0);
     collect_alphas_children(&group.children, opacity, alphas);
+    if let Some(mask) = &group.mask {
+        collect_alphas(&mask.group, 1.0, alphas);
+    }
 }
 
 fn collect_alphas_children(children: &[Element], opacity: f32, alphas: &mut HashSet<u8>) {
@@ -1428,6 +1623,9 @@ fn collect_alphas_children(children: &[Element], opacity: f32, alphas: &mut Hash
 
 fn collect_gradients(group: &Group, gradients: &mut HashMap<String, Paint>) {
     collect_gradients_children(&group.children, gradients);
+    if let Some(mask) = &group.mask {
+        collect_gradients(&mask.group, gradients);
+    }
 }
 
 fn collect_gradients_children(children: &[Element], gradients: &mut HashMap<String, Paint>) {
@@ -1455,6 +1653,17 @@ fn collect_gradients_children(children: &[Element], gradients: &mut HashMap<Stri
     }
 }
 
+fn collect_optional_content_group(
+    group: &Group,
+    memberships: &mut BTreeSet<Vec<String>>,
+    names: &mut BTreeSet<String>,
+) {
+    if let Some(mask) = &group.mask {
+        collect_optional_content_group(&mask.group, memberships, names);
+    }
+    collect_optional_content_children(&group.children, memberships, names);
+}
+
 fn collect_optional_content_children(
     children: &[Element],
     memberships: &mut BTreeSet<Vec<String>>,
@@ -1463,14 +1672,10 @@ fn collect_optional_content_children(
     for element in children {
         match element {
             Element::Group(group) => {
-                collect_optional_content_children(&group.children, memberships, names);
+                collect_optional_content_group(group, memberships, names);
             }
             Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
-                collect_optional_content_children(
-                    &annotation.appearance.children,
-                    memberships,
-                    names,
-                );
+                collect_optional_content_group(&annotation.appearance, memberships, names);
             }
             Element::OptionalContent(optional) => {
                 if !optional.groups.is_empty() {
@@ -1484,6 +1689,268 @@ fn collect_optional_content_children(
     }
 }
 
+fn blend_mode_name(mode: BlendMode) -> Option<&'static str> {
+    Some(match mode {
+        BlendMode::Multiply => "Multiply",
+        BlendMode::Screen => "Screen",
+        BlendMode::Overlay => "Overlay",
+        BlendMode::Darken => "Darken",
+        BlendMode::Lighten => "Lighten",
+        BlendMode::ColorDodge => "ColorDodge",
+        BlendMode::ColorBurn => "ColorBurn",
+        BlendMode::HardLight => "HardLight",
+        BlendMode::SoftLight => "SoftLight",
+        BlendMode::Difference => "Difference",
+        BlendMode::Exclusion => "Exclusion",
+        BlendMode::Hue => "Hue",
+        BlendMode::Saturation => "Saturation",
+        BlendMode::Color => "Color",
+        BlendMode::Luminosity => "Luminosity",
+        _ => return None,
+    })
+}
+
+fn collect_blend_modes(group: &Group, modes: &mut HashSet<BlendMode>) {
+    if group.blend != BlendMode::Normal {
+        modes.insert(group.blend);
+    }
+    collect_blend_modes_children(&group.children, modes);
+    if let Some(mask) = &group.mask {
+        collect_blend_modes(&mask.group, modes);
+    }
+}
+
+fn collect_blend_modes_children(children: &[Element], modes: &mut HashSet<BlendMode>) {
+    for element in children {
+        match element {
+            Element::Group(group) => collect_blend_modes(group, modes),
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                collect_blend_modes(&annotation.appearance, modes);
+            }
+            Element::OptionalContent(optional) => {
+                collect_blend_modes_children(&optional.children, modes);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_form_groups<'a>(root: &'a Group, output: &mut Vec<FormGroup<'a>>) {
+    let mut visited = HashSet::new();
+    collect_form_group(root, 1.0, false, &mut visited, output);
+}
+
+fn collect_form_group<'a>(
+    group: &'a Group,
+    inherited_opacity: f32,
+    force: bool,
+    visited: &mut HashSet<usize>,
+    output: &mut Vec<FormGroup<'a>>,
+) {
+    if !visited.insert(group_key(group)) {
+        return;
+    }
+    if force
+        || group.isolated
+        || group.knockout
+        || group.blend != BlendMode::Normal
+        || group.mask.is_some()
+    {
+        output.push(FormGroup {
+            group,
+            inherited_opacity,
+            name: String::new(),
+        });
+    }
+    let child_opacity = inherited_opacity * group.opacity.clamp(0.0, 1.0);
+    for element in &group.children {
+        collect_form_group_element(element, child_opacity, visited, output);
+    }
+    if let Some(mask) = &group.mask {
+        // The mask form invokes the mask group's own form so that the mask group's blend,
+        // isolation and nested mask state are preserved.
+        collect_form_group(&mask.group, 1.0, true, visited, output);
+    }
+}
+
+fn collect_form_group_element<'a>(
+    element: &'a Element,
+    inherited_opacity: f32,
+    visited: &mut HashSet<usize>,
+    output: &mut Vec<FormGroup<'a>>,
+) {
+    match element {
+        Element::Group(group) => {
+            collect_form_group(group, inherited_opacity, false, visited, output);
+        }
+        Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+            collect_form_group(
+                &annotation.appearance,
+                inherited_opacity,
+                false,
+                visited,
+                output,
+            );
+        }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_form_group_element(child, inherited_opacity, visited, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_masks<'a>(root: &'a Group, output: &mut Vec<MaskGroup<'a>>) {
+    let mut visited = HashSet::new();
+    collect_mask_group(root, &mut visited, output);
+}
+
+fn collect_mask_group<'a>(
+    group: &'a Group,
+    visited: &mut HashSet<usize>,
+    output: &mut Vec<MaskGroup<'a>>,
+) {
+    if !visited.insert(group_key(group)) {
+        return;
+    }
+    if let Some(mask) = &group.mask {
+        output.push(MaskGroup {
+            owner_key: group_key(group),
+            owner_transform: group.transform,
+            mask_group: &mask.group,
+            mode: mask.mode,
+            name: String::new(),
+        });
+        collect_mask_group(&mask.group, visited, output);
+    }
+    for element in &group.children {
+        collect_mask_element(element, visited, output);
+    }
+}
+
+fn collect_mask_element<'a>(
+    element: &'a Element,
+    visited: &mut HashSet<usize>,
+    output: &mut Vec<MaskGroup<'a>>,
+) {
+    match element {
+        Element::Group(group) => collect_mask_group(group, visited, output),
+        Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+            collect_mask_group(&annotation.appearance, visited, output);
+        }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_mask_element(child, visited, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn group_key(group: &Group) -> usize {
+    std::ptr::from_ref(group) as usize
+}
+
+fn transparency_group_entry(isolated: bool, knockout: bool) -> String {
+    let mut entry = String::from("/Group << /S /Transparency /CS /DeviceRGB");
+    if isolated {
+        entry.push_str(" /I true");
+    }
+    if knockout {
+        entry.push_str(" /K true");
+    }
+    entry.push_str(" >>");
+    entry
+}
+
+fn element_bounds(element: &Element) -> Option<Rect> {
+    match element {
+        Element::Path(path) => {
+            let mut bounds = path.path.bounds()?;
+            if let Some(stroke) = &path.stroke {
+                bounds = expand_rect(
+                    bounds,
+                    stroke.style.width * 0.5 * stroke.style.miter_limit.max(1.0),
+                );
+            }
+            Some(path.transform.transform_rect(bounds))
+        }
+        Element::Text(text) => {
+            let first = text.run.glyphs.first()?;
+            let mut min_x = first.x;
+            let mut max_x = first.x + first.advance;
+            let mut baseline = first.y;
+            for glyph in text.run.glyphs.iter().skip(1) {
+                min_x = min_x.min(glyph.x);
+                max_x = max_x.max(glyph.x + glyph.advance);
+                baseline = baseline.max(glyph.y);
+            }
+            let height = text.font_size.max(0.1);
+            let mut local = Rect::new(
+                min_x,
+                baseline - height,
+                (max_x - min_x).max(0.1),
+                height * 1.2,
+            );
+            if let Some(stroke) = &text.stroke {
+                local = expand_rect(
+                    local,
+                    stroke.style.width * 0.5 * stroke.style.miter_limit.max(1.0),
+                );
+            }
+            Some(text.transform.transform_rect(local))
+        }
+        Element::Image(image) => {
+            if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
+                return None;
+            }
+            Some(image.transform.transform_rect(image.rect))
+        }
+        Element::Group(group) => group_element_bounds(group),
+        Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+            let rect = annotation.info.rect;
+            let appearance = group_bounds(&annotation.appearance.children)
+                .map(|bounds| annotation.appearance.transform.transform_rect(bounds))
+                .map(|bounds| Matrix::translate(rect.x, rect.y).transform_rect(bounds));
+            Some(match appearance {
+                Some(bounds) => union_rect(rect, bounds),
+                None => rect,
+            })
+        }
+        Element::OptionalContent(optional) => group_bounds(&optional.children),
+        _ => None,
+    }
+}
+
+fn group_element_bounds(group: &Group) -> Option<Rect> {
+    group_bounds(&group.children).map(|bounds| group.transform.transform_rect(bounds))
+}
+
+fn group_bounds(children: &[Element]) -> Option<Rect> {
+    children
+        .iter()
+        .filter_map(element_bounds)
+        .reduce(union_rect)
+}
+
+fn union_rect(left: Rect, right: Rect) -> Rect {
+    let x = left.x.min(right.x);
+    let y = left.y.min(right.y);
+    let right_edge = (left.x + left.width).max(right.x + right.width);
+    let bottom_edge = (left.y + left.height).max(right.y + right.height);
+    Rect::new(x, y, right_edge - x, bottom_edge - y)
+}
+
+fn expand_rect(rect: Rect, amount: f64) -> Rect {
+    Rect::new(
+        rect.x - amount,
+        rect.y - amount,
+        rect.width + amount * 2.0,
+        rect.height + amount * 2.0,
+    )
+}
+
 struct ContentBuilder<'a> {
     content: String,
     current: Point,
@@ -1492,7 +1959,9 @@ struct ContentBuilder<'a> {
     gradients: &'a HashMap<String, ShadingResource>,
     fonts: &'a HashMap<AssetId, FontResource>,
     alphas: &'a HashMap<u8, String>,
+    blends: &'a HashMap<BlendMode, String>,
     optional_content: &'a HashMap<Vec<String>, String>,
+    forms: &'a HashMap<usize, FormUse>,
 }
 
 impl<'a> ContentBuilder<'a> {
@@ -1501,7 +1970,9 @@ impl<'a> ContentBuilder<'a> {
         gradients: &'a HashMap<String, ShadingResource>,
         fonts: &'a HashMap<AssetId, FontResource>,
         alphas: &'a HashMap<u8, String>,
+        blends: &'a HashMap<BlendMode, String>,
         optional_content: &'a HashMap<Vec<String>, String>,
+        forms: &'a HashMap<usize, FormUse>,
     ) -> Self {
         Self {
             content: String::new(),
@@ -1511,7 +1982,9 @@ impl<'a> ContentBuilder<'a> {
             gradients,
             fonts,
             alphas,
+            blends,
             optional_content,
+            forms,
         }
     }
 
@@ -1524,8 +1997,34 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn group(&mut self, group: &Group, inherited: f32) {
+        if let Some(form) = self.forms.get(&group_key(group)) {
+            self.form_invocation(form);
+            return;
+        }
+        self.group_contents(group, inherited, true);
+    }
+
+    fn form_invocation(&mut self, form: &FormUse) {
+        self.raw("q\n");
+        if let Some(blend) = &form.blend {
+            self.raw(&format!("/{blend} gs\n"));
+        }
+        if let Some(mask) = &form.mask {
+            self.raw(&format!("/{mask} gs\n"));
+        }
+        self.raw(&format!("/{} Do\n", form.name));
+        self.raw("Q\n");
+    }
+
+    fn group_contents(&mut self, group: &Group, inherited: f32, apply_blend: bool) {
         let opacity = inherited * group.opacity.clamp(0.0, 1.0);
         self.raw("q\n");
+        if apply_blend
+            && group.blend != BlendMode::Normal
+            && let Some(name) = self.blends.get(&group.blend)
+        {
+            self.raw(&format!("/{name} gs\n"));
+        }
         self.matrix(group.transform);
         if let Some(clip) = &group.clip {
             self.path(&clip.path);
