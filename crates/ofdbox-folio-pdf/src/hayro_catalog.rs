@@ -649,6 +649,7 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         covers_whole_file: false,
         doc_mdp_permission,
         field_mdp,
+        attributes: Vec::new(),
     }
 }
 

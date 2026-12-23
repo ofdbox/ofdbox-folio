@@ -16,6 +16,7 @@ mod image;
 mod lenient;
 mod outline;
 mod package;
+mod signatures;
 mod writer;
 
 use std::cell::RefCell;
@@ -32,7 +33,7 @@ use ofdbox_core::model::page::Page as PageModel;
 use ofdbox_core::store::OfdFile;
 use ofdbox_folio_ir::{
     AttachmentId, DocumentInfo, DocumentSource, FontProvider, Metadata, Page, PageError, PageInfo,
-    Rect, ResourceStore, Rotation, SourceFormat,
+    Rect, ResourceStore, Rotation, SignatureInfo, SourceFormat,
 };
 
 use crate::package::{Ctx, Loaded, PackageReader};
@@ -161,6 +162,10 @@ impl OfdDocument {
         let reader = PackageReader::open(file, &options)?;
         let root = Ctx::root(Rc::clone(&reader));
         let ofd = reader.parse_ofd("OFD.xml")?;
+        let signature_index = ofd
+            .doc_bodies
+            .first()
+            .and_then(|body| body.signatures.clone());
         let doc_root = ofd
             .doc_bodies
             .first()
@@ -173,7 +178,8 @@ impl OfdDocument {
             Ctx::child(Rc::clone(&reader), &document_entry),
             document_entry,
         );
-        Self::from_document(reader, document, options, font_provider)
+        let signatures = signatures::read(&root, signature_index.as_ref());
+        Self::from_document(reader, document, signatures, options, font_provider)
     }
 
     /// Opens an OFD from a file.
@@ -196,6 +202,7 @@ impl OfdDocument {
     fn from_document(
         reader: Rc<PackageReader>,
         document: Loaded<Document>,
+        signatures: Vec<SignatureInfo>,
         options: OfdReadOptions,
         font_provider: Option<Box<dyn FontProvider>>,
     ) -> Result<Self, OfdError> {
@@ -210,7 +217,7 @@ impl OfdDocument {
             outline: outline::build_outline(&document.data, &pages),
             attachments: attachments.info.clone(),
             form_fields: Vec::new(),
-            signatures: Vec::new(),
+            signatures,
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
             annotations,
