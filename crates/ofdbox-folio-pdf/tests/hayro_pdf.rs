@@ -6,11 +6,12 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    BlendMode, DateTime, DiagnosticCode, DocumentSource, Element, ImageElement, LineCap, LineJoin,
-    LinkTarget, Matrix, Paint, PathElement, Rect, Rgba, TextElement, TilingElement,
+    BlendMode, DateTime, DiagnosticCode, DocumentSource, Element, FixedDocument, ImageElement,
+    LineCap, LineJoin, LinkTarget, Matrix, Paint, PathElement, Rect, Rgba, TextElement,
+    TilingElement,
 };
-use ofdbox_folio_pdf::PdfError;
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
+use ofdbox_folio_pdf::{PdfError, PdfOptions, write_fixed};
 use ofdbox_folio_render::{CpuRenderer, RasterTarget};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
@@ -1278,6 +1279,194 @@ fn expands_tiling_patterns_with_step_and_matrix() {
         Some(1),
         "tiled pattern fill must be clipped to the fill path and pattern BBox"
     );
+}
+
+#[test]
+fn writes_tiling_patterns_natively() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let image_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 1,
+            "Height" => 1,
+            "BitsPerComponent" => 8,
+            "ColorSpace" => "DeviceRGB"
+        },
+        vec![255, 0, 0],
+    ));
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 3,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 20,
+            "YStep" => 15,
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 5.into(), 5.into()],
+            "Group" => dictionary! { "S" => "Transparency", "I" => true }
+        },
+        b"q 10 0 0 10 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Pattern cs /P1 scn 0 0 100 100 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Im1" => image_id },
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let original = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_tiling)
+        .expect("original tiling");
+    assert_eq!(original.cell_width, 20.0);
+    assert_eq!(original.cell_height, 15.0);
+    assert_eq!(
+        original.transform,
+        Matrix::new(1.0, 0.0, 0.0, 1.0, 5.0, 5.0)
+    );
+    assert_eq!(original.tiling_type, 3);
+    assert!(original.isolated);
+
+    let mut fixed = FixedDocument::default();
+    let original_red = red_pixels(&page);
+    fixed.pages.push(page);
+    let written = write_fixed(&fixed, &PdfOptions::default()).expect("write");
+    let text = String::from_utf8_lossy(&written);
+    assert!(text.contains("/Type /Pattern"));
+    assert!(text.contains("/PatternType 1"));
+    assert!(text.contains("/Subtype /Image"));
+    assert!(text.contains("/TilingType 3"));
+    assert!(text.contains("/XStep 20"));
+    assert!(text.contains("/YStep 15"));
+    assert!(text.contains("/I true"));
+    assert!(text.contains("/Pattern <<"));
+
+    let mut reopened = HayroPdfDocument::open_bytes(written).expect("reopen");
+    let page = reopened.load_page(0).expect("roundtrip page");
+    let tiling = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_tiling)
+        .expect("roundtrip tiling");
+    assert_eq!(tiling.cell_width, 20.0);
+    assert_eq!(tiling.cell_height, 15.0);
+    assert_eq!(tiling.bbox, Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+    assert_eq!(tiling.tiling_type, 3);
+    assert!(tiling.isolated);
+    assert!((tiling.transform.a - 1.0).abs() < 1.0e-3);
+    assert!(tiling.transform.b.abs() < 1.0e-6);
+    assert!(tiling.transform.c.abs() < 1.0e-6);
+    assert!((tiling.transform.d - 1.0).abs() < 1.0e-3);
+    assert!((tiling.transform.e - 5.0).abs() < 1.0e-3);
+    assert!((tiling.transform.f - 5.0).abs() < 1.0e-3);
+
+    let roundtrip_red = red_pixels(&page);
+    assert!(original_red > 0, "original tiling pattern should paint");
+    assert!(
+        roundtrip_red.abs_diff(original_red) * 20 < original_red,
+        "native pattern roundtrip should paint a similar amount: {original_red} -> {roundtrip_red}"
+    );
+}
+
+fn red_pixels(page: &ofdbox_folio_ir::Page) -> usize {
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    target
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80 && pixel[3] > 0)
+        .count()
+}
+
+#[test]
+fn writes_tiling_pattern_fill_alpha() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "XStep" => 10,
+            "YStep" => 10
+        },
+        b"1 0 0 rg 0 0 10 10 re f".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"q /GS1 gs /Pattern cs /P1 scn 0 0 10 10 re f Q".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ExtGState" => dictionary! { "GS1" => dictionary! { "ca" => 0.5 } },
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+
+    let mut fixed = FixedDocument::default();
+    fixed.pages.push(page);
+    let written = write_fixed(&fixed, &PdfOptions::default()).expect("write");
+    let text = String::from_utf8_lossy(&written);
+    assert!(text.contains("/Type /Pattern"));
+    assert!(text.contains("/ExtGState <<"));
+    assert!(text.contains("/ca 0.5"));
+
+    let mut reopened = HayroPdfDocument::open_bytes(written).expect("reopen");
+    let page = reopened.load_page(0).expect("roundtrip page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    let pixels = target.data().as_chunks::<4>().0;
+    let blended = pixels
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && (80..=180).contains(&pixel[1]))
+        .count();
+    let opaque = pixels
+        .iter()
+        .filter(|pixel| pixel[0] > 200 && pixel[1] < 20 && pixel[2] < 20)
+        .count();
+    assert!(blended > 0, "pattern fill should honor fill alpha");
+    assert_eq!(opaque, 0, "pattern fill should not be fully opaque");
 }
 
 #[test]
