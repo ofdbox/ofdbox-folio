@@ -1327,6 +1327,7 @@ fn decode_rgba(image: &ImageAsset, max_pixels: u64) -> Result<DecodedImage, PdfE
         ImageFormat::Gif => decode_gif(&image.encoded, max_pixels)?,
         ImageFormat::Jbig2 => decode_jbig2(&image.encoded)?,
         ImageFormat::Bmp => decode_bmp(&image.encoded)?,
+        ImageFormat::Tiff => decode_tiff(&image.encoded, max_pixels)?,
         other => {
             return Err(PdfError::Unsupported(format!(
                 "PDF image format: {other:?}"
@@ -1583,6 +1584,80 @@ fn decode_bmp(data: &[u8]) -> Result<DecodedImage, PdfError> {
             rgba.extend_from_slice(&[pixel.r, pixel.g, pixel.b, 255]);
         }
     }
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
+fn decode_tiff(data: &[u8], max_pixels: u64) -> Result<DecodedImage, PdfError> {
+    let mut decoder = tiff::decoder::Decoder::new(Cursor::new(data))
+        .map_err(|error| PdfError::Image(error.to_string()))?;
+    let (width, height) = decoder
+        .dimensions()
+        .map_err(|error| PdfError::Image(error.to_string()))?;
+    if width == 0 || height == 0 {
+        return Err(PdfError::Image("invalid TIFF size".to_owned()));
+    }
+    if u64::from(width) * u64::from(height) > max_pixels {
+        return Err(PdfError::Image(
+            "image pixel count exceeds the limit".to_owned(),
+        ));
+    }
+    let color = decoder
+        .colortype()
+        .map_err(|error| PdfError::Image(error.to_string()))?;
+    let bytes = match decoder
+        .read_image()
+        .map_err(|error| PdfError::Image(error.to_string()))?
+    {
+        tiff::decoder::DecodingResult::U8(bytes) => bytes,
+        _ => {
+            return Err(PdfError::Image("unsupported TIFF pixel depth".to_owned()));
+        }
+    };
+    let rgba = match color {
+        tiff::ColorType::Gray(8) => bytes
+            .iter()
+            .flat_map(|value| [*value, *value, *value, 255])
+            .collect(),
+        tiff::ColorType::GrayA(8) => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
+            .collect(),
+        tiff::ColorType::RGB(8) => bytes
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect(),
+        tiff::ColorType::RGBA(8) => bytes,
+        tiff::ColorType::CMYK(8) => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| {
+                let c = u16::from(pixel[0]);
+                let m = u16::from(pixel[1]);
+                let y = u16::from(pixel[2]);
+                let k = u16::from(pixel[3]);
+                [
+                    (255 - (c + k).min(255)) as u8,
+                    (255 - (m + k).min(255)) as u8,
+                    (255 - (y + k).min(255)) as u8,
+                    255,
+                ]
+            })
+            .collect(),
+        _ => {
+            return Err(PdfError::Image(format!(
+                "unsupported TIFF color type: {color:?}"
+            )));
+        }
+    };
     Ok(DecodedImage {
         width,
         height,
