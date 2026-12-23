@@ -6,10 +6,10 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AnnotationElement, AnnotationInfo, BlendMode, Clip, DocumentSource, Element, FillRule,
     FixedDocument, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
-    LinearGradient, LinkArea, LinkTarget, Matrix, Metadata, NativeFill, OptionalContentElement,
-    Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient,
-    RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode,
-    TemplateId, TemplateLayer, TemplateZOrder,
+    LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
+    OptionalContentElement, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect,
+    Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size,
+    SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -1817,6 +1817,253 @@ fn reflective_pattern_falls_back_to_children() {
     let text = pdf_text(&pdf);
     assert!(!text.contains("/PatternType 1"));
     assert!(!text.contains("/Pattern <<"));
+}
+
+#[test]
+fn writes_native_mesh_fill() {
+    let mesh = test_mesh(
+        vec![
+            mesh_point(0.0, 0.0, Rgba::from_rgb(255, 0, 0)),
+            mesh_point(100.0, 0.0, Rgba::from_rgb(0, 255, 0)),
+            mesh_point(0.0, 100.0, Rgba::from_rgb(0, 0, 255)),
+        ],
+        None,
+        None,
+        false,
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 0, 255)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ShadingType 4"));
+    assert!(text.contains("/BitsPerFlag 8"));
+    assert!(text.contains("/Shading <<"));
+    assert!(!text.contains("/PatternType 1"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, _, _) = render_pdf(pdf);
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(chunks.iter().any(|pixel| pixel[3] > 0));
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|pixel| pixel[0] > 200 && pixel[2] > 200 && pixel[1] < 80 && pixel[3] > 0)
+                .count(),
+            0,
+            "approximation children must not be painted"
+        );
+    }
+}
+
+#[test]
+fn writes_lattice_mesh_fill() {
+    let mesh = test_mesh(
+        vec![
+            mesh_point(0.0, 0.0, Rgba::from_rgb(255, 0, 0)),
+            mesh_point(100.0, 0.0, Rgba::from_rgb(0, 255, 0)),
+            mesh_point(0.0, 100.0, Rgba::from_rgb(0, 0, 255)),
+            mesh_point(100.0, 100.0, Rgba::from_rgb(255, 255, 0)),
+        ],
+        Some(2),
+        None,
+        false,
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 0, 255)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ShadingType 4"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, width, height) = render_pdf(pdf);
+        let index = ((height / 2) * width + width / 2) * 4;
+        let pixel = &pixels[index..index + 4];
+        assert!(
+            pixel[0] > 200 && (80..=180).contains(&pixel[1]) && pixel[2] < 80 && pixel[3] > 0,
+            "lattice mesh center should be orange, got {pixel:?}"
+        );
+    }
+}
+
+#[test]
+fn writes_native_mesh_fill_background() {
+    let mesh = test_mesh(
+        vec![
+            mesh_point(0.0, 0.0, Rgba::from_rgb(255, 0, 0)),
+            mesh_point(100.0, 0.0, Rgba::from_rgb(0, 255, 0)),
+            mesh_point(0.0, 100.0, Rgba::from_rgb(0, 0, 255)),
+        ],
+        None,
+        Some(Rgba::from_rgb(255, 0, 255)),
+        true,
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 255, 255)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ShadingType 4"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, _, _) = render_pdf(pdf);
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(
+            chunks
+                .iter()
+                .any(|pixel| pixel[0] > 200 && pixel[2] > 200 && pixel[1] < 80),
+            "mesh background should paint"
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|pixel| pixel[0] > 240 && pixel[1] > 240 && pixel[2] > 240 && pixel[3] > 0)
+                .count(),
+            0,
+            "approximation children must not be painted"
+        );
+    }
+}
+
+#[test]
+fn writes_native_mesh_fill_alpha() {
+    let mut mesh = test_mesh(
+        vec![
+            mesh_point(0.0, 0.0, Rgba::new(255, 0, 0, 128)),
+            mesh_point(100.0, 0.0, Rgba::new(0, 255, 0, 128)),
+            mesh_point(0.0, 100.0, Rgba::new(0, 0, 255, 128)),
+        ],
+        None,
+        None,
+        false,
+    );
+    mesh.alpha = 0.5;
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 0, 255)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ShadingType 4"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, width, height) = render_pdf(pdf);
+        let index = ((height / 3) * width + width / 3) * 4;
+        let pixel = &pixels[index..index + 4];
+        assert!(
+            pixel[0] > 180
+                && pixel[0] < 240
+                && pixel[1] > 180
+                && pixel[1] < 240
+                && pixel[2] > 180
+                && pixel[2] < 240,
+            "mesh alpha should blend toward the white page background, got {pixel:?}"
+        );
+    }
+}
+
+#[test]
+fn varying_mesh_alpha_falls_back_to_children() {
+    let mesh = test_mesh(
+        vec![
+            mesh_point(0.0, 0.0, Rgba::from_rgb(255, 0, 0)),
+            mesh_point(100.0, 0.0, Rgba::from_rgb(0, 255, 0)),
+            mesh_point(0.0, 100.0, Rgba::new(0, 0, 255, 128)),
+        ],
+        None,
+        None,
+        false,
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 0, 255)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/ShadingType 4"));
+    assert!(!text.contains("/Shading <<"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, _, _) = render_pdf(pdf);
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(
+            chunks
+                .iter()
+                .any(|pixel| pixel[0] > 200 && pixel[2] > 200 && pixel[1] < 80 && pixel[3] > 0),
+            "varying-alpha mesh should use its approximation children"
+        );
+    }
+}
+
+fn mesh_point(x: f64, y: f64, color: Rgba) -> MeshPoint {
+    MeshPoint {
+        position: Point::new(x, y),
+        color,
+    }
+}
+
+fn test_mesh(
+    points: Vec<MeshPoint>,
+    vertices_per_row: Option<usize>,
+    back_color: Option<Rgba>,
+    extend: bool,
+) -> MeshFill {
+    MeshFill {
+        points,
+        vertices_per_row,
+        back_color,
+        extend,
+        alpha: 1.0,
+    }
+}
+
+fn native_mesh_group(mesh: MeshFill, opacity: f32, approximation: Rgba) -> Element {
+    let mut clip = Path::new();
+    clip.move_to(Point::new(0.0, 0.0));
+    clip.line_to(Point::new(100.0, 0.0));
+    clip.line_to(Point::new(100.0, 100.0));
+    clip.line_to(Point::new(0.0, 100.0));
+    clip.close();
+    Element::Group(Group {
+        clip: Some(Arc::new(Clip {
+            path: Arc::new(clip),
+            rule: FillRule::NonZero,
+        })),
+        opacity,
+        native_fill: Some(Arc::new(NativeFill::Mesh(mesh))),
+        children: vec![path_rect(0.0, 0.0, 100.0, 100.0, approximation)],
+        ..Group::default()
+    })
+}
+
+#[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+fn render_pdf(pdf: Vec<u8>) -> (Vec<u8>, usize, usize) {
+    let mut reader = open_reader(pdf, None).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+    let mut renderer = CpuRenderer::with_defaults();
+    renderer
+        .render_scene(&page.content, &mut target)
+        .expect("render");
+    (
+        target.data().to_vec(),
+        usize::from(target.width()),
+        usize::from(target.height()),
+    )
 }
 
 #[test]

@@ -14,9 +14,10 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AnnotationElement, AssetId, BlendMode, Element, FixedDocument, FontAsset, GradientExtend,
     GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea,
-    LinkTarget, Matrix, NativeFill, OptionalContentElement, OutlineItem, Page, Paint, Path,
-    PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
-    Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_mask, subset_truetype,
+    LinkTarget, Matrix, MeshFill, NativeFill, OptionalContentElement, OutlineItem, Page, Paint,
+    Path, PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient,
+    RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_mask,
+    subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -409,6 +410,8 @@ impl Writer {
         collect_masks(&scene.root, &mut masks);
         let mut pattern_groups = Vec::new();
         collect_pattern_groups(&scene.root, &mut pattern_groups);
+        let mut mesh_groups = Vec::new();
+        collect_mesh_groups(&scene.root, &mut mesh_groups);
         let form_keys = form_groups
             .iter()
             .map(|form| group_key(form.group))
@@ -447,6 +450,21 @@ impl Writer {
                 )
             })
             .collect::<HashMap<_, _>>();
+        let mut mesh_shadings = HashMap::new();
+        let mut mesh_index = 0;
+        for group in &mesh_groups {
+            let Some(mesh) = native_mesh_fill(group) else {
+                continue;
+            };
+            let Some((dict, data)) = build_mesh_shading(mesh) else {
+                continue;
+            };
+            let name = format!("Mh{mesh_index}");
+            let object = self.writer.stream(&dict, &deflate(&data)?);
+            shadings.push_str(&format!("/{name} {object} 0 R "));
+            mesh_shadings.insert(group_key(group), name);
+            mesh_index += 1;
+        }
         let content_resources = ContentResources {
             images: &images,
             gradients: &gradients,
@@ -456,6 +474,7 @@ impl Writer {
             optional_content: &optional_content,
             forms: &forms,
             patterns: &patterns,
+            mesh_shadings: &mesh_shadings,
         };
         let mut built_forms = Vec::with_capacity(form_groups.len());
         for form in &form_groups {
@@ -1664,6 +1683,16 @@ fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
     if let Some(pattern) = native_pattern_fill(group) {
         insert_alpha(alphas, opacity * pattern.alpha.clamp(0.0, 1.0));
     }
+    if let Some(mesh) = native_mesh_fill(group) {
+        let opacity = opacity * mesh.alpha.clamp(0.0, 1.0);
+        let point_alpha = f32::from(mesh.points.first().map_or(255, |point| point.color.a)) / 255.0;
+        insert_alpha(alphas, opacity * point_alpha);
+        if mesh.extend
+            && let Some(back) = mesh.back_color
+        {
+            insert_alpha(alphas, opacity * f32::from(back.a) / 255.0);
+        }
+    }
     collect_alphas_children(&group.children, opacity, alphas);
     if let Some(tiling) = &group.tiling {
         collect_alphas_children(&tiling.children, 1.0, alphas);
@@ -2028,6 +2057,59 @@ fn collect_pattern_element<'a>(
     }
 }
 
+fn collect_mesh_groups<'a>(root: &'a Group, output: &mut Vec<&'a Group>) {
+    let mut visited = HashSet::new();
+    collect_mesh_group(root, &mut visited, output);
+}
+
+fn collect_mesh_group<'a>(
+    group: &'a Group,
+    visited: &mut HashSet<usize>,
+    output: &mut Vec<&'a Group>,
+) {
+    if !visited.insert(group_key(group)) {
+        return;
+    }
+    if native_mesh(group).is_some() {
+        output.push(group);
+    }
+    for element in &group.children {
+        collect_mesh_element(element, visited, output);
+    }
+    if let Some(tiling) = &group.tiling {
+        for element in &tiling.children {
+            collect_mesh_element(element, visited, output);
+        }
+    }
+    if let Some(pattern) = native_pattern(group) {
+        for element in &pattern.children {
+            collect_mesh_element(element, visited, output);
+        }
+    }
+    if let Some(mask) = &group.mask {
+        collect_mesh_group(&mask.group, visited, output);
+    }
+}
+
+fn collect_mesh_element<'a>(
+    element: &'a Element,
+    visited: &mut HashSet<usize>,
+    output: &mut Vec<&'a Group>,
+) {
+    match element {
+        Element::Group(group) => collect_mesh_group(group, visited, output),
+        Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+            collect_mesh_group(&annotation.appearance, visited, output);
+        }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_mesh_element(child, visited, output);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn group_key(group: &Group) -> usize {
     std::ptr::from_ref(group) as usize
 }
@@ -2100,6 +2182,122 @@ fn native_pattern_fill(group: &Group) -> Option<&PatternFill> {
         return None;
     }
     Some(pattern)
+}
+
+fn native_mesh(group: &Group) -> Option<&MeshFill> {
+    match group.native_fill.as_deref()? {
+        NativeFill::Mesh(mesh) => Some(mesh),
+        NativeFill::Pattern(_) => None,
+    }
+}
+
+fn mesh_triangles(mesh: &MeshFill) -> Option<Vec<[usize; 3]>> {
+    let count = mesh.points.len();
+    let mut triangles = Vec::new();
+    if let Some(per_row) = mesh.vertices_per_row
+        && per_row >= 2
+        && count >= per_row.saturating_mul(2)
+    {
+        let rows = count / per_row;
+        for row in 0..rows - 1 {
+            for column in 0..per_row - 1 {
+                let a = row * per_row + column;
+                let b = a + 1;
+                let c = a + per_row;
+                let d = c + 1;
+                triangles.push([a, b, d]);
+                triangles.push([a, d, c]);
+            }
+        }
+    } else {
+        if count < 3 {
+            return None;
+        }
+        for index in 1..count - 1 {
+            triangles.push([0, index, index + 1]);
+        }
+    }
+    (!triangles.is_empty()).then_some(triangles)
+}
+
+/// Returns the mesh when a group can be written as a native Gouraud shading.
+///
+/// The OFD mesh approximation and the PDF shading share the same triangle split. Per-vertex
+/// alpha is uniform in OFD meshes; a varying alpha mesh keeps using the approximation children
+/// because a PDF Gouraud shading has no per-vertex alpha channel.
+fn native_mesh_fill(group: &Group) -> Option<&MeshFill> {
+    if group.transform != Matrix::IDENTITY
+        || group.clip.is_none()
+        || group.isolated
+        || group.knockout
+        || group.blend != BlendMode::Normal
+        || group.mask.is_some()
+        || group.shadow.is_some()
+        || group.tiling.is_some()
+    {
+        return None;
+    }
+    let mesh = native_mesh(group)?;
+    if !mesh.alpha.is_finite() {
+        return None;
+    }
+    let first = mesh.points.first()?;
+    if mesh.points.iter().any(|point| {
+        point.color.a != first.color.a
+            || !point.position.x.is_finite()
+            || !point.position.y.is_finite()
+    }) {
+        return None;
+    }
+    mesh_triangles(mesh)?;
+    Some(mesh)
+}
+
+fn build_mesh_shading(mesh: &MeshFill) -> Option<(String, Vec<u8>)> {
+    let triangles = mesh_triangles(mesh)?;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for triangle in &triangles {
+        for index in triangle {
+            let point = mesh.points.get(*index)?;
+            min_x = min_x.min(point.position.x);
+            min_y = min_y.min(point.position.y);
+            max_x = max_x.max(point.position.x);
+            max_y = max_y.max(point.position.y);
+        }
+    }
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()) {
+        return None;
+    }
+    let max_coordinate = f64::from(u32::MAX);
+    let mut data = Vec::new();
+    for triangle in &triangles {
+        for index in triangle {
+            let point = mesh.points.get(*index)?;
+            let x = ((point.position.x - min_x) / width * max_coordinate)
+                .round()
+                .clamp(0.0, max_coordinate) as u32;
+            let y = ((point.position.y - min_y) / height * max_coordinate)
+                .round()
+                .clamp(0.0, max_coordinate) as u32;
+            data.push(0);
+            data.extend_from_slice(&x.to_be_bytes());
+            data.extend_from_slice(&y.to_be_bytes());
+            data.extend_from_slice(&[point.color.r, point.color.g, point.color.b]);
+        }
+    }
+    let dict = format!(
+        "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 32 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [{} {} {} {} 0 1 0 1 0 1] /Filter /FlateDecode",
+        number(min_x),
+        number(max_x),
+        number(min_y),
+        number(max_y),
+    );
+    Some((dict, data))
 }
 
 fn transparency_group_entry(isolated: bool, knockout: bool) -> String {
@@ -2210,6 +2408,7 @@ struct ContentResources<'a> {
     optional_content: &'a HashMap<Vec<String>, String>,
     forms: &'a HashMap<usize, FormUse>,
     patterns: &'a HashMap<usize, String>,
+    mesh_shadings: &'a HashMap<usize, String>,
 }
 
 struct ContentBuilder<'a> {
@@ -2252,6 +2451,12 @@ impl<'a> ContentBuilder<'a> {
             self.pattern_fill(group, name, opacity);
             return;
         }
+        if let Some(mesh) = native_mesh_fill(group)
+            && let Some(name) = self.resources.mesh_shadings.get(&group_key(group))
+        {
+            self.mesh_fill(group, mesh, name, inherited);
+            return;
+        }
         if let Some(form) = self.resources.forms.get(&group_key(group)) {
             self.form_invocation(form);
             return;
@@ -2272,6 +2477,36 @@ impl<'a> ContentBuilder<'a> {
             ofdbox_folio_ir::FillRule::NonZero => self.raw("f\n"),
             ofdbox_folio_ir::FillRule::EvenOdd => self.raw("f*\n"),
         }
+        self.raw("Q\n");
+    }
+
+    fn mesh_fill(&mut self, group: &Group, mesh: &MeshFill, shading: &str, inherited: f32) {
+        let Some(clip) = &group.clip else {
+            return;
+        };
+        let opacity = inherited * group.opacity.clamp(0.0, 1.0) * mesh.alpha.clamp(0.0, 1.0);
+        if mesh.extend
+            && let Some(back) = mesh.back_color
+        {
+            self.raw("q\n");
+            self.apply_alpha(opacity * f32::from(back.a) / 255.0);
+            self.set_fill_color(back);
+            self.path(&clip.path);
+            match clip.rule {
+                ofdbox_folio_ir::FillRule::NonZero => self.raw("f\n"),
+                ofdbox_folio_ir::FillRule::EvenOdd => self.raw("f*\n"),
+            }
+            self.raw("Q\n");
+        }
+        let point_alpha = f32::from(mesh.points.first().map_or(255, |point| point.color.a)) / 255.0;
+        self.raw("q\n");
+        self.apply_alpha(opacity * point_alpha);
+        self.path(&clip.path);
+        match clip.rule {
+            ofdbox_folio_ir::FillRule::NonZero => self.raw("W n\n"),
+            ofdbox_folio_ir::FillRule::EvenOdd => self.raw("W* n\n"),
+        }
+        self.raw(&format!("/{shading} sh\n"));
         self.raw("Q\n");
     }
 
