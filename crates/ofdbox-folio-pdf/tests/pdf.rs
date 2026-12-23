@@ -174,6 +174,118 @@ fn writes_annotation_appearance_into_page_content() {
 }
 
 #[test]
+fn writes_native_pdf_annotations() {
+    let appearance = Group {
+        children: vec![path_rect(0.0, 0.0, 20.0, 10.0, Rgba::from_rgb(0, 0, 255))],
+        ..Group::default()
+    };
+    let modified = DateTime {
+        year: 2026,
+        month: 2,
+        day: 3,
+        hour: 4,
+        minute: 5,
+        second: 6,
+        utc_offset_minutes: 0,
+    };
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Annotation(AnnotationElement {
+            info: AnnotationInfo {
+                page: Some(0),
+                subtype: "Square".to_owned(),
+                rect: Rect::new(30.0, 40.0, 20.0, 10.0),
+                contents: Some("Note".to_owned()),
+                author: Some("Bob".to_owned()),
+                name: Some("note-1".to_owned()),
+                appearance_state: Some("On".to_owned()),
+                flags: 4,
+                has_appearance: true,
+                color: Some(Rgba::from_rgb(255, 0, 0)),
+                opacity: Some(0.5),
+                modified_at: Some(modified),
+                border_width: Some(2.0),
+                border_dash: vec![4.0, 2.0],
+                additional_actions: Vec::new(),
+            },
+            appearance,
+            parameters: vec![("custom".to_owned(), "value".to_owned())],
+        }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Annots ["), "{text}");
+    assert!(text.contains("/Type /Annot /Subtype /Square"), "{text}");
+    assert!(text.contains("/Contents (Note)"), "{text}");
+    assert!(text.contains("/T (Bob)"), "{text}");
+    assert!(text.contains("/NM (note-1)"), "{text}");
+    assert!(text.contains("/AS /On"), "{text}");
+    assert!(text.contains("/C [1 0 0]"), "{text}");
+    assert!(text.contains("/CA 0.5"), "{text}");
+    assert!(text.contains("/M (D:20260203040506+00'00')"), "{text}");
+    assert!(text.contains("/Border [0 0 2 [ 4 2 ]]"), "{text}");
+    assert!(text.contains("/AP << /N "), "{text}");
+    assert!(
+        text.contains("/Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 56.6929 28.3465]"),
+        "{text}"
+    );
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let annotations = reader.info().annotations.clone();
+        assert_eq!(annotations.len(), 1, "annotations: {annotations:?}");
+        let note = &annotations[0];
+        assert_eq!(note.page, Some(0));
+        assert_eq!(note.subtype, "Square");
+        assert_eq!(note.contents.as_deref(), Some("Note"));
+        assert_eq!(note.author.as_deref(), Some("Bob"));
+        assert_eq!(note.name.as_deref(), Some("note-1"));
+        assert_eq!(note.appearance_state.as_deref(), Some("On"));
+        assert_eq!(note.flags, 4);
+        assert!(note.has_appearance);
+        assert_eq!(note.color, Some(Rgba::from_rgb(255, 0, 0)));
+        assert_eq!(note.opacity, Some(0.5));
+        assert_eq!(note.modified_at, Some(modified));
+        assert_eq!(note.border_width, Some(2.0));
+        assert_eq!(note.border_dash, vec![4.0, 2.0]);
+        assert!(note.additional_actions.is_empty());
+        let mm = 72.0 / 25.4;
+        assert!(
+            (note.rect.x - 30.0 * mm).abs() < 1.0e-3,
+            "rect: {:?}",
+            note.rect
+        );
+        assert!(
+            (note.rect.y - (100.0 - 50.0) * mm).abs() < 1.0e-3,
+            "rect: {:?}",
+            note.rect
+        );
+        assert!(
+            (note.rect.width - 20.0 * mm).abs() < 1.0e-3,
+            "rect: {:?}",
+            note.rect
+        );
+        assert!(
+            (note.rect.height - 10.0 * mm).abs() < 1.0e-3,
+            "rect: {:?}",
+            note.rect
+        );
+
+        let page = reader.load_page(0).expect("page");
+        assert_eq!(
+            count_paths(&page.content.root),
+            1,
+            "annotation appearance should be drawn once from /AP"
+        );
+        assert!(any_group(&page.content.root, &|group: &Group| {
+            (group.opacity - 0.5).abs() < 1.0e-6
+        }));
+    }
+}
+
+#[test]
 fn writes_optional_content_groups() {
     let mut inner = scene();
     rect_path(&mut inner);
