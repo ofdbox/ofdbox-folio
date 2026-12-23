@@ -407,6 +407,8 @@ impl Writer {
         collect_form_groups(&scene.root, &mut form_groups);
         let mut masks = Vec::new();
         collect_masks(&scene.root, &mut masks);
+        let mut tiling_groups = Vec::new();
+        collect_tiling_groups(&scene.root, &mut tiling_groups);
         let form_keys = form_groups
             .iter()
             .map(|form| group_key(form.group))
@@ -421,6 +423,11 @@ impl Writer {
         let mask_names = masks
             .iter()
             .map(|mask| (mask.owner_key, mask.name.clone()))
+            .collect::<HashMap<_, _>>();
+        let patterns = tiling_groups
+            .iter()
+            .enumerate()
+            .map(|(index, group)| (group_key(group), format!("P{index}")))
             .collect::<HashMap<_, _>>();
         let forms = form_groups
             .iter()
@@ -440,17 +447,19 @@ impl Writer {
                 )
             })
             .collect::<HashMap<_, _>>();
+        let content_resources = ContentResources {
+            images: &images,
+            gradients: &gradients,
+            fonts: &fonts,
+            alphas: &alphas,
+            blends: &blends,
+            optional_content: &optional_content,
+            forms: &forms,
+            patterns: &patterns,
+        };
         let mut built_forms = Vec::with_capacity(form_groups.len());
         for form in &form_groups {
-            let mut builder = ContentBuilder::new(
-                &images,
-                &gradients,
-                &fonts,
-                &alphas,
-                &blends,
-                &optional_content,
-                &forms,
-            );
+            let mut builder = ContentBuilder::new(&content_resources);
             builder.group_contents(form.group, form.inherited_opacity, false);
             let content = builder.into_bytes();
             let bounds = group_element_bounds(form.group)
@@ -478,15 +487,7 @@ impl Writer {
             // Soft masks are defined in the masked group's local space. The SMask form is
             // painted in the parent space, so apply the owner transform before invoking the
             // mask group form.
-            let mut builder = ContentBuilder::new(
-                &images,
-                &gradients,
-                &fonts,
-                &alphas,
-                &blends,
-                &optional_content,
-                &forms,
-            );
+            let mut builder = ContentBuilder::new(&content_resources);
             builder.raw("q\n");
             builder.matrix(mask.owner_transform);
             builder.form_invocation(mask_form);
@@ -521,6 +522,50 @@ impl Writer {
             );
             ext_gstates.push_str(&format!("/{} {ext} 0 R ", mask.name));
         }
+        let mut pattern_resources = String::new();
+        for group in &tiling_groups {
+            let Some(name) = patterns.get(&group_key(group)) else {
+                continue;
+            };
+            let Some(tiling) = &group.tiling else {
+                continue;
+            };
+            let mut builder = ContentBuilder::new(&content_resources);
+            builder.raw("q\n");
+            builder.elements(&tiling.children, 1.0);
+            builder.raw("Q\n");
+            let content = builder.into_bytes();
+            let bounds = tiling.bbox.unwrap_or_else(|| {
+                Rect::new(
+                    0.0,
+                    0.0,
+                    tiling.cell_width.max(1.0),
+                    tiling.cell_height.max(1.0),
+                )
+            });
+            let mut dict = format!(
+                "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType {} /BBox [{} {} {} {}] /XStep {} /YStep {} /Matrix [{} {} {} {} {} {}]",
+                tiling.tiling_type,
+                number(bounds.x),
+                number(bounds.y),
+                number(bounds.right()),
+                number(bounds.bottom()),
+                number(tiling.cell_width),
+                number(tiling.cell_height),
+                matrix_number(tiling.transform.a),
+                matrix_number(tiling.transform.b),
+                matrix_number(tiling.transform.c),
+                matrix_number(tiling.transform.d),
+                matrix_number(tiling.transform.e),
+                matrix_number(tiling.transform.f),
+            );
+            if tiling.isolated {
+                dict.push_str(" /Group << /S /Transparency /CS /DeviceRGB /I true >>");
+            }
+            dict.push_str(" /Filter /FlateDecode");
+            let object = self.writer.stream(&dict, &deflate(&content)?);
+            pattern_resources.push_str(&format!("/{name} {object} 0 R "));
+        }
         for form in &built_forms {
             let group = transparency_group_entry(form.isolated, form.knockout);
             let dict = format!(
@@ -553,17 +598,12 @@ impl Writer {
                 optional_properties.trim_end()
             ));
         }
+        if !pattern_resources.is_empty() {
+            resources.push(format!("/Pattern << {} >>", pattern_resources.trim_end()));
+        }
         let resources = resources.join(" ");
 
-        let mut content = ContentBuilder::new(
-            &images,
-            &gradients,
-            &fonts,
-            &alphas,
-            &blends,
-            &optional_content,
-            &forms,
-        );
+        let mut content = ContentBuilder::new(&content_resources);
         content.raw(&format!("q\n{scale} 0 0 -{scale} 0 {height} cm\n"));
         content.group(&scene.root, 1.0);
         content.raw("Q\n");
@@ -1511,6 +1551,9 @@ fn detect_format(data: &[u8]) -> Option<ImageFormat> {
 
 fn collect_images(group: &Group, images: &mut HashMap<AssetId, Arc<ImageAsset>>) {
     collect_images_children(&group.children, images);
+    if let Some(tiling) = &group.tiling {
+        collect_images_children(&tiling.children, images);
+    }
     if let Some(mask) = &group.mask {
         collect_images(&mask.group, images);
     }
@@ -1543,6 +1586,9 @@ fn collect_fonts(
     glyphs: &mut HashMap<AssetId, HashSet<u16>>,
 ) {
     collect_fonts_children(&group.children, fonts, glyphs);
+    if let Some(tiling) = &group.tiling {
+        collect_fonts_children(&tiling.children, fonts, glyphs);
+    }
     if let Some(mask) = &group.mask {
         collect_fonts(&mask.group, fonts, glyphs);
     }
@@ -1581,7 +1627,13 @@ fn collect_fonts_children(
 
 fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
     let opacity = inherited * group.opacity.clamp(0.0, 1.0);
+    if pattern_fill_tiling(group).is_some() {
+        insert_alpha(alphas, opacity);
+    }
     collect_alphas_children(&group.children, opacity, alphas);
+    if let Some(tiling) = &group.tiling {
+        collect_alphas_children(&tiling.children, 1.0, alphas);
+    }
     if let Some(mask) = &group.mask {
         collect_alphas(&mask.group, 1.0, alphas);
     }
@@ -1623,6 +1675,9 @@ fn collect_alphas_children(children: &[Element], opacity: f32, alphas: &mut Hash
 
 fn collect_gradients(group: &Group, gradients: &mut HashMap<String, Paint>) {
     collect_gradients_children(&group.children, gradients);
+    if let Some(tiling) = &group.tiling {
+        collect_gradients_children(&tiling.children, gradients);
+    }
     if let Some(mask) = &group.mask {
         collect_gradients(&mask.group, gradients);
     }
@@ -1658,6 +1713,9 @@ fn collect_optional_content_group(
     memberships: &mut BTreeSet<Vec<String>>,
     names: &mut BTreeSet<String>,
 ) {
+    if let Some(tiling) = &group.tiling {
+        collect_optional_content_children(&tiling.children, memberships, names);
+    }
     if let Some(mask) = &group.mask {
         collect_optional_content_group(&mask.group, memberships, names);
     }
@@ -1715,6 +1773,9 @@ fn collect_blend_modes(group: &Group, modes: &mut HashSet<BlendMode>) {
         modes.insert(group.blend);
     }
     collect_blend_modes_children(&group.children, modes);
+    if let Some(tiling) = &group.tiling {
+        collect_blend_modes_children(&tiling.children, modes);
+    }
     if let Some(mask) = &group.mask {
         collect_blend_modes(&mask.group, modes);
     }
@@ -1765,6 +1826,11 @@ fn collect_form_group<'a>(
     let child_opacity = inherited_opacity * group.opacity.clamp(0.0, 1.0);
     for element in &group.children {
         collect_form_group_element(element, child_opacity, visited, output);
+    }
+    if let Some(tiling) = &group.tiling {
+        for element in &tiling.children {
+            collect_form_group_element(element, 1.0, visited, output);
+        }
     }
     if let Some(mask) = &group.mask {
         // The mask form invokes the mask group's own form so that the mask group's blend,
@@ -1827,6 +1893,11 @@ fn collect_mask_group<'a>(
     for element in &group.children {
         collect_mask_element(element, visited, output);
     }
+    if let Some(tiling) = &group.tiling {
+        for element in &tiling.children {
+            collect_mask_element(element, visited, output);
+        }
+    }
 }
 
 fn collect_mask_element<'a>(
@@ -1848,8 +1919,83 @@ fn collect_mask_element<'a>(
     }
 }
 
+fn collect_tiling_groups<'a>(root: &'a Group, output: &mut Vec<&'a Group>) {
+    let mut visited = HashSet::new();
+    collect_tiling_group(root, &mut visited, output);
+}
+
+fn collect_tiling_group<'a>(
+    group: &'a Group,
+    visited: &mut HashSet<usize>,
+    output: &mut Vec<&'a Group>,
+) {
+    if !visited.insert(group_key(group)) {
+        return;
+    }
+    if group.tiling.is_some() {
+        output.push(group);
+    }
+    for element in &group.children {
+        collect_tiling_element(element, visited, output);
+    }
+    if let Some(tiling) = &group.tiling {
+        for element in &tiling.children {
+            collect_tiling_element(element, visited, output);
+        }
+    }
+    if let Some(mask) = &group.mask {
+        collect_tiling_group(&mask.group, visited, output);
+    }
+}
+
+fn collect_tiling_element<'a>(
+    element: &'a Element,
+    visited: &mut HashSet<usize>,
+    output: &mut Vec<&'a Group>,
+) {
+    match element {
+        Element::Group(group) => collect_tiling_group(group, visited, output),
+        Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+            collect_tiling_group(&annotation.appearance, visited, output);
+        }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_tiling_element(child, visited, output);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn group_key(group: &Group) -> usize {
     std::ptr::from_ref(group) as usize
+}
+
+/// Returns the tiling child when a group is a clipped tiling-pattern fill.
+///
+/// The PDF reader represents a pattern-filled path as a clip group containing one
+/// tiling group. Keeping that structure means the fill path is available for native
+/// pattern output; other tiling groups remain content-only and are not treated as a
+/// complete fill.
+fn pattern_fill_tiling(group: &Group) -> Option<&Group> {
+    if group.transform != Matrix::IDENTITY
+        || group.clip.is_none()
+        || group.isolated
+        || group.knockout
+        || group.blend != BlendMode::Normal
+        || group.mask.is_some()
+        || group.shadow.is_some()
+        || group.tiling.is_some()
+        || group.native_fill.is_some()
+        || group.children.len() != 1
+    {
+        return None;
+    }
+    let Element::Group(tiling_group) = &group.children[0] else {
+        return None;
+    };
+    (tiling_group.transform == Matrix::IDENTITY && tiling_group.tiling.is_some())
+        .then_some(tiling_group)
 }
 
 fn transparency_group_entry(isolated: bool, knockout: bool) -> String {
@@ -1951,10 +2097,7 @@ fn expand_rect(rect: Rect, amount: f64) -> Rect {
     )
 }
 
-struct ContentBuilder<'a> {
-    content: String,
-    current: Point,
-    start: Point,
+struct ContentResources<'a> {
     images: &'a HashMap<AssetId, ImageResource>,
     gradients: &'a HashMap<String, ShadingResource>,
     fonts: &'a HashMap<AssetId, FontResource>,
@@ -1962,29 +2105,23 @@ struct ContentBuilder<'a> {
     blends: &'a HashMap<BlendMode, String>,
     optional_content: &'a HashMap<Vec<String>, String>,
     forms: &'a HashMap<usize, FormUse>,
+    patterns: &'a HashMap<usize, String>,
+}
+
+struct ContentBuilder<'a> {
+    content: String,
+    current: Point,
+    start: Point,
+    resources: &'a ContentResources<'a>,
 }
 
 impl<'a> ContentBuilder<'a> {
-    fn new(
-        images: &'a HashMap<AssetId, ImageResource>,
-        gradients: &'a HashMap<String, ShadingResource>,
-        fonts: &'a HashMap<AssetId, FontResource>,
-        alphas: &'a HashMap<u8, String>,
-        blends: &'a HashMap<BlendMode, String>,
-        optional_content: &'a HashMap<Vec<String>, String>,
-        forms: &'a HashMap<usize, FormUse>,
-    ) -> Self {
+    fn new(resources: &'a ContentResources<'a>) -> Self {
         Self {
             content: String::new(),
             current: Point::default(),
             start: Point::default(),
-            images,
-            gradients,
-            fonts,
-            alphas,
-            blends,
-            optional_content,
-            forms,
+            resources,
         }
     }
 
@@ -1997,11 +2134,34 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn group(&mut self, group: &Group, inherited: f32) {
-        if let Some(form) = self.forms.get(&group_key(group)) {
+        if let Some(tiling_group) = pattern_fill_tiling(group)
+            && let Some(name) = self.resources.patterns.get(&group_key(tiling_group))
+        {
+            self.pattern_fill(group, name, inherited);
+            return;
+        }
+        if let Some(form) = self.resources.forms.get(&group_key(group)) {
             self.form_invocation(form);
             return;
         }
         self.group_contents(group, inherited, true);
+    }
+
+    fn pattern_fill(&mut self, group: &Group, pattern: &str, inherited: f32) {
+        let Some(clip) = &group.clip else {
+            return;
+        };
+        let opacity = inherited * group.opacity.clamp(0.0, 1.0);
+        self.raw("q\n");
+        self.apply_alpha(opacity);
+        self.raw("/Pattern cs\n");
+        self.raw(&format!("/{pattern} scn\n"));
+        self.path(&clip.path);
+        match clip.rule {
+            ofdbox_folio_ir::FillRule::NonZero => self.raw("f\n"),
+            ofdbox_folio_ir::FillRule::EvenOdd => self.raw("f*\n"),
+        }
+        self.raw("Q\n");
     }
 
     fn form_invocation(&mut self, form: &FormUse) {
@@ -2021,7 +2181,7 @@ impl<'a> ContentBuilder<'a> {
         self.raw("q\n");
         if apply_blend
             && group.blend != BlendMode::Normal
-            && let Some(name) = self.blends.get(&group.blend)
+            && let Some(name) = self.resources.blends.get(&group.blend)
         {
             self.raw(&format!("/{name} gs\n"));
         }
@@ -2062,7 +2222,7 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn optional_content(&mut self, optional: &OptionalContentElement, opacity: f32) {
-        if let Some(name) = self.optional_content.get(&optional.groups) {
+        if let Some(name) = self.resources.optional_content.get(&optional.groups) {
             self.raw(&format!("/OC /{name} BDC\n"));
             self.elements(&optional.children, opacity);
             self.raw("EMC\n");
@@ -2082,7 +2242,7 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn apply_alpha(&mut self, alpha: f32) {
-        if let Some(name) = self.alphas.get(&alpha_byte(alpha)).cloned() {
+        if let Some(name) = self.resources.alphas.get(&alpha_byte(alpha)).cloned() {
             self.raw(&format!("/{name} gs\n"));
         }
     }
@@ -2134,7 +2294,7 @@ impl<'a> ContentBuilder<'a> {
 
     fn text_element(&mut self, element: &TextElement, opacity: f32) {
         if element.stroke.is_none()
-            && let Some(resource) = self.fonts.get(&element.font.id())
+            && let Some(resource) = self.resources.fonts.get(&element.font.id())
             && resource.embedded
             && let Some(color) = element.fill.as_ref().and_then(solid_paint)
         {
@@ -2265,13 +2425,14 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn gradient_name(&self, paint: &Paint) -> Option<String> {
-        self.gradients
+        self.resources
+            .gradients
             .get(&format!("{paint:?}"))
             .map(|resource| resource.name.clone())
     }
 
     fn image_element(&mut self, element: &ImageElement, opacity: f32) {
-        let Some(resource) = self.images.get(&element.image.id()) else {
+        let Some(resource) = self.resources.images.get(&element.image.id()) else {
             return;
         };
         self.raw("q\n");
