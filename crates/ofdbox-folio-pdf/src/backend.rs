@@ -156,6 +156,13 @@ struct PdfPage {
     resources: String,
     links: Vec<LinkArea>,
     label: Option<String>,
+    annotations: Vec<PdfAnnotation>,
+}
+
+/// A top-level `Element::Annotation` written as a native PDF annotation.
+struct PdfAnnotation {
+    element: AnnotationElement,
+    appearance: Option<u32>,
 }
 
 /// A group that must be written as a Form XObject to preserve its transparency-group state.
@@ -316,6 +323,21 @@ impl Writer {
         if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
             return Err(PdfError::Unsupported("invalid page size".to_owned()));
         }
+        let native_annotations = scene
+            .root
+            .children
+            .iter()
+            .filter_map(|element| match element {
+                Element::Annotation(annotation) if native_annotation(annotation) => {
+                    Some(annotation)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let native_annotation_keys = native_annotations
+            .iter()
+            .map(|annotation| annotation_key(annotation))
+            .collect::<HashSet<_>>();
         let mut collected = HashMap::new();
         collect_images(&scene.root, &mut collected);
         let mut ordered = collected.into_iter().collect::<Vec<_>>();
@@ -535,6 +557,7 @@ impl Writer {
             patterns: &patterns,
             mesh_shadings: &mesh_shadings,
             mesh_masks: &mesh_masks,
+            native_annotations: &native_annotation_keys,
         };
         let mut built_forms = Vec::with_capacity(form_groups.len());
         for form in &form_groups {
@@ -727,6 +750,40 @@ impl Writer {
         }
         let resources = resources.join(" ");
 
+        let mut page_annotations = Vec::with_capacity(native_annotations.len());
+        for annotation in &native_annotations {
+            let has_appearance =
+                annotation.info.has_appearance || !annotation.appearance.children.is_empty();
+            let appearance = if has_appearance {
+                let width = annotation.info.rect.width * MM_TO_PT;
+                let height = annotation.info.rect.height * MM_TO_PT;
+                let mut builder = ContentBuilder::new(&content_resources);
+                builder.raw("q\n");
+                builder.raw(&format!(
+                    "{} 0 0 -{} 0 {} cm\n",
+                    number(MM_TO_PT),
+                    number(MM_TO_PT),
+                    number(height)
+                ));
+                builder.group(&annotation.appearance, 1.0);
+                builder.raw("Q\n");
+                let content = builder.into_bytes();
+                let dict = format!(
+                    "/Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {} {}] /Resources << {} >> /Filter /FlateDecode",
+                    number(width),
+                    number(height),
+                    resources
+                );
+                Some(self.writer.stream(&dict, &deflate(&content)?))
+            } else {
+                None
+            };
+            page_annotations.push(PdfAnnotation {
+                element: (*annotation).clone(),
+                appearance,
+            });
+        }
+
         let mut content = ContentBuilder::new(&content_resources);
         content.raw(&format!("q\n{scale} 0 0 -{scale} 0 {height} cm\n"));
         content.group(&scene.root, 1.0);
@@ -741,6 +798,7 @@ impl Writer {
             resources,
             links: Vec::new(),
             label: None,
+            annotations: page_annotations,
         });
         Ok(())
     }
@@ -764,13 +822,20 @@ impl Writer {
         // Link annotations reference page objects for internal destinations, so create them
         // after the page IDs are known and before the page dictionaries are written.
         let mut page_annots = Vec::with_capacity(self.pages.len());
-        for page in &self.pages {
+        for (index, page) in self.pages.iter().enumerate() {
             let mut annots = Vec::new();
             for link in &page.links {
                 if let Some(annotation) =
                     write_link_annotation(&mut self.writer, page, link, &page_ids)
                 {
                     annots.push(annotation);
+                }
+            }
+            for annotation in &page.annotations {
+                if let Some(object) =
+                    write_annotation(&mut self.writer, page, annotation, page_ids[index])
+                {
+                    annots.push(object);
                 }
             }
             page_annots.push(annots);
@@ -2802,6 +2867,7 @@ struct ContentResources<'a> {
     patterns: &'a HashMap<usize, String>,
     mesh_shadings: &'a HashMap<usize, String>,
     mesh_masks: &'a HashMap<usize, String>,
+    native_annotations: &'a HashSet<usize>,
 }
 
 struct ContentBuilder<'a> {
@@ -2957,7 +3023,13 @@ impl<'a> ContentBuilder<'a> {
             Element::Image(image) => self.image_element(image, opacity),
             Element::Text(text) => self.text_element(text, opacity),
             Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
-                self.annotation(annotation, opacity);
+                if !self
+                    .resources
+                    .native_annotations
+                    .contains(&annotation_key(annotation))
+                {
+                    self.annotation(annotation, opacity);
+                }
             }
             Element::OptionalContent(optional) => {
                 self.optional_content(optional, opacity);
@@ -3453,6 +3525,110 @@ fn pdf_name(value: &str) -> String {
         }
     }
     name
+}
+
+fn annotation_key(annotation: &AnnotationElement) -> usize {
+    std::ptr::from_ref(annotation) as usize
+}
+
+fn native_annotation(annotation: &AnnotationElement) -> bool {
+    let info = &annotation.info;
+    let rect = info.rect;
+    !info.subtype.trim().is_empty()
+        && rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
+}
+
+fn write_annotation(
+    writer: &mut PdfWriter,
+    page: &PdfPage,
+    annotation: &PdfAnnotation,
+    page_id: u32,
+) -> Option<u32> {
+    let info = &annotation.element.info;
+    let rect = info.rect;
+    let x0 = rect.x * MM_TO_PT;
+    let x1 = (rect.x + rect.width) * MM_TO_PT;
+    let y0 = page.height - (rect.y + rect.height) * MM_TO_PT;
+    let y1 = page.height - rect.y * MM_TO_PT;
+    if ![x0, x1, y0, y1].iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let (x0, x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    let (y0, y1) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    let mut body = format!(
+        "<< /Type /Annot /Subtype {} /Rect [{} {} {} {}] /F {} /P {page_id} 0 R",
+        pdf_name(info.subtype.trim()),
+        number(x0),
+        number(y0),
+        number(x1),
+        number(y1),
+        info.flags
+    );
+    if let Some(contents) = info.contents.as_deref().filter(|value| !value.is_empty()) {
+        body.push_str(&format!(" /Contents {}", pdf_text_string(contents)));
+    }
+    if let Some(author) = info.author.as_deref().filter(|value| !value.is_empty()) {
+        body.push_str(&format!(" /T {}", pdf_text_string(author)));
+    }
+    if let Some(name) = info.name.as_deref().filter(|value| !value.is_empty()) {
+        body.push_str(&format!(" /NM {}", pdf_text_string(name)));
+    }
+    if let Some(state) = info
+        .appearance_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        body.push_str(&format!(" /AS {}", pdf_name(state)));
+    }
+    if let Some(color) = info.color {
+        body.push_str(&format!(
+            " /C [{} {} {}]",
+            rgb_number(color.r),
+            rgb_number(color.g),
+            rgb_number(color.b)
+        ));
+    }
+    if let Some(opacity) = info.opacity.filter(|value| value.is_finite()) {
+        body.push_str(&format!(
+            " /CA {}",
+            number(f64::from(opacity.clamp(0.0, 1.0)))
+        ));
+    }
+    if let Some(modified) = info.modified_at {
+        body.push_str(&format!(" /M ({})", pdf_date(modified)));
+    }
+    if info.border_width.is_some() || !info.border_dash.is_empty() {
+        let width = info.border_width.unwrap_or(1.0);
+        if width.is_finite() {
+            let mut border = format!(" /Border [0 0 {}", number(width));
+            let dashes = info
+                .border_dash
+                .iter()
+                .copied()
+                .filter(|dash| dash.is_finite())
+                .collect::<Vec<_>>();
+            if !dashes.is_empty() {
+                border.push_str(" [");
+                for dash in dashes {
+                    border.push_str(&format!(" {}", number(dash)));
+                }
+                border.push_str(" ]");
+            }
+            border.push(']');
+            body.push_str(&border);
+        }
+    }
+    if let Some(form) = annotation.appearance {
+        body.push_str(&format!(" /AP << /N {form} 0 R >>"));
+    }
+    body.push_str(" >>");
+    Some(writer.add(body.into_bytes()))
 }
 
 fn write_link_annotation(

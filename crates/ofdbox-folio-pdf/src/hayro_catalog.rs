@@ -687,6 +687,38 @@ fn page_annotations(
                 .get::<Object<'_>>(b"CA")
                 .and_then(|object| number_of_object(&object))
                 .map(|value| value.clamp(0.0, 1.0) as f32);
+            let border = annotation
+                .get::<Array<'_>>(b"Border")
+                .map(|array| array.iter::<Object<'_>>().collect::<Vec<_>>());
+            // Standard Border arrays are [h v w dashArray]; older fixtures
+            // and some producers use [w dashArray].
+            let border_width = border.as_ref().and_then(|values| {
+                if values.len() >= 3 {
+                    values.get(2)
+                } else {
+                    values.first()
+                }
+                .and_then(number_of_object)
+            });
+            let border_dash = border
+                .as_ref()
+                .and_then(|values| {
+                    if values.len() >= 4 {
+                        values.get(3)
+                    } else if values.len() == 2 {
+                        values.get(1)
+                    } else {
+                        None
+                    }
+                })
+                .map(|object| match object {
+                    Object::Array(values) => values
+                        .iter::<Object<'_>>()
+                        .filter_map(|object| number_of_object(&object))
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default();
             annotations_info.push(AnnotationInfo {
                 page: Some(index),
                 subtype: subtype.clone(),
@@ -716,21 +748,8 @@ fn page_annotations(
                     .and_then(|object| pdf_object_text(&object))
                     .as_deref()
                     .and_then(parse_pdf_date),
-                border_width: annotation
-                    .get::<Array<'_>>(b"Border")
-                    .and_then(|array| array.iter::<Object<'_>>().next())
-                    .and_then(|object| number_of_object(&object)),
-                border_dash: annotation
-                    .get::<Array<'_>>(b"Border")
-                    .and_then(|array| array.iter::<Object<'_>>().nth(1))
-                    .map(|object| match object {
-                        Object::Array(values) => values
-                            .iter::<Object<'_>>()
-                            .filter_map(|object| number_of_object(&object))
-                            .collect(),
-                        _ => Vec::new(),
-                    })
-                    .unwrap_or_default(),
+                border_width,
+                border_dash,
                 additional_actions: additional_action_keys(&annotation),
             });
             if subtype == "Widget"
