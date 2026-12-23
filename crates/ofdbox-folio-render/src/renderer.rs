@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment,
-    RadialGradient, RadialShading, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
+    RadialGradient, RadialShading, Rect, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
     StrokeStyle, TextElement, apply_image_effects,
 };
 use vello_cpu::filter_effects::{Filter, FilterFunction};
@@ -19,14 +19,12 @@ use vello_cpu::kurbo::{
 };
 use vello_cpu::peniko::color::{AlphaColor, DynamicColor, Srgb};
 use vello_cpu::peniko::{
-    BlendMode as PenikoBlendMode, Blob, ColorStop, Compose, Extend, FontData, Gradient,
-    ImageSampler, Mix,
+    BlendMode as PenikoBlendMode, Blob, Brush, ColorStop, Compose, Extend, FontData, Gradient,
+    ImageBrush, ImageSampler, Mix,
 };
 use vello_cpu::peniko::{Fill, ImageAlphaType};
 use vello_cpu::{
-    Brush, Clip, CustomShader, FillDraw, Glyph, Image, ImageBrush, ImageSource, Layer, Mask,
-    MaskRef, Paint as VelloPaint, PixelMetadata, Pixmap, PremulColor, RenderContext, Resources,
-    StrokeDraw,
+    Glyph, ImageSource, Mask, PaintType, PixelMetadata, Pixmap, RenderContext, Resources,
 };
 
 use crate::cache_budget::{CacheBudget, SharedByteCache};
@@ -238,9 +236,6 @@ pub struct CpuRenderer {
     report: Report,
     prepared: Option<(usize, u64, Arc<PreparedScene>)>,
     device_plans: crate::prepared::DevicePlanCache,
-    /// Custom paint handles registered for the current top-level render.
-    pending_custom_paints: Vec<vello_cpu::CustomPaint>,
-    render_depth: usize,
 }
 
 fn pixmap_bytes(pixmap: &Pixmap) -> u64 {
@@ -258,43 +253,7 @@ fn push_shadow_layer(context: &mut RenderContext, shadow: &ShadowPaint, device: 
             radius: sigma as f32,
         })
     });
-    let mut layer = Layer::default();
-    if let Some(filter) = filter {
-        layer = layer.with_filter(filter);
-    }
-    context.push_layer(layer, Affine::IDENTITY);
-}
-
-/// Custom shader for OFD radial shading.
-///
-/// The shader evaluates the original two-circle OFD parameterization directly in object space,
-/// including the selected root interval, color cycle frequency, and ellipse eccentricity.
-struct RadialShader {
-    radial: RadialGradient,
-    shading: RadialShading,
-}
-
-impl CustomShader for RadialShader {
-    fn shade(&self, x: f32, y: f32) -> PremulColor {
-        let point = ofdbox_folio_ir::Point::new(f64::from(x), f64::from(y));
-        radial_pixel_color(&self.radial, &self.shading, point).map_or_else(
-            || PremulColor::from_premul_components([0.0; 4]),
-            |value| PremulColor::from_alpha_color(color(value)),
-        )
-    }
-
-    fn may_have_transparency(&self) -> bool {
-        // The allowed parameter interval can reject a point even when every stop is opaque.
-        true
-    }
-}
-
-fn radial_shading_for(radial: &RadialGradient) -> RadialShading {
-    radial.shading.unwrap_or(RadialShading {
-        parameter_start: f64::NEG_INFINITY,
-        parameter_end: f64::INFINITY,
-        color_frequency: 1.0,
-    })
+    context.push_layer(None, None, None, None, filter);
 }
 
 /// The silhouette of an image in the shadow colour: its alpha kept, its colour
@@ -344,8 +303,6 @@ impl CpuRenderer {
             report: Report::new(),
             prepared: None,
             device_plans: crate::prepared::DevicePlanCache::default(),
-            pending_custom_paints: Vec::new(),
-            render_depth: 0,
         }
     }
 
@@ -372,8 +329,6 @@ impl CpuRenderer {
         self.device_plans.clear();
         self.fonts.clear();
         SharedByteCache::clear(&self.pixmaps);
-        self.pending_custom_paints.clear();
-        self.render_depth = 0;
         self.resources = Resources::new();
     }
 
@@ -586,26 +541,19 @@ impl CpuRenderer {
                         Some(mask) => Some(self.render_mask(mask, device, width, height)?),
                         None => None,
                     };
+                    context.set_transform(Affine::IDENTITY);
                     let clip_path = clip.as_ref().map(|clip| {
                         let mut path = to_bez_path(&clip.path);
                         path.apply_affine(affine(clip.transform.then(device)));
                         path
                     });
-                    let mut layer = Layer::default();
-                    if let Some(clip) = clip.as_ref() {
-                        let shape = clip_path.as_ref().expect("clip path was built");
-                        layer = layer.with_clip(Clip::new(shape).with_fill_rule(rule(clip.rule)));
-                    }
-                    if *blend != BlendMode::Normal {
-                        layer = layer.with_blend_mode(peniko_blend(*blend));
-                    }
-                    if *opacity < 1.0 {
-                        layer = layer.with_opacity(*opacity);
-                    }
-                    if let Some(mask) = mask.as_ref() {
-                        layer = layer.with_mask(MaskRef::new(mask));
-                    }
-                    context.push_layer(layer, Affine::IDENTITY);
+                    context.push_layer(
+                        clip_path.as_ref(),
+                        (*blend != BlendMode::Normal).then(|| peniko_blend(*blend)),
+                        (*opacity < 1.0).then_some(*opacity),
+                        mask,
+                        None,
+                    );
                 }
                 PreparedCommand::PopLayer => context.pop_layer(),
                 PreparedCommand::DrawTiling { tiling } => {
@@ -661,7 +609,7 @@ impl CpuRenderer {
                             stroke: None,
                             rule: *rule,
                         };
-                        self.draw_path(context, &element, Matrix::IDENTITY)?;
+                        self.draw_path(context, &element, Matrix::IDENTITY, (width, height))?;
                         context.pop_layer();
                     }
                     let element = PathElement {
@@ -671,7 +619,7 @@ impl CpuRenderer {
                         stroke: None,
                         rule: *rule,
                     };
-                    self.draw_path(context, &element, Matrix::IDENTITY)?;
+                    self.draw_path(context, &element, Matrix::IDENTITY, (width, height))?;
                 }
                 PreparedCommand::StrokePath {
                     path,
@@ -694,7 +642,7 @@ impl CpuRenderer {
                             }),
                             rule: FillRule::NonZero,
                         };
-                        self.draw_path(context, &element, Matrix::IDENTITY)?;
+                        self.draw_path(context, &element, Matrix::IDENTITY, (width, height))?;
                         context.pop_layer();
                     }
                     let element = PathElement {
@@ -704,7 +652,7 @@ impl CpuRenderer {
                         stroke: Some(stroke.clone()),
                         rule: FillRule::NonZero,
                     };
-                    self.draw_path(context, &element, Matrix::IDENTITY)?;
+                    self.draw_path(context, &element, Matrix::IDENTITY, (width, height))?;
                 }
                 PreparedCommand::DrawImage {
                     image,
@@ -767,7 +715,7 @@ impl CpuRenderer {
                             fill: Some(Paint::Color(shadow.color)),
                             stroke: None,
                         };
-                        self.draw_text(context, &element, Matrix::IDENTITY)?;
+                        self.draw_text(context, &element, Matrix::IDENTITY, (width, height))?;
                         context.pop_layer();
                     }
                     let element = TextElement {
@@ -778,7 +726,7 @@ impl CpuRenderer {
                         fill: fill.clone(),
                         stroke: stroke.clone(),
                     };
-                    self.draw_text(context, &element, Matrix::IDENTITY)?;
+                    self.draw_text(context, &element, Matrix::IDENTITY, (width, height))?;
                 }
             }
         }
@@ -792,29 +740,14 @@ impl CpuRenderer {
         device: Matrix,
         device_plan: Option<&crate::prepared::DevicePlan>,
     ) -> Result<(), RenderError> {
-        self.render_depth += 1;
-        let result = self.render_prepared_with_inner(prepared, target, device, device_plan);
-        self.render_depth -= 1;
-        if self.render_depth == 0 {
-            for paint in self.pending_custom_paints.drain(..) {
-                self.resources.unregister_custom_paint(paint);
-            }
-        }
-        result
-    }
-
-    fn render_prepared_with_inner(
-        &mut self,
-        prepared: &PreparedScene,
-        target: &mut RasterTarget,
-        device: Matrix,
-        device_plan: Option<&crate::prepared::DevicePlan>,
-    ) -> Result<(), RenderError> {
         let mut context = RenderContext::new(target.width, target.height);
-        let background = VelloPaint::new(Brush::Solid(color(self.options.background)));
-        context.fill(FillDraw::new(
-            KurboRect::new(0.0, 0.0, f64::from(target.width), f64::from(target.height)),
-            &background,
+        context.set_transform(Affine::IDENTITY);
+        context.set_paint(color(self.options.background));
+        context.fill_rect(&KurboRect::new(
+            0.0,
+            0.0,
+            f64::from(target.width),
+            f64::from(target.height),
         ));
         self.draw_command_list(
             &mut context,
@@ -930,36 +863,31 @@ impl CpuRenderer {
         });
         let layered =
             clip_path.is_some() || opacity < 1.0 || blend != BlendMode::Normal || mask.is_some();
+        context.set_transform(Affine::IDENTITY);
         if layered {
-            let mut layer = Layer::default();
-            if let (Some(clip), Some(clip_path)) = (clip, clip_path.as_ref()) {
-                layer = layer.with_clip(Clip::new(clip_path).with_fill_rule(rule(clip.rule)));
-            }
-            if blend != BlendMode::Normal {
-                layer = layer.with_blend_mode(peniko_blend(blend));
-            }
-            if opacity < 1.0 {
-                layer = layer.with_opacity(opacity);
-            }
-            if let Some(mask) = mask.as_ref() {
-                layer = layer.with_mask(MaskRef::new(mask));
-            }
-            context.push_layer(layer, Affine::IDENTITY);
+            context.push_layer(
+                clip_path.as_ref(),
+                (blend != BlendMode::Normal).then(|| peniko_blend(blend)),
+                (opacity < 1.0).then_some(opacity),
+                mask,
+                None,
+            );
         }
-        let image_paint = VelloPaint::new(Brush::Image(ImageBrush {
-            image: Image {
-                image: ImageSource::Pixmap(Arc::new(pixmap)),
-                sampler: ImageSampler {
-                    alpha: 1.0,
-                    ..ImageSampler::default()
-                },
+        context.set_paint_transform(Affine::IDENTITY);
+        context.set_paint(Brush::Image(ImageBrush {
+            image: ImageSource::Pixmap(Arc::new(pixmap)),
+            sampler: ImageSampler {
+                alpha: 1.0,
+                ..ImageSampler::default()
             },
-            tint: None,
         }));
-        context.fill(FillDraw::new(
-            KurboRect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-            &image_paint,
+        context.fill_rect(&KurboRect::new(
+            0.0,
+            0.0,
+            f64::from(width),
+            f64::from(height),
         ));
+        context.set_paint_transform(Affine::IDENTITY);
         if layered {
             context.pop_layer();
         }
@@ -999,22 +927,12 @@ impl CpuRenderer {
         Ok(Mask::from_parts(data, width, height))
     }
 
-    /// Registers a custom shader for a radial shading and returns its paint handle.
-    fn radial_custom_paint(&mut self, radial: &RadialGradient) -> VelloPaint {
-        let shader = RadialShader {
-            radial: radial.clone(),
-            shading: radial_shading_for(radial),
-        };
-        let handle = self.resources.register_custom_paint(shader);
-        self.pending_custom_paints.push(handle);
-        VelloPaint::new_custom(handle)
-    }
-
     fn draw_path(
         &mut self,
         context: &mut RenderContext,
         element: &PathElement,
         parent: Matrix,
+        viewport: (u16, u16),
     ) -> Result<(), RenderError> {
         let path = to_bez_path(&element.path);
         let transform = element.transform.then(parent);
@@ -1022,45 +940,37 @@ impl CpuRenderer {
             if let Paint::RadialGradient(radial) = paint
                 && radial.shading.is_some()
             {
-                let paint = self.radial_custom_paint(radial);
-                context.fill(
-                    FillDraw::new(&path, &paint)
-                        .with_transform(affine(transform))
-                        .with_fill_rule(rule(element.rule)),
-                );
+                draw_radial_shading(context, radial, &path, transform, element.rule, viewport);
             } else if let Paint::RadialGradient(radial) = paint
                 && let Some(ellipse) = ellipse_transform(radial)
                 && let Some(inverse) = ellipse.invert()
             {
                 let mut ellipse_path = path.clone();
                 ellipse_path.apply_affine(affine(inverse));
-                let paint = VelloPaint::new(Brush::Gradient(gradient_radial_transformed(
+                context.set_transform(affine(ellipse.then(transform)));
+                context.set_fill_rule(rule(element.rule));
+                context.set_paint(Brush::Gradient(gradient_radial_transformed(
                     radial, inverse,
                 )));
-                context.fill(
-                    FillDraw::new(&ellipse_path, &paint)
-                        .with_transform(affine(ellipse.then(transform)))
-                        .with_fill_rule(rule(element.rule)),
-                );
+                context.fill_path(&ellipse_path);
+                context.set_transform(affine(transform));
             } else {
-                let paint = brush(paint);
-                context.fill(
-                    FillDraw::new(&path, &paint)
-                        .with_transform(affine(transform))
-                        .with_fill_rule(rule(element.rule)),
-                );
+                context.set_transform(affine(transform));
+                context.set_fill_rule(rule(element.rule));
+                context.set_paint(brush(paint));
+                context.fill_path(&path);
             }
         }
         if let Some(stroke) = &element.stroke {
-            let vello_stroke = kurbo_stroke(&stroke.style);
-            let paint = if let Some(radial) = radial_image_paint(&stroke.paint) {
-                self.radial_custom_paint(radial)
-            } else {
-                brush(&stroke.paint)
-            };
-            context.stroke(
-                StrokeDraw::new(&path, &vello_stroke, &paint).with_transform(affine(transform)),
-            );
+            let handled = radial_image_paint(&stroke.paint).is_some_and(|radial| {
+                draw_radial_stroke(context, radial, &path, &stroke.style, transform, viewport)
+            });
+            if !handled {
+                context.set_transform(affine(transform));
+                context.set_paint(brush(&stroke.paint));
+                context.set_stroke(kurbo_stroke(&stroke.style));
+                context.stroke_path(&path);
+            }
         }
         Ok(())
     }
@@ -1070,11 +980,13 @@ impl CpuRenderer {
         context: &mut RenderContext,
         element: &TextElement,
         parent: Matrix,
+        viewport: (u16, u16),
     ) -> Result<(), RenderError> {
         if element.run.glyphs.is_empty() {
             return Ok(());
         }
         let transform = element.transform.then(parent);
+        context.set_transform(affine(transform));
         let Some(font) = self.font_data(&element.font) else {
             return Ok(());
         };
@@ -1103,30 +1015,74 @@ impl CpuRenderer {
             .stroke
             .as_ref()
             .and_then(|stroke| radial_image_paint(&stroke.paint));
+        let bounds = if fill_radial.is_some() || stroke_radial.is_some() {
+            text_image_bounds(element)
+        } else {
+            None
+        };
         if let Some(fill) = &element.fill {
-            let paint = if let Some(radial) = fill_radial {
-                self.radial_custom_paint(radial)
-            } else {
-                brush(fill)
-            };
-            let _ = context
-                .glyph_run(&mut self.resources, &font, &paint, affine(transform), None)
-                .font_size(element.font_size as f32)
-                .hint(false)
-                .fill_glyphs(glyphs.clone());
+            let mut image_painted = false;
+            if let Some(radial) = fill_radial
+                && let Some(bounds) = bounds
+                && let Some((image, paint_transform)) = radial_shading_image(
+                    radial,
+                    radial.shading.as_ref(),
+                    bounds,
+                    transform,
+                    viewport,
+                )
+            {
+                context.set_paint_transform(paint_transform);
+                context.set_paint(Brush::Image(image));
+                let _ = context
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(element.font_size as f32)
+                    .hint(false)
+                    .fill_glyphs(glyphs.clone());
+                context.set_paint_transform(Affine::IDENTITY);
+                image_painted = true;
+            }
+            if !image_painted {
+                context.set_paint(brush(fill));
+                let _ = context
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(element.font_size as f32)
+                    .hint(false)
+                    .fill_glyphs(glyphs.clone());
+            }
         }
         if let Some(stroke) = &element.stroke {
-            let vello_stroke = kurbo_stroke(&stroke.style);
-            let paint = if let Some(radial) = stroke_radial {
-                self.radial_custom_paint(radial)
-            } else {
-                brush(&stroke.paint)
-            };
-            let _ = context
-                .glyph_run(&mut self.resources, &font, &paint, affine(transform), None)
-                .font_size(element.font_size as f32)
-                .hint(false)
-                .stroke_glyphs(&vello_stroke, glyphs);
+            context.set_paint(brush(&stroke.paint));
+            context.set_stroke(kurbo_stroke(&stroke.style));
+            let mut image_painted = false;
+            if let Some(radial) = stroke_radial
+                && let Some(bounds) = bounds
+                && let Some((image, paint_transform)) = radial_shading_image(
+                    radial,
+                    radial.shading.as_ref(),
+                    bounds,
+                    transform,
+                    viewport,
+                )
+            {
+                context.set_paint_transform(paint_transform);
+                context.set_paint(Brush::Image(image));
+                let _ = context
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(element.font_size as f32)
+                    .hint(false)
+                    .stroke_glyphs(glyphs.clone());
+                context.set_paint_transform(Affine::IDENTITY);
+                image_painted = true;
+            }
+            if !image_painted {
+                context.set_paint(brush(&stroke.paint));
+                let _ = context
+                    .glyph_run(&mut self.resources, &font)
+                    .font_size(element.font_size as f32)
+                    .hint(false)
+                    .stroke_glyphs(glyphs);
+            }
         }
         Ok(())
     }
@@ -1175,26 +1131,23 @@ impl CpuRenderer {
             .filter(|height| *height > 0.0)
             .unwrap_or_else(|| f64::from(element.image.pixel_height));
         let target = element.transform.then(parent);
+        context.set_transform(affine(target));
         let image = ImageBrush {
-            image: Image {
-                image: ImageSource::Pixmap(Arc::clone(pixmap)),
-                sampler: ImageSampler {
-                    alpha: element.alpha.clamp(0.0, 1.0),
-                    ..Default::default()
-                },
+            image: ImageSource::Pixmap(Arc::clone(pixmap)),
+            sampler: ImageSampler {
+                alpha: element.alpha.clamp(0.0, 1.0),
+                ..Default::default()
             },
-            tint: None,
         };
         // The decoded pixmap may be a downscaled tier; map its pixel space onto the local
         // rectangle so the tier ratio does not shrink the drawn quad.
-        let paint = VelloPaint::new(Brush::Image(image)).with_transform(Affine::scale_non_uniform(
+        context.set_paint_transform(Affine::scale_non_uniform(
             width / f64::from(pixmap.width()),
             height / f64::from(pixmap.height()),
         ));
-        context.fill(
-            FillDraw::new(KurboRect::new(0.0, 0.0, width, height), &paint)
-                .with_transform(affine(target)),
-        );
+        context.set_paint(Brush::Image(image));
+        context.fill_rect(&KurboRect::new(0.0, 0.0, width, height));
+        context.set_paint_transform(Affine::IDENTITY);
     }
 
     fn font_data(&mut self, font: &FontAsset) -> Option<FontData> {
@@ -1367,9 +1320,9 @@ pub(crate) fn kurbo_stroke_scaled(style: &StrokeStyle, scale: f64) -> Stroke {
     stroke
 }
 
-fn brush(paint: &Paint) -> VelloPaint {
+fn brush(paint: &Paint) -> PaintType {
     match paint {
-        Paint::Color(value) => VelloPaint::new(Brush::Solid(color(*value))),
+        Paint::Color(value) => Brush::Solid(color(*value)),
         Paint::LinearGradient(gradient) => {
             let mut value = Gradient::new_linear(
                 Point::new(gradient.start.x, gradient.start.y),
@@ -1377,10 +1330,10 @@ fn brush(paint: &Paint) -> VelloPaint {
             );
             value.extend = extend(gradient.extend);
             value.stops = stops(&gradient.stops);
-            VelloPaint::new(Brush::Gradient(value))
+            Brush::Gradient(value)
         }
-        Paint::RadialGradient(radial) => VelloPaint::new(Brush::Gradient(gradient_radial(radial))),
-        _ => VelloPaint::new(Brush::Solid(color(Rgba::BLACK))),
+        Paint::RadialGradient(radial) => Brush::Gradient(gradient_radial(radial)),
+        _ => Brush::Solid(color(Rgba::BLACK)),
     }
 }
 
@@ -1402,11 +1355,290 @@ fn gradient_radial_transformed(radial: &RadialGradient, transform: Matrix) -> Gr
     value
 }
 
+/// Build an image brush and paint transform for a radial shading in `bounds`.
+///
+/// The radial image is only generated for the object-space region visible in
+/// the current target. The full-image pixel grid is still used for sampling so
+/// tile renders match whole-page renders, but off-target pixels are not
+/// evaluated or allocated.
+fn radial_shading_image(
+    radial: &RadialGradient,
+    shading: Option<&RadialShading>,
+    bounds: KurboRect,
+    transform: Matrix,
+    viewport: (u16, u16),
+) -> Option<(ImageBrush<ImageSource>, Affine)> {
+    let fallback = RadialShading {
+        parameter_start: f64::NEG_INFINITY,
+        parameter_end: f64::INFINITY,
+        color_frequency: 1.0,
+    };
+    let shading = shading.unwrap_or(&fallback);
+    let width = bounds.width();
+    let height = bounds.height();
+    if !(width.is_finite()
+        && height.is_finite()
+        && width > 0.0
+        && height > 0.0
+        && transform.a.is_finite()
+        && transform.b.is_finite()
+        && transform.c.is_finite()
+        && transform.d.is_finite())
+    {
+        return None;
+    }
+    let scale = (transform.a * transform.a + transform.b * transform.b)
+        .sqrt()
+        .max((transform.c * transform.c + transform.d * transform.d).sqrt());
+    if !scale.is_finite() || scale <= 1.0e-6 {
+        return None;
+    }
+    const MAX_IMAGE_DIMENSION: f64 = 4096.0;
+    let mut scale = scale;
+    let mut pixel_width = (width * scale).ceil().max(1.0);
+    let mut pixel_height = (height * scale).ceil().max(1.0);
+    let largest = pixel_width.max(pixel_height);
+    if largest > MAX_IMAGE_DIMENSION {
+        scale *= MAX_IMAGE_DIMENSION / largest;
+        pixel_width = (width * scale).ceil().max(1.0);
+        pixel_height = (height * scale).ceil().max(1.0);
+    }
+    let pixel_width = pixel_width as usize;
+    let pixel_height = pixel_height as usize;
+    if pixel_width == 0
+        || pixel_height == 0
+        || pixel_width > usize::from(u16::MAX)
+        || pixel_height > usize::from(u16::MAX)
+    {
+        return None;
+    }
+    let pixel_size_x = width / pixel_width as f64;
+    let pixel_size_y = height / pixel_height as f64;
+    let visible = radial_visible_bounds(bounds, transform, viewport)?;
+    let start_x = (((visible.x0 - bounds.x0) / pixel_size_x).floor() as i64 - 2)
+        .clamp(0, pixel_width as i64) as usize;
+    let end_x = (((visible.x1 - bounds.x0) / pixel_size_x).ceil() as i64 + 2)
+        .clamp(0, pixel_width as i64) as usize;
+    let start_y = (((visible.y0 - bounds.y0) / pixel_size_y).floor() as i64 - 2)
+        .clamp(0, pixel_height as i64) as usize;
+    let end_y = (((visible.y1 - bounds.y0) / pixel_size_y).ceil() as i64 + 2)
+        .clamp(0, pixel_height as i64) as usize;
+    if end_x <= start_x || end_y <= start_y {
+        return None;
+    }
+    let crop_width = end_x - start_x;
+    let crop_height = end_y - start_y;
+    let mut pixmap = Pixmap::new(crop_width as u16, crop_height as u16);
+    for (index, pixel) in pixmap.data_mut().iter_mut().enumerate() {
+        let x = start_x + index % crop_width;
+        let y = start_y + index / crop_width;
+        let point = Point::new(
+            bounds.x0 + (x as f64 + 0.5) * pixel_size_x,
+            bounds.y0 + (y as f64 + 0.5) * pixel_size_y,
+        );
+        if let Some(color) = radial_pixel_color(
+            radial,
+            shading,
+            ofdbox_folio_ir::Point::new(point.x, point.y),
+        ) {
+            let alpha = u32::from(color.a);
+            if alpha != 0 {
+                pixel.r = ((u32::from(color.r) * alpha + 127) / 255) as u8;
+                pixel.g = ((u32::from(color.g) * alpha + 127) / 255) as u8;
+                pixel.b = ((u32::from(color.b) * alpha + 127) / 255) as u8;
+                pixel.a = color.a;
+            }
+        }
+    }
+    Some((
+        ImageBrush {
+            image: ImageSource::Pixmap(Arc::new(pixmap)),
+            sampler: ImageSampler {
+                alpha: 1.0,
+                ..Default::default()
+            },
+        },
+        Affine::scale_non_uniform(pixel_size_x, pixel_size_y).then_translate(Vec2::new(
+            bounds.x0 + start_x as f64 * pixel_size_x,
+            bounds.y0 + start_y as f64 * pixel_size_y,
+        )),
+    ))
+}
+
+/// Intersect the object bounds with the inverse of the target rectangle.
+fn radial_visible_bounds(
+    bounds: KurboRect,
+    transform: Matrix,
+    viewport: (u16, u16),
+) -> Option<KurboRect> {
+    if viewport.0 == 0 || viewport.1 == 0 {
+        return None;
+    }
+    let Some(inverse) = transform.invert() else {
+        return Some(bounds);
+    };
+    let device = Rect::new(0.0, 0.0, f64::from(viewport.0), f64::from(viewport.1));
+    let visible = inverse.transform_rect(device);
+    let x0 = bounds.x0.max(visible.x);
+    let y0 = bounds.y0.max(visible.y);
+    let x1 = bounds.x1.min(visible.right());
+    let y1 = bounds.y1.min(visible.bottom());
+    (x1 > x0 && y1 > y0).then_some(KurboRect::new(x0, y0, x1, y1))
+}
+
+/// Renders a radial shading whose allowed circle-family parameter interval and
+/// color-cycle frequency are explicit. The backend's peniko gradient selects a
+/// root of the circle equation without knowing the OFD Extend interval, so this
+/// path evaluates the quadratic per pixel and keeps the largest allowed root.
+fn draw_radial_shading(
+    context: &mut RenderContext,
+    radial: &RadialGradient,
+    path: &BezPath,
+    transform: Matrix,
+    fill_rule: FillRule,
+    viewport: (u16, u16),
+) {
+    let Some(shading) = radial.shading.as_ref() else {
+        return;
+    };
+    let Some((image, paint_transform)) = radial_shading_image(
+        radial,
+        Some(shading),
+        path.control_box(),
+        transform,
+        viewport,
+    ) else {
+        return;
+    };
+    context.set_transform(affine(transform));
+    context.set_fill_rule(rule(fill_rule));
+    context.set_paint_transform(paint_transform);
+    context.set_paint(Brush::Image(image));
+    context.fill_path(path);
+    context.set_paint_transform(Affine::IDENTITY);
+}
+
 fn radial_image_paint(paint: &Paint) -> Option<&RadialGradient> {
     let Paint::RadialGradient(radial) = paint else {
         return None;
     };
     (radial.shading.is_some() || radial.eccentricity > 1.0e-6).then_some(radial)
+}
+
+fn stroke_image_bounds(path: &BezPath, style: &StrokeStyle) -> Option<KurboRect> {
+    if !(style.width.is_finite() && style.width > 0.0) {
+        return None;
+    }
+    let bounds = path.control_box();
+    let margin = style.width * (style.miter_limit.max(2.0) * 0.5 + 0.5);
+    if !(margin.is_finite() && margin > 0.0) {
+        return None;
+    }
+    let bounds = KurboRect::new(
+        bounds.x0 - margin,
+        bounds.y0 - margin,
+        bounds.x1 + margin,
+        bounds.y1 + margin,
+    );
+    (bounds.width().is_finite()
+        && bounds.height().is_finite()
+        && bounds.width() > 0.0
+        && bounds.height() > 0.0)
+        .then_some(bounds)
+}
+
+fn text_image_bounds(text: &TextElement) -> Option<KurboRect> {
+    if text.run.glyphs.is_empty() || !(text.font_size.is_finite() && text.font_size > 0.0) {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any = false;
+    if let Ok(face) = ttf_parser::Face::parse(text.font.data(), text.font.face_index()) {
+        let units = face.units_per_em();
+        if units > 0 {
+            let scale = text.font_size / f64::from(units);
+            for glyph in &text.run.glyphs {
+                let Ok(id) = u16::try_from(glyph.id) else {
+                    continue;
+                };
+                if let Some(rect) = face.glyph_bounding_box(ttf_parser::GlyphId(id)) {
+                    let x0 = glyph.x + f64::from(rect.x_min) * scale;
+                    let y0 = glyph.y - f64::from(rect.y_max) * scale;
+                    let x1 = glyph.x + f64::from(rect.x_max) * scale;
+                    let y1 = glyph.y - f64::from(rect.y_min) * scale;
+                    min_x = min_x.min(x0.min(x1));
+                    min_y = min_y.min(y0.min(y1));
+                    max_x = max_x.max(x0.max(x1));
+                    max_y = max_y.max(y0.max(y1));
+                    any = true;
+                }
+            }
+        }
+    }
+    if !any {
+        for glyph in &text.run.glyphs {
+            let advance = glyph.advance.abs().max(text.font_size * 0.5);
+            let x0 = glyph.x;
+            let y0 = glyph.y - text.font_size;
+            let x1 = glyph.x + advance;
+            let y1 = glyph.y + text.font_size * 0.25;
+            min_x = min_x.min(x0.min(x1));
+            min_y = min_y.min(y0.min(y1));
+            max_x = max_x.max(x0.max(x1));
+            max_y = max_y.max(y0.max(y1));
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let stroke_margin = text.stroke.as_ref().map_or(0.0, |stroke| {
+        if stroke.style.width.is_finite() && stroke.style.width > 0.0 {
+            stroke.style.width * (stroke.style.miter_limit.max(2.0) * 0.5 + 0.5)
+        } else {
+            0.0
+        }
+    });
+    let margin = text.font_size * 0.1 + stroke_margin;
+    let bounds = KurboRect::new(
+        min_x - margin,
+        min_y - margin,
+        max_x + margin,
+        max_y + margin,
+    );
+    (bounds.width().is_finite()
+        && bounds.height().is_finite()
+        && bounds.width() > 0.0
+        && bounds.height() > 0.0)
+        .then_some(bounds)
+}
+
+fn draw_radial_stroke(
+    context: &mut RenderContext,
+    radial: &RadialGradient,
+    path: &BezPath,
+    style: &StrokeStyle,
+    transform: Matrix,
+    viewport: (u16, u16),
+) -> bool {
+    let Some(bounds) = stroke_image_bounds(path, style) else {
+        return false;
+    };
+    let Some((image, paint_transform)) =
+        radial_shading_image(radial, radial.shading.as_ref(), bounds, transform, viewport)
+    else {
+        return false;
+    };
+    context.set_transform(affine(transform));
+    context.set_stroke(kurbo_stroke(style));
+    context.set_paint_transform(paint_transform);
+    context.set_paint(Brush::Image(image));
+    context.stroke_path(path);
+    context.set_paint_transform(Affine::IDENTITY);
+    true
 }
 
 fn radial_pixel_color(
@@ -1651,7 +1883,7 @@ pub(crate) fn bez_to_path(bez: &BezPath) -> Path {
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuRenderer, PixelRect, RasterTarget, image_tier};
+    use super::{CpuRenderer, PixelRect, RasterTarget, image_tier, radial_shading_image};
     use crate::options::RenderOptions;
     use ofdbox_folio_ir::{
         AnnotationElement, AnnotationInfo, DiagnosticCode, Element, FillRule, FontAsset, Glyph,
@@ -2196,6 +2428,50 @@ mod tests {
         assert!(
             edge[2] > 200 && edge[0] < 60,
             "the offset radial fill edge was misplaced: {edge:?}"
+        );
+    }
+
+    #[test]
+    fn radial_shading_image_crops_to_the_visible_viewport() {
+        let shading = RadialShading {
+            parameter_start: 0.0,
+            parameter_end: 1.0,
+            color_frequency: 1.0,
+        };
+        let radial = RadialGradient {
+            start_center: Point::new(500.0, 500.0),
+            start_radius: 0.0,
+            end_center: Point::new(500.0, 500.0),
+            end_radius: 200.0,
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Rgba::from_rgb(255, 0, 0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Rgba::from_rgb(0, 0, 255),
+                },
+            ],
+            extend: GradientExtend::Pad,
+            extend_start: true,
+            extend_end: true,
+            eccentricity: 0.0,
+            angle: 0.0,
+            shading: Some(shading),
+        };
+        let bounds = vello_cpu::kurbo::Rect::new(0.0, 0.0, 1000.0, 1000.0);
+        let transform = Matrix::scale(96.0 / 25.4, 96.0 / 25.4);
+        let (image, _) = radial_shading_image(&radial, Some(&shading), bounds, transform, (32, 32))
+            .expect("cropped radial image");
+        let vello_cpu::ImageSource::Pixmap(pixmap) = image.image else {
+            panic!("expected a pixmap radial image");
+        };
+        assert!(
+            pixmap.width() <= 40 && pixmap.height() <= 40,
+            "radial image was not cropped to the 32x32 viewport: {}x{}",
+            pixmap.width(),
+            pixmap.height()
         );
     }
 
