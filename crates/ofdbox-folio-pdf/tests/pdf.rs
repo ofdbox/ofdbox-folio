@@ -1654,6 +1654,73 @@ fn reads_attachments() {
 }
 
 #[test]
+fn writes_metadata_dates_language_and_page_labels() {
+    let created = DateTime {
+        year: 2026,
+        month: 1,
+        day: 2,
+        hour: 3,
+        minute: 4,
+        second: 5,
+        utc_offset_minutes: 480,
+    };
+    let modified = DateTime {
+        year: 2026,
+        month: 2,
+        day: 3,
+        hour: 4,
+        minute: 5,
+        second: 6,
+        utc_offset_minutes: -300,
+    };
+    let mut document = FixedDocument::default();
+    document.metadata.created = Some(created);
+    document.metadata.modified = Some(modified);
+    document.metadata.language = Some("zh-CN".to_owned());
+    for label in [Some("Cover"), Some("i"), None] {
+        let mut page = page(scene());
+        page.info.label = label.map(str::to_owned);
+        document.pages.push(page);
+    }
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(
+        text.contains("/CreationDate (D:20260102030405+08'00')"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/ModDate (D:20260203040506-05'00')"),
+        "{text}"
+    );
+    assert!(text.contains("/Lang (zh-CN)"), "{text}");
+    assert!(text.contains("/PageLabels"), "{text}");
+    assert!(text.contains("/P (Cover)"), "{text}");
+    assert!(text.contains("/P (i)"), "{text}");
+    assert!(text.contains("/S /D /St 3"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let reader = open_reader(pdf, None).expect("open");
+        let metadata = &reader.info().metadata;
+        assert_eq!(metadata.created, Some(created));
+        assert_eq!(metadata.modified, Some(modified));
+        assert_eq!(metadata.language.as_deref(), Some("zh-CN"));
+        assert_eq!(
+            reader.page_info(0).expect("page 0 label").label.as_deref(),
+            Some("Cover")
+        );
+        assert_eq!(
+            reader.page_info(1).expect("page 1 label").label.as_deref(),
+            Some("i")
+        );
+        assert_eq!(
+            reader.page_info(2).expect("page 2 label").label.as_deref(),
+            Some("3")
+        );
+    }
+}
+
+#[test]
 fn writes_attachments() {
     let created = DateTime {
         year: 2026,

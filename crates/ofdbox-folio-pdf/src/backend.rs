@@ -87,6 +87,12 @@ pub struct PdfMetadata {
     pub creator: Option<String>,
     /// Producing application.
     pub producer: Option<String>,
+    /// Creation date (`/CreationDate`).
+    pub created: Option<DateTime>,
+    /// Modification date (`/ModDate`).
+    pub modified: Option<DateTime>,
+    /// Document language (`/Lang`).
+    pub language: Option<String>,
 }
 
 /// A PDF bookmark.
@@ -116,6 +122,9 @@ pub fn write_fixed(document: &FixedDocument, options: &PdfOptions) -> Result<Vec
             .then(|| document.metadata.keywords.join(", ")),
         creator: document.metadata.creator.clone(),
         producer: Some("OFDBox Folio".to_owned()),
+        created: document.metadata.created,
+        modified: document.metadata.modified,
+        language: document.metadata.language.clone(),
     });
     writer.outlines = outline_tree(&document.outline);
     for attachment in &document.attachments {
@@ -146,6 +155,7 @@ struct PdfPage {
     content: u32,
     resources: String,
     links: Vec<LinkArea>,
+    label: Option<String>,
 }
 
 /// A group that must be written as a Form XObject to preserve its transparency-group state.
@@ -293,6 +303,7 @@ impl Writer {
         }
         if let Some(last) = self.pages.last_mut() {
             last.links = page.links.clone();
+            last.label = page.info.label.clone();
         }
         Ok(())
     }
@@ -729,6 +740,7 @@ impl Writer {
             content,
             resources,
             links: Vec::new(),
+            label: None,
         });
         Ok(())
     }
@@ -862,6 +874,18 @@ impl Writer {
             }
         }
 
+        let mut label_entries = String::new();
+        let mut in_label = false;
+        for (index, page) in self.pages.iter().enumerate() {
+            if let Some(label) = page.label.as_deref() {
+                label_entries.push_str(&format!("{index} << /P {} >> ", pdf_text_string(label)));
+                in_label = true;
+            } else if in_label {
+                label_entries.push_str(&format!("{index} << /S /D /St {} >> ", index + 1));
+                in_label = false;
+            }
+        }
+
         let info_id = self.metadata_info();
         let mut catalog = format!("<< /Type /Catalog /Pages {pages_id} 0 R");
         if let Some(outlines) = outlines_id {
@@ -884,6 +908,21 @@ impl Writer {
                 " /Names << /EmbeddedFiles << /Names [{}] >> >>",
                 attachment_entries.trim_end()
             ));
+        }
+        if !label_entries.is_empty() {
+            catalog.push_str(&format!(
+                " /PageLabels << /Nums [{}] >>",
+                label_entries.trim_end()
+            ));
+        }
+        if let Some(language) = self
+            .metadata
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|language| !language.is_empty())
+        {
+            catalog.push_str(&format!(" /Lang {}", pdf_text_string(language)));
         }
         catalog.push_str(" >>");
         let catalog_id = self.writer.add(catalog.into_bytes());
@@ -1022,6 +1061,12 @@ impl Writer {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
                 body.push_str(&format!(" /{key} {}", pdf_text_string(value)));
             }
+        }
+        if let Some(created) = self.metadata.created {
+            body.push_str(&format!(" /CreationDate ({})", pdf_date(created)));
+        }
+        if let Some(modified) = self.metadata.modified {
+            body.push_str(&format!(" /ModDate ({})", pdf_date(modified)));
         }
         if body.is_empty() {
             None
