@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, FillRule, FontAsset, GradientExtend, GradientStop,
     ImageElement, LineCap, LineJoin, Matrix, Page, Paint, Path, PathElement, PathSegment,
-    RadialGradient, RadialShading, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
+    RadialGradient, RadialShading, Rect, Report, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
     StrokeStyle, TextElement, apply_image_effects,
 };
 use vello_cpu::filter_effects::{Filter, FilterFunction};
@@ -609,7 +609,7 @@ impl CpuRenderer {
                             stroke: None,
                             rule: *rule,
                         };
-                        self.draw_path(context, &element, Matrix::IDENTITY)?;
+                        self.draw_path(context, &element, Matrix::IDENTITY, (width, height))?;
                         context.pop_layer();
                     }
                     let element = PathElement {
@@ -619,7 +619,7 @@ impl CpuRenderer {
                         stroke: None,
                         rule: *rule,
                     };
-                    self.draw_path(context, &element, Matrix::IDENTITY)?;
+                    self.draw_path(context, &element, Matrix::IDENTITY, (width, height))?;
                 }
                 PreparedCommand::StrokePath {
                     path,
@@ -642,7 +642,7 @@ impl CpuRenderer {
                             }),
                             rule: FillRule::NonZero,
                         };
-                        self.draw_path(context, &element, Matrix::IDENTITY)?;
+                        self.draw_path(context, &element, Matrix::IDENTITY, (width, height))?;
                         context.pop_layer();
                     }
                     let element = PathElement {
@@ -652,7 +652,7 @@ impl CpuRenderer {
                         stroke: Some(stroke.clone()),
                         rule: FillRule::NonZero,
                     };
-                    self.draw_path(context, &element, Matrix::IDENTITY)?;
+                    self.draw_path(context, &element, Matrix::IDENTITY, (width, height))?;
                 }
                 PreparedCommand::DrawImage {
                     image,
@@ -715,7 +715,7 @@ impl CpuRenderer {
                             fill: Some(Paint::Color(shadow.color)),
                             stroke: None,
                         };
-                        self.draw_text(context, &element, Matrix::IDENTITY)?;
+                        self.draw_text(context, &element, Matrix::IDENTITY, (width, height))?;
                         context.pop_layer();
                     }
                     let element = TextElement {
@@ -726,7 +726,7 @@ impl CpuRenderer {
                         fill: fill.clone(),
                         stroke: stroke.clone(),
                     };
-                    self.draw_text(context, &element, Matrix::IDENTITY)?;
+                    self.draw_text(context, &element, Matrix::IDENTITY, (width, height))?;
                 }
             }
         }
@@ -932,6 +932,7 @@ impl CpuRenderer {
         context: &mut RenderContext,
         element: &PathElement,
         parent: Matrix,
+        viewport: (u16, u16),
     ) -> Result<(), RenderError> {
         let path = to_bez_path(&element.path);
         let transform = element.transform.then(parent);
@@ -939,7 +940,7 @@ impl CpuRenderer {
             if let Paint::RadialGradient(radial) = paint
                 && radial.shading.is_some()
             {
-                draw_radial_shading(context, radial, &path, transform, element.rule);
+                draw_radial_shading(context, radial, &path, transform, element.rule, viewport);
             } else if let Paint::RadialGradient(radial) = paint
                 && let Some(ellipse) = ellipse_transform(radial)
                 && let Some(inverse) = ellipse.invert()
@@ -962,7 +963,7 @@ impl CpuRenderer {
         }
         if let Some(stroke) = &element.stroke {
             let handled = radial_image_paint(&stroke.paint).is_some_and(|radial| {
-                draw_radial_stroke(context, radial, &path, &stroke.style, transform)
+                draw_radial_stroke(context, radial, &path, &stroke.style, transform, viewport)
             });
             if !handled {
                 context.set_transform(affine(transform));
@@ -979,6 +980,7 @@ impl CpuRenderer {
         context: &mut RenderContext,
         element: &TextElement,
         parent: Matrix,
+        viewport: (u16, u16),
     ) -> Result<(), RenderError> {
         if element.run.glyphs.is_empty() {
             return Ok(());
@@ -1022,8 +1024,13 @@ impl CpuRenderer {
             let mut image_painted = false;
             if let Some(radial) = fill_radial
                 && let Some(bounds) = bounds
-                && let Some((image, paint_transform)) =
-                    radial_shading_image(radial, radial.shading.as_ref(), bounds, transform)
+                && let Some((image, paint_transform)) = radial_shading_image(
+                    radial,
+                    radial.shading.as_ref(),
+                    bounds,
+                    transform,
+                    viewport,
+                )
             {
                 context.set_paint_transform(paint_transform);
                 context.set_paint(Brush::Image(image));
@@ -1050,8 +1057,13 @@ impl CpuRenderer {
             let mut image_painted = false;
             if let Some(radial) = stroke_radial
                 && let Some(bounds) = bounds
-                && let Some((image, paint_transform)) =
-                    radial_shading_image(radial, radial.shading.as_ref(), bounds, transform)
+                && let Some((image, paint_transform)) = radial_shading_image(
+                    radial,
+                    radial.shading.as_ref(),
+                    bounds,
+                    transform,
+                    viewport,
+                )
             {
                 context.set_paint_transform(paint_transform);
                 context.set_paint(Brush::Image(image));
@@ -1344,11 +1356,17 @@ fn gradient_radial_transformed(radial: &RadialGradient, transform: Matrix) -> Gr
 }
 
 /// Build an image brush and paint transform for a radial shading in `bounds`.
+///
+/// The radial image is only generated for the object-space region visible in
+/// the current target. The full-image pixel grid is still used for sampling so
+/// tile renders match whole-page renders, but off-target pixels are not
+/// evaluated or allocated.
 fn radial_shading_image(
     radial: &RadialGradient,
     shading: Option<&RadialShading>,
     bounds: KurboRect,
     transform: Matrix,
+    viewport: (u16, u16),
 ) -> Option<(ImageBrush<ImageSource>, Affine)> {
     let fallback = RadialShading {
         parameter_start: f64::NEG_INFINITY,
@@ -1394,15 +1412,29 @@ fn radial_shading_image(
     {
         return None;
     }
-    let pixel_scale_x = pixel_width as f64 / width;
-    let pixel_scale_y = pixel_height as f64 / height;
-    let mut pixmap = Pixmap::new(pixel_width as u16, pixel_height as u16);
+    let pixel_size_x = width / pixel_width as f64;
+    let pixel_size_y = height / pixel_height as f64;
+    let visible = radial_visible_bounds(bounds, transform, viewport)?;
+    let start_x = (((visible.x0 - bounds.x0) / pixel_size_x).floor() as i64 - 2)
+        .clamp(0, pixel_width as i64) as usize;
+    let end_x = (((visible.x1 - bounds.x0) / pixel_size_x).ceil() as i64 + 2)
+        .clamp(0, pixel_width as i64) as usize;
+    let start_y = (((visible.y0 - bounds.y0) / pixel_size_y).floor() as i64 - 2)
+        .clamp(0, pixel_height as i64) as usize;
+    let end_y = (((visible.y1 - bounds.y0) / pixel_size_y).ceil() as i64 + 2)
+        .clamp(0, pixel_height as i64) as usize;
+    if end_x <= start_x || end_y <= start_y {
+        return None;
+    }
+    let crop_width = end_x - start_x;
+    let crop_height = end_y - start_y;
+    let mut pixmap = Pixmap::new(crop_width as u16, crop_height as u16);
     for (index, pixel) in pixmap.data_mut().iter_mut().enumerate() {
-        let x = index % pixel_width;
-        let y = index / pixel_width;
+        let x = start_x + index % crop_width;
+        let y = start_y + index / crop_width;
         let point = Point::new(
-            bounds.x0 + (x as f64 + 0.5) / pixel_scale_x,
-            bounds.y0 + (y as f64 + 0.5) / pixel_scale_y,
+            bounds.x0 + (x as f64 + 0.5) * pixel_size_x,
+            bounds.y0 + (y as f64 + 0.5) * pixel_size_y,
         );
         if let Some(color) = radial_pixel_color(
             radial,
@@ -1426,9 +1458,32 @@ fn radial_shading_image(
                 ..Default::default()
             },
         },
-        Affine::scale_non_uniform(width / pixel_width as f64, height / pixel_height as f64)
-            .then_translate(Vec2::new(bounds.x0, bounds.y0)),
+        Affine::scale_non_uniform(pixel_size_x, pixel_size_y).then_translate(Vec2::new(
+            bounds.x0 + start_x as f64 * pixel_size_x,
+            bounds.y0 + start_y as f64 * pixel_size_y,
+        )),
     ))
+}
+
+/// Intersect the object bounds with the inverse of the target rectangle.
+fn radial_visible_bounds(
+    bounds: KurboRect,
+    transform: Matrix,
+    viewport: (u16, u16),
+) -> Option<KurboRect> {
+    if viewport.0 == 0 || viewport.1 == 0 {
+        return None;
+    }
+    let Some(inverse) = transform.invert() else {
+        return Some(bounds);
+    };
+    let device = Rect::new(0.0, 0.0, f64::from(viewport.0), f64::from(viewport.1));
+    let visible = inverse.transform_rect(device);
+    let x0 = bounds.x0.max(visible.x);
+    let y0 = bounds.y0.max(visible.y);
+    let x1 = bounds.x1.min(visible.right());
+    let y1 = bounds.y1.min(visible.bottom());
+    (x1 > x0 && y1 > y0).then_some(KurboRect::new(x0, y0, x1, y1))
 }
 
 /// Renders a radial shading whose allowed circle-family parameter interval and
@@ -1441,13 +1496,18 @@ fn draw_radial_shading(
     path: &BezPath,
     transform: Matrix,
     fill_rule: FillRule,
+    viewport: (u16, u16),
 ) {
     let Some(shading) = radial.shading.as_ref() else {
         return;
     };
-    let Some((image, paint_transform)) =
-        radial_shading_image(radial, Some(shading), path.control_box(), transform)
-    else {
+    let Some((image, paint_transform)) = radial_shading_image(
+        radial,
+        Some(shading),
+        path.control_box(),
+        transform,
+        viewport,
+    ) else {
         return;
     };
     context.set_transform(affine(transform));
@@ -1562,12 +1622,13 @@ fn draw_radial_stroke(
     path: &BezPath,
     style: &StrokeStyle,
     transform: Matrix,
+    viewport: (u16, u16),
 ) -> bool {
     let Some(bounds) = stroke_image_bounds(path, style) else {
         return false;
     };
     let Some((image, paint_transform)) =
-        radial_shading_image(radial, radial.shading.as_ref(), bounds, transform)
+        radial_shading_image(radial, radial.shading.as_ref(), bounds, transform, viewport)
     else {
         return false;
     };
@@ -1822,7 +1883,7 @@ pub(crate) fn bez_to_path(bez: &BezPath) -> Path {
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuRenderer, PixelRect, RasterTarget, image_tier};
+    use super::{CpuRenderer, PixelRect, RasterTarget, image_tier, radial_shading_image};
     use crate::options::RenderOptions;
     use ofdbox_folio_ir::{
         AnnotationElement, AnnotationInfo, DiagnosticCode, Element, FillRule, FontAsset, Glyph,
@@ -2371,6 +2432,50 @@ mod tests {
     }
 
     #[test]
+    fn radial_shading_image_crops_to_the_visible_viewport() {
+        let shading = RadialShading {
+            parameter_start: 0.0,
+            parameter_end: 1.0,
+            color_frequency: 1.0,
+        };
+        let radial = RadialGradient {
+            start_center: Point::new(500.0, 500.0),
+            start_radius: 0.0,
+            end_center: Point::new(500.0, 500.0),
+            end_radius: 200.0,
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Rgba::from_rgb(255, 0, 0),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Rgba::from_rgb(0, 0, 255),
+                },
+            ],
+            extend: GradientExtend::Pad,
+            extend_start: true,
+            extend_end: true,
+            eccentricity: 0.0,
+            angle: 0.0,
+            shading: Some(shading),
+        };
+        let bounds = vello_cpu::kurbo::Rect::new(0.0, 0.0, 1000.0, 1000.0);
+        let transform = Matrix::scale(96.0 / 25.4, 96.0 / 25.4);
+        let (image, _) = radial_shading_image(&radial, Some(&shading), bounds, transform, (32, 32))
+            .expect("cropped radial image");
+        let vello_cpu::ImageSource::Pixmap(pixmap) = image.image else {
+            panic!("expected a pixmap radial image");
+        };
+        assert!(
+            pixmap.width() <= 40 && pixmap.height() <= 40,
+            "radial image was not cropped to the 32x32 viewport: {}x{}",
+            pixmap.width(),
+            pixmap.height()
+        );
+    }
+
+    #[test]
     fn stroke_honors_radial_shading_parameter_range() {
         let scene = stroke_radial_scene(
             5.0,
@@ -2697,6 +2802,83 @@ mod tests {
                     &tile.data()[ti..ti + 4],
                     "pixel ({x},{y}) mismatch"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn radial_shading_region_matches_full_render() {
+        use super::RenderRegion;
+
+        let mut path = Path::new();
+        path.move_to(Point::new(20.0, 20.0));
+        path.line_to(Point::new(40.0, 20.0));
+        path.line_to(Point::new(40.0, 40.0));
+        path.line_to(Point::new(20.0, 40.0));
+        path.close();
+        let scene = Scene {
+            size: Size::new(60.0, 60.0),
+            root: Group {
+                children: vec![Element::Path(PathElement {
+                    path: Arc::new(path),
+                    transform: Matrix::IDENTITY,
+                    fill: Some(Paint::RadialGradient(RadialGradient {
+                        start_center: Point::new(30.0, 30.0),
+                        start_radius: 0.0,
+                        end_center: Point::new(30.0, 30.0),
+                        end_radius: 16.0,
+                        stops: vec![
+                            GradientStop {
+                                offset: 0.0,
+                                color: Rgba::from_rgb(255, 0, 0),
+                            },
+                            GradientStop {
+                                offset: 0.5,
+                                color: Rgba::from_rgb(0, 255, 0),
+                            },
+                            GradientStop {
+                                offset: 1.0,
+                                color: Rgba::from_rgb(0, 0, 255),
+                            },
+                        ],
+                        extend: GradientExtend::Pad,
+                        extend_start: true,
+                        extend_end: true,
+                        eccentricity: 0.0,
+                        angle: 0.0,
+                        shading: Some(RadialShading {
+                            parameter_start: 0.0,
+                            parameter_end: 1.0,
+                            color_frequency: 1.0,
+                        }),
+                    })),
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (full_pixels, full_width, _) = render_scene(&scene);
+        let full_width = full_width as usize;
+        let mut tile = RasterTarget::from_pixels(64, 64, 96.0).expect("tile");
+        let mut renderer = CpuRenderer::new(RenderOptions::default());
+        renderer
+            .render_scene_region(&scene, &mut tile, RenderRegion::new((96.0, 96.0), 96.0))
+            .expect("region render");
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let full_index = ((y + 96) * full_width + (x + 96)) * 4;
+                let tile_index = (y * 64 + x) * 4;
+                for channel in 0..4 {
+                    let difference = (i16::from(full_pixels[full_index + channel])
+                        - i16::from(tile.data()[tile_index + channel]))
+                    .abs();
+                    assert!(
+                        difference <= 2,
+                        "pixel ({x},{y}) channel {channel} differs by {difference}"
+                    );
+                }
             }
         }
     }
