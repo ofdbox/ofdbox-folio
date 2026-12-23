@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AnnotationElement, AnnotationInfo, BlendMode, Clip, DocumentSource, Element, FillRule,
-    FixedDocument, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
-    LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
-    OptionalContentElement, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect,
-    Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size,
-    SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
+    FixedDocument, GradientExtend, GradientStop, Group, ImageAsset, ImageEffect, ImageElement,
+    ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata,
+    NativeFill, OptionalContentElement, Page, PageInfo, Paint, Path, PathElement, PatternFill,
+    PatternReflect, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation,
+    Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -868,6 +868,117 @@ fn writes_tiff_image_xobject() {
                 .iter()
                 .any(|pixel| pixel[0] < 80 && pixel[1] < 80 && pixel[2] > 200 && pixel[3] > 0),
             "decoded TIFF pixels should render"
+        );
+    }
+}
+
+#[test]
+fn applies_image_effects_before_embedding() {
+    let image = plain_image(
+        ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(solid_png(2, 2, [255, 0, 0, 255])),
+            2,
+            2,
+        )
+        .with_effects(vec![ImageEffect::Grayscale]),
+    );
+    let mut content = scene();
+    content
+        .root
+        .children
+        .push(Element::Image(image_element(image)));
+    let pdf = write_fixed(&fixed(content), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Im1"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, _, _) = render_pdf(pdf);
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(
+            chunks
+                .iter()
+                .any(|pixel| (30..120).contains(&pixel[0]) && pixel[3] > 0),
+            "red pixels should become mid grey after the grayscale effect"
+        );
+        assert!(
+            chunks
+                .iter()
+                .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]),
+            "the grayscale effect should be applied to every image pixel"
+        );
+    }
+}
+
+#[test]
+fn applies_image_effects_to_jpeg_and_disables_passthrough() {
+    let jpeg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/stamp.jpg"
+    ))
+    .expect("jpeg fixture");
+    let image = plain_image(
+        ImageAsset::new(ImageFormat::Jpeg, Arc::from(jpeg), 8, 8)
+            .with_effects(vec![ImageEffect::Grayscale]),
+    );
+    let mut content = scene();
+    content
+        .root
+        .children
+        .push(Element::Image(image_element(image)));
+    let pdf = write_fixed(&fixed(content), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/DCTDecode"));
+    assert!(text.contains("/FlateDecode"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, _, _) = render_pdf(pdf);
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(
+            chunks
+                .iter()
+                .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]),
+            "the grayscale effect should survive the JPEG decode path"
+        );
+    }
+}
+
+#[test]
+fn applies_image_effects_to_jpeg2000() {
+    let data = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/tiny.j2k"
+    ))
+    .expect("jpeg2000 fixture");
+    let image = plain_image(
+        ImageAsset::new(ImageFormat::Jpeg2000, Arc::from(data), 3, 5).with_effects(vec![
+            ImageEffect::Duotone {
+                dark: Rgba::from_rgb(255, 0, 0),
+                light: Rgba::from_rgb(255, 255, 0),
+            },
+        ]),
+    );
+    let mut content = scene();
+    content
+        .root
+        .children
+        .push(Element::Image(image_element(image)));
+    let pdf = write_fixed(&fixed(content), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/JPXDecode"));
+    assert!(text.contains("/FlateDecode"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, _, _) = render_pdf(pdf);
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(
+            chunks
+                .iter()
+                .any(|pixel| pixel[0] > 200 && pixel[2] < 30 && pixel[3] > 0),
+            "the duotone effect should colour the decoded JPEG 2000 image"
         );
     }
 }
