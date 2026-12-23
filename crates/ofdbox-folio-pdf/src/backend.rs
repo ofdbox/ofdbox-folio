@@ -14,8 +14,8 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AnnotationElement, AssetId, BlendMode, Element, FixedDocument, FontAsset, GradientExtend,
     GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea,
-    LinkTarget, Matrix, MeshFill, NativeFill, OptionalContentElement, OutlineItem, Page, Paint,
-    Path, PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient,
+    LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentElement, OutlineItem, Page,
+    Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient,
     RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_mask,
     subset_truetype,
 };
@@ -451,6 +451,7 @@ impl Writer {
             })
             .collect::<HashMap<_, _>>();
         let mut mesh_shadings = HashMap::new();
+        let mut mesh_masks = HashMap::new();
         let mut mesh_index = 0;
         for group in &mesh_groups {
             let Some(mesh) = native_mesh_fill(group) else {
@@ -459,10 +460,47 @@ impl Writer {
             let Some((dict, data)) = build_mesh_shading(mesh) else {
                 continue;
             };
+            let varying_alpha = mesh_uniform_alpha(mesh).is_none();
+            let mut mask_name = None;
+            if varying_alpha {
+                let Some((alpha_dict, alpha_data)) = build_mesh_alpha_shading(mesh) else {
+                    continue;
+                };
+                let Some((_, bounds)) = mesh_shading_geometry(mesh) else {
+                    continue;
+                };
+                let alpha_name = format!("MhA{mesh_index}");
+                let alpha_object = self.writer.stream(&alpha_dict, &deflate(&alpha_data)?);
+                let mask_bounds = expand_rect(bounds, 1.0);
+                let mask_dict = format!(
+                    "/Type /XObject /Subtype /Form /FormType 1 /BBox [{} {} {} {}] /Group << /S /Transparency /CS /DeviceGray /I true >> /Resources << /Shading << /{alpha_name} {alpha_object} 0 R >> >> /Filter /FlateDecode",
+                    number(mask_bounds.x),
+                    number(mask_bounds.y),
+                    number(mask_bounds.right()),
+                    number(mask_bounds.bottom()),
+                );
+                let mask_content = format!("/{alpha_name} sh\n");
+                let mask_object = self
+                    .writer
+                    .stream(&mask_dict, &deflate(mask_content.as_bytes())?);
+                let resource = format!("MS{mesh_index}");
+                let ext = self.writer.add(
+                    format!(
+                        "<< /Type /ExtGState /SMask << /S /Luminosity /G {mask_object} 0 R >> >>"
+                    )
+                    .into_bytes(),
+                );
+                ext_gstates.push_str(&format!("/{resource} {ext} 0 R "));
+                mask_name = Some(resource);
+            }
             let name = format!("Mh{mesh_index}");
             let object = self.writer.stream(&dict, &deflate(&data)?);
             shadings.push_str(&format!("/{name} {object} 0 R "));
-            mesh_shadings.insert(group_key(group), name);
+            let key = group_key(group);
+            mesh_shadings.insert(key, name);
+            if let Some(mask) = mask_name {
+                mesh_masks.insert(key, mask);
+            }
             mesh_index += 1;
         }
         let content_resources = ContentResources {
@@ -475,6 +513,7 @@ impl Writer {
             forms: &forms,
             patterns: &patterns,
             mesh_shadings: &mesh_shadings,
+            mesh_masks: &mesh_masks,
         };
         let mut built_forms = Vec::with_capacity(form_groups.len());
         for form in &form_groups {
@@ -1780,8 +1819,11 @@ fn collect_alphas(group: &Group, inherited: f32, alphas: &mut HashSet<u8>) {
     }
     if let Some(mesh) = native_mesh_fill(group) {
         let opacity = opacity * mesh.alpha.clamp(0.0, 1.0);
-        let point_alpha = f32::from(mesh.points.first().map_or(255, |point| point.color.a)) / 255.0;
-        insert_alpha(alphas, opacity * point_alpha);
+        if let Some(alpha) = mesh_uniform_alpha(mesh) {
+            insert_alpha(alphas, opacity * f32::from(alpha) / 255.0);
+        } else {
+            insert_alpha(alphas, opacity);
+        }
         if mesh.extend
             && let Some(back) = mesh.back_color
         {
@@ -2354,9 +2396,7 @@ fn mesh_triangles(mesh: &MeshFill) -> Option<Vec<[usize; 3]>> {
 
 /// Returns the mesh when a group can be written as a native Gouraud shading.
 ///
-/// The OFD mesh approximation and the PDF shading share the same triangle split. Per-vertex
-/// alpha is uniform in OFD meshes; a varying alpha mesh keeps using the approximation children
-/// because a PDF Gouraud shading has no per-vertex alpha channel.
+/// Per-vertex alpha is encoded with a luminosity soft mask by the writer.
 fn native_mesh_fill(group: &Group) -> Option<&MeshFill> {
     if group.transform != Matrix::IDENTITY
         || group.clip.is_none()
@@ -2370,22 +2410,28 @@ fn native_mesh_fill(group: &Group) -> Option<&MeshFill> {
         return None;
     }
     let mesh = native_mesh(group)?;
-    if !mesh.alpha.is_finite() {
-        return None;
-    }
-    let first = mesh.points.first()?;
-    if mesh.points.iter().any(|point| {
-        point.color.a != first.color.a
-            || !point.position.x.is_finite()
-            || !point.position.y.is_finite()
-    }) {
+    if !mesh.alpha.is_finite()
+        || mesh.points.is_empty()
+        || mesh
+            .points
+            .iter()
+            .any(|point| !point.position.x.is_finite() || !point.position.y.is_finite())
+    {
         return None;
     }
     mesh_triangles(mesh)?;
     Some(mesh)
 }
 
-fn build_mesh_shading(mesh: &MeshFill) -> Option<(String, Vec<u8>)> {
+fn mesh_uniform_alpha(mesh: &MeshFill) -> Option<u8> {
+    let first = mesh.points.first()?.color.a;
+    mesh.points
+        .iter()
+        .all(|point| point.color.a == first)
+        .then_some(first)
+}
+
+fn mesh_shading_geometry(mesh: &MeshFill) -> Option<(Vec<[usize; 3]>, Rect)> {
     let triangles = mesh_triangles(mesh)?;
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -2405,29 +2451,58 @@ fn build_mesh_shading(mesh: &MeshFill) -> Option<(String, Vec<u8>)> {
     if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()) {
         return None;
     }
+    Some((triangles, Rect::new(min_x, min_y, width, height)))
+}
+
+fn push_mesh_vertex(data: &mut Vec<u8>, point: &MeshPoint, bounds: Rect) {
     let max_coordinate = f64::from(u32::MAX);
+    let x = ((point.position.x - bounds.x) / bounds.width * max_coordinate)
+        .round()
+        .clamp(0.0, max_coordinate) as u32;
+    let y = ((point.position.y - bounds.y) / bounds.height * max_coordinate)
+        .round()
+        .clamp(0.0, max_coordinate) as u32;
+    data.push(0);
+    data.extend_from_slice(&x.to_be_bytes());
+    data.extend_from_slice(&y.to_be_bytes());
+}
+
+fn build_mesh_shading(mesh: &MeshFill) -> Option<(String, Vec<u8>)> {
+    let (triangles, bounds) = mesh_shading_geometry(mesh)?;
     let mut data = Vec::new();
     for triangle in &triangles {
         for index in triangle {
             let point = mesh.points.get(*index)?;
-            let x = ((point.position.x - min_x) / width * max_coordinate)
-                .round()
-                .clamp(0.0, max_coordinate) as u32;
-            let y = ((point.position.y - min_y) / height * max_coordinate)
-                .round()
-                .clamp(0.0, max_coordinate) as u32;
-            data.push(0);
-            data.extend_from_slice(&x.to_be_bytes());
-            data.extend_from_slice(&y.to_be_bytes());
+            push_mesh_vertex(&mut data, point, bounds);
             data.extend_from_slice(&[point.color.r, point.color.g, point.color.b]);
         }
     }
     let dict = format!(
         "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 32 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [{} {} {} {} 0 1 0 1 0 1] /Filter /FlateDecode",
-        number(min_x),
-        number(max_x),
-        number(min_y),
-        number(max_y),
+        number(bounds.x),
+        number(bounds.right()),
+        number(bounds.y),
+        number(bounds.bottom()),
+    );
+    Some((dict, data))
+}
+
+fn build_mesh_alpha_shading(mesh: &MeshFill) -> Option<(String, Vec<u8>)> {
+    let (triangles, bounds) = mesh_shading_geometry(mesh)?;
+    let mut data = Vec::new();
+    for triangle in &triangles {
+        for index in triangle {
+            let point = mesh.points.get(*index)?;
+            push_mesh_vertex(&mut data, point, bounds);
+            data.push(point.color.a);
+        }
+    }
+    let dict = format!(
+        "/ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 32 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [{} {} {} {} 0 1] /Filter /FlateDecode",
+        number(bounds.x),
+        number(bounds.right()),
+        number(bounds.y),
+        number(bounds.bottom()),
     );
     Some((dict, data))
 }
@@ -2541,6 +2616,7 @@ struct ContentResources<'a> {
     forms: &'a HashMap<usize, FormUse>,
     patterns: &'a HashMap<usize, String>,
     mesh_shadings: &'a HashMap<usize, String>,
+    mesh_masks: &'a HashMap<usize, String>,
 }
 
 struct ContentBuilder<'a> {
@@ -2630,9 +2706,15 @@ impl<'a> ContentBuilder<'a> {
             }
             self.raw("Q\n");
         }
-        let point_alpha = f32::from(mesh.points.first().map_or(255, |point| point.color.a)) / 255.0;
+        let uniform_alpha = mesh_uniform_alpha(mesh);
+        let point_alpha = uniform_alpha.map_or(1.0, |alpha| f32::from(alpha) / 255.0);
         self.raw("q\n");
         self.apply_alpha(opacity * point_alpha);
+        if uniform_alpha.is_none()
+            && let Some(mask) = self.resources.mesh_masks.get(&group_key(group))
+        {
+            self.raw(&format!("/{mask} gs\n"));
+        }
         self.path(&clip.path);
         match clip.rule {
             ofdbox_folio_ir::FillRule::NonZero => self.raw("W n\n"),
