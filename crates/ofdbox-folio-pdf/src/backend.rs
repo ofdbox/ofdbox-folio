@@ -584,16 +584,36 @@ impl Writer {
             } else if let Some(pattern) = native_pattern_fill(group) {
                 let mut builder = ContentBuilder::new(&content_resources);
                 builder.raw("q\n");
-                builder.elements(&pattern.children, 1.0);
+                let tile_path = Rect::new(0.0, 0.0, pattern.width, pattern.height).to_path();
+                for (x, y, mirror_x, mirror_y) in pattern_reflection_tiles(pattern) {
+                    builder.raw("q\n");
+                    let transform = if mirror_x || mirror_y {
+                        Matrix::scale(
+                            if mirror_x { -1.0 } else { 1.0 },
+                            if mirror_y { -1.0 } else { 1.0 },
+                        )
+                        .then(Matrix::translate(
+                            x + if mirror_x { pattern.width } else { 0.0 },
+                            y + if mirror_y { pattern.height } else { 0.0 },
+                        ))
+                    } else {
+                        Matrix::translate(x, y)
+                    };
+                    builder.matrix(transform);
+                    builder.path(&tile_path);
+                    builder.raw("W n\n");
+                    builder.elements(&pattern.children, 1.0);
+                    builder.raw("Q\n");
+                }
                 builder.raw("Q\n");
                 let content = builder.into_bytes();
                 let matrix = pattern.transform.unwrap_or(Matrix::IDENTITY);
-                let x_step = pattern.x_step.unwrap_or(pattern.width);
-                let y_step = pattern.y_step.unwrap_or(pattern.height);
+                let (bbox_width, bbox_height, x_step, y_step) =
+                    pattern_reflection_geometry(pattern);
                 let dict = format!(
                     "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {} {}] /XStep {} /YStep {} /Matrix [{} {} {} {} {} {}] /Filter /FlateDecode",
-                    number(pattern.width),
-                    number(pattern.height),
+                    number(bbox_width),
+                    number(bbox_height),
                     number(x_step),
                     number(y_step),
                     matrix_number(matrix.a),
@@ -2150,9 +2170,8 @@ fn native_pattern(group: &Group) -> Option<&PatternFill> {
 
 /// Returns the pattern when a group can be written as a native object-relative tiling pattern.
 ///
-/// PDF tiling patterns tile by translation only and are anchored in the object's user space.
-/// Reflective patterns and OFD patterns that are relative to the page keep using the
-/// approximation children.
+/// PDF tiling patterns tile by translation and are anchored in the object's user space.
+/// OFD patterns that are relative to the page keep using the approximation children.
 fn native_pattern_fill(group: &Group) -> Option<&PatternFill> {
     if group.transform != Matrix::IDENTITY
         || group.clip.is_none()
@@ -2176,12 +2195,44 @@ fn native_pattern_fill(group: &Group) -> Option<&PatternFill> {
         && pattern.height.is_finite()
         && x_step.is_finite()
         && y_step.is_finite())
-        || pattern.reflect != PatternReflect::Normal
         || pattern.relative_to_page
     {
         return None;
     }
     Some(pattern)
+}
+
+/// Returns the pattern BBox width/height and repeat step for the cell or reflected super-cell.
+fn pattern_reflection_geometry(pattern: &PatternFill) -> (f64, f64, f64, f64) {
+    let width = pattern.width;
+    let height = pattern.height;
+    let x_step = pattern.x_step.unwrap_or(width);
+    let y_step = pattern.y_step.unwrap_or(height);
+    match pattern.reflect {
+        PatternReflect::Normal => (width, height, x_step, y_step),
+        PatternReflect::Row => (width, y_step + height, x_step, 2.0 * y_step),
+        PatternReflect::Column => (x_step + width, height, 2.0 * x_step, y_step),
+        PatternReflect::RowAndColumn => {
+            (x_step + width, y_step + height, 2.0 * x_step, 2.0 * y_step)
+        }
+    }
+}
+
+/// Returns the cells inside a reflected super-cell as `(x, y, mirror_x, mirror_y)`.
+fn pattern_reflection_tiles(pattern: &PatternFill) -> Vec<(f64, f64, bool, bool)> {
+    let x_step = pattern.x_step.unwrap_or(pattern.width);
+    let y_step = pattern.y_step.unwrap_or(pattern.height);
+    match pattern.reflect {
+        PatternReflect::Normal => vec![(0.0, 0.0, false, false)],
+        PatternReflect::Row => vec![(0.0, 0.0, false, false), (0.0, y_step, false, true)],
+        PatternReflect::Column => vec![(0.0, 0.0, false, false), (x_step, 0.0, true, false)],
+        PatternReflect::RowAndColumn => vec![
+            (0.0, 0.0, false, false),
+            (x_step, 0.0, true, false),
+            (0.0, y_step, false, true),
+            (x_step, y_step, true, true),
+        ],
+    }
 }
 
 fn native_mesh(group: &Group) -> Option<&MeshFill> {
