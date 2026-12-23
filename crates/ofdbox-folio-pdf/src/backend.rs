@@ -2244,6 +2244,12 @@ fn native_mesh(group: &Group) -> Option<&MeshFill> {
 
 fn mesh_triangles(mesh: &MeshFill) -> Option<Vec<[usize; 3]>> {
     let count = mesh.points.len();
+    if let Some(triangles) = &mesh.triangles {
+        if triangles.is_empty() || triangles.iter().flatten().any(|index| *index >= count) {
+            return None;
+        }
+        return Some(triangles.clone());
+    }
     let mut triangles = Vec::new();
     if let Some(per_row) = mesh.vertices_per_row
         && per_row >= 2

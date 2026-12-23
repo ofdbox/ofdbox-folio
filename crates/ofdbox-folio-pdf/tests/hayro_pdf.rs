@@ -7,8 +7,8 @@ use std::io::Write as _;
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
     BlendMode, DateTime, DiagnosticCode, DocumentSource, Element, FixedDocument, ImageElement,
-    LineCap, LineJoin, LinkTarget, Matrix, Paint, PathElement, Rect, Rgba, TextElement,
-    TilingElement,
+    LineCap, LineJoin, LinkTarget, Matrix, MeshFill, NativeFill, Paint, PathElement, Point, Rect,
+    Rgba, TextElement, TilingElement,
 };
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
 use ofdbox_folio_pdf::{PdfError, PdfOptions, write_fixed};
@@ -433,6 +433,19 @@ fn find_image(element: &Element) -> Option<&ImageElement> {
         Element::Image(image) => Some(image),
         Element::Group(group) => group.children.iter().find_map(find_image),
         Element::OptionalContent(optional) => optional.children.iter().find_map(find_image),
+        _ => None,
+    }
+}
+
+fn find_native_mesh(element: &Element) -> Option<&MeshFill> {
+    match element {
+        Element::Group(group) => {
+            if let Some(NativeFill::Mesh(mesh)) = group.native_fill.as_deref() {
+                return Some(mesh);
+            }
+            group.children.iter().find_map(find_native_mesh)
+        }
+        Element::OptionalContent(optional) => optional.children.iter().find_map(find_native_mesh),
         _ => None,
     }
 }
@@ -2053,6 +2066,123 @@ fn samples_type4_triangle_mesh_shadings() {
         .expect("mesh shading image");
     assert_eq!(image.image.pixel_width, 128);
     assert_eq!(image.image.pixel_height, 128);
+    let mesh = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_native_mesh)
+        .expect("type 4 native mesh");
+    assert_eq!(mesh.points.len(), 3);
+    assert_eq!(mesh.triangles.as_deref(), Some(&[[0, 1, 2]][..]));
+    assert_eq!(mesh.alpha, 1.0);
+    let mesh_bounds = mesh.points.iter().fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |bounds, point| {
+            [
+                bounds[0].min(point.position.x),
+                bounds[1].min(point.position.y),
+                bounds[2].max(point.position.x),
+                bounds[3].max(point.position.y),
+            ]
+        },
+    );
+    let image_bounds = [
+        Point::new(image.rect.x, image.rect.y),
+        Point::new(image.rect.right(), image.rect.y),
+        Point::new(image.rect.right(), image.rect.bottom()),
+        Point::new(image.rect.x, image.rect.bottom()),
+    ]
+    .into_iter()
+    .map(|point| image.transform.transform_point(point))
+    .fold(
+        [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+        |bounds, point| {
+            [
+                bounds[0].min(point.x),
+                bounds[1].min(point.y),
+                bounds[2].max(point.x),
+                bounds[3].max(point.y),
+            ]
+        },
+    );
+    for (actual, expected) in mesh_bounds.into_iter().zip(image_bounds) {
+        assert!(
+            (actual - expected).abs() < 1.0e-6,
+            "mesh bounds should match the transformed image bounds: {actual} != {expected}"
+        );
+    }
+}
+
+#[test]
+fn samples_type5_lattice_mesh_shadings() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let shading_id = document.add_object(Stream::new(
+        dictionary! {
+            "ShadingType" => 5,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerCoordinate" => 8,
+            "BitsPerComponent" => 8,
+            "BitsPerFlag" => 8,
+            "VerticesPerRow" => 2,
+            "Decode" => vec![
+                0.into(), 10.into(), 0.into(), 10.into(), 0.into(), 1.into(), 0.into(), 1.into(),
+                0.into(), 1.into()
+            ],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()]
+        },
+        vec![
+            0, 0, 255, 0, 0, // (0, 0) red
+            255, 0, 0, 255, 0, // (10, 0) green
+            0, 255, 0, 0, 255, // (0, 10) blue
+            255, 255, 255, 255, 0, // (10, 10) yellow
+        ],
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! { "S1" => Object::Reference(shading_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let image = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_image)
+        .expect("lattice mesh shading image");
+    assert_eq!(image.image.pixel_width, 128);
+    assert_eq!(image.image.pixel_height, 128);
+    let mesh = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_native_mesh)
+        .expect("type 5 native mesh");
+    assert_eq!(mesh.points.len(), 6);
+    assert_eq!(mesh.triangles.as_ref().map(Vec::len), Some(2));
 }
 
 #[test]
@@ -2119,6 +2249,19 @@ fn samples_type6_coons_patch_mesh_shadings() {
         .expect("patch mesh shading image");
     assert_eq!(image.image.pixel_width, 128);
     assert_eq!(image.image.pixel_height, 128);
+    let mesh = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_native_mesh)
+        .expect("type 6 native mesh");
+    assert_eq!(mesh.points.len(), 72 * 3);
+    assert_eq!(
+        mesh.triangles.as_ref().map(Vec::len),
+        Some(72),
+        "tessellated patch triangles should be preserved"
+    );
 }
 
 #[test]

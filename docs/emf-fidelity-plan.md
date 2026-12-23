@@ -350,7 +350,8 @@ covered:
 - OFD pattern and mesh fills are now preserved by the reader as native fill
   metadata and written back by the OFD writer, with the vector approximation
   retained for renderers;
-- PDF mesh shadings (types 4-7) are read and sampled into images;
+- PDF mesh shadings (types 4-7) are read, sampled into images for rendering, and keep up to
+  8192 triangles as explicit-triangle `NativeFill::Mesh` metadata for PDF writeback;
 
 ## Definition of done for each item
 

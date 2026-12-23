@@ -2082,6 +2082,74 @@ fn varying_mesh_alpha_falls_back_to_children() {
     }
 }
 
+#[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+fn find_mesh_fill(element: &Element) -> Option<&MeshFill> {
+    match element {
+        Element::Group(group) => {
+            if let Some(NativeFill::Mesh(mesh)) = group.native_fill.as_deref() {
+                return Some(mesh);
+            }
+            group.children.iter().find_map(find_mesh_fill)
+        }
+        Element::OptionalContent(optional) => optional.children.iter().find_map(find_mesh_fill),
+        _ => None,
+    }
+}
+
+#[test]
+fn writes_explicit_triangle_mesh_fill() {
+    let mut mesh = test_mesh(
+        vec![
+            mesh_point(0.0, 0.0, Rgba::from_rgb(255, 0, 0)),
+            mesh_point(100.0, 0.0, Rgba::from_rgb(0, 255, 0)),
+            mesh_point(100.0, 100.0, Rgba::from_rgb(0, 0, 255)),
+            mesh_point(0.0, 100.0, Rgba::from_rgb(255, 255, 0)),
+        ],
+        None,
+        None,
+        false,
+    );
+    mesh.triangles = Some(vec![[1, 2, 3], [1, 3, 0]]);
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 0, 255)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ShadingType 4"));
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let mesh = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(find_mesh_fill)
+            .expect("explicit triangle mesh readback");
+        assert_eq!(mesh.triangles.as_ref().map(Vec::len), Some(2));
+        let colors = mesh
+            .points
+            .iter()
+            .map(|point| point.color)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            colors,
+            vec![
+                Rgba::from_rgb(0, 255, 0),
+                Rgba::from_rgb(0, 0, 255),
+                Rgba::from_rgb(255, 255, 0),
+                Rgba::from_rgb(0, 255, 0),
+                Rgba::from_rgb(255, 255, 0),
+                Rgba::from_rgb(255, 0, 0),
+            ]
+        );
+    }
+}
+
 fn mesh_point(x: f64, y: f64, color: Rgba) -> MeshPoint {
     MeshPoint {
         position: Point::new(x, y),
@@ -2097,6 +2165,7 @@ fn test_mesh(
 ) -> MeshFill {
     MeshFill {
         points,
+        triangles: None,
         vertices_per_row,
         back_color,
         extend,
