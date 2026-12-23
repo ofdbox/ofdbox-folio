@@ -29,7 +29,7 @@ once when opened.
 | IR capability | OFD | PDF | PPTX | DOCX |
 | --- | --- | --- | --- | --- |
 | `TemplateLayer` | Yes: referenced template pages become `Page.templates`, and the writer emits `TemplatePage` entries | Partial: Form XObjects render into page content but are not exposed as template layers; `Page.templates` are composed into the written page content | Partial: layouts and masters are resolved into slide content, not template layers | N/A |
-| `TilingElement` / pattern fills | Yes: native `Pattern` read and write | Partial: PatternType 1 is expanded into `TilingElement`; the writer emits native PatternType 1 tiling patterns for clipped fills, preserving steps, matrix, tiling type, isolation and fill alpha. Unclipped tiling groups and reflective `NativeFill::Pattern` fills are still not written natively | Partial: preset pattern fills are approximated by a blended solid colour | N/A |
+| `TilingElement` / pattern fills | Yes: native `Pattern` read and write | Partial: PatternType 1 is expanded into `TilingElement`; the writer emits native PatternType 1 patterns for clipped `TilingElement` fills and for object-relative, non-reflective, clipped `NativeFill::Pattern` fills, preserving steps, matrix, tiling type, isolation and fill alpha. Unclipped tiling groups, page-relative/reflective `NativeFill::Pattern` fills and native mesh output remain approximate | Partial: preset pattern fills are approximated by a blended solid colour | N/A |
 | `NativeFill::Mesh` / mesh fills | Yes: native mesh read and write | Partial: mesh shadings are sampled into images on read | No | N/A |
 | Blend modes, soft masks, knockout and isolated groups | Partial: OFD has no equivalent group state; the writer distributes group opacity to child alpha | Yes (read/render/write): parsed into Fixed IR, CPU and tiny-skia render them, wgpu falls back to CPU. The PDF writer emits non-normal blend modes, isolated groups, knockout groups and soft masks as Form XObjects with transparency `/Group` attributes and ExtGState resources; group opacity is still distributed to child alpha | Partial: shape fill and line transparency; full group state is not modelled | N/A |
 | `AnnotationInfo` | Partial: page annotations are `Element::Annotation` values with metadata, parameters and local appearance; renderers, PDF export and OFD writeback use them, but annotation actions are not retained and `DocumentInfo` omits parameters | Yes (read): metadata, appearance selection, link areas and widget drawing; link areas with URI or internal-page targets are written back, while anchor targets are skipped | No | No |
@@ -50,7 +50,7 @@ prioritized format/IR items to the current code.
 | P1: OFD annotations, forms and signatures | Annotation metadata, parameters and local appearance round-trip as `Element::Annotation`; OFD signature metadata is exposed through `DocumentInfo.signatures` and `SignatureInfo::attributes`. Annotation actions, the `DocumentInfo` annotation-parameter view and signature writeback remain open; OFD forms are not represented |
 | P1: optional content group metadata and visibility | PDF visible content-to-group membership is retained as `Element::OptionalContent`, and the writer emits OCGs with a default all-on configuration. Hidden content, locked state and alternate configurations are not round-tripped; OFD has no OCG equivalent |
 | P1: transparency group attributes | PDF read/render and writeback for non-normal blend modes, isolation, knockout and soft masks are covered; group opacity remains distributed to child alpha and OFD has no equivalent group state |
-| P2: PDF tiling/mesh native IR and cross-format `NativeFill` | PDF tiling is represented as an expanded `TilingElement` and clipped fills are written back as native PatternType 1 patterns; mesh shadings are sampled; native mesh writing and cross-format `NativeFill` pattern/mesh output remain open |
+| P2: PDF tiling/mesh native IR and cross-format `NativeFill` | PDF tiling is represented as an expanded `TilingElement` and clipped fills are written back as native PatternType 1 patterns; object-relative, non-reflective `NativeFill::Pattern` fills also convert to native patterns. Mesh shadings are sampled; page-relative/reflective pattern conversion and native mesh writing remain open |
 | P2: PPTX pattern fills | Approximated by a blended solid colour; the preset cell geometry is not drawn yet |
 | P3: PPTX effects, charts and tables | Charts and tables are typeset; shape inner shadows, glows, reflections and soft edges are approximated with composed layers; text glows are approximated as a zero-offset shadow and other text effects are not drawn; pattern fills are approximated by a blended solid colour; tables other than the built-in Medium Style 2 - Accent 1 use a plain grid |
 | P3: PDF residuals and DOCX layout fidelity | PDF residuals are tracked in the PDF adapter notes; DOCX layout remains approximate |
@@ -72,7 +72,9 @@ content, visibility toggling, and OFD flattening of optional content. Transparen
 PDF writer/reader tests for non-normal blend modes, isolated and knockout groups, nested Form
 XObject bounds, and alpha/luminosity soft masks. Tiling pattern coverage adds PDF
 reader/writer/reader tests for native PatternType 1 output, pattern parameters, isolation,
-image-backed cells, rendering and fill alpha.
+image-backed cells, rendering and fill alpha. `NativeFill` pattern coverage adds writer tests for
+native object-relative pattern output, alpha composition, and fallback to approximation children
+for page-relative and reflective patterns.
 
 There is no in-repo corpus fixture for a third-party OFD template, annotation actions, a
 third-party signed OFD package, hidden OCG content, or a third-party soft-masked PDF. Those remain
