@@ -2087,12 +2087,12 @@ fn writes_native_mesh_fill_alpha() {
 }
 
 #[test]
-fn varying_mesh_alpha_falls_back_to_children() {
+fn writes_varying_mesh_alpha_with_soft_mask() {
     let mesh = test_mesh(
         vec![
-            mesh_point(0.0, 0.0, Rgba::from_rgb(255, 0, 0)),
-            mesh_point(100.0, 0.0, Rgba::from_rgb(0, 255, 0)),
-            mesh_point(0.0, 100.0, Rgba::new(0, 0, 255, 128)),
+            mesh_point(0.0, 0.0, Rgba::new(255, 0, 0, 255)),
+            mesh_point(100.0, 0.0, Rgba::new(255, 0, 0, 0)),
+            mesh_point(0.0, 100.0, Rgba::new(255, 0, 0, 0)),
         ],
         None,
         None,
@@ -2105,18 +2105,33 @@ fn varying_mesh_alpha_falls_back_to_children() {
         .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 0, 255)));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
-    assert!(!text.contains("/ShadingType 4"));
-    assert!(!text.contains("/Shading <<"));
+    assert!(text.contains("/ShadingType 4"));
+    assert!(text.contains("/SMask"));
+    assert!(text.contains("/DeviceGray"));
+    assert!(text.contains("/Shading <<"));
 
     #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
     {
-        let (pixels, _, _) = render_pdf(pdf);
-        let chunks = pixels.as_chunks::<4>().0;
+        let (pixels, width, height) = render_pdf(pdf);
+        let pixel = |x: usize, y: usize| {
+            let index = (y * width + x) * 4;
+            [pixels[index], pixels[index + 1], pixels[index + 2]]
+        };
+        let near_opaque = pixel(width / 10, height / 10);
+        let near_transparent = pixel(width / 6, height * 2 / 3);
+        for sample in [near_opaque, near_transparent] {
+            assert!(
+                sample[0] > 200 && sample[1].abs_diff(sample[2]) <= 8,
+                "varying-alpha mesh should paint the red mesh, got {sample:?}"
+            );
+            assert!(
+                sample[1] > 10 && sample[1] < 250,
+                "varying-alpha mesh should use the soft mask for partial alpha, got {sample:?}"
+            );
+        }
         assert!(
-            chunks
-                .iter()
-                .any(|pixel| pixel[0] > 200 && pixel[2] > 200 && pixel[1] < 80 && pixel[3] > 0),
-            "varying-alpha mesh should use its approximation children"
+            near_opaque[1] + 20 < near_transparent[1],
+            "opaque mesh corner should be redder than the transparent corner: {near_opaque:?} vs {near_transparent:?}"
         );
     }
 }
