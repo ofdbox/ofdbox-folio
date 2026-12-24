@@ -180,6 +180,8 @@ pub struct OptionalContentConfigurationInfo {
     pub off: Vec<String>,
     /// Flattened `/Order` display order, by group name.
     pub order: Vec<String>,
+    /// Groups locked in this configuration (`/Locked`), by name.
+    pub locked: Vec<String>,
 }
 
 /// Metadata for one AcroForm field.

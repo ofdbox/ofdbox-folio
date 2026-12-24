@@ -569,6 +569,7 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
         on: vec!["Two".to_owned()],
         off: vec!["One".to_owned()],
         order: vec!["Two".to_owned(), "One".to_owned()],
+        locked: vec!["Two".to_owned()],
     }];
     let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
@@ -601,6 +602,7 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
             configuration.order,
             vec!["Two".to_owned(), "One".to_owned()]
         );
+        assert_eq!(configuration.locked, vec!["Two".to_owned()]);
 
         let page = reader.load_page(0).expect("page");
         let optional = page
