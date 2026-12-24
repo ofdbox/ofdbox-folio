@@ -60,7 +60,12 @@ rasterized into a four-layer R8 atlas array that persists across pages and
 reclaims space by evicting the least recently used glyph into a reused
 rectangle, so changing pages no longer resets the atlas; glyphs used by the
 current frame are never evicted, and a frame-start trim keeps occupancy under
-`WgpuOptions::atlas_reset_threshold`. New glyph bitmaps are uploaded through one
+`WgpuOptions::atlas_reset_threshold`. Glyph raster sizes follow a geometric ladder
+and large glyphs use fewer supersamples, so zooming reuses cached glyphs instead
+of rasterizing every integer pixel size; if a glyph does not fit, the atlas falls
+back to a smaller raster tier and remembers it for that requested size. The text
+fragment shader samples glyph coverage before evaluating clips and gradients, and
+discards zero-coverage fragments. New glyph bitmaps are uploaded through one
 staging buffer per frame and copied in the main command encoder; images are
 decoded once and cached as GPU textures. `WgpuBackend::render_page` is the page-level entry point,
 `render_page_region` renders a tile of a page for incremental refresh, and
@@ -69,8 +74,9 @@ reports the pixel difference.
 
 ## Known Limitations
 
-- GPU path radial gradients and blend modes are not yet implemented; text
-  radial gradients are supported.
+- Blend modes, isolated groups, soft masks, tiling patterns, knockout groups and shadows
+  currently render through the CPU fallback; path linear/radial gradients and text linear/radial
+  gradients are implemented on the GPU.
 - The tiny-skia backend currently draws text fills only: text strokes and
   synthetic bold text are not yet implemented.
 - GPU text supports solid, linear-gradient and radial-gradient fills; synthetic

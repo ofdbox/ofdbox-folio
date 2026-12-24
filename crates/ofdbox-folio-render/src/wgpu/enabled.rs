@@ -27,7 +27,7 @@ use crate::options::RenderOptions;
 use crate::prepared::{PreparedClip, PreparedCommand, PreparedScene, scene_fingerprint};
 use crate::renderer::{CpuRenderer, RasterTarget, RenderCacheStats, RenderRegion};
 
-use super::atlas::{GlyphInstance, GlyphVariant, GpuAtlas};
+use super::atlas::{GlyphInstance, GlyphVariant, GpuAtlas, glyph_pixel_size};
 use super::image::ImagePipeline;
 use super::text::TextPipeline;
 
@@ -3067,13 +3067,9 @@ fn emit_text_instances(
     // Rasterize at the size the glyph occupies on the page, including any scale
     // in the text transform. Rotations/shears are applied by the quad axes below.
     let em_px = text.font_size * scale * determinant.sqrt();
-    if !(em_px.is_finite() && em_px > 0.5) {
+    let Some(pixel_size) = glyph_pixel_size(em_px) else {
         return;
-    }
-    let pixel_size = em_px.round().clamp(1.0, 512.0) as u32;
-    let factor = scale * text.font_size / f64::from(pixel_size);
-    let x_axis = (world.a * factor, world.b * factor);
-    let y_axis = (world.c * factor, world.d * factor);
+    };
     let font_key = font_key as usize;
     let fill_paint = text
         .fill
@@ -3127,7 +3123,7 @@ fn emit_text_instances(
                         path
                     }
                 };
-                let Some(packed) = atlas.glyph(
+                let Some((packed, raster_size)) = atlas.glyph(
                     font_key,
                     glyph_id,
                     pixel_size,
@@ -3141,6 +3137,9 @@ fn emit_text_instances(
                 if packed.width <= 0.0 || packed.height <= 0.0 {
                     continue;
                 }
+                let factor = scale * text.font_size / f64::from(raster_size);
+                let x_axis = (world.a * factor, world.b * factor);
+                let y_axis = (world.c * factor, world.d * factor);
                 let baseline = world.apply(Point::new(glyph.x, glyph.y));
                 let origin_x = baseline.x * scale - origin_px.0
                     + x_axis.0 * f64::from(packed.left)

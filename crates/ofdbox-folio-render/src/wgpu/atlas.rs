@@ -69,6 +69,45 @@ pub(crate) enum GlyphVariant {
 /// Key identifying a rasterized glyph.
 type GlyphKey = (usize, u16, u32, GlyphVariant);
 
+/// Discrete raster sizes used for glyph bitmaps.
+///
+/// Keeping the raster size on a shallow geometric ladder lets consecutive zoom
+/// steps reuse cached glyphs instead of rasterizing a new bitmap for every
+/// integer pixel size. Sizes are rounded up so text is scaled down or kept at
+/// its requested size rather than magnified from a smaller raster.
+const GLYPH_PIXEL_SIZES: &[u32] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 40, 48, 64, 80, 96, 112,
+    128, 144, 160, 176, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512,
+];
+
+/// Choose the glyph bitmap raster size for an em size in device pixels.
+pub(crate) fn glyph_pixel_size(em_px: f64) -> Option<u32> {
+    if !(em_px.is_finite() && em_px > 0.5) {
+        return None;
+    }
+    let requested = em_px.round().clamp(1.0, 512.0) as u32;
+    Some(
+        GLYPH_PIXEL_SIZES
+            .iter()
+            .copied()
+            .find(|size| *size >= requested)
+            .unwrap_or(512),
+    )
+}
+
+/// Next smaller raster size to try when a glyph does not fit the atlas.
+fn fallback_glyph_pixel_size(pixel_size: u32) -> Option<u32> {
+    let half = pixel_size / 2;
+    if half < 4 {
+        return None;
+    }
+    GLYPH_PIXEL_SIZES
+        .iter()
+        .rev()
+        .copied()
+        .find(|size| *size <= half)
+}
+
 /// Integer texel rectangle inside one atlas layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AtlasRect {
@@ -510,56 +549,54 @@ pub(crate) fn rasterize_glyph(
     }
     let width = width as u32;
     let height = height as u32;
-    const S: u32 = 4;
-    let high_width = width * S;
-    let high_height = height * S;
-    let mut high = vec![0_u8; (high_width * high_height) as usize];
-    let mut crossings: Vec<(f64, i32)> = Vec::new();
-    for hy in 0..high_height {
-        let y = top + (f64::from(hy) + 0.5) / f64::from(S);
-        crossings.clear();
-        for edge in &edges {
-            let ax = f64::from(edge[0]);
-            let ay = f64::from(edge[1]);
-            let bx = f64::from(edge[2]);
-            let by = f64::from(edge[3]);
-            if (ay <= y && by > y) || (by <= y && ay > y) {
-                let t = (y - ay) / (by - ay);
-                crossings.push((ax + t * (bx - ax), if by > ay { 1 } else { -1 }));
-            }
-        }
-        if crossings.is_empty() {
-            continue;
-        }
-        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut winding = 0_i32;
-        let mut previous = crossings[0].0;
-        let mut index = 0_usize;
-        while index < crossings.len() {
-            let x = crossings[index].0;
-            if winding != 0 {
-                fill_span(&mut high, high_width, hy, previous, x, left);
-            }
-            while index < crossings.len() && crossings[index].0 == x {
-                winding += crossings[index].1;
-                index += 1;
-            }
-            previous = x;
-        }
-    }
+    // Scanline coverage: four vertical subrows with analytic horizontal span
+    // overlap. This avoids allocating and scanning a full supersampled bitmap
+    // while keeping smooth horizontal antialiasing for large glyphs.
+    const VERTICAL_SAMPLES: u32 = 4;
+    const COVERAGE_SCALE: u32 = 1024;
     let mut coverage = vec![0_u8; (width * height) as usize];
+    let mut row_coverage = vec![0_u32; width as usize];
+    let mut crossings: Vec<(f64, i32)> = Vec::new();
+    let total = u64::from(VERTICAL_SAMPLES) * u64::from(COVERAGE_SCALE);
     for row in 0..height {
-        for column in 0..width {
-            let mut sum = 0_u32;
-            for sy in 0..S {
-                for sx in 0..S {
-                    let hx = column * S + sx;
-                    let hy = row * S + sy;
-                    sum += u32::from(high[(hy * high_width + hx) as usize]);
+        row_coverage.fill(0);
+        for sample in 0..VERTICAL_SAMPLES {
+            let y = top + f64::from(row) + (f64::from(sample) + 0.5) / f64::from(VERTICAL_SAMPLES);
+            crossings.clear();
+            for edge in &edges {
+                let ax = f64::from(edge[0]);
+                let ay = f64::from(edge[1]);
+                let bx = f64::from(edge[2]);
+                let by = f64::from(edge[3]);
+                if (ay <= y && by > y) || (by <= y && ay > y) {
+                    let t = (y - ay) / (by - ay);
+                    crossings.push((ax + t * (bx - ax), if by > ay { 1 } else { -1 }));
                 }
             }
-            if sum > 0 {
-                coverage[(row * width + column) as usize] = (sum / (S * S)) as u8;
+            if crossings.is_empty() {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0_i32;
+            let mut previous = crossings[0].0;
+            let mut index = 0_usize;
+            while index < crossings.len() {
+                let x = crossings[index].0;
+                if winding != 0 {
+                    add_span_coverage(&mut row_coverage, previous - left, x - left, COVERAGE_SCALE);
+                }
+                while index < crossings.len() && crossings[index].0 == x {
+                    winding += crossings[index].1;
+                    index += 1;
+                }
+                previous = x;
+            }
+        }
+        let base = row as usize * width as usize;
+        for (column, sum) in row_coverage.iter().enumerate() {
+            if *sum > 0 {
+                coverage[base + column] =
+                    ((u64::from(*sum) * 255 + total / 2) / total).min(255) as u8;
             }
         }
     }
@@ -596,20 +633,30 @@ fn rasterize_stroke_glyph(
     rasterize_glyph(&expanded, units_per_em, pixel_size)
 }
 
-fn fill_span(high: &mut [u8], high_width: u32, row: u32, start: f64, end: f64, left: f64) {
-    const S: f64 = 4.0;
-    let start = ((start - left) * S - 0.5).ceil().max(0.0) as u32;
-    let end = (((end - left) * S - 0.5).floor()).min(f64::from(high_width - 1));
-    if end < 0.0 {
+/// Add horizontal coverage from one filled scanline span to a pixel row.
+fn add_span_coverage(row: &mut [u32], start: f64, end: f64, scale: u32) {
+    if !(start.is_finite() && end.is_finite())
+        || row.is_empty()
+        || end <= start
+        || end <= 0.0
+        || start >= row.len() as f64
+    {
         return;
     }
-    let end = end as u32;
-    if start > end {
+    let start = start.max(0.0);
+    let end = end.min(row.len() as f64);
+    if end <= start {
         return;
     }
-    let base = (row * high_width) as usize;
-    for column in start..=end {
-        high[base + column as usize] = 255;
+    let first = start.floor() as usize;
+    let last = (end.ceil() as usize).saturating_sub(1).min(row.len() - 1);
+    for (column, slot) in row.iter_mut().enumerate().take(last + 1).skip(first) {
+        let x0 = start.max(column as f64);
+        let x1 = end.min((column + 1) as f64);
+        if x1 > x0 {
+            let weight = ((x1 - x0) * f64::from(scale)).round() as u32;
+            *slot = slot.saturating_add(weight);
+        }
     }
 }
 
@@ -638,6 +685,8 @@ pub(crate) struct GpuAtlas {
     sampler: wgpu_lib::Sampler,
     layout: GlyphAtlas,
     pending: Vec<PendingGlyph>,
+    /// Requested raster sizes that did not fit and the smaller size that did.
+    downgrades: HashMap<GlyphKey, u32>,
 }
 
 struct PendingGlyph {
@@ -688,6 +737,7 @@ impl GpuAtlas {
             sampler,
             layout: GlyphAtlas::new(size, layers, trim_threshold),
             pending: Vec::new(),
+            downgrades: HashMap::new(),
         }
     }
 
@@ -708,6 +758,7 @@ impl GpuAtlas {
     pub(crate) fn clear(&mut self) {
         self.layout.clear();
         self.pending.clear();
+        self.downgrades.clear();
     }
 
     /// Start a frame: glyphs used from now on are protected from eviction.
@@ -726,6 +777,11 @@ impl GpuAtlas {
     }
 
     /// Rasterize, pack and upload a glyph if it is not already cached.
+    ///
+    /// Returns the packed glyph and the raster pixel size that was actually
+    /// cached. When a large raster cannot fit the atlas, smaller raster sizes
+    /// are tried and the successful size is remembered for subsequent frames
+    /// so overflowing glyphs do not repeat expensive failed rasterizations.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn glyph(
         &mut self,
@@ -736,37 +792,57 @@ impl GpuAtlas {
         stroke_style: Option<&StrokeStyle>,
         path: &Path,
         units_per_em: u16,
-    ) -> Option<AtlasGlyph> {
-        if let Some(packed) = self.layout.get(font, glyph, pixel_size, variant) {
-            return Some(packed);
-        }
-        let bitmap = match variant {
-            GlyphVariant::Fill => rasterize_glyph(path, units_per_em, f64::from(pixel_size))?,
-            GlyphVariant::Stroke(_) => {
-                let style = stroke_style?;
-                rasterize_stroke_glyph(path, units_per_em, f64::from(pixel_size), style)?
+    ) -> Option<(AtlasGlyph, u32)> {
+        let requested_key = (font, glyph, pixel_size, variant);
+        if let Some(&downgraded) = self.downgrades.get(&requested_key) {
+            if let Some(packed) = self.layout.get(font, glyph, downgraded, variant) {
+                return Some((packed, downgraded));
             }
-        };
-        let (packed, rect) = self
-            .layout
-            .pack((font, glyph, pixel_size, variant), &bitmap)?;
-        let width = bitmap.width.max(1);
-        let height = bitmap.height.max(1);
-        let padded = padded_row_bytes(width);
-        let mut data = vec![0_u8; padded * height as usize];
-        for row in 0..height as usize {
-            let source = &bitmap.coverage[row * width as usize..(row + 1) * width as usize];
-            data[row * padded..row * padded + width as usize].copy_from_slice(source);
+            self.downgrades.remove(&requested_key);
         }
-        self.pending.push(PendingGlyph {
-            layer: packed.layer,
-            x: rect.x,
-            y: rect.y,
-            width,
-            height,
-            data,
-        });
-        Some(packed)
+        if let Some(packed) = self.layout.get(font, glyph, pixel_size, variant) {
+            return Some((packed, pixel_size));
+        }
+        let mut attempt_size = pixel_size;
+        loop {
+            if attempt_size != pixel_size
+                && let Some(packed) = self.layout.get(font, glyph, attempt_size, variant)
+            {
+                self.downgrades.insert(requested_key, attempt_size);
+                return Some((packed, attempt_size));
+            }
+            let bitmap = match variant {
+                GlyphVariant::Fill => rasterize_glyph(path, units_per_em, f64::from(attempt_size))?,
+                GlyphVariant::Stroke(_) => {
+                    let style = stroke_style?;
+                    rasterize_stroke_glyph(path, units_per_em, f64::from(attempt_size), style)?
+                }
+            };
+            let key = (font, glyph, attempt_size, variant);
+            if let Some((packed, rect)) = self.layout.pack(key, &bitmap) {
+                let width = bitmap.width.max(1);
+                let height = bitmap.height.max(1);
+                let padded = padded_row_bytes(width);
+                let mut data = vec![0_u8; padded * height as usize];
+                for row in 0..height as usize {
+                    let source = &bitmap.coverage[row * width as usize..(row + 1) * width as usize];
+                    data[row * padded..row * padded + width as usize].copy_from_slice(source);
+                }
+                self.pending.push(PendingGlyph {
+                    layer: packed.layer,
+                    x: rect.x,
+                    y: rect.y,
+                    width,
+                    height,
+                    data,
+                });
+                if attempt_size != pixel_size {
+                    self.downgrades.insert(requested_key, attempt_size);
+                }
+                return Some((packed, attempt_size));
+            }
+            attempt_size = fallback_glyph_pixel_size(attempt_size)?;
+        }
     }
 
     /// Uploads deferred glyph bitmaps with one staging buffer.
@@ -997,6 +1073,41 @@ mod tests {
         assert_eq!(padded_row_bytes(256), 256);
         assert_eq!(padded_row_bytes(257), 512);
         assert_eq!(padded_row_bytes(75525), 75776);
+    }
+
+    #[test]
+    fn quantizes_glyph_raster_sizes() {
+        assert_eq!(glyph_pixel_size(0.4), None);
+        assert_eq!(glyph_pixel_size(0.6), Some(1));
+        assert_eq!(glyph_pixel_size(21.0), Some(24));
+        assert_eq!(glyph_pixel_size(401.0), Some(416));
+        assert_eq!(glyph_pixel_size(900.0), Some(512));
+        assert_eq!(fallback_glyph_pixel_size(512), Some(256));
+        assert_eq!(fallback_glyph_pixel_size(8), Some(4));
+        assert_eq!(fallback_glyph_pixel_size(4), None);
+    }
+
+    #[test]
+    fn accumulates_fractional_scanline_coverage() {
+        let mut row = vec![0_u32; 4];
+        add_span_coverage(&mut row, 0.5, 2.5, 1024);
+        assert_eq!(row, vec![512, 1024, 512, 0]);
+        add_span_coverage(&mut row, -1.0, 1.25, 1024);
+        assert_eq!(row, vec![1536, 1280, 512, 0]);
+    }
+
+    #[test]
+    fn rasterizes_large_glyphs() {
+        let mut path = Path::new();
+        path.move_to(Point::new(100.0, 0.0));
+        path.line_to(Point::new(900.0, 0.0));
+        path.line_to(Point::new(900.0, 800.0));
+        path.line_to(Point::new(100.0, 800.0));
+        path.close();
+        let bitmap = rasterize_glyph(&path, 1000, 400.0).expect("large bitmap");
+        assert_eq!(bitmap.width, 320);
+        assert_eq!(bitmap.height, 320);
+        assert!(bitmap.coverage.contains(&255));
     }
 
     #[test]

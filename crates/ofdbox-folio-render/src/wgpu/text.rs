@@ -350,6 +350,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
+    let coverage = textureSample(atlas, atlas_sampler, in.uv, in.atlas_layer).r;
+    if (coverage <= 0.0) {
+        discard;
+    }
     if (in.clip_count > 0u && !inside_range(in.page, in.clip_start, in.clip_count, in.clip_rule)) {
         discard;
     }
@@ -365,7 +369,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
         let parameter = dot(in.page - in.gradient.xy, axis) / max(dot(axis, axis), 0.0001);
         color = gradient_color(in.stop_start, in.stop_count, gradient_phase(parameter, in.shading.z, in.shading.w));
     }
-    let alpha = textureSample(atlas, atlas_sampler, in.uv, in.atlas_layer).r * color.a;
+    let alpha = coverage * color.a;
     return vec4f(color.rgb, alpha);
 }
 "#;
