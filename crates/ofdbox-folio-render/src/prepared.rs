@@ -595,24 +595,63 @@ fn image_bounds(image: &ofdbox_folio_ir::ImageElement, transform: Matrix) -> Rec
 }
 
 fn text_bounds(text: &ofdbox_folio_ir::TextElement, transform: Matrix) -> Rect {
-    let Some(first) = text.run.glyphs.first() else {
+    if text.run.glyphs.is_empty() {
         return Rect::new(0.0, 0.0, 0.0, 0.0);
-    };
-    let mut min_x = first.x;
-    let mut max_x = first.x + first.advance;
-    let mut baseline = first.y;
-    for glyph in &text.run.glyphs {
-        min_x = min_x.min(glyph.x);
-        max_x = max_x.max(glyph.x + glyph.advance);
-        baseline = baseline.max(glyph.y);
     }
     let height = text.font_size.max(0.1);
-    transform.transform_rect(Rect::new(
-        min_x,
-        baseline - height,
-        (max_x - min_x).max(0.0),
-        height * 1.2,
-    ))
+    let face = (text.font_size.is_finite() && text.font_size > 0.0)
+        .then(|| ttf_parser::Face::parse(text.font.data(), text.font.face_index()).ok())
+        .flatten();
+    let scale = face.as_ref().and_then(|face| {
+        let units = face.units_per_em();
+        (units > 0).then_some(text.font_size / f64::from(units))
+    });
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for glyph in &text.run.glyphs {
+        // Advance widths alone under-report ink: the last glyph often has a zero advance in
+        // shaped runs, and glyphs can overhang their advance box. Use the ink box when the
+        // font provides one so render culling never drops the visible part of a tile.
+        let ink = if let (Some(face), Some(scale)) = (face.as_ref(), scale)
+            && let Ok(id) = u16::try_from(glyph.id)
+            && let Some(rect) = face.glyph_bounding_box(ttf_parser::GlyphId(id))
+        {
+            let x0 = glyph.x + f64::from(rect.x_min) * scale;
+            let y0 = glyph.y - f64::from(rect.y_max) * scale;
+            let x1 = glyph.x + f64::from(rect.x_max) * scale;
+            let y1 = glyph.y - f64::from(rect.y_min) * scale;
+            Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
+        } else {
+            None
+        };
+        let (x0, y0, x1, y1) = ink.unwrap_or((
+            glyph.x,
+            glyph.y - height,
+            glyph.x + glyph.advance.max(height),
+            glyph.y + height * 0.2,
+        ));
+        min_x = min_x.min(x0);
+        max_x = max_x.max(x1);
+        min_y = min_y.min(y0);
+        max_y = max_y.max(y1);
+    }
+    let stroke_margin = text.stroke.as_ref().map_or(0.0, |stroke| {
+        if stroke.style.width.is_finite() && stroke.style.width > 0.0 {
+            stroke.style.width * (stroke.style.miter_limit.max(2.0) * 0.5 + 0.5)
+        } else {
+            0.0
+        }
+    });
+    let margin = height * 0.1 + stroke_margin;
+    let bounds = Rect::new(
+        min_x - margin,
+        min_y - margin,
+        (max_x - min_x) + margin * 2.0,
+        (max_y - min_y) + margin * 2.0,
+    );
+    transform.transform_rect(bounds)
 }
 
 /// Small LRU cache for page snapshots.
@@ -1292,6 +1331,60 @@ mod tests {
             },
             diagnostics: Vec::new(),
         }
+    }
+
+    fn system_font() -> Option<FontAsset> {
+        [
+            "C:/Windows/Fonts/arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+        .into_iter()
+        .find_map(|path| std::fs::read(path).ok())
+        .map(|bytes| FontAsset::new(Arc::from(bytes.into_boxed_slice()), 0))
+    }
+
+    #[test]
+    fn text_bounds_cover_ink_past_a_zero_advance() {
+        use ofdbox_folio_ir::{Glyph, TextElement};
+
+        let Some(font) = system_font() else {
+            return;
+        };
+        let face = ttf_parser::Face::parse(font.data.as_ref(), font.face_index)
+            .expect("parse the test font");
+        let glyph_id = face.glyph_index('g').expect("the test font has a g glyph");
+        let box_ = face
+            .glyph_bounding_box(glyph_id)
+            .expect("the test font has a glyph outline");
+        let units = f64::from(face.units_per_em());
+        let font_size = 34.0;
+        let ink_right = 10.0 + f64::from(box_.x_max) * font_size / units;
+        let text = TextElement {
+            font: Arc::new(font),
+            font_size,
+            transform: Matrix::IDENTITY,
+            run: Arc::new(GlyphRun::new(
+                "g",
+                vec![Glyph {
+                    id: u32::from(glyph_id.0),
+                    x: 10.0,
+                    y: 118.0,
+                    advance: 0.0,
+                }],
+                Vec::new(),
+            )),
+            fill: Some(Paint::Color(Rgba::BLACK)),
+            stroke: None,
+        };
+        let bounds = text_bounds(&text, Matrix::IDENTITY);
+        assert!(
+            bounds.right() >= ink_right,
+            "text bounds {}..{} do not cover glyph ink ending at {ink_right}",
+            bounds.x,
+            bounds.right()
+        );
+        assert!(bounds.x < 10.0, "text bounds lost the glyph origin");
     }
 
     #[test]

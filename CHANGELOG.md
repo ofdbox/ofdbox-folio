@@ -4,6 +4,15 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **CPU rendering**: prepared text command bounds now use each glyph's ink box and
+  stroke margin, including trailing zero-advance glyphs, so tile culling no
+  longer drops the overhanging part of gradient or stroked text at some zoom
+  ratios.
+
 ## [0.4.1] - 2026-12-23
 
 ### Added
