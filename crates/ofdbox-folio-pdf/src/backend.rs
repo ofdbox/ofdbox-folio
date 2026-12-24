@@ -351,20 +351,13 @@ impl Writer {
         if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
             return Err(PdfError::Unsupported("invalid page size".to_owned()));
         }
-        let native_annotations = scene
-            .root
-            .children
-            .iter()
-            .filter_map(|element| match element {
-                Element::Annotation(annotation) if native_annotation(annotation) => {
-                    Some(annotation)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut native_annotations = Vec::new();
+        for element in &scene.root.children {
+            collect_native_annotations(element, Point::new(0.0, 0.0), &mut native_annotations);
+        }
         let native_annotation_keys = native_annotations
             .iter()
-            .map(|annotation| annotation_key(annotation))
+            .map(|(key, _, _)| *key)
             .collect::<HashSet<_>>();
         let mut collected = HashMap::new();
         collect_images(&scene.root, &mut collected);
@@ -848,12 +841,15 @@ impl Writer {
         let resources = resources.join(" ");
 
         let mut page_annotations = Vec::with_capacity(native_annotations.len());
-        for annotation in &native_annotations {
+        for (_, annotation, offset) in &native_annotations {
             let has_appearance =
                 annotation.info.has_appearance || !annotation.appearance.children.is_empty();
+            let mut element = (*annotation).clone();
+            element.info.rect.x += offset.x;
+            element.info.rect.y += offset.y;
             let appearance = if has_appearance {
-                let width = annotation.info.rect.width * MM_TO_PT;
-                let height = annotation.info.rect.height * MM_TO_PT;
+                let width = element.info.rect.width * MM_TO_PT;
+                let height = element.info.rect.height * MM_TO_PT;
                 let mut builder = ContentBuilder::new(&content_resources);
                 builder.raw("q\n");
                 builder.raw(&format!(
@@ -862,7 +858,7 @@ impl Writer {
                     number(MM_TO_PT),
                     number(height)
                 ));
-                builder.group(&annotation.appearance, 1.0);
+                builder.group(&element.appearance, 1.0);
                 builder.raw("Q\n");
                 let content = builder.into_bytes();
                 let dict = format!(
@@ -876,7 +872,7 @@ impl Writer {
                 None
             };
             page_annotations.push(PdfAnnotation {
-                element: (*annotation).clone(),
+                element,
                 appearance,
             });
         }
@@ -3819,6 +3815,58 @@ fn pdf_name(value: &str) -> String {
 
 fn annotation_key(annotation: &AnnotationElement) -> usize {
     std::ptr::from_ref(annotation) as usize
+}
+
+/// Collects annotations that can become native PDF annotations.
+///
+/// Annotations nested under translation-only, draw-transparent groups are moved to
+/// page coordinates and kept native; annotations under any scaling, rotation,
+/// clipping, opacity, blend, mask or other effect stay flattened into page content.
+fn collect_native_annotations<'a>(
+    element: &'a Element,
+    offset: Point,
+    output: &mut Vec<(usize, &'a AnnotationElement, Point)>,
+) {
+    match element {
+        Element::Annotation(annotation) if native_annotation(annotation) => {
+            let rect = annotation.info.rect;
+            let translated = Rect::new(
+                rect.x + offset.x,
+                rect.y + offset.y,
+                rect.width,
+                rect.height,
+            );
+            if translated.is_finite() {
+                output.push((annotation_key(annotation), annotation, offset));
+            }
+        }
+        Element::Group(group) if annotation_group_translation(group) => {
+            let offset = Point::new(offset.x + group.transform.e, offset.y + group.transform.f);
+            for child in &group.children {
+                collect_native_annotations(child, offset, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn annotation_group_translation(group: &Group) -> bool {
+    let transform = group.transform;
+    (transform.a - 1.0).abs() <= 1.0e-9
+        && transform.b.abs() <= 1.0e-9
+        && transform.c.abs() <= 1.0e-9
+        && (transform.d - 1.0).abs() <= 1.0e-9
+        && transform.e.is_finite()
+        && transform.f.is_finite()
+        && group.clip.is_none()
+        && (group.opacity - 1.0).abs() <= 1.0e-6
+        && group.blend == BlendMode::Normal
+        && !group.isolated
+        && !group.knockout
+        && group.mask.is_none()
+        && group.tiling.is_none()
+        && group.native_fill.is_none()
+        && group.shadow.is_none()
 }
 
 fn native_annotation(annotation: &AnnotationElement) -> bool {
