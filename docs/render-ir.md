@@ -107,4 +107,6 @@ distributes opacity to child alpha.
   `RenderPlan`/`RenderCommand`/`RenderClip`.
 - `CpuRenderer` and `TinySkiaRenderer` expose both `render_prepared*` and
   `render_plan*` entry points during the transition.
-- The wgpu backend consumes the same plan for path, text and image draws.
+- The wgpu backend consumes the same plan for path, text, image, mask, shadow,
+  tiling, knockout and layered blend/compositing draws; nested clips remain
+  device-space clip range lists evaluated by the GPU shaders.

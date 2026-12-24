@@ -59,6 +59,16 @@ impl ImagePipeline {
                     },
                     count: None,
                 },
+                wgpu_lib::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu_lib::ShaderStages::FRAGMENT,
+                    ty: wgpu_lib::BindingType::Buffer {
+                        ty: wgpu_lib::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         #[cfg(feature = "wgpu30")]
@@ -122,9 +132,10 @@ struct Params {
     x_axis: vec2f,
     y_axis: vec2f,
     alpha: f32,
-    clip_start: u32,
-    clip_count: u32,
-    clip_rule: u32,
+    clip_range_start: u32,
+    clip_range_count: u32,
+    mode: u32,
+    tint: vec4f,
 };
 struct VOut {
     @builtin(position) position: vec4f,
@@ -136,6 +147,7 @@ struct VOut {
 @group(0) @binding(1) var image: texture_2d<f32>;
 @group(0) @binding(2) var image_sampler: sampler;
 @group(0) @binding(3) var<storage, read> clip_edges: array<vec4f>;
+@group(0) @binding(4) var<storage, read> clip_ranges: array<vec4u>;
 
 fn inside_range(p: vec2f, start: u32, count: u32, rule: u32) -> bool {
     var winding: i32 = 0;
@@ -153,6 +165,16 @@ fn inside_range(p: vec2f, start: u32, count: u32, rule: u32) -> bool {
     }
     if (rule != 0u) { return (winding & 1) != 0; }
     return winding != 0;
+}
+
+fn inside_clips(p: vec2f, start: u32, count: u32) -> bool {
+    for (var i = 0u; i < count; i = i + 1u) {
+        let range = clip_ranges[start + i];
+        if (!inside_range(p, range.x, range.y, range.z)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 @vertex
@@ -173,10 +195,14 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
-    if (params.clip_count > 0u && !inside_range(in.page, params.clip_start, params.clip_count, params.clip_rule)) {
+    if (params.clip_range_count > 0u &&
+        !inside_clips(in.page, params.clip_range_start, params.clip_range_count)) {
         discard;
     }
     let texel = textureSample(image, image_sampler, in.uv);
+    if (params.mode != 0u) {
+        return vec4f(params.tint.rgb, texel.a * params.alpha * params.tint.a);
+    }
     return vec4f(texel.rgb, texel.a * params.alpha);
 }
 "#;

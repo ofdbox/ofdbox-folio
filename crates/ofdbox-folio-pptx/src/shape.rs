@@ -1393,7 +1393,6 @@ pub(crate) fn parse_duotone_effect(
         }
     }
     Ok(colors
-        .as_slice()
         .first()
         .zip(colors.get(1))
         .map(|(dark, light)| (*dark, *light)))
