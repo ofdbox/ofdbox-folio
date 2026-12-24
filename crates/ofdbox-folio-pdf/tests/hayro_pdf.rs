@@ -2213,6 +2213,68 @@ fn samples_type5_lattice_mesh_shadings() {
 }
 
 #[test]
+fn retains_large_lattice_mesh_shadings() {
+    let rows = 66usize;
+    let columns = 66usize;
+    let mut data = Vec::with_capacity(rows * columns * 5);
+    for row in 0..rows {
+        for column in 0..columns {
+            data.push((column * 255 / (columns - 1)) as u8);
+            data.push((row * 255 / (rows - 1)) as u8);
+            data.extend_from_slice(&[255, 0, 0]);
+        }
+    }
+    let (mut document, pages_id, pages) = blank_document(1);
+    let shading_id = document.add_object(Stream::new(
+        dictionary! {
+            "ShadingType" => 5,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerCoordinate" => 8,
+            "BitsPerComponent" => 8,
+            "BitsPerFlag" => 8,
+            "VerticesPerRow" => columns as i32,
+            "Decode" => vec![
+                0.into(), 100.into(), 0.into(), 100.into(), 0.into(), 1.into(), 0.into(), 1.into(),
+                0.into(), 1.into()
+            ],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()]
+        },
+        data,
+    ));
+    let content_id = document.add_object(Stream::new(dictionary! {}, b"/S1 sh".to_vec()));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "Shading" => dictionary! { "S1" => Object::Reference(shading_id) }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mesh = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_native_mesh)
+        .expect("large lattice mesh should retain native triangles");
+    let expected_triangles = 2 * (rows - 1) * (columns - 1);
+    assert!(expected_triangles > 8192);
+    assert_eq!(mesh.points.len(), expected_triangles * 3);
+    assert_eq!(
+        mesh.triangles.as_ref().map(Vec::len),
+        Some(expected_triangles)
+    );
+}
+
+#[test]
 fn samples_type6_coons_patch_mesh_shadings() {
     let (mut document, pages_id, pages) = blank_document(1);
     let points: [(f64, f64); 12] = [
