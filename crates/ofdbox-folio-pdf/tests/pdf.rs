@@ -290,6 +290,83 @@ fn writes_native_pdf_annotations() {
 }
 
 #[test]
+fn writes_nested_translated_pdf_annotations() {
+    let mut scene = scene();
+    let mut group = Group::new(Matrix::translate(15.0, 20.0));
+    group.children.push(Element::Annotation(sample_annotation(
+        Rect::new(20.0, 30.0, 20.0, 10.0),
+        "Square",
+    )));
+    scene.root.children.push(Element::Group(group));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Annots ["), "{text}");
+    assert!(text.contains("/Type /Annot /Subtype /Square"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let annotations = reader.info().annotations.clone();
+        assert_eq!(annotations.len(), 1, "annotations: {annotations:?}");
+        let annotation = &annotations[0];
+        assert_eq!(annotation.subtype, "Square");
+        let mm = 72.0 / 25.4;
+        assert!((annotation.rect.x - 35.0 * mm).abs() < 1.0e-3);
+        assert!((annotation.rect.y - 40.0 * mm).abs() < 1.0e-3);
+        assert!((annotation.rect.width - 20.0 * mm).abs() < 1.0e-3);
+        assert!((annotation.rect.height - 10.0 * mm).abs() < 1.0e-3);
+        let page = reader.load_page(0).expect("page");
+        assert_eq!(count_paths(&page.content.root), 1);
+    }
+}
+
+#[test]
+fn nested_scaled_annotation_still_flattens() {
+    let mut scene = scene();
+    let mut group = Group::new(Matrix::scale(2.0, 2.0));
+    group.children.push(Element::Annotation(sample_annotation(
+        Rect::new(10.0, 10.0, 10.0, 5.0),
+        "Square",
+    )));
+    scene.root.children.push(Element::Group(group));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/Annots ["), "{text}");
+    assert!(!text.contains("/Type /Annot"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        assert!(reader.info().annotations.is_empty());
+        let page = reader.load_page(0).expect("page");
+        assert_eq!(count_paths(&page.content.root), 1);
+    }
+}
+
+fn sample_annotation(rect: Rect, subtype: &str) -> AnnotationElement {
+    let appearance = Group {
+        children: vec![path_rect(
+            0.0,
+            0.0,
+            rect.width,
+            rect.height,
+            Rgba::from_rgb(0, 0, 255),
+        )],
+        ..Group::default()
+    };
+    AnnotationElement {
+        info: AnnotationInfo {
+            subtype: subtype.to_owned(),
+            rect,
+            has_appearance: true,
+            ..AnnotationInfo::default()
+        },
+        appearance,
+        parameters: Vec::new(),
+    }
+}
+
+#[test]
 fn writes_optional_content_groups() {
     let mut inner = scene();
     rect_path(&mut inner);
