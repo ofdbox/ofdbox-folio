@@ -430,6 +430,8 @@ pub struct AnnotationElement {
 pub struct OptionalContentElement {
     /// Display names of the optional content groups that control this content.
     pub groups: Vec<String>,
+    /// Whether the content is visible under the source's default configuration.
+    pub visible: bool,
     /// Content controlled by the groups.
     pub children: Vec<Element>,
 }

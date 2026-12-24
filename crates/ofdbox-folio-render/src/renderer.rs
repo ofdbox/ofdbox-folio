@@ -2136,6 +2136,7 @@ mod tests {
             .children
             .push(Element::OptionalContent(OptionalContentElement {
                 groups: vec!["Layer".to_owned()],
+                visible: true,
                 children: blue.root.children,
             }));
         let (pixels, width, height) = render_scene(&scene);

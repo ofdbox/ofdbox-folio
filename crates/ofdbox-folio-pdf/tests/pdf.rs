@@ -295,6 +295,7 @@ fn writes_optional_content_groups() {
         .children
         .push(Element::OptionalContent(OptionalContentElement {
             groups: vec!["Layer 1".to_owned()],
+            visible: true,
             children: inner.root.children,
         }));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
@@ -329,14 +330,18 @@ fn writes_optional_content_groups() {
         let mut hidden = open_reader(pdf, None).expect("open");
         assert!(hidden.set_optional_content_group_visibility("Layer 1", false));
         let page = hidden.load_page(0).expect("page");
-        assert!(
-            !page
-                .content
-                .root
-                .children
-                .iter()
-                .any(|element| matches!(element, Element::OptionalContent(_)))
-        );
+        let optional = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(|element| match element {
+                Element::OptionalContent(optional) => Some(optional),
+                _ => None,
+            })
+            .expect("hidden optional content");
+        assert!(!optional.visible);
+        assert_eq!(optional.groups, vec!["Layer 1".to_owned()]);
         assert_eq!(count_paths(&page.content.root), 0);
     }
 }
@@ -351,6 +356,7 @@ fn writes_optional_content_memberships() {
         .children
         .push(Element::OptionalContent(OptionalContentElement {
             groups: vec!["One".to_owned(), "Two".to_owned()],
+            visible: true,
             children: inner.root.children,
         }));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
@@ -378,6 +384,65 @@ fn writes_optional_content_memberships() {
             .expect("optional content");
         assert_eq!(optional.groups, vec!["One".to_owned(), "Two".to_owned()]);
         assert_eq!(optional.children.len(), 1);
+    }
+}
+
+#[test]
+fn writes_hidden_optional_content() {
+    let mut inner = scene();
+    rect_path(&mut inner);
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::OptionalContent(OptionalContentElement {
+            groups: vec!["Hidden Layer".to_owned()],
+            visible: false,
+            children: inner.root.children,
+        }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Type /OCG"), "{text}");
+    assert!(text.contains("/Type /OCMD"), "{text}");
+    assert!(text.contains("/P /AllOff"), "{text}");
+    assert!(text.contains("/OC /OH0 BDC"), "{text}");
+    assert!(text.contains("(Hidden Layer)"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let groups = &reader.info().optional_content_groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Hidden Layer");
+        let page = reader.load_page(0).expect("page");
+        let optional = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(|element| match element {
+                Element::OptionalContent(optional) => Some(optional),
+                _ => None,
+            })
+            .expect("hidden optional content");
+        assert_eq!(optional.groups, vec!["Hidden Layer".to_owned()]);
+        assert!(!optional.visible);
+        assert_eq!(optional.children.len(), 1);
+        assert_eq!(count_paths(&page.content.root), 0);
+
+        let mut target = RasterTarget::from_size(page.content.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&page.content, &mut target)
+            .expect("render");
+        let red = target
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80 && pixel[3] > 0)
+            .count();
+        assert_eq!(red, 0, "hidden optional content must not render by default");
     }
 }
 

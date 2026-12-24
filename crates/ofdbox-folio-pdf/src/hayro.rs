@@ -6607,7 +6607,7 @@ fn collect_glyph_clips(element: &Element, transform: Matrix, clips: &mut Vec<Arc
                 collect_glyph_clips(child, combined, clips);
             }
         }
-        Element::OptionalContent(optional) => {
+        Element::OptionalContent(optional) if optional.visible => {
             for child in &optional.children {
                 collect_glyph_clips(child, transform, clips);
             }
@@ -8579,6 +8579,7 @@ struct MarkedContent {
 struct MarkedOptionalContent {
     start: usize,
     groups: Vec<String>,
+    visible: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8627,7 +8628,7 @@ fn execute(
             } else {
                 (false, Vec::new())
             };
-            if hidden {
+            if hidden && groups.is_empty() {
                 marked.push(MarkedContent {
                     hidden: true,
                     ocg: None,
@@ -8637,6 +8638,7 @@ fn execute(
             let ocg = (!groups.is_empty()).then_some(MarkedOptionalContent {
                 start: scene.root.children.len(),
                 groups,
+                visible: !hidden,
             });
             marked.push(MarkedContent { hidden: false, ocg });
             continue;
@@ -8652,6 +8654,7 @@ fn execute(
                         .children
                         .push(Element::OptionalContent(OptionalContentElement {
                             groups: ocg.groups,
+                            visible: ocg.visible,
                             children,
                         }));
                 }
