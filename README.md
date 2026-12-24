@@ -115,6 +115,7 @@ Known limits:
 - PDF transparency groups: the writer round-trips non-normal blend modes, isolation, knockout and soft masks as Form XObjects and preserves group opacity through the nonstroking alpha constant on transparency-group forms.
 - The page cache accounts for page structure only; fonts and images are shared document resources.
 - The GPU backend covers solid fills, solid and gradient strokes for paths and text, linear and radial gradients for paths and text fills, nested clipping, blend modes, isolated groups, group opacity, soft masks, tiling patterns, knockout groups, drop shadows, atlas-backed text and RGBA images.
+- The wgpu backend exposes reusable `WgpuCapture` targets and `WgpuReadback` buffers for tile loops: one submission encodes rendering plus readback, and callers can poll with `try_wait()` or block with `wait()`. Targets are limited to 4096 pixels per side and 16,777,216 pixels with explicit errors; oversized pages render as tiles.
 - OFD pattern and mesh fills are preserved by the reader and written natively by the OFD writer;
   PDF tiling patterns are read into `TilingElement` and clipped fills are written back as native
   PatternType 1 patterns, clipped `NativeFill::Pattern` fills (including reflected cells and

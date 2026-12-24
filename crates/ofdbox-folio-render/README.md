@@ -12,17 +12,27 @@ Bitmap rendering for [`ofdbox-folio`](../../README.md): it rasterizes Fixed IR p
 - `RenderOptions` sets the page background, the maximum decoded image pixels and the decoded-image cache byte budget.
 - `CacheBudget` is a decoded-image byte budget that several renderers can share: `CpuRenderer::with_shared_budget()`, `TinySkiaRenderer::with_shared_budget()` and `WgpuBackend::from_shared_with_budget()` charge their image caches to it, and when the combined size exceeds the limit the oldest entries are evicted across all participating backends. `CacheBudget::used()` and `CacheBudget::limit()` expose the accounting.
 - `decode_image()`, `decode_image_tier()` and `detect_format()` handle PNG, JPEG, BMP, JBIG2 and TIFF bytes; `DecodedImage` can apply a grayscale mask.
-- With the `wgpu` feature (facade feature `gpu`): `WgpuContext` (`new()` uses empty `InstanceFlags`; `new_from_env()` is the opt-in diagnostic path), `WgpuContext::from_device_queue()`, `WgpuTarget`, `WgpuCapabilities`, `WgpuOptions` (image cache bytes, tile cache entries, prepared scenes, glyph entries, atlas size, atlas layers and the atlas reset threshold), `WgpuCacheStats` and `WgpuBackend` (`new()`, `from_shared()` or the shared-budget constructors); without it, `WgpuBackend` is a placeholder whose `draw()` returns `Unsupported`.
+- With the `wgpu` feature (facade feature `gpu`): `WgpuContext` (`new()` uses empty `InstanceFlags`; `new_from_env()` is the opt-in diagnostic path), `WgpuContext::from_device_queue()`, `WgpuTarget`, `WgpuReadback`, `WgpuCapture`, `WgpuCapabilities`, `WgpuOptions` (image cache bytes, tile cache entries, prepared scenes, glyph entries, atlas size, atlas layers and the atlas reset threshold), `WgpuCacheStats` and `WgpuBackend` (`new()`, `from_shared()` or the shared-budget constructors); without it, `WgpuBackend` is a placeholder whose `draw()` returns `Unsupported`.
 
 ### Example
 
 ```rust
-use ofdbox_folio::render::{WgpuBackend, WgpuContext, WgpuTarget};
+use ofdbox_folio::render::{WgpuBackend, WgpuCapture, WgpuContext, WgpuTarget};
 
 let backend = WgpuBackend::new(WgpuContext::new_blocking()?)?;
 let target = WgpuTarget::new(backend.context(), page.display_size(), 144.0)?;
 backend.render_to_target(&page.content, &target)?;
 let rgba = target.read_rgba(backend.context())?;
+
+// Reusable capture: one submission for render + readback, reused per tile size.
+let mut capture = backend.create_capture(512, 512, 144.0)?;
+backend.start_capture_page_region(&mut capture, &page, (0.0, 0.0))?;
+let tile_a = capture.wait()?;
+backend.start_capture_page_region(&mut capture, &page, (512.0, 0.0))?;
+let tile_b = match capture.try_wait()? {
+    Some(pixels) => pixels,
+    None => capture.wait()?,
+};
 ```
 
 ## Coverage
@@ -81,6 +91,50 @@ decoded once and cached as GPU textures. `WgpuBackend::render_page` is the page-
 `render_page_region` renders a tile of a page for incremental refresh, and
 `examples/wgpu_compare.rs` in the facade renders a page with both backends and
 reports the pixel difference.
+
+### Reusable GPU Tile Capture
+
+`WgpuCapture` owns one reusable `WgpuTarget` and `WgpuReadback` buffer for a
+fixed width, height, and DPI. `WgpuBackend::create_capture` creates it, and
+`start_capture_region`, `start_capture_page_region`, or
+`start_capture_plan_region` encode the scene render and texture-to-buffer copy in
+one command buffer and submit once. Call `try_wait()` to poll without blocking or
+`wait()` to block until compacted RGBA8 rows are available; `capture_region`,
+`capture_page_region`, and `capture_plan_region` are blocking convenience
+wrappers. Multiple `WgpuCapture` values can be in flight at once so a caller can
+overlap GPU work for one tile with PNG encoding or transport for another.
+
+Each capture accepts only one in-flight submission; starting another before the
+previous one finishes returns an error. The target and readback buffer may be
+reused after `wait()` or `try_wait()` returns pixels; background color can be
+reset with `set_background` between captures. Changing target dimensions or DPI
+requires a new capture. Dropping a capture with pending work abandons that
+readback and does not block. The returned `Vec<u8>` is dense RGBA8 with row
+padding removed and is independent of the reused staging buffer. Readback only
+needs a `COPY_SRC` target texture; `WgpuReadback` can also be used directly with
+any same-size `WgpuTarget` through `read_target`.
+
+Targets and readbacks are limited to `WgpuTarget::MAX_DIMENSION` (4096 pixels
+per side, additionally clamped by the device's `max_texture_dimension_2d`) and
+`WgpuTarget::MAX_PIXELS` (16,777,216 pixels); oversized or zero targets fail with
+an explicit error before allocation. Pages larger than that are rendered as
+tiles, never as a hidden page-sized GPU target. The 1024 target output matches
+four 512 tiles exactly or within one channel level from projection rounding, and
+2048 targets are supported for manual experiments; choosing target size remains
+a caller policy.
+
+Per-tile GPU resources are bounded: `WgpuOptions` caps glyph outlines, prepared
+scenes, tile plans, glyph atlas layers and image bytes; the shared path-layer
+texture pool keeps at most eight textures, and full-target slot textures are
+returned from the retained frame after completion. Tile plans are culled in
+device space so off-screen leaves do not flatten geometry or rasterize glyphs.
+`examples/wgpu_text_bench.rs` in the facade compares fresh-target, synchronous
+render, reused-target render, fresh-capture, reused-capture, and CPU modes (or
+all modes in one process) with per-tile `start`/`wait` breakdowns (`legacy`,
+`render`, `target`, `capture`, `reuse`, `cpu`, `all`).
+
+See [GPU tile rendering performance](../../docs/wgpu-tile-performance.md) for
+the API contract, benchmark procedure, and host measurements.
 
 ## Known Limitations
 

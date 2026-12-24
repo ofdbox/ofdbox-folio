@@ -6,6 +6,20 @@ All notable changes to this workspace are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **GPU rendering**: reusable `WgpuCapture` targets and `WgpuReadback` buffers
+  encode a tile render and its readback in one submission, with blocking
+  `wait`, non-blocking `try_wait` polling, reused staging buffers, and dense
+  RGBA8 output. Target/readback sizes are limited to 4096 pixels per side and
+  16,777,216 pixels with explicit errors for oversized allocations. The new
+  `wgpu_text_bench` modes compare fresh targets, render-only, reused-target
+  render-only, fresh captures, reused captures, the CPU baseline, or all modes
+  in one process.
+- **GPU rendering**: target limits and capture APIs validate context ownership,
+  row padding, in-flight starts, and large 1024/2048 targets; 1024 capture output
+  matches four 512 crops.
+
 ### Fixed
 
 - **CPU rendering**: prepared text command bounds now use each glyph's ink box and

@@ -1,4 +1,4 @@
-﻿//! GPU scene planning and execution.
+//! GPU scene planning and execution.
 //!
 //! The planner turns a prepared command list into a flat sequence of GPU
 //! operations without touching the CPU renderer. Group layers, clipping,
@@ -1171,13 +1171,59 @@ fn encode_composite(
     Ok(())
 }
 
-/// Render a prepared command list entirely on the GPU.
-pub(super) fn render_prepared(
+/// GPU resources retained until the encoded frame has completed.
+pub(super) struct FrameResources {
+    slot_textures: Vec<wgpu_lib::Texture>,
+    views: Vec<wgpu_lib::TextureView>,
+    scratch: Option<(wgpu_lib::Texture, wgpu_lib::TextureView)>,
+    keep_buffers: Vec<wgpu_lib::Buffer>,
+    keep_bind_groups: Vec<wgpu_lib::BindGroup>,
+    keep_images: Vec<Arc<CachedImage>>,
+    width: u32,
+    height: u32,
+}
+
+impl FrameResources {
+    pub(super) fn recycle(self, pool: &std::sync::Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>) {
+        let FrameResources {
+            slot_textures,
+            views,
+            scratch,
+            keep_buffers,
+            keep_bind_groups,
+            keep_images,
+            width,
+            height,
+        } = self;
+        drop(keep_bind_groups);
+        drop(keep_buffers);
+        drop(keep_images);
+        drop(views);
+        for texture in slot_textures {
+            super::recycle_path_layer_to(pool, texture, width, height);
+        }
+        if let Some((texture, _)) = scratch {
+            super::recycle_path_layer_to(pool, texture, width, height);
+        }
+    }
+}
+
+/// One encoded frame and the resources that must stay alive until it completes.
+pub(super) struct EncodedFrame {
+    pub(super) encoder: wgpu_lib::CommandEncoder,
+    pub(super) resources: FrameResources,
+}
+
+/// Encodes a prepared command list into a GPU command encoder without submitting it.
+///
+/// Callers submit the encoder (optionally after appending a readback copy), wait for
+/// completion, and then recycle [`FrameResources`] through the owning backend pool.
+pub(super) fn encode_prepared(
     backend: &WgpuBackend,
     prepared: &PreparedScene,
     target: &WgpuTarget,
     origin_px: (f64, f64),
-) -> Result<(), RenderError> {
+) -> Result<EncodedFrame, RenderError> {
     let key = (
         prepared as *const PreparedScene as usize,
         target.dpi.to_bits(),
@@ -2004,21 +2050,35 @@ pub(super) fn render_prepared(
         .draws
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    backend.context.queue.submit([encoder.finish()]);
+    Ok(EncodedFrame {
+        encoder,
+        resources: FrameResources {
+            slot_textures,
+            views,
+            scratch,
+            keep_buffers,
+            keep_bind_groups,
+            keep_images,
+            width,
+            height,
+        },
+    })
+}
+
+/// Renders a prepared command list entirely on the GPU.
+pub(super) fn render_prepared(
+    backend: &WgpuBackend,
+    prepared: &PreparedScene,
+    target: &WgpuTarget,
+    origin_px: (f64, f64),
+) -> Result<(), RenderError> {
+    let encoded = encode_prepared(backend, prepared, target, origin_px)?;
+    backend.context.queue.submit([encoded.encoder.finish()]);
     backend
         .context
         .device
         .poll(wgpu_lib::PollType::wait_indefinitely())
         .map_err(|error| RenderError::Backend(format!("wgpu poll: {error}")))?;
-
-    drop(keep_bind_groups);
-    drop(keep_buffers);
-    drop(keep_images);
-    for texture in slot_textures {
-        backend.recycle_path_layer(texture, width, height);
-    }
-    if let Some((texture, _)) = scratch {
-        backend.recycle_path_layer(texture, width, height);
-    }
+    encoded.resources.recycle(backend.path_layer_pool.as_ref());
     Ok(())
 }
