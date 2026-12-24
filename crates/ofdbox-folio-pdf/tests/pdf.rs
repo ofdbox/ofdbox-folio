@@ -2601,10 +2601,59 @@ fn writes_native_pattern_fill_alpha() {
 }
 
 #[test]
-fn relative_to_page_pattern_falls_back_to_children() {
+fn writes_page_relative_native_pattern_fill() {
     let mut scene = scene();
     scene.root.children.push(native_pattern_group(
         test_pattern(true, 1.0),
+        1.0,
+        Rgba::from_rgb(0, 255, 0),
+    ));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/PatternType 1"), "{text}");
+    assert!(text.contains("/Matrix [1 0 0 1 -15 -25]"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, width, height) = render_pdf(pdf);
+        let at = |x: f64, y: f64| {
+            let px = (x / 100.0 * width as f64) as usize;
+            let py = (y / 100.0 * height as f64) as usize;
+            let index = (py * width + px) * 4;
+            [
+                pixels[index],
+                pixels[index + 1],
+                pixels[index + 2],
+                pixels[index + 3],
+            ]
+        };
+        let painted = at(10.0, 10.0);
+        assert!(
+            painted[0] > 200 && painted[1] < 80 && painted[2] < 80,
+            "page-anchored pattern tile: {painted:?}"
+        );
+        let gap = at(10.0, 17.5);
+        assert!(
+            gap[0] > 240 && gap[1] > 240 && gap[2] > 240,
+            "gap between page-anchored pattern tiles: {gap:?}"
+        );
+        let green = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80)
+            .count();
+        assert_eq!(green, 0, "approximation children must not be painted");
+    }
+}
+
+#[test]
+fn page_relative_pattern_without_origin_falls_back_to_children() {
+    let mut pattern = test_pattern(true, 1.0);
+    pattern.origin_offset = None;
+    let mut scene = scene();
+    scene.root.children.push(native_pattern_group(
+        pattern,
         1.0,
         Rgba::from_rgb(0, 255, 0),
     ));
@@ -2645,6 +2694,7 @@ fn test_pattern(relative_to_page: bool, alpha: f32) -> PatternFill {
         y_step: Some(15.0),
         reflect: PatternReflect::Normal,
         relative_to_page,
+        origin_offset: relative_to_page.then_some(Point::new(-20.0, -30.0)),
         transform: Some(Matrix::translate(5.0, 5.0)),
         alpha,
     }
@@ -2682,6 +2732,7 @@ fn writes_reflective_pattern_fill() {
         y_step: Some(15.0),
         reflect: PatternReflect::Row,
         relative_to_page: false,
+        origin_offset: None,
         transform: Some(Matrix::translate(5.0, 5.0)),
         alpha: 1.0,
     };

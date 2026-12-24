@@ -1259,6 +1259,7 @@ impl Builder<'_> {
             y_step: pattern.y_step,
             reflect,
             relative_to_page,
+            origin_offset: relative_to_page.then_some(Point::new(origin_x, origin_y)),
             transform: pattern.ctm.as_ref().and_then(matrix_from_array),
             alpha: 1.0,
         })));

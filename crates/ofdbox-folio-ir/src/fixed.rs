@@ -329,6 +329,12 @@ pub struct PatternFill {
     pub reflect: PatternReflect,
     /// Whether the pattern origin is relative to the page.
     pub relative_to_page: bool,
+    /// Optional pattern-space origin offset in the anchor object's local coordinates.
+    ///
+    /// Page-relative patterns store the negative object boundary offset here so writers
+    /// can anchor the tile grid to page coordinates. Without it, page-relative patterns
+    /// fall back to their approximation children when written to PDF.
+    pub origin_offset: Option<Point>,
     /// Optional pattern-to-object transform.
     pub transform: Option<Matrix>,
     /// Fill alpha applied to the pattern as a whole.

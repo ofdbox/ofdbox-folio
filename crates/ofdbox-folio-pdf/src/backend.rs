@@ -784,7 +784,10 @@ impl Writer {
                 }
                 builder.raw("Q\n");
                 let content = builder.into_bytes();
-                let matrix = pattern.transform.unwrap_or(Matrix::IDENTITY);
+                let base_matrix = pattern.transform.unwrap_or(Matrix::IDENTITY);
+                let matrix = pattern.origin_offset.map_or(base_matrix, |origin| {
+                    Matrix::translate(origin.x, origin.y).then(base_matrix)
+                });
                 let (bbox_width, bbox_height, x_step, y_step) =
                     pattern_reflection_geometry(pattern);
                 let dict = format!(
@@ -2800,10 +2803,11 @@ fn native_pattern(group: &Group) -> Option<&PatternFill> {
     }
 }
 
-/// Returns the pattern when a group can be written as a native object-relative tiling pattern.
+/// Returns the pattern when a group can be written as a native tiling pattern.
 ///
-/// PDF tiling patterns tile by translation and are anchored in the object's user space.
-/// OFD patterns that are relative to the page keep using the approximation children.
+/// PDF tiling patterns tile by translation and use a pattern matrix in the current
+/// user space. Object-relative OFD patterns anchor at the object origin; page-relative
+/// patterns need an explicit origin offset to cancel the object boundary.
 fn native_pattern_fill(group: &Group) -> Option<&PatternFill> {
     if group.transform != Matrix::IDENTITY
         || group.clip.is_none()
@@ -2827,7 +2831,13 @@ fn native_pattern_fill(group: &Group) -> Option<&PatternFill> {
         && pattern.height.is_finite()
         && x_step.is_finite()
         && y_step.is_finite())
-        || pattern.relative_to_page
+        || (pattern.relative_to_page && pattern.origin_offset.is_none())
+    {
+        return None;
+    }
+    if pattern
+        .origin_offset
+        .is_some_and(|origin| !origin.x.is_finite() || !origin.y.is_finite())
     {
         return None;
     }

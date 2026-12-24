@@ -1860,6 +1860,7 @@ mod tests {
                             y_step: Some(10.0),
                             reflect: PatternReflect::Normal,
                             relative_to_page: false,
+                            origin_offset: None,
                             transform: None,
                             alpha: 1.0,
                         }))),
