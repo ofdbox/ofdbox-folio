@@ -70,11 +70,15 @@ current IR.
 content groups and records whether the content is visible under the default
 configuration. Renderers and text extraction follow the children only when `visible` is
 true; layout transforms apply to all children. The PDF reader preserves both visible and
-hidden marked content (hidden content with `visible: false`), and the PDF writer creates
-OCGs with an all-on default configuration, writing hidden elements under `/AllOff`
-membership dictionaries so default rendering keeps them hidden. Group locking and
-alternate configurations are not represented. Formats without optional content,
-including OFD, flatten visible children and skip hidden children when writing.
+hidden marked content (hidden content with `visible: false`). `FixedDocument` also carries
+optional-content group metadata (default visibility and lock state) and alternate
+configurations; the PDF writer emits them as default `/ON`/`/OFF` visibility, `/D /Locked`
+and `/Configs` entries when supplied. Without group default-visibility metadata the writer
+creates OCGs with an all-on configuration and writes hidden elements under `/AllOff`
+membership dictionaries so default rendering keeps them hidden. Per-configuration locked
+lists, `/RBGroups`, `ListMode`, usage intents and automatic PDF metadata import are not
+represented. Formats without optional content, including OFD, flatten visible children and
+skip hidden children when writing.
 
 ## Transparency Groups
 

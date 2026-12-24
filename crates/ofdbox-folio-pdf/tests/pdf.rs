@@ -7,7 +7,8 @@ use ofdbox_folio_ir::{
     AnnotationElement, AnnotationInfo, Attachment, AttachmentId, AttachmentInfo, BlendMode, Clip,
     DateTime, DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop,
     Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea,
-    LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentElement, Page,
+    LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
+    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo, Page,
     PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient,
     RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode,
     TemplateId, TemplateLayer, TemplateZOrder,
@@ -88,15 +89,18 @@ fn rect_path(scene: &mut Scene) {
 }
 
 fn count_paths(group: &Group) -> usize {
-    group
-        .children
-        .iter()
-        .map(|element| match element {
-            Element::Group(group) => count_paths(group),
-            Element::Path(_) => 1,
-            _ => 0,
-        })
-        .sum()
+    group.children.iter().map(count_paths_element).sum()
+}
+
+fn count_paths_element(element: &Element) -> usize {
+    match element {
+        Element::Group(group) => count_paths(group),
+        Element::OptionalContent(optional) if optional.visible => {
+            optional.children.iter().map(count_paths_element).sum()
+        }
+        Element::Path(_) => 1,
+        _ => 0,
+    }
 }
 
 fn any_group(group: &Group, predicate: &impl Fn(&Group) -> bool) -> bool {
@@ -443,6 +447,118 @@ fn writes_hidden_optional_content() {
             .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80 && pixel[3] > 0)
             .count();
         assert_eq!(red, 0, "hidden optional content must not render by default");
+    }
+}
+
+#[test]
+fn writes_optional_content_metadata_and_hidden_custom_states() {
+    let mut visible_inner = scene();
+    rect_path(&mut visible_inner);
+    let mut hidden_inner = scene();
+    rect_path(&mut hidden_inner);
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::OptionalContent(OptionalContentElement {
+            groups: vec!["One".to_owned()],
+            visible: true,
+            children: visible_inner.root.children,
+        }));
+    scene
+        .root
+        .children
+        .push(Element::OptionalContent(OptionalContentElement {
+            groups: vec!["Two".to_owned()],
+            visible: false,
+            children: hidden_inner.root.children,
+        }));
+    let mut document = fixed(scene);
+    document.optional_content_groups = vec![
+        OptionalContentGroupInfo {
+            name: "One".to_owned(),
+            visible: true,
+            locked: true,
+        },
+        OptionalContentGroupInfo {
+            name: "Two".to_owned(),
+            visible: false,
+            locked: false,
+        },
+    ];
+    document.optional_content_configurations = vec![OptionalContentConfigurationInfo {
+        name: Some("Alternate".to_owned()),
+        base_state: Some("OFF".to_owned()),
+        on: vec!["Two".to_owned()],
+        off: vec!["One".to_owned()],
+        order: vec!["Two".to_owned(), "One".to_owned()],
+    }];
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Locked ["), "{text}");
+    assert!(
+        text.contains("/Configs [<< /Name (Alternate) /BaseState /OFF /ON ["),
+        "{text}"
+    );
+    assert!(!text.contains("/P /AllOff"), "{text}");
+    assert!(text.contains("/OC /OH1 BDC"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf.clone(), None).expect("open");
+        let info = reader.info().clone();
+        assert_eq!(info.optional_content_groups.len(), 2);
+        assert_eq!(info.optional_content_groups[0].name, "One");
+        assert!(info.optional_content_groups[0].visible);
+        assert!(info.optional_content_groups[0].locked);
+        assert_eq!(info.optional_content_groups[1].name, "Two");
+        assert!(!info.optional_content_groups[1].visible);
+        assert!(!info.optional_content_groups[1].locked);
+        assert_eq!(info.optional_content_configurations.len(), 1);
+        let configuration = &info.optional_content_configurations[0];
+        assert_eq!(configuration.name.as_deref(), Some("Alternate"));
+        assert_eq!(configuration.base_state.as_deref(), Some("OFF"));
+        assert_eq!(configuration.on, vec!["Two".to_owned()]);
+        assert_eq!(configuration.off, vec!["One".to_owned()]);
+        assert_eq!(
+            configuration.order,
+            vec!["Two".to_owned(), "One".to_owned()]
+        );
+
+        let page = reader.load_page(0).expect("page");
+        let optional = page
+            .content
+            .root
+            .children
+            .iter()
+            .filter_map(|element| match element {
+                Element::OptionalContent(optional) => Some(optional),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(optional.len(), 2, "{:?}", page.content.root.children);
+        assert_eq!(optional[0].groups, vec!["One".to_owned()]);
+        assert!(optional[0].visible);
+        assert_eq!(optional[1].groups, vec!["Two".to_owned()]);
+        assert!(!optional[1].visible);
+        assert_eq!(count_paths(&page.content.root), 1);
+
+        let mut toggled = open_reader(pdf, None).expect("open");
+        assert!(toggled.set_optional_content_group_visibility("Two", true));
+        let page = toggled.load_page(0).expect("page");
+        let optional = page
+            .content
+            .root
+            .children
+            .iter()
+            .filter_map(|element| match element {
+                Element::OptionalContent(optional) => Some(optional),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(optional.len(), 2);
+        assert!(optional.iter().all(|optional| optional.visible));
+        assert_eq!(count_paths(&page.content.root), 2);
     }
 }
 

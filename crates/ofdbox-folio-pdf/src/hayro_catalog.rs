@@ -193,8 +193,11 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             .collect();
         let names: HashMap<ObjectIdentifier, String> =
             all.iter().map(|(id, name)| (*id, name.clone())).collect();
-        let locked_ids: HashSet<ObjectIdentifier> = properties
-            .get::<Array<'_>>(b"Locked")
+        let locked = properties
+            .get::<Dict<'_>>(b"D")
+            .and_then(|default| default.get::<Array<'_>>(b"Locked"))
+            .or_else(|| properties.get::<Array<'_>>(b"Locked"));
+        let locked_ids: HashSet<ObjectIdentifier> = locked
             .map(|array| {
                 array
                     .iter::<Dict<'_>>()

@@ -14,7 +14,8 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AnnotationElement, AssetId, Attachment, BlendMode, DateTime, Element, FixedDocument, FontAsset,
     GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
-    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentElement,
+    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
+    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
     OutlineItem, Page, Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point,
     RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement,
     apply_image_effects, apply_image_mask, subset_truetype,
@@ -126,6 +127,10 @@ pub fn write_fixed(document: &FixedDocument, options: &PdfOptions) -> Result<Vec
         modified: document.metadata.modified,
         language: document.metadata.language.clone(),
     });
+    writer.set_optional_content_metadata(
+        document.optional_content_groups.clone(),
+        document.optional_content_configurations.clone(),
+    );
     writer.outlines = outline_tree(&document.outline);
     for attachment in &document.attachments {
         writer.add_attachment(attachment.clone());
@@ -261,6 +266,8 @@ pub struct Writer {
     ocg_objects: HashMap<String, u32>,
     ocg_order: Vec<String>,
     ocg_memberships: HashMap<(Vec<String>, bool), u32>,
+    optional_content_groups: Vec<OptionalContentGroupInfo>,
+    optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
     attachments: Vec<Attachment>,
 }
 
@@ -280,6 +287,8 @@ impl Writer {
             ocg_objects: HashMap::new(),
             ocg_order: Vec::new(),
             ocg_memberships: HashMap::new(),
+            optional_content_groups: Vec::new(),
+            optional_content_configurations: Vec::new(),
             attachments: Vec::new(),
         }
     }
@@ -292,6 +301,21 @@ impl Writer {
     /// Adds an embedded document attachment.
     pub fn add_attachment(&mut self, attachment: Attachment) {
         self.attachments.push(attachment);
+    }
+
+    /// Sets document-level optional content group metadata and alternate configurations.
+    pub fn set_optional_content_metadata(
+        &mut self,
+        groups: Vec<OptionalContentGroupInfo>,
+        configurations: Vec<OptionalContentConfigurationInfo>,
+    ) {
+        for group in &groups {
+            if !group.name.is_empty() {
+                self.ensure_ocg(&group.name);
+            }
+        }
+        self.optional_content_groups = groups;
+        self.optional_content_configurations = configurations;
     }
 
     /// Adds a bookmark; the page index is zero-based.
@@ -429,6 +453,12 @@ impl Writer {
             blends.insert(mode, resource);
         }
 
+        let default_off_groups = self
+            .optional_content_groups
+            .iter()
+            .filter(|group| !group.visible)
+            .map(|group| group.name.clone())
+            .collect::<HashSet<_>>();
         let mut optional_memberships = BTreeSet::new();
         let mut hidden_optional_memberships = BTreeSet::new();
         let mut optional_names = BTreeSet::new();
@@ -463,7 +493,16 @@ impl Writer {
             if groups.is_empty() {
                 continue;
             }
-            let object = self.ensure_ocg_membership(&groups, true);
+            let uses_default_state = groups.iter().all(|name| default_off_groups.contains(name));
+            let object = if uses_default_state {
+                if groups.len() == 1 {
+                    self.ensure_ocg(&groups[0])
+                } else {
+                    self.ensure_ocg_membership(&groups, false)
+                }
+            } else {
+                self.ensure_ocg_membership(&groups, true)
+            };
             let name = format!("OH{optional_index}");
             optional_index += 1;
             optional_properties.push_str(&format!("/{name} {object} 0 R "));
@@ -1017,11 +1056,84 @@ impl Writer {
                 .iter()
                 .filter_map(|name| self.ocg_objects.get(name))
                 .map(|id| format!("{id} 0 R"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            catalog.push_str(&format!(
-                " /OCProperties << /OCGs [{references}] /D << /Name (Default) /Order [{references}] /ON [{references}] /OFF [] >> >>"
-            ));
+                .collect::<Vec<_>>();
+            let all_references = references.join(" ");
+            let mut on = Vec::new();
+            let mut off = Vec::new();
+            let mut locked = Vec::new();
+            for name in &self.ocg_order {
+                let Some(id) = self.ocg_objects.get(name) else {
+                    continue;
+                };
+                let reference = format!("{id} 0 R");
+                let group = self
+                    .optional_content_groups
+                    .iter()
+                    .find(|group| group.name == *name);
+                if group.is_none_or(|group| group.visible) {
+                    on.push(reference.clone());
+                } else {
+                    off.push(reference.clone());
+                }
+                if group.is_some_and(|group| group.locked) {
+                    locked.push(reference);
+                }
+            }
+            let mut default_config = format!(
+                "/Name (Default) /Order [{all_references}] /ON [{}] /OFF [{}]",
+                on.join(" "),
+                off.join(" ")
+            );
+            if !locked.is_empty() {
+                default_config.push_str(&format!(" /Locked [{}]", locked.join(" ")));
+            }
+            let references_for = |names: &[String]| {
+                names
+                    .iter()
+                    .filter_map(|name| self.ocg_objects.get(name))
+                    .map(|id| format!("{id} 0 R"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let mut configurations = Vec::new();
+            for configuration in &self.optional_content_configurations {
+                let mut body = String::new();
+                if let Some(name) = configuration
+                    .name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                {
+                    body.push_str(&format!(" /Name {}", pdf_text_string(name)));
+                }
+                if let Some(base_state) = configuration
+                    .base_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|state| !state.is_empty())
+                {
+                    body.push_str(&format!(" /BaseState {}", pdf_name(base_state)));
+                }
+                if !configuration.on.is_empty() {
+                    body.push_str(&format!(" /ON [{}]", references_for(&configuration.on)));
+                }
+                if !configuration.off.is_empty() {
+                    body.push_str(&format!(" /OFF [{}]", references_for(&configuration.off)));
+                }
+                if !configuration.order.is_empty() {
+                    body.push_str(&format!(
+                        " /Order [{}]",
+                        references_for(&configuration.order)
+                    ));
+                }
+                configurations.push(format!("<<{body} >>"));
+            }
+            let mut properties =
+                format!(" /OCProperties << /OCGs [{all_references}] /D << {default_config} >>");
+            if !configurations.is_empty() {
+                properties.push_str(&format!(" /Configs [{}]", configurations.join(" ")));
+            }
+            properties.push_str(" >>");
+            catalog.push_str(&properties);
         }
         if !attachment_entries.is_empty() {
             catalog.push_str(&format!(

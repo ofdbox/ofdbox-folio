@@ -17,7 +17,7 @@ use crate::geometry::{Matrix, Point, Rect, Rotation, Size};
 use crate::meta::{Metadata, Report};
 use crate::paint::{BlendMode, FillRule, Paint, Rgba, Shadow, StrokePaint};
 use crate::path::Path;
-use crate::source::AnnotationInfo;
+use crate::source::{AnnotationInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo};
 use crate::text::{GlyphRun, TextLayer};
 
 /// A complete fixed-layout document.
@@ -37,6 +37,10 @@ pub struct FixedDocument {
     pub resources: ResourceStore,
     /// Layout and degradation diagnostics.
     pub report: Report,
+    /// Optional content group metadata, including default visibility and lock state.
+    pub optional_content_groups: Vec<OptionalContentGroupInfo>,
+    /// Alternate optional content configurations.
+    pub optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
     /// Engine version and font fingerprints.
     pub engine: EngineInfo,
 }
@@ -51,6 +55,8 @@ impl Default for FixedDocument {
             attachments: Vec::new(),
             resources: ResourceStore::new(),
             report: Report::new(),
+            optional_content_groups: Vec::new(),
+            optional_content_configurations: Vec::new(),
             engine: EngineInfo::default(),
         }
     }
