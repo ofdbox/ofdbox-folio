@@ -2277,6 +2277,123 @@ fn fills_acroform_text_and_button_fields() {
     assert!(ofdbox_folio_pdf::fill_acroform(&bytes, &[("missing", "x")]).is_err());
 }
 
+#[cfg(feature = "lopdf-pdf")]
+#[test]
+fn fills_acroform_radio_button_groups_and_existing_states() {
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    let mut document = Document::with_version("1.7");
+    let off_stream = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let on_a_stream = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let on_b_stream = document.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let states_b = document.add_object(dictionary! {
+        "Off" => Object::Reference(off_stream),
+        "B" => Object::Reference(on_b_stream)
+    });
+    let field_id = document.new_object_id();
+    let widget_a = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Parent" => Object::Reference(field_id),
+        "Rect" => vec![10.into(), 10.into(), 30.into(), 30.into()],
+        "AP" => dictionary! {
+            "N" => dictionary! {
+                "Off" => Object::Reference(off_stream),
+                "A" => Object::Reference(on_a_stream)
+            }
+        },
+        "AS" => "A",
+        "F" => 4
+    });
+    let widget_b = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Parent" => Object::Reference(field_id),
+        "Rect" => vec![40.into(), 10.into(), 60.into(), 30.into()],
+        "AP" => dictionary! { "N" => Object::Reference(states_b) },
+        "AS" => "Off",
+        "F" => 4
+    });
+    document.objects.insert(
+        field_id,
+        Object::Dictionary(dictionary! {
+            "FT" => "Btn",
+            "T" => Object::String(b"choice".to_vec(), lopdf::StringFormat::Literal),
+            "Ff" => 32768,
+            "V" => "A",
+            "Kids" => vec![
+                Object::Reference(widget_a),
+                Object::Reference(widget_b)
+            ]
+        }),
+    );
+    let page_id = document.add_object(dictionary! {
+        "Type" => "Page",
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()]
+    });
+    let pages_id = document.new_object_id();
+    document.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1
+        }),
+    );
+    let catalog_id = document.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+        "AcroForm" => dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+            "NeedAppearances" => true
+        }
+    });
+    document.trailer.set("Root", Object::Reference(catalog_id));
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("save");
+
+    let fill = |value: &str| {
+        let filled = ofdbox_folio_pdf::fill_acroform(&bytes, &[("choice", value)]).expect("fill");
+        let loaded = Document::load_mem(&filled).expect("load");
+        let field = loaded.get_dictionary(field_id).expect("field").clone();
+        let widget_a = loaded.get_dictionary(widget_a).expect("widget a").clone();
+        let widget_b = loaded.get_dictionary(widget_b).expect("widget b").clone();
+        (
+            field.get(b"V").expect("field value").clone(),
+            widget_a.get(b"AS").expect("widget a state").clone(),
+            widget_b.get(b"AS").expect("widget b state").clone(),
+        )
+    };
+    assert_eq!(
+        fill("B"),
+        (
+            Object::Name(b"B".to_vec()),
+            Object::Name(b"Off".to_vec()),
+            Object::Name(b"B".to_vec())
+        )
+    );
+    assert_eq!(
+        fill("A"),
+        (
+            Object::Name(b"A".to_vec()),
+            Object::Name(b"A".to_vec()),
+            Object::Name(b"Off".to_vec())
+        )
+    );
+    assert_eq!(
+        fill("Off"),
+        (
+            Object::Name(b"Off".to_vec()),
+            Object::Name(b"Off".to_vec()),
+            Object::Name(b"Off".to_vec())
+        )
+    );
+    assert!(matches!(
+        ofdbox_folio_pdf::fill_acroform(&bytes, &[("choice", "Missing")]),
+        Err(ofdbox_folio_pdf::PdfError::Unsupported(_))
+    ));
+}
+
 #[test]
 fn opens_permission_only_encrypted_pdf() {
     let bytes = include_bytes!("fixtures/encrypted_owner.pdf").to_vec();

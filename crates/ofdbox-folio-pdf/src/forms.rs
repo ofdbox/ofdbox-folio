@@ -769,6 +769,14 @@ fn checkmark_stream(document: &mut Document, width: f64, height: f64, checked: b
     ))
 }
 
+fn widget_button_states(document: &Document, widget_id: ObjectId) -> Option<Vec<Vec<u8>>> {
+    let widget = document.get_dictionary(widget_id).ok()?;
+    let appearance = resolve(document, widget.get(b"AP").ok()?)?;
+    let normal = appearance.as_dict().ok()?.get(b"N").ok()?;
+    let states = resolve(document, normal)?.as_dict().ok()?;
+    Some(states.iter().map(|(name, _)| name.clone()).collect())
+}
+
 fn set_need_appearances(document: &mut Document) {
     let Some(root) = catalog_id(document) else {
         return;
@@ -945,39 +953,155 @@ pub(crate) fn fill_document<K: AsRef<str>, V: AsRef<str>>(
                 }
             }
             "Btn" => {
-                let state = value.trim_start_matches('/').to_owned();
+                let state = value.trim_start_matches('/').trim().to_owned();
                 if state.is_empty() {
                     return Err(PdfError::Unsupported(format!(
                         "button field {name} needs a non-empty state name"
                     )));
                 }
-                if let Ok(dict) = document.get_dictionary_mut(field.field_id) {
-                    dict.set("V", Object::Name(state.as_bytes().to_vec()));
-                }
-                for widget_id in field.widget_ids.clone() {
-                    let Some((_, _, width, height)) = widget_rect(document, widget_id) else {
-                        continue;
-                    };
-                    let existing_states = document
-                        .get_dictionary(widget_id)
-                        .ok()
-                        .and_then(|dict| dict.get(b"AP").ok())
-                        .and_then(|object| object.as_dict().ok())
-                        .and_then(|ap| ap.get(b"N").ok())
-                        .and_then(|object| object.as_dict().ok())
-                        .is_some();
-                    if !existing_states {
-                        let off_id = checkmark_stream(document, width, height, false);
-                        let on_id = checkmark_stream(document, width, height, true);
-                        let mut states = Dictionary::new();
-                        states.set("Off", Object::Reference(off_id));
-                        states.set(state.as_bytes().to_vec(), Object::Reference(on_id));
-                        if let Ok(dict) = document.get_dictionary_mut(widget_id) {
-                            dict.set("AP", dictionary! { "N" => Object::Dictionary(states) });
+                let off = b"Off".to_vec();
+                let radio = field.flags & (1 << 15) != 0;
+                let widget_states = field
+                    .widget_ids
+                    .iter()
+                    .map(|id| (*id, widget_button_states(document, *id)))
+                    .collect::<Vec<_>>();
+                if radio {
+                    let any_states = widget_states.iter().any(|(_, states)| states.is_some());
+                    let state_exists = widget_states.iter().any(|(_, states)| {
+                        states.as_ref().is_some_and(|names| {
+                            names.iter().any(|name| name.as_slice() == state.as_bytes())
+                        })
+                    });
+                    if state != "Off" {
+                        if !any_states {
+                            if widget_states.len() != 1 {
+                                return Err(PdfError::Unsupported(format!(
+                                    "radio button field {name} has no appearance states"
+                                )));
+                            }
+                        } else if !state_exists {
+                            return Err(PdfError::Unsupported(format!(
+                                "radio button field {name} has no state {state}"
+                            )));
                         }
                     }
-                    if let Ok(dict) = document.get_dictionary_mut(widget_id) {
-                        dict.set("AS", Object::Name(state.as_bytes().to_vec()));
+                    let selected = if state == "Off" {
+                        off.clone()
+                    } else {
+                        state.as_bytes().to_vec()
+                    };
+                    if let Ok(dict) = document.get_dictionary_mut(field.field_id) {
+                        dict.set("V", Object::Name(selected.clone()));
+                    }
+                    for (widget_id, states) in widget_states {
+                        match states {
+                            Some(names) => {
+                                let widget_state = if selected == off
+                                    || names.iter().any(|name| name.as_slice() == selected)
+                                {
+                                    selected.clone()
+                                } else {
+                                    off.clone()
+                                };
+                                if let Ok(dict) = document.get_dictionary_mut(widget_id) {
+                                    dict.set("AS", Object::Name(widget_state));
+                                }
+                            }
+                            None if state != "Off" && !any_states => {
+                                if let Some((_, _, width, height)) =
+                                    widget_rect(document, widget_id)
+                                {
+                                    let off_id = checkmark_stream(document, width, height, false);
+                                    let on_id = checkmark_stream(document, width, height, true);
+                                    let mut ap_states = Dictionary::new();
+                                    ap_states.set("Off", Object::Reference(off_id));
+                                    ap_states.set(selected.clone(), Object::Reference(on_id));
+                                    if let Ok(dict) = document.get_dictionary_mut(widget_id) {
+                                        dict.set(
+                                            "AP",
+                                            dictionary! { "N" => Object::Dictionary(ap_states) },
+                                        );
+                                        dict.set("AS", Object::Name(selected.clone()));
+                                    }
+                                } else if let Ok(dict) = document.get_dictionary_mut(widget_id) {
+                                    dict.set("AS", Object::Name(selected.clone()));
+                                }
+                            }
+                            None => {
+                                if let Ok(dict) = document.get_dictionary_mut(widget_id) {
+                                    dict.set("AS", Object::Name(off.clone()));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let any_states = widget_states.iter().any(|(_, states)| states.is_some());
+                let selected = if state == "Off" {
+                    off.clone()
+                } else if any_states {
+                    let mut names = widget_states
+                        .iter()
+                        .filter_map(|(_, states)| states.as_ref())
+                        .flat_map(|names| names.iter())
+                        .filter(|name| name.as_slice() != off.as_slice())
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    names.sort();
+                    names.dedup();
+                    if names.iter().any(|name| name.as_slice() == state.as_bytes()) {
+                        state.as_bytes().to_vec()
+                    } else if names.len() == 1 {
+                        names.remove(0)
+                    } else {
+                        return Err(PdfError::Unsupported(format!(
+                            "button field {name} has no state {state}"
+                        )));
+                    }
+                } else {
+                    state.as_bytes().to_vec()
+                };
+                if let Ok(dict) = document.get_dictionary_mut(field.field_id) {
+                    dict.set("V", Object::Name(selected.clone()));
+                }
+                for (widget_id, states) in widget_states {
+                    match states {
+                        Some(names) => {
+                            let widget_state = if selected == off
+                                || names.iter().any(|name| name.as_slice() == selected)
+                            {
+                                selected.clone()
+                            } else {
+                                off.clone()
+                            };
+                            if let Ok(dict) = document.get_dictionary_mut(widget_id) {
+                                dict.set("AS", Object::Name(widget_state));
+                            }
+                        }
+                        None => {
+                            let on_state = if selected == off {
+                                b"Yes".to_vec()
+                            } else {
+                                selected.clone()
+                            };
+                            if let Some((_, _, width, height)) = widget_rect(document, widget_id) {
+                                let off_id = checkmark_stream(document, width, height, false);
+                                let on_id = checkmark_stream(document, width, height, true);
+                                let mut ap_states = Dictionary::new();
+                                ap_states.set("Off", Object::Reference(off_id));
+                                ap_states.set(on_state, Object::Reference(on_id));
+                                if let Ok(dict) = document.get_dictionary_mut(widget_id) {
+                                    dict.set(
+                                        "AP",
+                                        dictionary! { "N" => Object::Dictionary(ap_states) },
+                                    );
+                                    dict.set("AS", Object::Name(selected.clone()));
+                                }
+                            } else if let Ok(dict) = document.get_dictionary_mut(widget_id) {
+                                dict.set("AS", Object::Name(selected.clone()));
+                            }
+                        }
                     }
                 }
             }
