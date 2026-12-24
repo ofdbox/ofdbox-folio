@@ -73,12 +73,12 @@ true; layout transforms apply to all children. The PDF reader preserves both vis
 hidden marked content (hidden content with `visible: false`). `FixedDocument` also carries
 optional-content group metadata (default visibility and lock state) and alternate
 configurations; the PDF writer emits them as default `/ON`/`/OFF` visibility, `/D /Locked`
-and `/Configs` entries when supplied. Without group default-visibility metadata the writer
-creates OCGs with an all-on configuration and writes hidden elements under `/AllOff`
-membership dictionaries so default rendering keeps them hidden. Per-configuration locked
-lists, `/RBGroups`, `ListMode`, usage intents and automatic PDF metadata import are not
-represented. Formats without optional content, including OFD, flatten visible children and
-skip hidden children when writing.
+and `/Configs` entries (including per-configuration `/Locked`) when supplied. Without group
+default-visibility metadata the writer creates OCGs with an all-on configuration and writes
+hidden elements under `/AllOff` membership dictionaries so default rendering keeps them hidden.
+`/RBGroups`, `ListMode`, usage intents and automatic PDF metadata import are not represented.
+Formats without optional content, including OFD, flatten visible children and skip hidden
+children when writing.
 
 ## Transparency Groups
 

@@ -1124,6 +1124,12 @@ impl Writer {
                         references_for(&configuration.order)
                     ));
                 }
+                if !configuration.locked.is_empty() {
+                    body.push_str(&format!(
+                        " /Locked [{}]",
+                        references_for(&configuration.locked)
+                    ));
+                }
                 configurations.push(format!("<<{body} >>"));
             }
             let mut properties =

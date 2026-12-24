@@ -281,6 +281,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                         on: group_names(b"ON"),
                         off: group_names(b"OFF"),
                         order,
+                        locked: group_names(b"Locked"),
                     });
             }
         }
