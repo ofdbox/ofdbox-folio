@@ -1771,6 +1771,38 @@ fn jpeg_components(data: &[u8]) -> Option<u8> {
     None
 }
 
+fn jpeg_precision(data: &[u8]) -> Option<u32> {
+    let mut index = 2;
+    if data.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    while index + 4 <= data.len() {
+        if data[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        let marker = data[index + 1];
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            index += 2;
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        let length = usize::from(u16::from_be_bytes([data[index + 2], data[index + 3]]));
+        if length < 2 {
+            return None;
+        }
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
+            && index + 4 < data.len()
+        {
+            return Some(u32::from(data[index + 4]));
+        }
+        index += 2 + length;
+    }
+    None
+}
+
 fn decode_png(data: &[u8], max_pixels: u64) -> Result<DecodedImage, PdfError> {
     let mut decoder = png::Decoder::new(Cursor::new(data));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -1872,9 +1904,18 @@ fn decode_jpeg(data: &[u8], max_pixels: u64) -> Result<DecodedImage, PdfError> {
             })
             .collect(),
         jpeg_decoder::PixelFormat::L16 => {
-            return Err(PdfError::Image(
-                "16-bit grayscale JPEG is not supported".to_owned(),
-            ));
+            let precision = jpeg_precision(data).unwrap_or(16);
+            let max = ((1u64 << precision.clamp(1, 16)) - 1) as f64;
+            pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|pair| {
+                    let sample = u16::from_ne_bytes([pair[0], pair[1]]);
+                    let gray = ((f64::from(sample) / max) * 255.0).round() as u8;
+                    [gray, gray, gray, 255]
+                })
+                .collect()
         }
     };
     Ok(DecodedImage {
