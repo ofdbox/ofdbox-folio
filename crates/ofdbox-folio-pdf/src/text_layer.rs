@@ -57,7 +57,7 @@ fn collect_text_element(
                 baseline: bbox.bottom(),
             });
         }
-        Element::OptionalContent(optional) => {
+        Element::OptionalContent(optional) if optional.visible => {
             for child in &optional.children {
                 collect_text_element(child, transform, items, lines);
             }

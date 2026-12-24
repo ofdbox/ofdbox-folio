@@ -1083,7 +1083,7 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
                 Matrix::translate(annotation.info.rect.x, annotation.info.rect.y).then(transform);
             walk_group(&annotation.appearance, transform, commands);
         }
-        Element::OptionalContent(optional) => {
+        Element::OptionalContent(optional) if optional.visible => {
             for child in &optional.children {
                 walk_element(child, transform, commands);
             }
@@ -1256,6 +1256,7 @@ fn hash_element(element: &Element, hasher: &mut impl Hasher) {
         Element::OptionalContent(optional) => {
             6_u8.hash(hasher);
             optional.groups.hash(hasher);
+            optional.visible.hash(hasher);
             for child in &optional.children {
                 hash_element(child, hasher);
             }

@@ -260,7 +260,7 @@ pub struct Writer {
     font_assets: HashMap<AssetId, Arc<FontAsset>>,
     ocg_objects: HashMap<String, u32>,
     ocg_order: Vec<String>,
-    ocg_memberships: HashMap<Vec<String>, u32>,
+    ocg_memberships: HashMap<(Vec<String>, bool), u32>,
     attachments: Vec<Attachment>,
 }
 
@@ -430,25 +430,44 @@ impl Writer {
         }
 
         let mut optional_memberships = BTreeSet::new();
+        let mut hidden_optional_memberships = BTreeSet::new();
         let mut optional_names = BTreeSet::new();
-        collect_optional_content_group(&scene.root, &mut optional_memberships, &mut optional_names);
+        collect_optional_content_group(
+            &scene.root,
+            &mut optional_memberships,
+            &mut hidden_optional_memberships,
+            &mut optional_names,
+        );
         for name in &optional_names {
             self.ensure_ocg(name);
         }
         let mut optional_content = HashMap::new();
+        let mut hidden_optional_content = HashMap::new();
         let mut optional_properties = String::new();
-        for (index, groups) in optional_memberships.into_iter().enumerate() {
+        let mut optional_index = 0usize;
+        for groups in optional_memberships {
             if groups.is_empty() {
                 continue;
             }
             let object = if groups.len() == 1 {
                 self.ensure_ocg(&groups[0])
             } else {
-                self.ensure_ocg_membership(&groups)
+                self.ensure_ocg_membership(&groups, false)
             };
-            let name = format!("OC{index}");
+            let name = format!("OC{optional_index}");
+            optional_index += 1;
             optional_properties.push_str(&format!("/{name} {object} 0 R "));
             optional_content.insert(groups, name);
+        }
+        for groups in hidden_optional_memberships {
+            if groups.is_empty() {
+                continue;
+            }
+            let object = self.ensure_ocg_membership(&groups, true);
+            let name = format!("OH{optional_index}");
+            optional_index += 1;
+            optional_properties.push_str(&format!("/{name} {object} 0 R "));
+            hidden_optional_content.insert(groups, name);
         }
 
         let mut form_groups = Vec::new();
@@ -561,6 +580,7 @@ impl Writer {
             alphas: &alphas,
             blends: &blends,
             optional_content: &optional_content,
+            hidden_optional_content: &hidden_optional_content,
             forms: &forms,
             patterns: &patterns,
             mesh_shadings: &mesh_shadings,
@@ -1193,8 +1213,9 @@ impl Writer {
         id
     }
 
-    fn ensure_ocg_membership(&mut self, groups: &[String]) -> u32 {
-        if let Some(id) = self.ocg_memberships.get(groups) {
+    fn ensure_ocg_membership(&mut self, groups: &[String], hidden: bool) -> u32 {
+        let key = (groups.to_vec(), hidden);
+        if let Some(id) = self.ocg_memberships.get(&key) {
             return *id;
         }
         let ids = groups
@@ -1206,14 +1227,15 @@ impl Writer {
             .map(|id| format!("{id} 0 R"))
             .collect::<Vec<_>>()
             .join(" ");
+        let policy = if hidden { "AllOff" } else { "AnyOn" };
         let id = self.writer.add(
             format!(
-                "<< /Type /OCMD /OCGs [{}] /P /AnyOn >>",
+                "<< /Type /OCMD /OCGs [{}] /P /{policy} >>",
                 references.trim_end()
             )
             .into_bytes(),
         );
-        self.ocg_memberships.insert(groups.to_vec(), id);
+        self.ocg_memberships.insert(key, id);
         id
     }
 
@@ -2228,39 +2250,60 @@ fn collect_gradients_children(children: &[Element], gradients: &mut HashMap<Stri
 fn collect_optional_content_group(
     group: &Group,
     memberships: &mut BTreeSet<Vec<String>>,
+    hidden_memberships: &mut BTreeSet<Vec<String>>,
     names: &mut BTreeSet<String>,
 ) {
     if let Some(tiling) = &group.tiling {
-        collect_optional_content_children(&tiling.children, memberships, names);
+        collect_optional_content_children(&tiling.children, memberships, hidden_memberships, names);
     }
     if let Some(pattern) = native_pattern(group) {
-        collect_optional_content_children(&pattern.children, memberships, names);
+        collect_optional_content_children(
+            &pattern.children,
+            memberships,
+            hidden_memberships,
+            names,
+        );
     }
     if let Some(mask) = &group.mask {
-        collect_optional_content_group(&mask.group, memberships, names);
+        collect_optional_content_group(&mask.group, memberships, hidden_memberships, names);
     }
-    collect_optional_content_children(&group.children, memberships, names);
+    collect_optional_content_children(&group.children, memberships, hidden_memberships, names);
 }
 
 fn collect_optional_content_children(
     children: &[Element],
     memberships: &mut BTreeSet<Vec<String>>,
+    hidden_memberships: &mut BTreeSet<Vec<String>>,
     names: &mut BTreeSet<String>,
 ) {
     for element in children {
         match element {
             Element::Group(group) => {
-                collect_optional_content_group(group, memberships, names);
+                collect_optional_content_group(group, memberships, hidden_memberships, names);
             }
             Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
-                collect_optional_content_group(&annotation.appearance, memberships, names);
+                collect_optional_content_group(
+                    &annotation.appearance,
+                    memberships,
+                    hidden_memberships,
+                    names,
+                );
             }
             Element::OptionalContent(optional) => {
                 if !optional.groups.is_empty() {
-                    memberships.insert(optional.groups.clone());
+                    if optional.visible {
+                        memberships.insert(optional.groups.clone());
+                    } else {
+                        hidden_memberships.insert(optional.groups.clone());
+                    }
                     names.extend(optional.groups.iter().cloned());
                 }
-                collect_optional_content_children(&optional.children, memberships, names);
+                collect_optional_content_children(
+                    &optional.children,
+                    memberships,
+                    hidden_memberships,
+                    names,
+                );
             }
             _ => {}
         }
@@ -2932,6 +2975,7 @@ struct ContentResources<'a> {
     alphas: &'a HashMap<u8, String>,
     blends: &'a HashMap<BlendMode, String>,
     optional_content: &'a HashMap<Vec<String>, String>,
+    hidden_optional_content: &'a HashMap<Vec<String>, String>,
     forms: &'a HashMap<usize, FormUse>,
     patterns: &'a HashMap<usize, String>,
     mesh_shadings: &'a HashMap<usize, String>,
@@ -3117,11 +3161,16 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn optional_content(&mut self, optional: &OptionalContentElement, opacity: f32) {
-        if let Some(name) = self.resources.optional_content.get(&optional.groups) {
+        let resources = if optional.visible {
+            self.resources.optional_content
+        } else {
+            self.resources.hidden_optional_content
+        };
+        if let Some(name) = resources.get(&optional.groups) {
             self.raw(&format!("/OC /{name} BDC\n"));
             self.elements(&optional.children, opacity);
             self.raw("EMC\n");
-        } else {
+        } else if optional.visible {
             self.elements(&optional.children, opacity);
         }
     }

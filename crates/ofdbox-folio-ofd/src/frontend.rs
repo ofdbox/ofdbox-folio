@@ -3479,7 +3479,7 @@ fn collect_text_element(
                 Matrix::translate(annotation.info.rect.x, annotation.info.rect.y).then(transform);
             collect_text(&annotation.appearance, transform, items, lines);
         }
-        Element::OptionalContent(optional) => {
+        Element::OptionalContent(optional) if optional.visible => {
             for child in &optional.children {
                 collect_text_element(child, transform, items, lines);
             }

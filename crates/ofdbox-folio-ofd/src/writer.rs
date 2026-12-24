@@ -436,7 +436,7 @@ fn collect_annotation_id_element(element: &Element, ids: &mut HashSet<u32>) {
                 ids.insert(id);
             }
         }
-        Element::OptionalContent(optional) => {
+        Element::OptionalContent(optional) if optional.visible => {
             for child in &optional.children {
                 collect_annotation_id_element(child, ids);
             }
@@ -548,7 +548,7 @@ fn collect_annotation_element<'a>(
     match element {
         Element::Group(group) => collect_annotations(group, parent, output),
         Element::Annotation(annotation) => output.push((annotation, parent)),
-        Element::OptionalContent(optional) => {
+        Element::OptionalContent(optional) if optional.visible => {
             for child in &optional.children {
                 collect_annotation_element(child, parent, output);
             }
@@ -900,7 +900,7 @@ impl PageWriter<'_> {
             Element::Image(image) => self.image(image, transform),
             // OFD has no optional-content representation, so optional content is flattened into
             // ordinary page objects. OFD annotations are written by the annotation pass instead.
-            Element::OptionalContent(optional) => {
+            Element::OptionalContent(optional) if optional.visible => {
                 for child in &optional.children {
                     self.element(child, transform);
                 }
@@ -2611,6 +2611,7 @@ mod tests {
             .children
             .push(Element::OptionalContent(OptionalContentElement {
                 groups: vec!["Layer".to_owned()],
+                visible: true,
                 children,
             }));
         let mut document = FixedDocument::default();
