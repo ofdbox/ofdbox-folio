@@ -384,6 +384,26 @@ pub struct WgpuTarget {
     background: wgpu_lib::Color,
 }
 
+/// Validates target dimensions against the backend and device limits.
+fn validate_target_size(context: &WgpuContext, width: u32, height: u32) -> Result<(), RenderError> {
+    if width == 0 || height == 0 {
+        return Err(RenderError::InvalidPage);
+    }
+    let device_limit = context
+        .device
+        .limits()
+        .max_texture_dimension_2d
+        .min(WgpuTarget::MAX_DIMENSION);
+    let pixels = u64::from(width) * u64::from(height);
+    if width > device_limit || height > device_limit || pixels > WgpuTarget::MAX_PIXELS {
+        return Err(RenderError::Backend(format!(
+            "wgpu target {width}x{height} exceeds supported limit ({device_limit} px per side, {} pixels)",
+            WgpuTarget::MAX_PIXELS
+        )));
+    }
+    Ok(())
+}
+
 impl Drop for WgpuTarget {
     fn drop(&mut self) {
         LIVE_TARGETS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -391,6 +411,11 @@ impl Drop for WgpuTarget {
 }
 
 impl WgpuTarget {
+    /// Maximum target width or height in pixels (also clamped by the device limit).
+    pub const MAX_DIMENSION: u32 = 4096;
+    /// Maximum target area in pixels.
+    pub const MAX_PIXELS: u64 = 4096 * 4096;
+
     /// Creates a target from a device pixel size.
     ///
     /// Used when the display core rasterizes tiles: the tile size is fixed in
@@ -404,6 +429,7 @@ impl WgpuTarget {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidPage);
         }
+        validate_target_size(context, width, height)?;
         let texture = context.device.create_texture(&wgpu_lib::TextureDescriptor {
             label: Some("ofdbox-wgpu-tile"),
             size: wgpu_lib::Extent3d {
@@ -481,9 +507,7 @@ impl WgpuTarget {
         }
         let width = texture.width();
         let height = texture.height();
-        if width == 0 || height == 0 {
-            return Err(RenderError::InvalidPage);
-        }
+        validate_target_size(context, width, height)?;
         let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
         let _ = context;
         LIVE_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -560,6 +584,7 @@ impl WgpuTarget {
     pub fn new(context: &WgpuContext, size: Size, dpi: f64) -> Result<Self, RenderError> {
         let width = (size.width / 25.4 * dpi).ceil().max(1.0) as u32;
         let height = (size.height / 25.4 * dpi).ceil().max(1.0) as u32;
+        validate_target_size(context, width, height)?;
         let texture = context.device.create_texture(&wgpu_lib::TextureDescriptor {
             label: Some("ofdbox-wgpu-target"),
             size: wgpu_lib::Extent3d {
@@ -613,30 +638,94 @@ impl WgpuTarget {
         self.dpi
     }
 
-    /// Reads back the RGBA8 pixels.
+    /// Reads back the RGBA8 pixels into a fresh staging buffer.
     pub fn read_rgba(&self, context: &WgpuContext) -> Result<Vec<u8>, RenderError> {
-        let row = self.width * 4;
+        let mut readback = WgpuReadback::new(context, self.width, self.height)?;
+        readback.read_target(context, self)
+    }
+}
+
+/// A reusable staging buffer for GPU-to-CPU RGBA8 readback.
+///
+/// The buffer is sized for a fixed target width and height and can be reused
+/// by repeated [`read_target`](Self::read_target) calls. Rows are copied with
+/// the wgpu 256-byte row alignment and compacted on the CPU; callers cannot
+/// start a second copy before the previous mapped buffer is unmapped.
+pub struct WgpuReadback {
+    buffer: wgpu_lib::Buffer,
+    width: u32,
+    height: u32,
+    padded_row_bytes: u32,
+}
+
+impl WgpuReadback {
+    /// Creates a reusable readback buffer for a fixed target size.
+    pub fn new(context: &WgpuContext, width: u32, height: u32) -> Result<Self, RenderError> {
+        validate_target_size(context, width, height)?;
+        let row = width * 4;
         let padded = row.div_ceil(wgpu_lib::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu_lib::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = context.device.create_buffer(&wgpu_lib::BufferDescriptor {
             label: Some("ofdbox-wgpu-readback"),
-            size: u64::from(padded) * u64::from(self.height),
+            size: u64::from(padded) * u64::from(height),
             usage: wgpu_lib::BufferUsages::COPY_DST | wgpu_lib::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = context.device.create_command_encoder(&Default::default());
+        Ok(Self {
+            buffer,
+            width,
+            height,
+            padded_row_bytes: padded,
+        })
+    }
+
+    /// Target width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Target height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Aligned bytes per row used for the texture-to-buffer copy.
+    pub fn padded_row_bytes(&self) -> u32 {
+        self.padded_row_bytes
+    }
+
+    fn encode_copy(
+        &self,
+        encoder: &mut wgpu_lib::CommandEncoder,
+        target: &WgpuTarget,
+    ) -> Result<(), RenderError> {
+        if target.width != self.width || target.height != self.height {
+            return Err(RenderError::Backend(format!(
+                "readback buffer {}x{} does not match target {}x{}",
+                self.width, self.height, target.width, target.height
+            )));
+        }
+        if !target
+            .texture
+            .usage()
+            .contains(wgpu_lib::TextureUsages::COPY_SRC)
+        {
+            return Err(RenderError::Backend(
+                "target texture needs COPY_SRC usage for readback".to_owned(),
+            ));
+        }
         encoder.copy_texture_to_buffer(
             wgpu_lib::TexelCopyTextureInfo {
-                texture: &self.texture,
+                texture: &target.texture,
                 mip_level: 0,
                 origin: wgpu_lib::Origin3d::ZERO,
                 aspect: wgpu_lib::TextureAspect::All,
             },
             wgpu_lib::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer: &self.buffer,
                 layout: wgpu_lib::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(padded),
+                    bytes_per_row: Some(self.padded_row_bytes),
                     rows_per_image: Some(self.height),
                 },
             },
@@ -646,14 +735,55 @@ impl WgpuTarget {
                 depth_or_array_layers: 1,
             },
         );
-        context.queue.submit([encoder.finish()]);
+        Ok(())
+    }
 
+    fn start_map(&self) -> std::sync::mpsc::Receiver<Result<(), wgpu_lib::BufferAsyncError>> {
         let (sender, receiver) = std::sync::mpsc::channel();
-        buffer
+        self.buffer
             .slice(..)
             .map_async(wgpu_lib::MapMode::Read, move |result| {
                 let _ = sender.send(result);
             });
+        receiver
+    }
+
+    fn read_mapped(&self) -> Result<Vec<u8>, RenderError> {
+        #[cfg(feature = "wgpu30")]
+        let mapped = self
+            .buffer
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| RenderError::Backend(format!("wgpu map range: {error}")))?;
+        #[cfg(feature = "wgpu27")]
+        let mapped = self.buffer.slice(..).get_mapped_range();
+        let mut output = Vec::with_capacity((self.width * self.height * 4) as usize);
+        for row in mapped.chunks(self.padded_row_bytes as usize) {
+            output.extend_from_slice(&row[..(self.width * 4) as usize]);
+        }
+        drop(mapped);
+        self.buffer.unmap();
+        Ok(output)
+    }
+
+    /// Copies a target into this buffer and blocks until compacted RGBA8 is available.
+    ///
+    /// The mutable borrow enforces that a readback buffer has at most one copy in
+    /// flight; the buffer is unmapped and reusable when this returns.
+    pub fn read_target(
+        &mut self,
+        context: &WgpuContext,
+        target: &WgpuTarget,
+    ) -> Result<Vec<u8>, RenderError> {
+        let mut encoder =
+            context
+                .device
+                .create_command_encoder(&wgpu_lib::CommandEncoderDescriptor {
+                    label: Some("ofdbox-readback-copy"),
+                });
+        self.encode_copy(&mut encoder, target)?;
+        context.queue.submit([encoder.finish()]);
+        let receiver = self.start_map();
         context
             .device
             .poll(wgpu_lib::PollType::wait_indefinitely())
@@ -662,20 +792,170 @@ impl WgpuTarget {
             .recv()
             .map_err(|_| RenderError::Backend("wgpu readback channel".to_owned()))?
             .map_err(|error| RenderError::Backend(format!("wgpu readback: {error}")))?;
-        #[cfg(feature = "wgpu30")]
-        let mapped = buffer
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|error| RenderError::Backend(format!("wgpu map range: {error}")))?;
-        #[cfg(feature = "wgpu27")]
-        let mapped = buffer.slice(..).get_mapped_range();
-        let mut output = Vec::with_capacity((self.width * self.height * 4) as usize);
-        for row in mapped.chunks(padded as usize) {
-            output.extend_from_slice(&row[..(self.width * 4) as usize]);
+        self.read_mapped()
+    }
+}
+
+/// A reusable GPU target plus staging buffer for asynchronous tile capture.
+///
+/// One capture encodes the scene and its texture-to-buffer copy in a single
+/// submission. Call [`WgpuBackend::start_capture_region`] (or a page/plan
+/// variant), then either [`wait`](Self::wait) or poll [`try_wait`](Self::try_wait).
+/// The target and readback buffer are reused by later captures; a second start
+/// while one is in flight is rejected.
+pub struct WgpuCapture {
+    context: Arc<WgpuContext>,
+    pool: Arc<Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>>,
+    target: WgpuTarget,
+    readback: WgpuReadback,
+    receiver: Option<std::sync::mpsc::Receiver<Result<(), wgpu_lib::BufferAsyncError>>>,
+    pending_resources: Option<scene::FrameResources>,
+}
+
+impl std::fmt::Debug for WgpuCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgpuCapture")
+            .field("width", &self.target.width)
+            .field("height", &self.target.height)
+            .field("dpi", &self.target.dpi)
+            .field("in_flight", &self.is_in_flight())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WgpuCapture {
+    /// Creates a reusable capture for a fixed target size and DPI.
+    ///
+    /// Prefer [`WgpuBackend::create_capture`] when a backend exists so completed
+    /// frames return layer textures to that backend's shared pool.
+    pub fn new(
+        context: Arc<WgpuContext>,
+        width: u32,
+        height: u32,
+        dpi: f64,
+    ) -> Result<Self, RenderError> {
+        let target = WgpuTarget::from_pixels(&context, width, height, dpi)?;
+        let readback = WgpuReadback::new(&context, width, height)?;
+        Ok(Self {
+            context,
+            pool: Arc::new(Mutex::new(Vec::new())),
+            target,
+            readback,
+            receiver: None,
+            pending_resources: None,
+        })
+    }
+
+    /// The reusable render target.
+    pub fn target(&self) -> &WgpuTarget {
+        &self.target
+    }
+
+    /// Mutable target, for changing the clear color between captures.
+    pub fn target_mut(&mut self) -> &mut WgpuTarget {
+        &mut self.target
+    }
+
+    /// The reusable readback buffer.
+    pub fn readback(&self) -> &WgpuReadback {
+        &self.readback
+    }
+
+    /// Target width in pixels.
+    pub fn width(&self) -> u32 {
+        self.target.width
+    }
+
+    /// Target height in pixels.
+    pub fn height(&self) -> u32 {
+        self.target.height
+    }
+
+    /// Target DPI.
+    pub fn dpi(&self) -> f64 {
+        self.target.dpi
+    }
+
+    /// Sets the clear color used by the next capture.
+    pub fn set_background(&mut self, color: [f64; 4]) {
+        self.target.set_background(color);
+    }
+
+    /// Whether a capture has been submitted and not yet completed.
+    pub fn is_in_flight(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<(), wgpu_lib::BufferAsyncError>,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.receiver = None;
+        let outcome = match result {
+            Ok(()) => self.readback.read_mapped(),
+            Err(error) => Err(RenderError::Backend(format!("wgpu readback: {error}"))),
+        };
+        if let Some(resources) = self.pending_resources.take() {
+            resources.recycle(self.pool.as_ref());
         }
-        drop(mapped);
-        buffer.unmap();
-        Ok(output)
+        outcome
+    }
+
+    fn abort_pending<T>(&mut self) -> Result<T, RenderError> {
+        self.receiver = None;
+        if let Some(resources) = self.pending_resources.take() {
+            resources.recycle(self.pool.as_ref());
+        }
+        Err(RenderError::Backend(
+            "wgpu readback channel was disconnected".to_owned(),
+        ))
+    }
+
+    /// Polls without waiting and returns compacted RGBA8 once the capture completes.
+    ///
+    /// Returns `Ok(None)` when no capture is in flight or the submitted work has
+    /// not completed yet. The returned pixel buffer is independent of the reused
+    /// staging buffer.
+    pub fn try_wait(&mut self) -> Result<Option<Vec<u8>>, RenderError> {
+        if self.receiver.is_none() {
+            return Ok(None);
+        }
+        self.context
+            .device
+            .poll(wgpu_lib::PollType::Poll)
+            .map_err(|error| RenderError::Backend(format!("wgpu poll: {error}")))?;
+        let received = self
+            .receiver
+            .as_ref()
+            .expect("receiver checked above")
+            .try_recv();
+        match received {
+            Ok(result) => self.finish(result).map(Some),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.abort_pending(),
+        }
+    }
+
+    /// Waits for the in-flight capture and returns compacted RGBA8 pixels.
+    ///
+    /// Returns an error when no capture is in flight.
+    pub fn wait(&mut self) -> Result<Vec<u8>, RenderError> {
+        if self.receiver.is_none() {
+            return Err(RenderError::Backend("no capture is in flight".to_owned()));
+        }
+        self.context
+            .device
+            .poll(wgpu_lib::PollType::wait_indefinitely())
+            .map_err(|error| RenderError::Backend(format!("wgpu poll: {error}")))?;
+        let received = self
+            .receiver
+            .as_ref()
+            .expect("receiver checked above")
+            .recv();
+        match received {
+            Ok(result) => self.finish(result),
+            Err(_) => self.abort_pending(),
+        }
     }
 }
 
@@ -787,6 +1067,19 @@ struct RenderStats {
     draws: std::sync::atomic::AtomicU64,
 }
 
+/// Returns a layer texture to the bounded shared pool.
+pub(super) fn recycle_path_layer_to(
+    pool: &Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>,
+    texture: wgpu_lib::Texture,
+    width: u32,
+    height: u32,
+) {
+    let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
+    if pool.len() < 8 {
+        pool.push((width, height, texture));
+    }
+}
+
 /// The wgpu compute backend that rasterizes a scene into a target.
 pub struct WgpuBackend {
     context: Arc<WgpuContext>,
@@ -810,7 +1103,7 @@ pub struct WgpuBackend {
     image_cache: Arc<Mutex<ImageCache>>,
     image_sampler: wgpu_lib::Sampler,
     /// Reusable full-target path-layer textures, keyed by dimensions.
-    path_layer_pool: Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>,
+    path_layer_pool: Arc<Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>>,
     render_stats: RenderStats,
     options: WgpuOptions,
 }
@@ -962,7 +1255,7 @@ impl WgpuBackend {
             compositor,
             image_cache: SharedByteCache::new(options.max_image_cache_bytes as u64, budget),
             image_sampler,
-            path_layer_pool: Mutex::new(Vec::new()),
+            path_layer_pool: Arc::new(Mutex::new(Vec::new())),
             render_stats: RenderStats::default(),
             options,
         })
@@ -1033,16 +1326,6 @@ impl WgpuBackend {
                     | wgpu_lib::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
-    }
-
-    fn recycle_path_layer(&self, texture: wgpu_lib::Texture, width: u32, height: u32) {
-        let mut pool = self
-            .path_layer_pool
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if pool.len() < 8 {
-            pool.push((width, height, texture));
-        }
     }
 
     /// Detailed cache occupancy.
@@ -1226,6 +1509,136 @@ impl WgpuBackend {
             return Err(RenderError::InvalidPage);
         }
         self.render_prepared_to_target(plan, target, origin_px)
+    }
+
+    /// Creates a reusable capture target and readback buffer for fixed-size tiles.
+    pub fn create_capture(
+        &self,
+        width: u32,
+        height: u32,
+        dpi: f64,
+    ) -> Result<WgpuCapture, RenderError> {
+        let mut capture = WgpuCapture::new(Arc::clone(&self.context), width, height, dpi)?;
+        capture.pool = Arc::clone(&self.path_layer_pool);
+        Ok(capture)
+    }
+
+    fn validate_capture_start(
+        &self,
+        capture: &WgpuCapture,
+        origin_px: (f64, f64),
+    ) -> Result<(), RenderError> {
+        if !(origin_px.0.is_finite() && origin_px.1.is_finite()) {
+            return Err(RenderError::InvalidPage);
+        }
+        if capture.receiver.is_some() {
+            return Err(RenderError::Backend(
+                "a capture is still in flight for this target".to_owned(),
+            ));
+        }
+        if !Arc::ptr_eq(&self.context, &capture.context) {
+            return Err(RenderError::Backend(
+                "capture belongs to a different wgpu context".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_capture_prepared(
+        &self,
+        capture: &mut WgpuCapture,
+        prepared: Arc<PreparedScene>,
+        origin_px: (f64, f64),
+    ) -> Result<(), RenderError> {
+        self.validate_capture_start(capture, origin_px)?;
+        capture.pool = Arc::clone(&self.path_layer_pool);
+        let encoded = scene::encode_prepared(self, &prepared, capture.target(), origin_px)?;
+        let scene::EncodedFrame {
+            mut encoder,
+            resources,
+        } = encoded;
+        if let Err(error) = capture.readback.encode_copy(&mut encoder, capture.target()) {
+            resources.recycle(self.path_layer_pool.as_ref());
+            return Err(error);
+        }
+        self.context.queue.submit([encoder.finish()]);
+        capture.receiver = Some(capture.readback.start_map());
+        capture.pending_resources = Some(resources);
+        Ok(())
+    }
+
+    /// Starts an asynchronous capture of a scene region into a reusable capture.
+    ///
+    /// The scene render and texture-to-buffer copy are submitted once. Use
+    /// [`WgpuCapture::try_wait`] or [`WgpuCapture::wait`] to collect the pixels.
+    pub fn start_capture_region(
+        &self,
+        capture: &mut WgpuCapture,
+        scene: &Scene,
+        origin_px: (f64, f64),
+    ) -> Result<(), RenderError> {
+        self.validate_capture_start(capture, origin_px)?;
+        let prepared = self.prepared_scene(scene);
+        self.start_capture_prepared(capture, prepared, origin_px)
+    }
+
+    /// Starts an asynchronous capture of a prepared RenderPlan region.
+    pub fn start_capture_plan_region(
+        &self,
+        capture: &mut WgpuCapture,
+        plan: Arc<PreparedScene>,
+        origin_px: (f64, f64),
+    ) -> Result<(), RenderError> {
+        self.start_capture_prepared(capture, plan, origin_px)
+    }
+
+    /// Starts an asynchronous capture of a page region, composing templates when present.
+    pub fn start_capture_page_region(
+        &self,
+        capture: &mut WgpuCapture,
+        page: &ofdbox_folio_ir::Page,
+        origin_px: (f64, f64),
+    ) -> Result<(), RenderError> {
+        self.validate_capture_start(capture, origin_px)?;
+        let prepared = if page.templates.is_empty() {
+            self.prepared_scene(&page.content)
+        } else {
+            self.prepared_scene(&page.composed_scene())
+        };
+        self.start_capture_prepared(capture, prepared, origin_px)
+    }
+
+    /// Captures a scene region synchronously using the reusable capture.
+    pub fn capture_region(
+        &self,
+        capture: &mut WgpuCapture,
+        scene: &Scene,
+        origin_px: (f64, f64),
+    ) -> Result<Vec<u8>, RenderError> {
+        self.start_capture_region(capture, scene, origin_px)?;
+        capture.wait()
+    }
+
+    /// Captures a prepared RenderPlan region synchronously using the reusable capture.
+    pub fn capture_plan_region(
+        &self,
+        capture: &mut WgpuCapture,
+        plan: Arc<PreparedScene>,
+        origin_px: (f64, f64),
+    ) -> Result<Vec<u8>, RenderError> {
+        self.start_capture_plan_region(capture, plan, origin_px)?;
+        capture.wait()
+    }
+
+    /// Captures a page region synchronously using the reusable capture.
+    pub fn capture_page_region(
+        &self,
+        capture: &mut WgpuCapture,
+        page: &ofdbox_folio_ir::Page,
+        origin_px: (f64, f64),
+    ) -> Result<Vec<u8>, RenderError> {
+        self.start_capture_page_region(capture, page, origin_px)?;
+        capture.wait()
     }
 
     fn render_to_target_with_offset(
@@ -2399,7 +2812,7 @@ mod tests {
             .expect("copy");
     }
 
-    use super::{CachedGlyph, GlyphCache, WgpuBackend, WgpuContext, WgpuTarget};
+    use super::{CachedGlyph, GlyphCache, WgpuBackend, WgpuContext, WgpuReadback, WgpuTarget};
     use crate::prepared::PreparedScene;
     use crate::renderer::{CpuRenderer, RasterTarget};
     use ofdbox_folio_ir::{
@@ -4407,5 +4820,329 @@ mod tests {
         assert_eq!(budget.used(), after_first * 2);
         first.clear_caches();
         assert_eq!(budget.used(), after_first);
+    }
+
+    fn empty_scene(size: Size) -> Scene {
+        Scene {
+            size,
+            root: Group::default(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn solid_scene(size: Size, color: Rgba) -> Scene {
+        Scene {
+            size,
+            root: Group {
+                children: vec![Element::Path(square(
+                    0.0,
+                    0.0,
+                    size.width,
+                    size.height,
+                    color,
+                ))],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reusable_readback_compacts_rows_and_reuses_buffer() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let width = 13;
+        let height = 7;
+        let mut readback = WgpuReadback::new(backend.context(), width, height).expect("readback");
+        assert_eq!(readback.width(), width);
+        assert_eq!(readback.height(), height);
+        assert_eq!(readback.padded_row_bytes(), 256);
+        let mut target = WgpuTarget::from_pixels(backend.context(), width, height, 96.0)
+            .expect("target")
+            .with_background([0.2, 0.4, 0.8, 1.0]);
+        let scene = empty_scene(Size::new(13.0, 7.0));
+        backend
+            .render_region(&scene, &target, (0.0, 0.0))
+            .expect("render");
+        let first = readback
+            .read_target(backend.context(), &target)
+            .expect("read");
+        assert_eq!(first.len(), (width * height * 4) as usize);
+        for pixel in first.as_chunks::<4>().0 {
+            assert!((50..=52).contains(&pixel[0]), "red: {pixel:?}");
+            assert!((101..=103).contains(&pixel[1]), "green: {pixel:?}");
+            assert!((203..=205).contains(&pixel[2]), "blue: {pixel:?}");
+            assert_eq!(pixel[3], 255);
+        }
+        assert!(
+            readback
+                .read_target(
+                    backend.context(),
+                    &WgpuTarget::from_pixels(backend.context(), 14, 7, 96.0,)
+                        .expect("other target")
+                )
+                .is_err(),
+            "mismatched target dimensions must fail"
+        );
+        target.set_background([0.0, 0.0, 1.0, 1.0]);
+        backend
+            .render_region(&scene, &target, (0.0, 0.0))
+            .expect("render again");
+        let second = readback
+            .read_target(backend.context(), &target)
+            .expect("read again");
+        assert_ne!(first, second);
+        assert_eq!(second.len(), first.len());
+        for pixel in second.as_chunks::<4>().0 {
+            assert_eq!(&pixel[..3], &[0, 0, 255]);
+            assert_eq!(pixel[3], 255);
+        }
+    }
+
+    #[test]
+    fn reusable_capture_matches_target_render_and_reuses_resources() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let red_scene = solid_scene(Size::new(20.0, 20.0), Rgba::from_rgb(255, 0, 0));
+        let blue_scene = solid_scene(Size::new(20.0, 20.0), Rgba::from_rgb(0, 0, 255));
+        let mut capture = backend.create_capture(32, 24, 96.0).expect("capture");
+        assert_eq!((capture.width(), capture.height()), (32, 24));
+        assert!(capture.target().width() == 32 && capture.target().height() == 24);
+        assert!(
+            capture.try_wait().expect("idle try_wait").is_none(),
+            "an idle capture has no pixels"
+        );
+        assert!(
+            backend
+                .start_capture_region(&mut capture, &red_scene, (f64::NAN, 0.0))
+                .is_err(),
+            "non-finite origin must fail"
+        );
+        backend
+            .start_capture_region(&mut capture, &red_scene, (0.0, 0.0))
+            .expect("start");
+        assert!(capture.is_in_flight());
+        assert!(
+            backend
+                .start_capture_region(&mut capture, &red_scene, (0.0, 0.0))
+                .is_err(),
+            "a capture already in flight must reject another start"
+        );
+        let mut red = None;
+        for _ in 0..10_000 {
+            if let Some(pixels) = capture.try_wait().expect("try wait") {
+                red = Some(pixels);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!capture.is_in_flight());
+        let red = red.expect("capture completed");
+        assert_eq!(red.len(), 32 * 24 * 4);
+        let center = ((24 / 2 * 32 + 32 / 2) * 4) as usize;
+        assert_eq!(&red[center..center + 4], &[255, 0, 0, 255]);
+        assert!(
+            capture.wait().is_err(),
+            "wait without a capture should fail"
+        );
+
+        let target = WgpuTarget::from_pixels(backend.context(), 32, 24, 96.0).expect("target");
+        backend
+            .render_region(&red_scene, &target, (0.0, 0.0))
+            .expect("render");
+        let synchronous = target.read_rgba(backend.context()).expect("read");
+        assert_eq!(red, synchronous);
+
+        backend
+            .start_capture_region(&mut capture, &blue_scene, (0.0, 0.0))
+            .expect("start blue");
+        let blue = capture.wait().expect("wait blue");
+        assert_eq!(blue.len(), red.len());
+        assert_eq!(&blue[center..center + 4], &[0, 0, 255, 255]);
+
+        let plan = std::sync::Arc::new(PreparedScene::from_scene(&red_scene));
+        let red_again = backend
+            .capture_plan_region(&mut capture, plan, (0.0, 0.0))
+            .expect("capture plan");
+        assert_eq!(&red_again[center..center + 4], &[255, 0, 0, 255]);
+        assert_eq!(red, red_again);
+
+        capture.set_background([0.0, 1.0, 0.0, 1.0]);
+        let green = backend
+            .capture_region(
+                &mut capture,
+                &empty_scene(Size::new(20.0, 20.0)),
+                (0.0, 0.0),
+            )
+            .expect("capture empty scene");
+        assert_eq!(&green[center..center + 4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn target_limits_reject_oversized_allocations() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let side =
+            WgpuTarget::MAX_DIMENSION.min(context.device().limits().max_texture_dimension_2d);
+        if let Some(too_wide) = side.checked_add(1) {
+            let error = WgpuTarget::from_pixels(&context, too_wide, 16, 96.0)
+                .expect_err("oversized target must fail");
+            assert!(
+                error.to_string().contains("exceeds supported limit"),
+                "unexpected error: {error}"
+            );
+            assert!(WgpuReadback::new(&context, too_wide, 1).is_err());
+        }
+        assert!(WgpuTarget::from_pixels(&context, 0, 1, 96.0).is_err());
+        assert!(
+            WgpuTarget::new(&context, Size::new(10_000.0, 10_000.0), 96.0).is_err(),
+            "huge page target must be rejected"
+        );
+        let backend = WgpuBackend::new(context).expect("backend");
+        if let Some(too_wide) = side.checked_add(1) {
+            let error = backend
+                .create_capture(too_wide, 16, 96.0)
+                .expect_err("oversized capture must fail");
+            assert!(error.to_string().contains("exceeds supported limit"));
+        }
+        let capture = backend.create_capture(1024, 16, 96.0).expect("1024 target");
+        assert_eq!(capture.width(), 1024);
+    }
+
+    #[test]
+    fn captures_large_1024_tile() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let mut capture = backend.create_capture(1024, 1024, 96.0).expect("capture");
+        let scene = solid_scene(Size::new(400.0, 400.0), Rgba::from_rgb(255, 0, 0));
+        let pixels = backend
+            .capture_region(&mut capture, &scene, (0.0, 0.0))
+            .expect("capture");
+        assert_eq!(pixels.len(), 1024 * 1024 * 4);
+        let pixel = |x: usize, y: usize| {
+            let index = (y * 1024 + x) * 4;
+            &pixels[index..index + 4]
+        };
+        assert_eq!(pixel(512, 512), &[255, 0, 0, 255]);
+        assert_eq!(pixel(1023, 1023), &[255, 0, 0, 255]);
+        assert_eq!(capture.readback().width(), 1024);
+        assert_eq!(capture.readback().height(), 1024);
+    }
+
+    #[test]
+    fn capture_1024_matches_four_512_crops() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let scene = Scene {
+            size: Size::new(300.0, 300.0),
+            root: Group {
+                children: vec![
+                    Element::Path(square(
+                        10.0,
+                        10.0,
+                        150.0,
+                        120.0,
+                        Rgba::from_rgb(200, 30, 40),
+                    )),
+                    Element::Path(square(
+                        100.0,
+                        100.0,
+                        150.0,
+                        120.0,
+                        Rgba::from_rgb(20, 80, 220),
+                    )),
+                ],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let mut big = backend.create_capture(1024, 1024, 96.0).expect("big");
+        let big_pixels = backend
+            .capture_region(&mut big, &scene, (0.0, 0.0))
+            .expect("big capture");
+        assert_eq!(big_pixels.len(), 1024 * 1024 * 4);
+        let mut small = backend.create_capture(512, 512, 96.0).expect("small");
+        let mut assembled = vec![0_u8; 1024 * 1024 * 4];
+        for (origin_x, origin_y) in [(0, 0), (512, 0), (0, 512), (512, 512)] {
+            let pixels = backend
+                .capture_region(
+                    &mut small,
+                    &scene,
+                    (f64::from(origin_x), f64::from(origin_y)),
+                )
+                .expect("small capture");
+            for row in 0..512_usize {
+                let source_start = row * 512 * 4;
+                let destination_start = ((origin_y as usize + row) * 1024 + origin_x as usize) * 4;
+                assembled[destination_start..destination_start + 512 * 4]
+                    .copy_from_slice(&pixels[source_start..source_start + 512 * 4]);
+            }
+        }
+        let mut max_delta = 0_u8;
+        for (large, crop) in big_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(assembled.as_chunks::<4>().0.iter())
+        {
+            for channel in 0..4 {
+                max_delta = max_delta.max(large[channel].abs_diff(crop[channel]));
+            }
+        }
+        assert!(
+            max_delta <= 1,
+            "1024 capture differs from four 512 crops by {max_delta}"
+        );
+        let red = (50_usize * 1024 + 200) * 4;
+        assert_eq!(big_pixels[red], 200);
+        let blue = (500_usize * 1024 + 700) * 4;
+        assert_eq!(big_pixels[blue + 2], 220);
+    }
+
+    #[test]
+    fn multiple_captures_can_be_in_flight() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let red = solid_scene(Size::new(20.0, 20.0), Rgba::from_rgb(255, 0, 0));
+        let blue = solid_scene(Size::new(20.0, 20.0), Rgba::from_rgb(0, 0, 255));
+        let mut first = backend.create_capture(16, 16, 96.0).expect("first");
+        let mut second = backend.create_capture(16, 16, 96.0).expect("second");
+        backend
+            .start_capture_region(&mut first, &red, (0.0, 0.0))
+            .expect("start first");
+        backend
+            .start_capture_region(&mut second, &blue, (0.0, 0.0))
+            .expect("start second");
+        assert!(first.is_in_flight() && second.is_in_flight());
+        let mut first_pixels = None;
+        let mut second_pixels = None;
+        for _ in 0..10_000 {
+            if first_pixels.is_none() {
+                first_pixels = first.try_wait().expect("first try");
+            }
+            if second_pixels.is_none() {
+                second_pixels = second.try_wait().expect("second try");
+            }
+            if first_pixels.is_some() && second_pixels.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let first_pixels = first_pixels.expect("first finished");
+        let second_pixels = second_pixels.expect("second finished");
+        let center = ((8 * 16 + 8) * 4) as usize;
+        assert_eq!(&first_pixels[center..center + 4], &[255, 0, 0, 255]);
+        assert_eq!(&second_pixels[center..center + 4], &[0, 0, 255, 255]);
     }
 }

@@ -67,7 +67,7 @@ required-features = ["tiny-skia"]
 
 [[example]]
 name = "wgpu_text_bench"
-required-features = ["gpu30"]
+required-features = ["gpu30", "cpu"]
 
 [[example]]
 name = "wgpu_compare"

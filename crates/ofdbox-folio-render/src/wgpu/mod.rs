@@ -22,6 +22,6 @@ mod text;
 pub use disabled::WgpuBackend;
 #[cfg(any(feature = "wgpu27", feature = "wgpu30"))]
 pub use enabled::{
-    MemoryHints, WgpuBackend, WgpuCacheStats, WgpuCapabilities, WgpuContext, WgpuContextOptions,
-    WgpuOptions, WgpuTarget, live_targets,
+    MemoryHints, WgpuBackend, WgpuCacheStats, WgpuCapabilities, WgpuCapture, WgpuContext,
+    WgpuContextOptions, WgpuOptions, WgpuReadback, WgpuTarget, live_targets,
 };

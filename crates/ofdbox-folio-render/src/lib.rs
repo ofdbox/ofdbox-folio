@@ -36,6 +36,6 @@ pub use tiny_skia_renderer::TinySkiaRenderer;
 pub use wgpu::WgpuBackend;
 #[cfg(any(feature = "wgpu27", feature = "wgpu30"))]
 pub use wgpu::{
-    MemoryHints, WgpuCacheStats, WgpuCapabilities, WgpuContext, WgpuContextOptions, WgpuOptions,
-    WgpuTarget, live_targets,
+    MemoryHints, WgpuCacheStats, WgpuCapabilities, WgpuCapture, WgpuContext, WgpuContextOptions,
+    WgpuOptions, WgpuReadback, WgpuTarget, live_targets,
 };
