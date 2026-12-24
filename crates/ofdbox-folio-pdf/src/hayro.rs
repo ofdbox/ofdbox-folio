@@ -7480,6 +7480,109 @@ fn decode_leading_filters(filters: &[Filter], data: &[u8]) -> Option<Vec<u8>> {
     Some(current)
 }
 
+fn jpeg_precision(data: &[u8]) -> Option<u32> {
+    let mut index = 2;
+    if data.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    while index + 4 <= data.len() {
+        if data[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        let marker = data[index + 1];
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            index += 2;
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        let length = usize::from(u16::from_be_bytes([data[index + 2], data[index + 3]]));
+        if length < 2 {
+            return None;
+        }
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
+            && index + 4 < data.len()
+        {
+            return Some(u32::from(data[index + 4]));
+        }
+        index += 2 + length;
+    }
+    None
+}
+
+fn l16_jpeg_to_rgba(
+    samples: &[u16],
+    width: u32,
+    height: u32,
+    precision: u32,
+    space: &ImageColorSpace,
+    decode: &[f64],
+) -> Option<Vec<u8>> {
+    if !matches!(
+        space,
+        ImageColorSpace::Gray | ImageColorSpace::Icc { components: 1 }
+    ) {
+        return None;
+    }
+    let count = width as usize * height as usize;
+    if samples.len() != count {
+        return None;
+    }
+    let max = ((1u64 << precision.clamp(1, 16)) - 1) as u16;
+    let mut rgba = Vec::with_capacity(count * 4);
+    for &sample in samples {
+        let gray = decode_component(sample, max, decode, 0);
+        rgba.extend_from_slice(&[gray, gray, gray, 255]);
+    }
+    Some(rgba)
+}
+
+fn l16_jpeg_asset(
+    data: &[u8],
+    precision: u32,
+    dict: &Dict<'_>,
+    state: &State,
+    color_key: &mut Option<ImageAsset>,
+) -> Option<ImageAsset> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    decoder.read_info().ok()?;
+    let header = decoder.info()?;
+    if header.pixel_format != jpeg_decoder::PixelFormat::L16 {
+        return None;
+    }
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    let count = width as usize * height as usize;
+    let samples = pixels
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(count)
+        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    if count == 0 || samples.len() != count {
+        return None;
+    }
+    let space = image_color_space(dict).map(|space| profiled_image_space(state, space))?;
+    let decode = image_decode(dict);
+    let rgba = l16_jpeg_to_rgba(&samples, width, height, precision, &space, &decode)?;
+    if let Some(ranges) = dict.get::<Array<'_>>(b"Mask") {
+        *color_key =
+            color_key_mask_from_samples(&samples, width as usize, height as usize, 1, &ranges);
+    }
+    let encoded = encode_png_rgba(width, height, &rgba);
+    Some(ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(encoded),
+        width,
+        height,
+    ))
+}
+
 fn decode_jpeg_mask_luminance(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
     decoder.read_info().ok()?;
@@ -7496,6 +7599,19 @@ fn decode_jpeg_mask_luminance(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                     / 256) as u8
             })
             .collect(),
+        jpeg_decoder::PixelFormat::L16 => {
+            let precision = jpeg_precision(data).unwrap_or(16);
+            let max = ((1u64 << precision.clamp(1, 16)) - 1) as f64;
+            pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let sample = u16::from_ne_bytes([pair[0], pair[1]]);
+                    ((f64::from(sample) / max) * 255.0).round() as u8
+                })
+                .collect()
+        }
         _ => return None,
     };
     Some((u32::from(info.width), u32::from(info.height), luminance))
@@ -7655,7 +7771,15 @@ fn color_key_mask_asset(
                 4usize,
                 pixels.into_iter().map(u16::from).collect::<Vec<_>>(),
             ),
-            _ => return None,
+            jpeg_decoder::PixelFormat::L16 => (
+                1usize,
+                pixels
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+                    .collect(),
+            ),
         };
         return color_key_mask_from_samples(&samples, width, height, components, ranges);
     }
@@ -7842,7 +7966,21 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
     let asset = match filter {
         Some(Filter::DctDecode) => {
             let data = raw(stream);
-            ImageAsset::new(ImageFormat::Jpeg, Arc::from(data), width, height)
+            if let Some(precision) = jpeg_precision(&data).filter(|precision| *precision > 8) {
+                let Some(asset) =
+                    l16_jpeg_asset(&data, precision, dict, state, &mut precomputed_color_key)
+                else {
+                    diagnose(
+                        scene,
+                        DiagnosticCode::Image,
+                        "16-bit grayscale JPEG image failed to decode",
+                    );
+                    return;
+                };
+                asset
+            } else {
+                ImageAsset::new(ImageFormat::Jpeg, Arc::from(data), width, height)
+            }
         }
         Some(Filter::Jbig2Decode) => {
             let data = raw(stream);

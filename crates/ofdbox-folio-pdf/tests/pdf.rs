@@ -1209,6 +1209,33 @@ fn writes_image_xobject() {
 }
 
 #[test]
+fn writes_masked_l16_jpeg_images_after_decoding() {
+    let image = ImageAsset::new(
+        ImageFormat::Jpeg,
+        Arc::from(include_bytes!("fixtures/gray12.jpg").to_vec()),
+        8,
+        8,
+    );
+    let mask = ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(solid_png(8, 8, [0, 0, 0, 255])),
+        8,
+        8,
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Image(image_element(masked_image(image, mask))));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Subtype /Image"), "{text}");
+    assert!(text.contains("/FlateDecode"), "{text}");
+    assert!(text.contains("/SMask"), "{text}");
+    assert!(!text.contains("/DCTDecode"), "{text}");
+}
+
+#[test]
 fn writes_tiff_image_xobject() {
     let mut tiff_bytes = Vec::new();
     {
