@@ -4700,7 +4700,7 @@ fn shading_patch_mesh_stream(
 }
 
 /// Maximum triangles kept as native mesh IR for writeback.
-const MAX_NATIVE_MESH_TRIANGLES: usize = 8192;
+const MAX_NATIVE_MESH_TRIANGLES: usize = 65_536;
 
 fn mesh_image(
     triangles: Vec<[MeshVertex; 3]>,

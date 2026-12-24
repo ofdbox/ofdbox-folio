@@ -351,7 +351,7 @@ covered:
   metadata and written back by the OFD writer, with the vector approximation
   retained for renderers;
 - PDF mesh shadings (types 4-7) are read, sampled into images for rendering, and keep up to
-  8192 triangles as explicit-triangle `NativeFill::Mesh` metadata for PDF writeback;
+  65536 triangles (the extraction cap) as explicit-triangle `NativeFill::Mesh` metadata for PDF writeback;
 
 ## Definition of done for each item
 
