@@ -1,4 +1,4 @@
-//! Compile-time selectable page-snapshot service.
+﻿//! Compile-time selectable page-snapshot service.
 //!
 //! Without `threaded`, requests are served on the caller thread. With
 //! `threaded`, a worker owns the `Document` and only `PageSnapshot` values cross
@@ -251,683 +251,6 @@ mod threaded {
 
 #[cfg(feature = "threaded")]
 pub use threaded::SnapshotService;
-
-#[cfg(test)]
-mod tests {
-    #[cfg(feature = "ofd")]
-    use super::PipelineEvent;
-    #[cfg(all(any(feature = "gpu27", feature = "gpu30"), feature = "ofd"))]
-    use super::SystemFontsFactory;
-    #[cfg(feature = "ofd")]
-    use super::{PipelineFitRequest, PipelineOptions, PipelineRequest, PipelineService};
-    use super::{RenderBackend, RenderEvent, RenderRequest, RenderService, SnapshotService};
-    use ofdbox_folio_ir::{Page, PageInfo, Scene, Size};
-    use ofdbox_folio_render::PageSnapshot;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    #[test]
-    fn missing_path_fails_to_open() {
-        let result = SnapshotService::open_path("Z:/definitely-missing-document.ofd");
-        assert!(result.is_err());
-    }
-
-    #[cfg(not(feature = "threaded-render"))]
-    #[test]
-    fn backend_init_failure_is_an_error() {
-        let result = RenderService::new_with_backend(RenderBackend::Failing);
-        assert!(result.is_err());
-    }
-
-    #[cfg(feature = "threaded-render")]
-    #[test]
-    fn backend_init_failure_is_reported_from_worker() {
-        let scene = Scene {
-            size: Size::new(10.0, 10.0),
-            ..Scene::default()
-        };
-        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
-            PageInfo::default(),
-            scene,
-        )));
-        let mut service =
-            RenderService::new_with_backend(RenderBackend::Failing).expect("worker starts");
-        let id = service.request(RenderRequest {
-            snapshot,
-            width: 4,
-            height: 4,
-            dpi: 96.0,
-            origin_px: (0.0, 0.0),
-        });
-        let mut message = None;
-        for _ in 0..200 {
-            while let Some(event) = service.try_recv() {
-                if let RenderEvent::Error {
-                    request,
-                    message: text,
-                } = event
-                {
-                    assert_eq!(request, id);
-                    message = Some(text);
-                }
-            }
-            if message.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(message.expect("worker error").contains("intentional"));
-    }
-
-    #[test]
-    fn render_service_reports_tile_origin() {
-        let scene = Scene {
-            size: Size::new(20.0, 20.0),
-            ..Scene::default()
-        };
-        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
-            PageInfo::default(),
-            scene,
-        )));
-        let mut service = RenderService::new();
-        let id = service.request(RenderRequest {
-            snapshot,
-            width: 8,
-            height: 8,
-            dpi: 96.0,
-            origin_px: (8.0, 4.0),
-        });
-        let mut origin = None;
-        for _ in 0..200 {
-            while let Some(event) = service.try_recv() {
-                if let RenderEvent::Frame {
-                    request, origin_px, ..
-                } = event
-                {
-                    assert_eq!(request, id);
-                    origin = Some(origin_px);
-                }
-            }
-            if origin.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(origin, Some((8.0, 4.0)));
-    }
-
-    #[test]
-    fn tile_origin_changes_rendered_content() {
-        use ofdbox_folio_ir::{
-            Element, FillRule, Group, Matrix, Paint, Path as IrPath, PathElement, Point, Rgba,
-        };
-
-        let mut path = IrPath::default();
-        path.move_to(Point::new(0.0, 0.0));
-        path.line_to(Point::new(2.0, 0.0));
-        path.line_to(Point::new(2.0, 2.0));
-        path.line_to(Point::new(0.0, 2.0));
-        path.close();
-        let mut root = Group::default();
-        root.children.push(Element::Path(PathElement {
-            path: Arc::new(path),
-            transform: Matrix::IDENTITY,
-            fill: Some(Paint::Color(Rgba::new(255, 0, 0, 255))),
-            stroke: None,
-            rule: FillRule::NonZero,
-        }));
-        let scene = Scene {
-            size: Size::new(20.0, 20.0),
-            root,
-            diagnostics: Vec::new(),
-        };
-        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
-            PageInfo::default(),
-            scene,
-        )));
-        let mut service = RenderService::new();
-        service.request(RenderRequest {
-            snapshot: Arc::clone(&snapshot),
-            width: 8,
-            height: 8,
-            dpi: 96.0,
-            origin_px: (0.0, 0.0),
-        });
-        service.request(RenderRequest {
-            snapshot: Arc::clone(&snapshot),
-            width: 8,
-            height: 8,
-            dpi: 96.0,
-            origin_px: (8.0, 0.0),
-        });
-
-        let mut first = None;
-        let mut second = None;
-        for _ in 0..200 {
-            while let Some(event) = service.try_recv() {
-                if let RenderEvent::Frame {
-                    origin_px, rgba, ..
-                } = event
-                {
-                    if origin_px == (0.0, 0.0) {
-                        first = Some(rgba);
-                    } else {
-                        second = Some(rgba);
-                    }
-                }
-            }
-            if first.is_some() && second.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let first = first.expect("origin tile");
-        let second = second.expect("offset tile");
-        assert!(first.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
-        assert_ne!(first, second);
-    }
-
-    #[cfg(any(feature = "gpu27", feature = "gpu30"))]
-    #[test]
-    fn render_service_can_render_into_a_target_without_readback() {
-        let context =
-            Arc::new(ofdbox_folio_render::WgpuContext::new_blocking().expect("shared context"));
-        let target = Arc::new(
-            ofdbox_folio_render::WgpuTarget::from_pixels(&context, 4, 4, 96.0).expect("target"),
-        );
-        let scene = Scene {
-            size: Size::new(10.0, 10.0),
-            ..Scene::default()
-        };
-        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
-            PageInfo::default(),
-            scene,
-        )));
-        let mut service = RenderService::new_with_shared_context(RenderBackend::Wgpu, context)
-            .expect("shared render service");
-        let id = service.request_to_target(
-            RenderRequest {
-                snapshot,
-                width: 4,
-                height: 4,
-                dpi: 96.0,
-                origin_px: (0.0, 0.0),
-            },
-            Arc::clone(&target),
-        );
-        let mut rendered = None;
-        for _ in 0..1000 {
-            while let Some(event) = service.try_recv() {
-                if let RenderEvent::Target {
-                    request,
-                    target: value,
-                    ..
-                } = event
-                {
-                    assert_eq!(request, id);
-                    rendered = Some(value);
-                }
-            }
-            if rendered.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(Arc::ptr_eq(&target, &rendered.expect("target frame")));
-    }
-
-    #[cfg(any(feature = "gpu27", feature = "gpu30"))]
-    #[test]
-    fn render_service_reuses_shared_wgpu_context() {
-        let context =
-            Arc::new(ofdbox_folio_render::WgpuContext::new_blocking().expect("shared context"));
-        let scene = Scene {
-            size: Size::new(10.0, 10.0),
-            ..Scene::default()
-        };
-        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
-            PageInfo::default(),
-            scene,
-        )));
-        let mut service = RenderService::new_with_shared_context(RenderBackend::Wgpu, context)
-            .expect("shared render service");
-        let id = service.request(RenderRequest {
-            snapshot,
-            width: 4,
-            height: 4,
-            dpi: 96.0,
-            origin_px: (0.0, 0.0),
-        });
-        let mut frame = None;
-        for _ in 0..1000 {
-            while let Some(event) = service.try_recv() {
-                if let RenderEvent::Frame { request, rgba, .. } = event {
-                    assert_eq!(request, id);
-                    frame = Some(rgba);
-                }
-            }
-            if frame.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(frame.expect("shared context frame").len(), 4 * 4 * 4);
-    }
-
-    #[cfg(any(feature = "gpu27", feature = "gpu30"))]
-    #[test]
-    fn render_service_wgpu_produces_a_tile() {
-        use super::{RenderBackend, RenderEvent, RenderRequest, RenderService};
-        let scene = Scene {
-            size: Size::new(10.0, 10.0),
-            ..Scene::default()
-        };
-        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
-            PageInfo::default(),
-            scene,
-        )));
-        let mut service =
-            RenderService::new_with_backend(RenderBackend::Wgpu).expect("wgpu render service");
-        let id = service.request(RenderRequest {
-            snapshot,
-            width: 8,
-            height: 8,
-            dpi: 96.0,
-            origin_px: (8.0, 0.0),
-        });
-        let mut frame = None;
-        for _ in 0..1000 {
-            while let Some(event) = service.try_recv() {
-                if let RenderEvent::Frame {
-                    request,
-                    width,
-                    height,
-                    origin_px,
-                    rgba,
-                } = event
-                {
-                    assert_eq!(request, id);
-                    assert_eq!((width, height), (8, 8));
-                    assert_eq!(origin_px, (8.0, 0.0));
-                    frame = Some(rgba);
-                }
-            }
-            if frame.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(frame.expect("wgpu frame").len(), 8 * 8 * 4);
-    }
-
-    #[cfg(not(feature = "threaded-render"))]
-    #[test]
-    fn cancel_discards_queued_events() {
-        let scene = Scene {
-            size: Size::new(10.0, 10.0),
-            ..Scene::default()
-        };
-        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
-            PageInfo::default(),
-            scene,
-        )));
-        let mut service = RenderService::new();
-        let id = service.request(RenderRequest {
-            snapshot,
-            width: 4,
-            height: 4,
-            dpi: 96.0,
-            origin_px: (0.0, 0.0),
-        });
-        service.cancel(id);
-        assert!(service.try_recv().is_none());
-    }
-
-    #[cfg(feature = "ofd")]
-    #[test]
-    fn fit_request_centers_the_page() {
-        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
-        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
-
-        let mut fixed = FixedDocument::default();
-        fixed.pages.push(Page::new(
-            PageInfo::default(),
-            Scene {
-                size: Size::new(10.0, 10.0),
-                ..Scene::default()
-            },
-        ));
-        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
-        let path = std::env::temp_dir().join(format!(
-            "ofdbox-fit-{}-{}.ofd",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("write temp");
-        let mut pipeline = PipelineService::open_path(&path).expect("pipeline");
-        pipeline
-            .request_fit(
-                PipelineFitRequest {
-                    page: 0,
-                    width: 20,
-                    height: 40,
-                },
-                PipelineOptions::default(),
-            )
-            .expect("fit request");
-        let mut frame = None;
-        for _ in 0..400 {
-            while let Some(event) = pipeline.try_recv() {
-                if let PipelineEvent::Frame {
-                    width,
-                    height,
-                    origin_px,
-                    ..
-                } = event
-                {
-                    frame = Some((width, height, origin_px));
-                }
-            }
-            if frame.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let _ = std::fs::remove_file(&path);
-        let (width, height, origin) = frame.expect("fit frame");
-        assert_eq!((width, height), (20, 40));
-        assert!((origin.1 - 10.0).abs() < 0.01);
-    }
-
-    #[cfg(feature = "ofd")]
-    #[test]
-    fn cancel_before_drops_older_generation() {
-        use super::{PipelineOptions, PipelinePriority};
-        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
-        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
-
-        let mut fixed = FixedDocument::default();
-        fixed.pages.push(Page::new(
-            PageInfo::default(),
-            Scene {
-                size: Size::new(10.0, 10.0),
-                ..Scene::default()
-            },
-        ));
-        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
-        let path = std::env::temp_dir().join(format!(
-            "ofdbox-cancel-{}-{}.ofd",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("write temp");
-        let mut pipeline = PipelineService::open_path(&path).expect("pipeline");
-        pipeline
-            .request_with_options(
-                PipelineRequest {
-                    page: 0,
-                    width: 8,
-                    height: 8,
-                    dpi: 96.0,
-                    origin_px: (0.0, 0.0),
-                },
-                PipelineOptions {
-                    priority: PipelinePriority::Low,
-                    generation: 1,
-                },
-            )
-            .expect("request");
-        pipeline.cancel_before(2);
-        assert!(pipeline.try_recv().is_none());
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[cfg(all(any(feature = "gpu27", feature = "gpu30"), feature = "ofd"))]
-    #[test]
-    fn pipeline_renders_into_external_target() {
-        use super::{PipelineEvent, PipelineOptions};
-        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
-        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
-
-        let mut fixed = FixedDocument::default();
-        fixed.pages.push(Page::new(
-            PageInfo::default(),
-            Scene {
-                size: Size::new(10.0, 10.0),
-                ..Scene::default()
-            },
-        ));
-        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
-        let path = std::env::temp_dir().join(format!(
-            "ofdbox-pipeline-target-{}-{}.ofd",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("write temp");
-        let context = Arc::new(ofdbox_folio_render::WgpuContext::new_blocking().expect("context"));
-        let target = Arc::new(
-            ofdbox_folio_render::WgpuTarget::from_pixels(&context, 8, 8, 96.0).expect("target"),
-        );
-        let mut pipeline = PipelineService::open_path_with_shared_context(
-            &path,
-            Arc::new(SystemFontsFactory),
-            RenderBackend::Wgpu,
-            context,
-        )
-        .expect("pipeline");
-        pipeline
-            .request_to_target(
-                PipelineRequest {
-                    page: 0,
-                    width: 8,
-                    height: 8,
-                    dpi: 96.0,
-                    origin_px: (0.0, 0.0),
-                },
-                Arc::clone(&target),
-                PipelineOptions::default(),
-            )
-            .expect("request");
-        let mut rendered = None;
-        for _ in 0..1000 {
-            while let Some(event) = pipeline.try_recv() {
-                if let PipelineEvent::Target { target: value, .. } = event {
-                    rendered = Some(value);
-                }
-            }
-            if rendered.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = std::fs::remove_file(&path);
-        assert!(Arc::ptr_eq(&target, &rendered.expect("pipeline target")));
-    }
-
-    #[cfg(all(any(feature = "gpu27", feature = "gpu30"), feature = "ofd"))]
-    #[test]
-    fn pipeline_fits_into_external_target() {
-        use super::{PipelineEvent, PipelineOptions};
-        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
-        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
-
-        let mut fixed = FixedDocument::default();
-        fixed.pages.push(Page::new(
-            PageInfo::default(),
-            Scene {
-                size: Size::new(10.0, 10.0),
-                ..Scene::default()
-            },
-        ));
-        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
-        let path = std::env::temp_dir().join(format!(
-            "ofdbox-fit-target-{}-{}.ofd",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("write temp");
-        let context = Arc::new(ofdbox_folio_render::WgpuContext::new_blocking().expect("context"));
-        let read_context = Arc::clone(&context);
-        let target = Arc::new(
-            ofdbox_folio_render::WgpuTarget::from_pixels(&context, 20, 40, 96.0)
-                .expect("target")
-                .with_transparent_background(),
-        );
-        let mut pipeline = PipelineService::open_path_with_shared_context(
-            &path,
-            Arc::new(SystemFontsFactory),
-            RenderBackend::Wgpu,
-            context,
-        )
-        .expect("pipeline");
-        pipeline
-            .request_fit_to_target(
-                PipelineFitRequest {
-                    page: 0,
-                    width: 20,
-                    height: 40,
-                },
-                Arc::clone(&target),
-                PipelineOptions::default(),
-            )
-            .expect("fit target request");
-        let mut rendered = None;
-        for _ in 0..1000 {
-            while let Some(event) = pipeline.try_recv() {
-                if let PipelineEvent::Target {
-                    target: value,
-                    origin_px,
-                    ..
-                } = event
-                {
-                    rendered = Some((value, origin_px));
-                }
-            }
-            if rendered.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = std::fs::remove_file(&path);
-        let (value, origin_px) = rendered.expect("fit target");
-        assert!(Arc::ptr_eq(&target, &value));
-        assert_eq!((target.width(), target.height()), (20, 40));
-        let pixels = target.read_rgba(&read_context).expect("read target");
-        assert_eq!(pixels[3], 0);
-        assert!((origin_px.1 - 10.0).abs() < 0.01);
-    }
-
-    #[cfg(all(feature = "threaded", feature = "ofd"))]
-    #[test]
-    fn threaded_pipeline_renders_generated_ofd() {
-        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
-        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
-
-        let mut fixed = FixedDocument::default();
-        fixed.pages.push(Page::new(
-            PageInfo::default(),
-            Scene {
-                size: Size::new(20.0, 20.0),
-                ..Scene::default()
-            },
-        ));
-        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
-        let path = std::env::temp_dir().join(format!(
-            "ofdbox-pipeline-{}-{}.ofd",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        std::fs::write(&path, bytes).expect("write temp");
-        let mut pipeline = PipelineService::open_path(&path).expect("open pipeline");
-        pipeline
-            .request(PipelineRequest {
-                page: 0,
-                width: 16,
-                height: 16,
-                dpi: 96.0,
-                origin_px: (0.0, 0.0),
-            })
-            .expect("request");
-        let mut frame = None;
-        for _ in 0..400 {
-            while let Some(event) = pipeline.try_recv() {
-                if let PipelineEvent::Frame {
-                    width,
-                    height,
-                    rgba,
-                    ..
-                } = event
-                {
-                    assert_eq!((width, height), (16, 16));
-                    frame = Some(rgba);
-                }
-            }
-            if frame.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(frame.expect("threaded frame").len(), 16 * 16 * 4);
-    }
-
-    #[test]
-    fn render_service_produces_a_tile() {
-        let scene = Scene {
-            size: Size::new(10.0, 10.0),
-            ..Scene::default()
-        };
-        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
-            PageInfo::default(),
-            scene,
-        )));
-        let mut service = RenderService::new();
-        let request = service.request(RenderRequest {
-            snapshot,
-            width: 8,
-            height: 8,
-            dpi: 96.0,
-            origin_px: (0.0, 0.0),
-        });
-        let mut frame = None;
-        for _ in 0..200 {
-            while let Some(event) = service.try_recv() {
-                if let RenderEvent::Frame {
-                    request: id,
-                    width,
-                    height,
-                    origin_px: _,
-                    rgba,
-                } = event
-                {
-                    assert_eq!(id, request);
-                    assert_eq!((width, height), (8, 8));
-                    frame = Some(rgba);
-                }
-            }
-            if frame.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(frame.expect("frame").len(), 8 * 8 * 4);
-    }
-}
 
 /// A request to render one page snapshot into an RGBA tile.
 #[derive(Clone, Debug)]
@@ -2077,5 +1400,682 @@ impl PipelineService {
             }
         }
         self.events.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "ofd")]
+    use super::PipelineEvent;
+    #[cfg(all(any(feature = "gpu27", feature = "gpu30"), feature = "ofd"))]
+    use super::SystemFontsFactory;
+    #[cfg(feature = "ofd")]
+    use super::{PipelineFitRequest, PipelineOptions, PipelineRequest, PipelineService};
+    use super::{RenderBackend, RenderEvent, RenderRequest, RenderService, SnapshotService};
+    use ofdbox_folio_ir::{Page, PageInfo, Scene, Size};
+    use ofdbox_folio_render::PageSnapshot;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn missing_path_fails_to_open() {
+        let result = SnapshotService::open_path("Z:/definitely-missing-document.ofd");
+        assert!(result.is_err());
+    }
+
+    #[cfg(not(feature = "threaded-render"))]
+    #[test]
+    fn backend_init_failure_is_an_error() {
+        let result = RenderService::new_with_backend(RenderBackend::Failing);
+        assert!(result.is_err());
+    }
+
+    #[cfg(feature = "threaded-render")]
+    #[test]
+    fn backend_init_failure_is_reported_from_worker() {
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            ..Scene::default()
+        };
+        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
+            PageInfo::default(),
+            scene,
+        )));
+        let mut service =
+            RenderService::new_with_backend(RenderBackend::Failing).expect("worker starts");
+        let id = service.request(RenderRequest {
+            snapshot,
+            width: 4,
+            height: 4,
+            dpi: 96.0,
+            origin_px: (0.0, 0.0),
+        });
+        let mut message = None;
+        for _ in 0..200 {
+            while let Some(event) = service.try_recv() {
+                if let RenderEvent::Error {
+                    request,
+                    message: text,
+                } = event
+                {
+                    assert_eq!(request, id);
+                    message = Some(text);
+                }
+            }
+            if message.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(message.expect("worker error").contains("intentional"));
+    }
+
+    #[test]
+    fn render_service_reports_tile_origin() {
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            ..Scene::default()
+        };
+        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
+            PageInfo::default(),
+            scene,
+        )));
+        let mut service = RenderService::new();
+        let id = service.request(RenderRequest {
+            snapshot,
+            width: 8,
+            height: 8,
+            dpi: 96.0,
+            origin_px: (8.0, 4.0),
+        });
+        let mut origin = None;
+        for _ in 0..200 {
+            while let Some(event) = service.try_recv() {
+                if let RenderEvent::Frame {
+                    request, origin_px, ..
+                } = event
+                {
+                    assert_eq!(request, id);
+                    origin = Some(origin_px);
+                }
+            }
+            if origin.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(origin, Some((8.0, 4.0)));
+    }
+
+    #[test]
+    fn tile_origin_changes_rendered_content() {
+        use ofdbox_folio_ir::{
+            Element, FillRule, Group, Matrix, Paint, Path as IrPath, PathElement, Point, Rgba,
+        };
+
+        let mut path = IrPath::default();
+        path.move_to(Point::new(0.0, 0.0));
+        path.line_to(Point::new(2.0, 0.0));
+        path.line_to(Point::new(2.0, 2.0));
+        path.line_to(Point::new(0.0, 2.0));
+        path.close();
+        let mut root = Group::default();
+        root.children.push(Element::Path(PathElement {
+            path: Arc::new(path),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(Rgba::new(255, 0, 0, 255))),
+            stroke: None,
+            rule: FillRule::NonZero,
+        }));
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root,
+            diagnostics: Vec::new(),
+        };
+        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
+            PageInfo::default(),
+            scene,
+        )));
+        let mut service = RenderService::new();
+        service.request(RenderRequest {
+            snapshot: Arc::clone(&snapshot),
+            width: 8,
+            height: 8,
+            dpi: 96.0,
+            origin_px: (0.0, 0.0),
+        });
+        service.request(RenderRequest {
+            snapshot: Arc::clone(&snapshot),
+            width: 8,
+            height: 8,
+            dpi: 96.0,
+            origin_px: (8.0, 0.0),
+        });
+
+        let mut first = None;
+        let mut second = None;
+        for _ in 0..200 {
+            while let Some(event) = service.try_recv() {
+                if let RenderEvent::Frame {
+                    origin_px, rgba, ..
+                } = event
+                {
+                    if origin_px == (0.0, 0.0) {
+                        first = Some(rgba);
+                    } else {
+                        second = Some(rgba);
+                    }
+                }
+            }
+            if first.is_some() && second.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = first.expect("origin tile");
+        let second = second.expect("offset tile");
+        assert!(first.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+        assert_ne!(first, second);
+    }
+
+    #[cfg(any(feature = "gpu27", feature = "gpu30"))]
+    #[test]
+    fn render_service_can_render_into_a_target_without_readback() {
+        let context =
+            Arc::new(ofdbox_folio_render::WgpuContext::new_blocking().expect("shared context"));
+        let target = Arc::new(
+            ofdbox_folio_render::WgpuTarget::from_pixels(&context, 4, 4, 96.0).expect("target"),
+        );
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            ..Scene::default()
+        };
+        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
+            PageInfo::default(),
+            scene,
+        )));
+        let mut service = RenderService::new_with_shared_context(RenderBackend::Wgpu, context)
+            .expect("shared render service");
+        let id = service.request_to_target(
+            RenderRequest {
+                snapshot,
+                width: 4,
+                height: 4,
+                dpi: 96.0,
+                origin_px: (0.0, 0.0),
+            },
+            Arc::clone(&target),
+        );
+        let mut rendered = None;
+        for _ in 0..1000 {
+            while let Some(event) = service.try_recv() {
+                if let RenderEvent::Target {
+                    request,
+                    target: value,
+                    ..
+                } = event
+                {
+                    assert_eq!(request, id);
+                    rendered = Some(value);
+                }
+            }
+            if rendered.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(Arc::ptr_eq(&target, &rendered.expect("target frame")));
+    }
+
+    #[cfg(any(feature = "gpu27", feature = "gpu30"))]
+    #[test]
+    fn render_service_reuses_shared_wgpu_context() {
+        let context =
+            Arc::new(ofdbox_folio_render::WgpuContext::new_blocking().expect("shared context"));
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            ..Scene::default()
+        };
+        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
+            PageInfo::default(),
+            scene,
+        )));
+        let mut service = RenderService::new_with_shared_context(RenderBackend::Wgpu, context)
+            .expect("shared render service");
+        let id = service.request(RenderRequest {
+            snapshot,
+            width: 4,
+            height: 4,
+            dpi: 96.0,
+            origin_px: (0.0, 0.0),
+        });
+        let mut frame = None;
+        for _ in 0..1000 {
+            while let Some(event) = service.try_recv() {
+                if let RenderEvent::Frame { request, rgba, .. } = event {
+                    assert_eq!(request, id);
+                    frame = Some(rgba);
+                }
+            }
+            if frame.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(frame.expect("shared context frame").len(), 4 * 4 * 4);
+    }
+
+    #[cfg(any(feature = "gpu27", feature = "gpu30"))]
+    #[test]
+    fn render_service_wgpu_produces_a_tile() {
+        use super::{RenderBackend, RenderEvent, RenderRequest, RenderService};
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            ..Scene::default()
+        };
+        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
+            PageInfo::default(),
+            scene,
+        )));
+        let mut service =
+            RenderService::new_with_backend(RenderBackend::Wgpu).expect("wgpu render service");
+        let id = service.request(RenderRequest {
+            snapshot,
+            width: 8,
+            height: 8,
+            dpi: 96.0,
+            origin_px: (8.0, 0.0),
+        });
+        let mut frame = None;
+        for _ in 0..1000 {
+            while let Some(event) = service.try_recv() {
+                if let RenderEvent::Frame {
+                    request,
+                    width,
+                    height,
+                    origin_px,
+                    rgba,
+                } = event
+                {
+                    assert_eq!(request, id);
+                    assert_eq!((width, height), (8, 8));
+                    assert_eq!(origin_px, (8.0, 0.0));
+                    frame = Some(rgba);
+                }
+            }
+            if frame.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(frame.expect("wgpu frame").len(), 8 * 8 * 4);
+    }
+
+    #[cfg(not(feature = "threaded-render"))]
+    #[test]
+    fn cancel_discards_queued_events() {
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            ..Scene::default()
+        };
+        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
+            PageInfo::default(),
+            scene,
+        )));
+        let mut service = RenderService::new();
+        let id = service.request(RenderRequest {
+            snapshot,
+            width: 4,
+            height: 4,
+            dpi: 96.0,
+            origin_px: (0.0, 0.0),
+        });
+        service.cancel(id);
+        assert!(service.try_recv().is_none());
+    }
+
+    #[cfg(feature = "ofd")]
+    #[test]
+    fn fit_request_centers_the_page() {
+        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
+        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
+
+        let mut fixed = FixedDocument::default();
+        fixed.pages.push(Page::new(
+            PageInfo::default(),
+            Scene {
+                size: Size::new(10.0, 10.0),
+                ..Scene::default()
+            },
+        ));
+        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
+        let path = std::env::temp_dir().join(format!(
+            "ofdbox-fit-{}-{}.ofd",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).expect("write temp");
+        let mut pipeline = PipelineService::open_path(&path).expect("pipeline");
+        pipeline
+            .request_fit(
+                PipelineFitRequest {
+                    page: 0,
+                    width: 20,
+                    height: 40,
+                },
+                PipelineOptions::default(),
+            )
+            .expect("fit request");
+        let mut frame = None;
+        for _ in 0..400 {
+            while let Some(event) = pipeline.try_recv() {
+                if let PipelineEvent::Frame {
+                    width,
+                    height,
+                    origin_px,
+                    ..
+                } = event
+                {
+                    frame = Some((width, height, origin_px));
+                }
+            }
+            if frame.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+        let (width, height, origin) = frame.expect("fit frame");
+        assert_eq!((width, height), (20, 40));
+        assert!((origin.1 - 10.0).abs() < 0.01);
+    }
+
+    #[cfg(feature = "ofd")]
+    #[test]
+    fn cancel_before_drops_older_generation() {
+        use super::{PipelineOptions, PipelinePriority};
+        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
+        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
+
+        let mut fixed = FixedDocument::default();
+        fixed.pages.push(Page::new(
+            PageInfo::default(),
+            Scene {
+                size: Size::new(10.0, 10.0),
+                ..Scene::default()
+            },
+        ));
+        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
+        let path = std::env::temp_dir().join(format!(
+            "ofdbox-cancel-{}-{}.ofd",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).expect("write temp");
+        let mut pipeline = PipelineService::open_path(&path).expect("pipeline");
+        pipeline
+            .request_with_options(
+                PipelineRequest {
+                    page: 0,
+                    width: 8,
+                    height: 8,
+                    dpi: 96.0,
+                    origin_px: (0.0, 0.0),
+                },
+                PipelineOptions {
+                    priority: PipelinePriority::Low,
+                    generation: 1,
+                },
+            )
+            .expect("request");
+        pipeline.cancel_before(2);
+        assert!(pipeline.try_recv().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(all(any(feature = "gpu27", feature = "gpu30"), feature = "ofd"))]
+    #[test]
+    fn pipeline_renders_into_external_target() {
+        use super::{PipelineEvent, PipelineOptions};
+        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
+        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
+
+        let mut fixed = FixedDocument::default();
+        fixed.pages.push(Page::new(
+            PageInfo::default(),
+            Scene {
+                size: Size::new(10.0, 10.0),
+                ..Scene::default()
+            },
+        ));
+        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
+        let path = std::env::temp_dir().join(format!(
+            "ofdbox-pipeline-target-{}-{}.ofd",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).expect("write temp");
+        let context = Arc::new(ofdbox_folio_render::WgpuContext::new_blocking().expect("context"));
+        let target = Arc::new(
+            ofdbox_folio_render::WgpuTarget::from_pixels(&context, 8, 8, 96.0).expect("target"),
+        );
+        let mut pipeline = PipelineService::open_path_with_shared_context(
+            &path,
+            Arc::new(SystemFontsFactory),
+            RenderBackend::Wgpu,
+            context,
+        )
+        .expect("pipeline");
+        pipeline
+            .request_to_target(
+                PipelineRequest {
+                    page: 0,
+                    width: 8,
+                    height: 8,
+                    dpi: 96.0,
+                    origin_px: (0.0, 0.0),
+                },
+                Arc::clone(&target),
+                PipelineOptions::default(),
+            )
+            .expect("request");
+        let mut rendered = None;
+        for _ in 0..1000 {
+            while let Some(event) = pipeline.try_recv() {
+                if let PipelineEvent::Target { target: value, .. } = event {
+                    rendered = Some(value);
+                }
+            }
+            if rendered.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(Arc::ptr_eq(&target, &rendered.expect("pipeline target")));
+    }
+
+    #[cfg(all(any(feature = "gpu27", feature = "gpu30"), feature = "ofd"))]
+    #[test]
+    fn pipeline_fits_into_external_target() {
+        use super::{PipelineEvent, PipelineOptions};
+        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
+        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
+
+        let mut fixed = FixedDocument::default();
+        fixed.pages.push(Page::new(
+            PageInfo::default(),
+            Scene {
+                size: Size::new(10.0, 10.0),
+                ..Scene::default()
+            },
+        ));
+        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
+        let path = std::env::temp_dir().join(format!(
+            "ofdbox-fit-target-{}-{}.ofd",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).expect("write temp");
+        let context = Arc::new(ofdbox_folio_render::WgpuContext::new_blocking().expect("context"));
+        let read_context = Arc::clone(&context);
+        let target = Arc::new(
+            ofdbox_folio_render::WgpuTarget::from_pixels(&context, 20, 40, 96.0)
+                .expect("target")
+                .with_transparent_background(),
+        );
+        let mut pipeline = PipelineService::open_path_with_shared_context(
+            &path,
+            Arc::new(SystemFontsFactory),
+            RenderBackend::Wgpu,
+            context,
+        )
+        .expect("pipeline");
+        pipeline
+            .request_fit_to_target(
+                PipelineFitRequest {
+                    page: 0,
+                    width: 20,
+                    height: 40,
+                },
+                Arc::clone(&target),
+                PipelineOptions::default(),
+            )
+            .expect("fit target request");
+        let mut rendered = None;
+        for _ in 0..1000 {
+            while let Some(event) = pipeline.try_recv() {
+                if let PipelineEvent::Target {
+                    target: value,
+                    origin_px,
+                    ..
+                } = event
+                {
+                    rendered = Some((value, origin_px));
+                }
+            }
+            if rendered.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+        let (value, origin_px) = rendered.expect("fit target");
+        assert!(Arc::ptr_eq(&target, &value));
+        assert_eq!((target.width(), target.height()), (20, 40));
+        let pixels = target.read_rgba(&read_context).expect("read target");
+        assert_eq!(pixels[3], 0);
+        assert!((origin_px.1 - 10.0).abs() < 0.01);
+    }
+
+    #[cfg(all(feature = "threaded", feature = "ofd"))]
+    #[test]
+    fn threaded_pipeline_renders_generated_ofd() {
+        use ofdbox_folio_ir::{FixedDocument, Page, PageInfo, Scene, Size};
+        use ofdbox_folio_ofd::{OfdWriteOptions, write_fixed};
+
+        let mut fixed = FixedDocument::default();
+        fixed.pages.push(Page::new(
+            PageInfo::default(),
+            Scene {
+                size: Size::new(20.0, 20.0),
+                ..Scene::default()
+            },
+        ));
+        let bytes = write_fixed(&fixed, &OfdWriteOptions::default()).expect("write ofd");
+        let path = std::env::temp_dir().join(format!(
+            "ofdbox-pipeline-{}-{}.ofd",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).expect("write temp");
+        let mut pipeline = PipelineService::open_path(&path).expect("open pipeline");
+        pipeline
+            .request(PipelineRequest {
+                page: 0,
+                width: 16,
+                height: 16,
+                dpi: 96.0,
+                origin_px: (0.0, 0.0),
+            })
+            .expect("request");
+        let mut frame = None;
+        for _ in 0..400 {
+            while let Some(event) = pipeline.try_recv() {
+                if let PipelineEvent::Frame {
+                    width,
+                    height,
+                    rgba,
+                    ..
+                } = event
+                {
+                    assert_eq!((width, height), (16, 16));
+                    frame = Some(rgba);
+                }
+            }
+            if frame.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(frame.expect("threaded frame").len(), 16 * 16 * 4);
+    }
+
+    #[test]
+    fn render_service_produces_a_tile() {
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            ..Scene::default()
+        };
+        let snapshot = Arc::new(PageSnapshot::from_page(Page::new(
+            PageInfo::default(),
+            scene,
+        )));
+        let mut service = RenderService::new();
+        let request = service.request(RenderRequest {
+            snapshot,
+            width: 8,
+            height: 8,
+            dpi: 96.0,
+            origin_px: (0.0, 0.0),
+        });
+        let mut frame = None;
+        for _ in 0..200 {
+            while let Some(event) = service.try_recv() {
+                if let RenderEvent::Frame {
+                    request: id,
+                    width,
+                    height,
+                    origin_px: _,
+                    rgba,
+                } = event
+                {
+                    assert_eq!(id, request);
+                    assert_eq!((width, height), (8, 8));
+                    frame = Some(rgba);
+                }
+            }
+            if frame.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(frame.expect("frame").len(), 8 * 8 * 4);
     }
 }

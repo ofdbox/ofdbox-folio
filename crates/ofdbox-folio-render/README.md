@@ -48,15 +48,25 @@ cargo build -p ofdbox-folio-render --features tiny-skia
 
 The `wgpu` feature of `ofdbox-folio-render` (facade `gpu`) provides the compute backend; `gpu` is off by default.
 
-Solid fills, strokes, linear gradients, clipping, atlas-backed text and RGBA images.
+The GPU backend renders full Fixed IR scenes: solid and gradient paths and text,
+nested clipping, blend modes, isolated groups, group opacity, soft masks,
+tiling patterns, knockout groups, drop shadows and RGBA images. The scene planner
+builds source-ordered GPU operations and composites explicit offscreen layers in
+one submit; no render command falls back to the CPU renderer.
 
 `WgpuTarget::from_texture()` wraps a caller-owned `Rgba8Unorm` texture (storage + render attachment usage) so rendering can complete without `read_rgba()`; `texture()` and `view()` expose the backing target; `copy_to_texture()` performs the GPU-side copy into a display texture; `with_transparent_background()` / `with_background()` control the clear color used before wgpu rendering. Embedded renderers should share the host device with `WgpuContext::from_device_queue` + `WgpuBackend::from_shared` instead of creating a second GPU device. `WgpuContext::new()` deliberately disables backend validation/debug layers; wgpu 27 can otherwise enable the D3D12 debug layer in debug builds and reset the GPU in processes that already own a display device.
 
-The backend groups consecutive path elements into source-ordered runs, rasterizes
-each run into a transparent layer and composites it at the right position, so
-paths, text and images follow the scene tree order. Glyphs are batched into one
-instanced text draw, and all image quads share one render pass. Text glyphs are
-rasterized into a four-layer R8 atlas array that persists across pages and
+The backend's scene planner emits source-ordered GPU operations for paths, text,
+images, layers, masks, tiling cells, knockout groups, clipped clip stacks and
+shadows. Group opacity, blend modes, isolated layers, soft masks and clipping
+composite explicit premultiplied RGBA offscreen textures on the GPU; all PDF
+blend modes are evaluated in a compositing shader, soft masks convert alpha or
+luminosity coverage with optional transfer tables, and shadows render a
+silhouette layer and separable Gaussian blur before compositing. Nested clips are
+retained as clip range lists evaluated per fragment by paths, text, images and
+layer composites. Tiling pattern cells are expanded against the device grid
+without leaving the GPU. Glyphs are batched into one instanced text draw, and all
+image quads share one render pass. Text glyphs are rasterized into a four-layer R8 atlas array that persists across pages and
 reclaims space by evicting the least recently used glyph into a reused
 rectangle, so changing pages no longer resets the atlas; glyphs used by the
 current frame are never evicted, and a frame-start trim keeps occupancy under
@@ -74,18 +84,15 @@ reports the pixel difference.
 
 ## Known Limitations
 
-- Blend modes, isolated groups, soft masks, tiling patterns, knockout groups and shadows
-  currently render through the CPU fallback; path linear/radial gradients and text linear/radial
-  gradients are implemented on the GPU.
 - The tiny-skia backend currently draws text fills only: text strokes and
   synthetic bold text are not yet implemented.
 - GPU text supports solid, linear-gradient and radial-gradient fills; synthetic
   bold is rendered by dilating the glyph coverage bitmap.
-- Text and image quads are clipped per fragment against the clip path edges; a
-  nested clip uses the innermost clip path.
+- Path and text clipping is evaluated per fragment against all active clip
+  paths; layer clips are applied during GPU layer compositing.
 - Radial text gradients support the two-point conical form plus optional
   ellipse squash/rotation.
-- Use the CPU renderer when you need the full feature set.
+- The CPU renderer remains the reference implementation for pixel-parity tests.
 - The GPU backend exists only with the `wgpu` feature; the default build exposes a placeholder `WgpuBackend` that reports `Unsupported`.
 
 ## See Also

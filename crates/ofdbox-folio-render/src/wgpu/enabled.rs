@@ -10,26 +10,25 @@ use wgpu as wgpu_lib;
 #[cfg(feature = "wgpu27")]
 use wgpu27 as wgpu_lib;
 
-use wgpu_lib::util::DeviceExt;
-
 use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
 use ofdbox_folio_ir::{
-    FillRule, GradientExtend, GradientStop, ImageAsset, ImageElement, LinearGradient, Matrix,
-    Paint, Path, PathSegment, Point, RadialGradient, RadialShading, Rgba, Scene, Size, StrokeStyle,
-    apply_image_effects,
+    GradientExtend, GradientStop, ImageAsset, LinearGradient, Matrix, Paint, Path, PathSegment,
+    Point, RadialGradient, RadialShading, Rgba, Scene, Size, StrokeStyle, apply_image_effects,
 };
 
 use crate::RenderError;
 use crate::cache_budget::{CacheBudget, SharedByteCache};
 use crate::image::{decode_image, decode_image_tier};
-use crate::options::RenderOptions;
-use crate::prepared::{PreparedClip, PreparedCommand, PreparedScene, scene_fingerprint};
-use crate::renderer::{CpuRenderer, RasterTarget, RenderCacheStats, RenderRegion};
+use crate::prepared::{PreparedScene, ShadowPaint, scene_fingerprint};
+use crate::renderer::RenderCacheStats;
 
 use super::atlas::{GlyphInstance, GlyphVariant, GpuAtlas, glyph_pixel_size};
+use super::compositor::Compositor;
 use super::image::ImagePipeline;
 use super::text::TextPipeline;
+
+mod scene;
 
 #[derive(Clone, Copy)]
 struct DrawPath {
@@ -42,9 +41,9 @@ struct DrawPath {
     paint: u32,
     color: [f32; 4],
     width: f32,
-    clip_start: u32,
-    clip_count: u32,
-    clip_rule: u32,
+    clip_range_start: u32,
+    clip_range_count: u32,
+    _clip_pad: u32,
     end_color: [f32; 4],
     gradient: [f32; 4],
     /// Radial start center and radius in page pixels / source units.
@@ -61,8 +60,6 @@ struct DrawPath {
     stop_count: u32,
     /// Pixel-space bounds `(min_x, min_y, max_x, max_y)`.
     bbox: [f32; 4],
-    /// Source element order within the scene.
-    order: u32,
 }
 
 /// Paint fields for GPU fill and stroke paths.
@@ -280,7 +277,7 @@ fn install_device_lost_handler(
 pub struct WgpuOptions {
     /// Byte budget for decoded image textures.
     pub max_image_cache_bytes: usize,
-    /// Maximum number of cached tile geometries before the cache is cleared.
+    /// Maximum number of cached GPU tile plans before the cache is cleared.
     pub max_tile_cache_entries: usize,
     /// Maximum number of prepared scenes retained across tiles.
     pub max_prepared_scenes: usize,
@@ -300,7 +297,7 @@ pub struct WgpuOptions {
 pub struct WgpuCacheStats {
     /// Cached glyph outlines.
     pub glyphs: usize,
-    /// Cached flattened tile geometries.
+    /// Cached GPU tile plans.
     pub tiles: usize,
     /// Cached prepared scenes.
     pub prepared_scenes: usize,
@@ -686,7 +683,7 @@ impl WgpuTarget {
 type TileCacheKey = (usize, u64, i32, i32, u32, u32);
 
 /// Flattened edges plus draw paths for one tile.
-type CachedGeometry = Arc<(Vec<[f32; 4]>, Vec<DrawPath>, Vec<[f32; 4]>)>;
+type CachedGeometry = Arc<scene::FramePlan>;
 
 /// A parsed font face, keeping its font alive while the pointer key is used.
 struct CachedFace {
@@ -763,69 +760,18 @@ struct CachedImage {
 /// Image textures, optionally charged to a shared [`CacheBudget`].
 type ImageCache = SharedByteCache<(usize, u32), CachedImage>;
 
-/// One image quad in page-pixel space.
+/// One image quad in target-pixel space.
 struct ImageDraw {
     origin: [f32; 2],
     x_axis: [f32; 2],
     y_axis: [f32; 2],
     alpha: f32,
     image: Arc<ImageAsset>,
-    clip_start: u32,
-    clip_count: u32,
-    clip_rule: u32,
-}
-
-/// A prepared text or image draw for one decoration element.
-enum DecorDraw {
-    Text {
-        range: std::ops::Range<u32>,
-        scissor: Scissor,
-    },
-    Image {
-        index: usize,
-        scissor: Scissor,
-    },
-}
-
-/// One source-ordered run of path draws or decoration draws.
-enum DrawRun {
-    Paths(Vec<usize>),
-    Decor(Vec<usize>),
-}
-
-/// Pixel-aligned scissor rectangle used to clip text and image quads.
-#[derive(Clone, Copy)]
-struct Scissor {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-}
-
-impl Scissor {
-    fn full(width: u32, height: u32) -> Self {
-        Self {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        }
-    }
-
-    fn from_clip(clip: [f32; 4], width: u32, height: u32) -> Self {
-        let max_x = width as f32;
-        let max_y = height as f32;
-        let x0 = clip[0].floor().clamp(0.0, max_x) as u32;
-        let y0 = clip[1].floor().clamp(0.0, max_y) as u32;
-        let x1 = clip[2].ceil().clamp(0.0, max_x) as u32;
-        let y1 = clip[3].ceil().clamp(0.0, max_y) as u32;
-        Self {
-            x: x0,
-            y: y0,
-            width: x1.saturating_sub(x0),
-            height: y1.saturating_sub(y0),
-        }
-    }
+    clip_range_start: u32,
+    clip_range_count: u32,
+    /// 0 = image, 1 = silhouette tinted by `tint`.
+    mode: u32,
+    tint: [f32; 4],
 }
 
 /// The wgpu compute backend.
@@ -856,11 +802,10 @@ pub struct WgpuBackend {
     path_cache: Mutex<HashMap<TileCacheKey, CachedGeometry>>,
     /// Backend-neutral prepared scenes, shared by all tiles of one page.
     prepared_cache: Mutex<HashMap<(usize, u64), Arc<PreparedScene>>>,
-    /// Current-tile DevicePlan cache.
-    device_plans: Mutex<crate::prepared::DevicePlanCache>,
     atlas: Mutex<GpuAtlas>,
     text_pipeline: TextPipeline,
     image_pipeline: ImagePipeline,
+    compositor: Compositor,
     /// Decoded image textures keyed by `ImageAsset` pointer.
     image_cache: Arc<Mutex<ImageCache>>,
     image_sampler: wgpu_lib::Sampler,
@@ -953,6 +898,7 @@ impl WgpuBackend {
                             count: None,
                         },
                         storage_entry(4, true),
+                        storage_entry(5, true),
                     ],
                 });
         #[cfg(feature = "wgpu30")]
@@ -992,6 +938,7 @@ impl WgpuBackend {
         ));
         let text_pipeline = TextPipeline::new(&context.device);
         let image_pipeline = ImagePipeline::new(&context.device);
+        let compositor = Compositor::new(&context.device);
         let image_sampler = context.device.create_sampler(&wgpu_lib::SamplerDescriptor {
             label: Some("ofdbox-image-sampler"),
             address_mode_u: wgpu_lib::AddressMode::ClampToEdge,
@@ -1009,10 +956,10 @@ impl WgpuBackend {
             font_hashes: Mutex::new(HashMap::new()),
             path_cache: Mutex::new(HashMap::new()),
             prepared_cache: Mutex::new(HashMap::new()),
-            device_plans: Mutex::new(crate::prepared::DevicePlanCache::default()),
             atlas,
             text_pipeline,
             image_pipeline,
+            compositor,
             image_cache: SharedByteCache::new(options.max_image_cache_bytes as u64, budget),
             image_sampler,
             path_layer_pool: Mutex::new(Vec::new()),
@@ -1044,14 +991,6 @@ impl WgpuBackend {
             .unwrap_or_else(|error| error.into_inner())
             .clear();
         self.prepared_cache
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-        self.device_plans
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-        self.atlas
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
@@ -1089,7 +1028,9 @@ impl WgpuBackend {
                 format: wgpu_lib::TextureFormat::Rgba8Unorm,
                 usage: wgpu_lib::TextureUsages::STORAGE_BINDING
                     | wgpu_lib::TextureUsages::TEXTURE_BINDING
-                    | wgpu_lib::TextureUsages::RENDER_ATTACHMENT,
+                    | wgpu_lib::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu_lib::TextureUsages::COPY_SRC
+                    | wgpu_lib::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
     }
@@ -1287,59 +1228,6 @@ impl WgpuBackend {
         self.render_prepared_to_target(plan, target, origin_px)
     }
 
-    fn render_prepared_cpu_to_target(
-        &self,
-        prepared: &PreparedScene,
-        target: &WgpuTarget,
-        origin_px: (f64, f64),
-    ) -> Result<(), RenderError> {
-        let background = Rgba::new(
-            (target.background.r * 255.0).round().clamp(0.0, 255.0) as u8,
-            (target.background.g * 255.0).round().clamp(0.0, 255.0) as u8,
-            (target.background.b * 255.0).round().clamp(0.0, 255.0) as u8,
-            (target.background.a * 255.0).round().clamp(0.0, 255.0) as u8,
-        );
-        let mut renderer = CpuRenderer::new(RenderOptions {
-            background,
-            ..RenderOptions::default()
-        });
-        let mut raster = RasterTarget::from_pixels(target.width, target.height, target.dpi)?;
-        renderer.render_plan_region(
-            prepared,
-            &mut raster,
-            RenderRegion::new(origin_px, target.dpi),
-        )?;
-        let row = usize::try_from(target.width).unwrap_or(0) * 4;
-        let alignment = wgpu_lib::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-        let padded = row.div_ceil(alignment) * alignment;
-        let height = usize::try_from(target.height).unwrap_or(0);
-        let mut data = vec![0_u8; padded.saturating_mul(height)];
-        for y in 0..height {
-            data[y * padded..y * padded + row]
-                .copy_from_slice(&raster.data()[y * row..(y + 1) * row]);
-        }
-        self.context.queue.write_texture(
-            wgpu_lib::TexelCopyTextureInfo {
-                texture: &target.texture,
-                mip_level: 0,
-                origin: wgpu_lib::Origin3d::ZERO,
-                aspect: wgpu_lib::TextureAspect::All,
-            },
-            &data,
-            wgpu_lib::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(u32::try_from(padded).unwrap_or(u32::MAX)),
-                rows_per_image: Some(target.height),
-            },
-            wgpu_lib::Extent3d {
-                width: target.width,
-                height: target.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        Ok(())
-    }
-
     fn render_to_target_with_offset(
         &self,
         scene: &Scene,
@@ -1347,7 +1235,7 @@ impl WgpuBackend {
         origin_px: (f64, f64),
     ) -> Result<(), RenderError> {
         let prepared = self.prepared_scene(scene);
-        self.render_prepared_to_target(prepared, target, origin_px)
+        scene::render_prepared(self, &prepared, target, origin_px)
     }
 
     fn render_prepared_to_target(
@@ -1356,754 +1244,7 @@ impl WgpuBackend {
         target: &WgpuTarget,
         origin_px: (f64, f64),
     ) -> Result<(), RenderError> {
-        let needs_cpu = prepared.commands.iter().any(|command| {
-            matches!(
-                command,
-                PreparedCommand::DrawKnockoutGroup { .. } | PreparedCommand::DrawTiling { .. }
-            ) || matches!(
-                command,
-                PreparedCommand::PushLayer {
-                    blend,
-                    isolated,
-                    mask,
-                    ..
-                } if *blend != ofdbox_folio_ir::BlendMode::Normal
-                    || *isolated
-                    || mask.is_some()
-            ) || matches!(
-                command,
-                PreparedCommand::FillPath {
-                    shadow: Some(_),
-                    ..
-                } | PreparedCommand::StrokePath {
-                    shadow: Some(_),
-                    ..
-                } | PreparedCommand::DrawImage {
-                    shadow: Some(_),
-                    ..
-                } | PreparedCommand::DrawText {
-                    shadow: Some(_),
-                    ..
-                }
-            )
-        });
-        if needs_cpu {
-            return self.render_prepared_cpu_to_target(&prepared, target, origin_px);
-        }
-        let device_plan = self
-            .device_plans
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get_or_build(
-                &prepared,
-                target.dpi,
-                origin_px,
-                target.width,
-                target.height,
-            );
-        let key = (
-            Arc::as_ptr(&prepared) as usize,
-            target.dpi.to_bits(),
-            origin_px.0.round() as i32,
-            origin_px.1.round() as i32,
-            target.width,
-            target.height,
-        );
-        let cached = {
-            let mut cache = self
-                .path_cache
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(cached) = cache.get(&key) {
-                Arc::clone(cached)
-            } else {
-                let collected = collect_paths(
-                    &prepared,
-                    Some(&device_plan),
-                    target.dpi,
-                    origin_px,
-                    target.width,
-                    target.height,
-                );
-                let cached = Arc::new(collected);
-                if cache.len() > self.options.max_tile_cache_entries {
-                    cache.clear();
-                }
-                cache.insert(key, Arc::clone(&cached));
-                cached
-            }
-        };
-        let (edges, paths, stop_values) = cached.as_ref();
-        let decorations = collect_decorations(
-            &prepared,
-            Some(&device_plan),
-            target.dpi,
-            origin_px,
-            target.width,
-            target.height,
-        );
-        let mut decor_draws = Vec::with_capacity(decorations.len());
-        let mut decor_orders = Vec::with_capacity(decorations.len());
-        let mut image_draws = Vec::new();
-        let mut text_bind_group = None;
-        let mut clip_edges: Vec<[f32; 4]> = Vec::new();
-        let clip_buffer;
-        let mut encoder = self
-            .context
-            .device
-            .create_command_encoder(&Default::default());
-        {
-            let mut atlas = self.atlas.lock().unwrap_or_else(|error| error.into_inner());
-            atlas.begin_frame();
-            let mut instances = Vec::new();
-            let mut text_gradient_stops = Vec::new();
-            for decoration in decorations {
-                match decoration {
-                    Decoration::Text {
-                        text,
-                        world,
-                        opacity,
-                        clip,
-                        clip_path,
-                        _order,
-                    } => {
-                        decor_orders.push(_order);
-                        let scissor = clip
-                            .map_or(Scissor::full(target.width, target.height), |clip| {
-                                Scissor::from_clip(clip, target.width, target.height)
-                            });
-                        if scissor.width == 0 || scissor.height == 0 {
-                            decor_draws.push(DecorDraw::Text {
-                                range: 0..0,
-                                scissor,
-                            });
-                            continue;
-                        }
-                        let start = u32::try_from(instances.len())
-                            .map_err(|_| RenderError::Backend("too many text glyphs".into()))?;
-                        emit_text_instances(
-                            &text,
-                            world,
-                            opacity,
-                            clip,
-                            target.dpi / 25.4,
-                            origin_px,
-                            Viewport {
-                                min_x: -1.0,
-                                min_y: -1.0,
-                                max_x: target.width as f32 + 1.0,
-                                max_y: target.height as f32 + 1.0,
-                            },
-                            &self.glyph_cache,
-                            &self.font_faces,
-                            &self.font_hashes,
-                            &mut atlas,
-                            &mut instances,
-                            &mut text_gradient_stops,
-                        );
-                        let end = u32::try_from(instances.len())
-                            .map_err(|_| RenderError::Backend("too many text glyphs".into()))?;
-                        if let Some(clip) = &clip_path {
-                            let clip_start = u32::try_from(clip_edges.len()).unwrap_or(u32::MAX);
-                            flatten_path(
-                                &clip.path,
-                                clip.transform,
-                                target.dpi / 25.4,
-                                origin_px,
-                                true,
-                                &mut clip_edges,
-                            );
-                            let clip_count =
-                                u32::try_from(clip_edges.len()).unwrap_or(u32::MAX) - clip_start;
-                            let clip_rule = u32::from(clip.rule == FillRule::EvenOdd);
-                            for instance in &mut instances[start as usize..end as usize] {
-                                instance.clip_start = clip_start;
-                                instance.clip_count = clip_count;
-                                instance.clip_rule = clip_rule;
-                            }
-                        }
-                        decor_draws.push(DecorDraw::Text {
-                            range: start..end,
-                            scissor,
-                        });
-                    }
-                    Decoration::Image {
-                        mut draw,
-                        clip,
-                        clip_path,
-                        _order,
-                    } => {
-                        decor_orders.push(_order);
-                        let scissor = clip
-                            .map_or(Scissor::full(target.width, target.height), |clip| {
-                                Scissor::from_clip(clip, target.width, target.height)
-                            });
-                        if scissor.width == 0 || scissor.height == 0 {
-                            decor_draws.push(DecorDraw::Image {
-                                index: usize::MAX,
-                                scissor,
-                            });
-                            continue;
-                        }
-                        if let Some(clip) = clip_path {
-                            let start = u32::try_from(clip_edges.len()).unwrap_or(u32::MAX);
-                            flatten_path(
-                                &clip.path,
-                                clip.transform,
-                                target.dpi / 25.4,
-                                origin_px,
-                                true,
-                                &mut clip_edges,
-                            );
-                            draw.clip_start = start;
-                            draw.clip_count =
-                                u32::try_from(clip_edges.len()).unwrap_or(u32::MAX) - start;
-                            draw.clip_rule = u32::from(clip.rule == FillRule::EvenOdd);
-                        }
-                        let index = image_draws.len();
-                        image_draws.push(draw);
-                        decor_draws.push(DecorDraw::Image { index, scissor });
-                    }
-                }
-            }
-            let mut clip_data = Vec::with_capacity(clip_edges.len().max(1) * 16);
-            if clip_edges.is_empty() {
-                clip_data.extend_from_slice(&[0_u8; 16]);
-            } else {
-                for edge in &clip_edges {
-                    for value in edge {
-                        clip_data.extend_from_slice(&value.to_ne_bytes());
-                    }
-                }
-            }
-            clip_buffer =
-                self.context
-                    .device
-                    .create_buffer_init(&wgpu_lib::util::BufferInitDescriptor {
-                        label: Some("ofdbox-clip-edges"),
-                        contents: &clip_data,
-                        usage: wgpu_lib::BufferUsages::STORAGE,
-                    });
-            atlas.end_frame();
-            atlas.flush(&self.context.device, &self.context.queue, &mut encoder);
-            if !instances.is_empty() {
-                let mut instance_data = Vec::with_capacity(instances.len() * 208);
-                for instance in &instances {
-                    instance.write_bytes(&mut instance_data);
-                }
-                let instance_buffer =
-                    self.context
-                        .device
-                        .create_buffer_init(&wgpu_lib::util::BufferInitDescriptor {
-                            label: Some("ofdbox-text-instances"),
-                            contents: &instance_data,
-                            usage: wgpu_lib::BufferUsages::STORAGE,
-                        });
-                let mut params = Vec::with_capacity(16);
-                for value in [target.width as f32, target.height as f32, 0.0, 0.0] {
-                    params.extend_from_slice(&value.to_ne_bytes());
-                }
-                let params_buffer =
-                    self.context
-                        .device
-                        .create_buffer_init(&wgpu_lib::util::BufferInitDescriptor {
-                            label: Some("ofdbox-text-params"),
-                            contents: &params,
-                            usage: wgpu_lib::BufferUsages::UNIFORM,
-                        });
-                let text_stop_buffer = {
-                    let mut stop_data = Vec::with_capacity(text_gradient_stops.len().max(1) * 16);
-                    for value in &text_gradient_stops {
-                        for component in *value {
-                            stop_data.extend_from_slice(&component.to_ne_bytes());
-                        }
-                    }
-                    if stop_data.is_empty() {
-                        for component in [0.0_f32; 4] {
-                            stop_data.extend_from_slice(&component.to_ne_bytes());
-                        }
-                    }
-                    self.context
-                        .device
-                        .create_buffer_init(&wgpu_lib::util::BufferInitDescriptor {
-                            label: Some("ofdbox-text-gradient-stop-buffer"),
-                            contents: &stop_data,
-                            usage: wgpu_lib::BufferUsages::STORAGE,
-                        })
-                };
-                let bind_group =
-                    self.context
-                        .device
-                        .create_bind_group(&wgpu_lib::BindGroupDescriptor {
-                            label: Some("ofdbox-text-bind-group"),
-                            layout: self.text_pipeline.layout(),
-                            entries: &[
-                                wgpu_lib::BindGroupEntry {
-                                    binding: 0,
-                                    resource: instance_buffer.as_entire_binding(),
-                                },
-                                wgpu_lib::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu_lib::BindingResource::TextureView(atlas.view()),
-                                },
-                                wgpu_lib::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu_lib::BindingResource::Sampler(atlas.sampler()),
-                                },
-                                wgpu_lib::BindGroupEntry {
-                                    binding: 3,
-                                    resource: params_buffer.as_entire_binding(),
-                                },
-                                wgpu_lib::BindGroupEntry {
-                                    binding: 4,
-                                    resource: clip_buffer.as_entire_binding(),
-                                },
-                                wgpu_lib::BindGroupEntry {
-                                    binding: 5,
-                                    resource: text_stop_buffer.as_entire_binding(),
-                                },
-                            ],
-                        });
-                text_bind_group = Some(bind_group);
-            }
-        }
-        let mut image_batches = Vec::with_capacity(image_draws.len());
-        for draw in &image_draws {
-            let tier = image_draw_tier(draw);
-            let Some(cached) = self.cached_image(&draw.image, tier) else {
-                image_batches.push(None);
-                continue;
-            };
-            let mut params = Vec::with_capacity(48);
-            for value in [
-                target.width as f32,
-                target.height as f32,
-                draw.origin[0],
-                draw.origin[1],
-                draw.x_axis[0],
-                draw.x_axis[1],
-                draw.y_axis[0],
-                draw.y_axis[1],
-                draw.alpha,
-            ] {
-                params.extend_from_slice(&value.to_ne_bytes());
-            }
-            for value in [draw.clip_start, draw.clip_count, draw.clip_rule] {
-                params.extend_from_slice(&value.to_ne_bytes());
-            }
-            let params_buffer =
-                self.context
-                    .device
-                    .create_buffer_init(&wgpu_lib::util::BufferInitDescriptor {
-                        label: Some("ofdbox-image-params"),
-                        contents: &params,
-                        usage: wgpu_lib::BufferUsages::UNIFORM,
-                    });
-            let bind_group =
-                self.context
-                    .device
-                    .create_bind_group(&wgpu_lib::BindGroupDescriptor {
-                        label: Some("ofdbox-image-bind-group"),
-                        layout: self.image_pipeline.layout(),
-                        entries: &[
-                            wgpu_lib::BindGroupEntry {
-                                binding: 0,
-                                resource: params_buffer.as_entire_binding(),
-                            },
-                            wgpu_lib::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu_lib::BindingResource::TextureView(&cached.view),
-                            },
-                            wgpu_lib::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu_lib::BindingResource::Sampler(&self.image_sampler),
-                            },
-                            wgpu_lib::BindGroupEntry {
-                                binding: 3,
-                                resource: clip_buffer.as_entire_binding(),
-                            },
-                        ],
-                    });
-            image_batches.push(Some(bind_group));
-        }
-        let mut path_groups: Vec<(u32, Vec<usize>)> = Vec::new();
-        for (index, path) in paths.iter().enumerate() {
-            if let Some(last) = path_groups.last_mut()
-                && last.0 == path.order
-            {
-                last.1.push(index);
-            } else {
-                path_groups.push((path.order, vec![index]));
-            }
-        }
-        let mut runs = Vec::new();
-        let (mut path_index, mut decor_index) = (0, 0);
-        while path_index < path_groups.len() || decor_index < decor_orders.len() {
-            let path_order = path_groups.get(path_index).map(|group| group.0);
-            let decoration_order = decor_orders.get(decor_index).copied();
-            let take_path = match (path_order, decoration_order) {
-                (Some(path), Some(decoration)) => path < decoration,
-                (Some(_), None) => true,
-                _ => false,
-            };
-            if take_path {
-                let group = &path_groups[path_index].1;
-                if let Some(DrawRun::Paths(indices)) = runs.last_mut() {
-                    indices.extend_from_slice(group);
-                } else {
-                    runs.push(DrawRun::Paths(group.clone()));
-                }
-                path_index += 1;
-            } else {
-                if let Some(DrawRun::Decor(indices)) = runs.last_mut() {
-                    indices.push(decor_index);
-                } else {
-                    runs.push(DrawRun::Decor(vec![decor_index]));
-                }
-                decor_index += 1;
-            }
-        }
-        let clear_attachment = Some(wgpu_lib::RenderPassColorAttachment {
-            view: &target.view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu_lib::Operations {
-                load: wgpu_lib::LoadOp::Clear(target.background),
-                store: wgpu_lib::StoreOp::Store,
-            },
-        });
-        let clear_descriptor = wgpu_lib::RenderPassDescriptor {
-            label: Some("ofdbox-clear-pass"),
-            color_attachments: &[clear_attachment],
-            ..Default::default()
-        };
-        {
-            self.render_stats
-                .render_passes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.render_stats
-                .clear_passes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _pass = encoder.begin_render_pass(&clear_descriptor);
-        }
-        let has_paths = runs.iter().any(|run| matches!(run, DrawRun::Paths(_)));
-        let layer = has_paths.then(|| {
-            let texture = self.take_path_layer(target.width, target.height);
-            let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
-            (texture, view)
-        });
-        let edge_buffer = (!edges.is_empty()).then(|| {
-            let mut edge_data = Vec::with_capacity(edges.len() * 16);
-            for edge in edges {
-                for value in edge {
-                    edge_data.extend_from_slice(&value.to_ne_bytes());
-                }
-            }
-            self.context
-                .device
-                .create_buffer_init(&wgpu_lib::util::BufferInitDescriptor {
-                    label: Some("ofdbox-edge-buffer"),
-                    contents: &edge_data,
-                    usage: wgpu_lib::BufferUsages::STORAGE,
-                })
-        });
-        let stop_buffer = {
-            let mut stop_data = Vec::with_capacity(stop_values.len().max(1) * 16);
-            for value in stop_values {
-                for component in *value {
-                    stop_data.extend_from_slice(&component.to_ne_bytes());
-                }
-            }
-            if stop_data.is_empty() {
-                for component in [0.0_f32; 4] {
-                    stop_data.extend_from_slice(&component.to_ne_bytes());
-                }
-            }
-            self.context
-                .device
-                .create_buffer_init(&wgpu_lib::util::BufferInitDescriptor {
-                    label: Some("ofdbox-gradient-stop-buffer"),
-                    contents: &stop_data,
-                    usage: wgpu_lib::BufferUsages::STORAGE,
-                })
-        };
-        self.render_stats
-            .runs
-            .fetch_add(runs.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        for run in &runs {
-            match run {
-                DrawRun::Paths(indices) => {
-                    self.render_stats
-                        .path_runs
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.render_stats
-                        .compute_passes
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.render_stats
-                        .dispatches
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((_layer_texture, layer_view)) = &layer else {
-                        continue;
-                    };
-                    let mut path_data = Vec::with_capacity(indices.len() * 176);
-                    for index in indices {
-                        let path = &paths[*index];
-                        for value in [path.start, path.count, path.rule, path.geometry] {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in path.color {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        path_data.extend_from_slice(&path.width.to_ne_bytes());
-                        for value in [path.clip_start, path.clip_count, path.clip_rule] {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in path.end_color {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in path.gradient {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in path.bbox {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in path.radial_start {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in path.radial_end {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in path.ellipse {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in path.shading {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                        for value in [path.stop_start, path.stop_count, path.paint, 0] {
-                            path_data.extend_from_slice(&value.to_ne_bytes());
-                        }
-                    }
-                    let Some(edge_buffer) = &edge_buffer else {
-                        continue;
-                    };
-                    let path_buffer = self.context.device.create_buffer_init(
-                        &wgpu_lib::util::BufferInitDescriptor {
-                            label: Some("ofdbox-path-buffer"),
-                            contents: &path_data,
-                            usage: wgpu_lib::BufferUsages::STORAGE,
-                        },
-                    );
-                    let params = [
-                        target.width,
-                        target.height,
-                        u32::try_from(indices.len())
-                            .map_err(|_| RenderError::Backend("too many paths".into()))?,
-                        1.0_f32.to_bits(),
-                    ];
-                    let mut params_bytes = Vec::with_capacity(16);
-                    for value in params {
-                        params_bytes.extend_from_slice(&value.to_ne_bytes());
-                    }
-                    let params_buffer = self.context.device.create_buffer_init(
-                        &wgpu_lib::util::BufferInitDescriptor {
-                            label: Some("ofdbox-layer-params"),
-                            contents: &params_bytes,
-                            usage: wgpu_lib::BufferUsages::STORAGE,
-                        },
-                    );
-                    let bind_group =
-                        self.context
-                            .device
-                            .create_bind_group(&wgpu_lib::BindGroupDescriptor {
-                                label: Some("ofdbox-layer-bind-group"),
-                                layout: &self.layout,
-                                entries: &[
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 0,
-                                        resource: edge_buffer.as_entire_binding(),
-                                    },
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 1,
-                                        resource: path_buffer.as_entire_binding(),
-                                    },
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 2,
-                                        resource: params_buffer.as_entire_binding(),
-                                    },
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 3,
-                                        resource: wgpu_lib::BindingResource::TextureView(
-                                            layer_view,
-                                        ),
-                                    },
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 4,
-                                        resource: stop_buffer.as_entire_binding(),
-                                    },
-                                ],
-                            });
-                    {
-                        let mut pass =
-                            encoder.begin_compute_pass(&wgpu_lib::ComputePassDescriptor::default());
-                        pass.set_pipeline(&self.pipeline);
-                        pass.set_bind_group(0, &bind_group, &[]);
-                        pass.dispatch_workgroups(
-                            target.width.div_ceil(8),
-                            target.height.div_ceil(8),
-                            1,
-                        );
-                    }
-                    let mut composite_params = Vec::with_capacity(48);
-                    for value in [
-                        target.width as f32,
-                        target.height as f32,
-                        0.0,
-                        0.0,
-                        target.width as f32,
-                        0.0,
-                        0.0,
-                        target.height as f32,
-                        1.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ] {
-                        composite_params.extend_from_slice(&value.to_ne_bytes());
-                    }
-                    let composite_buffer = self.context.device.create_buffer_init(
-                        &wgpu_lib::util::BufferInitDescriptor {
-                            label: Some("ofdbox-layer-composite-params"),
-                            contents: &composite_params,
-                            usage: wgpu_lib::BufferUsages::UNIFORM,
-                        },
-                    );
-                    let composite_group =
-                        self.context
-                            .device
-                            .create_bind_group(&wgpu_lib::BindGroupDescriptor {
-                                label: Some("ofdbox-layer-composite"),
-                                layout: self.image_pipeline.layout(),
-                                entries: &[
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 0,
-                                        resource: composite_buffer.as_entire_binding(),
-                                    },
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 1,
-                                        resource: wgpu_lib::BindingResource::TextureView(
-                                            layer_view,
-                                        ),
-                                    },
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 2,
-                                        resource: wgpu_lib::BindingResource::Sampler(
-                                            &self.image_sampler,
-                                        ),
-                                    },
-                                    wgpu_lib::BindGroupEntry {
-                                        binding: 3,
-                                        resource: clip_buffer.as_entire_binding(),
-                                    },
-                                ],
-                            });
-                    let attachment = Some(wgpu_lib::RenderPassColorAttachment {
-                        view: &target.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu_lib::Operations {
-                            load: wgpu_lib::LoadOp::Load,
-                            store: wgpu_lib::StoreOp::Store,
-                        },
-                    });
-                    let descriptor = wgpu_lib::RenderPassDescriptor {
-                        label: Some("ofdbox-layer-composite-pass"),
-                        color_attachments: &[attachment],
-                        ..Default::default()
-                    };
-                    self.render_stats
-                        .render_passes
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let mut pass = encoder.begin_render_pass(&descriptor);
-                    pass.set_pipeline(self.image_pipeline.pipeline());
-                    pass.set_bind_group(0, &composite_group, &[]);
-                    pass.set_scissor_rect(0, 0, target.width, target.height);
-                    pass.draw(0..6, 0..1);
-                }
-                DrawRun::Decor(indices) => {
-                    self.render_stats
-                        .decor_runs
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.render_stats
-                        .render_passes
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let attachment = Some(wgpu_lib::RenderPassColorAttachment {
-                        view: &target.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu_lib::Operations {
-                            load: wgpu_lib::LoadOp::Load,
-                            store: wgpu_lib::StoreOp::Store,
-                        },
-                    });
-                    let descriptor = wgpu_lib::RenderPassDescriptor {
-                        label: Some("ofdbox-decoration-pass"),
-                        color_attachments: &[attachment],
-                        ..Default::default()
-                    };
-                    let mut pass = encoder.begin_render_pass(&descriptor);
-                    for index in indices {
-                        match &decor_draws[*index] {
-                            DecorDraw::Text { range, scissor } => {
-                                if range.is_empty() {
-                                    continue;
-                                }
-                                let Some(bind_group) = &text_bind_group else {
-                                    continue;
-                                };
-                                pass.set_scissor_rect(
-                                    scissor.x,
-                                    scissor.y,
-                                    scissor.width,
-                                    scissor.height,
-                                );
-                                pass.set_pipeline(self.text_pipeline.pipeline());
-                                pass.set_bind_group(0, bind_group, &[]);
-                                pass.draw(0..6, range.clone());
-                                self.render_stats
-                                    .draws
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            DecorDraw::Image { index, scissor } => {
-                                let Some(Some(bind_group)) = image_batches.get(*index) else {
-                                    continue;
-                                };
-                                pass.set_scissor_rect(
-                                    scissor.x,
-                                    scissor.y,
-                                    scissor.width,
-                                    scissor.height,
-                                );
-                                pass.set_pipeline(self.image_pipeline.pipeline());
-                                pass.set_bind_group(0, bind_group, &[]);
-                                pass.draw(0..6, 0..1);
-                                self.render_stats
-                                    .draws
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.context.queue.submit([encoder.finish()]);
-        self.context
-            .device
-            .poll(wgpu_lib::PollType::wait_indefinitely())
-            .map_err(|error| RenderError::Backend(format!("wgpu poll: {error}")))?;
-        if let Some((texture, _)) = layer {
-            self.recycle_path_layer(texture, target.width, target.height);
-        }
-        Ok(())
+        scene::render_prepared(self, &prepared, target, origin_px)
     }
 }
 
@@ -2226,14 +1367,6 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu_lib::BindGroupLayoutEntr
         },
         count: None,
     }
-}
-
-/// A clip path retained for per-fragment testing.
-#[derive(Clone)]
-struct ClipDraw {
-    path: Arc<Path>,
-    transform: Matrix,
-    rule: FillRule,
 }
 
 fn path_paint(
@@ -2425,434 +1558,6 @@ fn gradient_extend_code(extend: GradientExtend) -> f32 {
     }
 }
 
-fn collect_paths(
-    prepared: &PreparedScene,
-    device_plan: Option<&crate::prepared::DevicePlan>,
-    dpi: f64,
-    origin_px: (f64, f64),
-    width: u32,
-    height: u32,
-) -> (Vec<[f32; 4]>, Vec<DrawPath>, Vec<[f32; 4]>) {
-    let scale = dpi / 25.4;
-    let mut edges = Vec::new();
-    let mut paths = Vec::new();
-    let mut gradient_stops = Vec::new();
-    let mut order = 0_u32;
-    let viewport = Viewport {
-        min_x: -1.0,
-        min_y: -1.0,
-        max_x: width as f32 + 1.0,
-        max_y: height as f32 + 1.0,
-    };
-    let mut frames = vec![PathFrame {
-        clip: None,
-        opacity: 1.0,
-    }];
-    let mut skip_depth = 0_usize;
-    for (command_index, command) in prepared.commands.iter().enumerate() {
-        if device_plan.is_some_and(|plan| !plan.is_visible(command_index)) {
-            if command.bounds().is_some() {
-                order += 1;
-            }
-            continue;
-        }
-        match command {
-            PreparedCommand::DrawKnockoutGroup { .. } | PreparedCommand::DrawTiling { .. } => {
-                continue;
-            }
-            PreparedCommand::PushLayer {
-                clip,
-                opacity,
-                blend: _,
-                isolated: _,
-                mask: _,
-            } => {
-                if skip_depth > 0 {
-                    skip_depth += 1;
-                    continue;
-                }
-                let parent = frames.last().expect("root path frame");
-                let combined_opacity = parent.opacity * opacity.clamp(0.0, 1.0);
-                if combined_opacity <= 0.0 {
-                    skip_depth = 1;
-                    continue;
-                }
-                let mut frame = PathFrame {
-                    clip: parent.clip,
-                    opacity: combined_opacity,
-                };
-                if let Some(clip) = clip {
-                    let start = u32::try_from(edges.len()).unwrap_or(u32::MAX);
-                    flatten_path(
-                        &clip.path,
-                        clip.transform,
-                        scale,
-                        origin_px,
-                        true,
-                        &mut edges,
-                    );
-                    let count = u32::try_from(edges.len()).unwrap_or(u32::MAX) - start;
-                    if count == 0
-                        || !viewport
-                            .intersects(edge_bounds(&edges[start as usize..]).unwrap_or([0.0; 4]))
-                    {
-                        skip_depth = 1;
-                        continue;
-                    }
-                    frame.clip = Some((start, count, u32::from(clip.rule == FillRule::EvenOdd)));
-                }
-                frames.push(frame);
-            }
-            PreparedCommand::PopLayer => {
-                if skip_depth > 0 {
-                    skip_depth -= 1;
-                } else if frames.len() > 1 {
-                    frames.pop();
-                }
-            }
-            PreparedCommand::FillPath {
-                path,
-                transform,
-                paint,
-                rule,
-                ..
-            } => {
-                if skip_depth > 0 {
-                    order += 1;
-                    continue;
-                }
-                let frame = frames.last().expect("root path frame");
-                let start = u32::try_from(edges.len()).unwrap_or(u32::MAX);
-                flatten_path(path, *transform, scale, origin_px, true, &mut edges);
-                let count = u32::try_from(edges.len()).unwrap_or(u32::MAX) - start;
-                if count == 0 {
-                    order += 1;
-                    continue;
-                }
-                let Some(bounds) = edge_bounds(&edges[start as usize..]) else {
-                    order += 1;
-                    continue;
-                };
-                if viewport.intersects(bounds) {
-                    let paint = path_paint(
-                        paint,
-                        *transform,
-                        scale,
-                        origin_px,
-                        frame.opacity,
-                        &mut gradient_stops,
-                    );
-                    paths.push(DrawPath {
-                        start,
-                        count,
-                        rule: u32::from(*rule == FillRule::EvenOdd),
-                        geometry: 0,
-                        paint: paint.paint,
-                        color: paint.color,
-                        width: 0.0,
-                        clip_start: frame.clip.map_or(0, |value| value.0),
-                        clip_count: frame.clip.map_or(0, |value| value.1),
-                        clip_rule: frame.clip.map_or(0, |value| value.2),
-                        end_color: paint.end_color,
-                        gradient: paint.gradient,
-                        radial_start: paint.radial_start,
-                        radial_end: paint.radial_end,
-                        ellipse: paint.ellipse,
-                        shading: paint.shading,
-                        stop_start: paint.stop_start,
-                        stop_count: paint.stop_count,
-                        bbox: bounds,
-                        order,
-                    });
-                }
-                order += 1;
-            }
-            PreparedCommand::StrokePath {
-                path,
-                transform,
-                stroke,
-                ..
-            } => {
-                if skip_depth > 0 {
-                    order += 1;
-                    continue;
-                }
-                let frame = frames.last().expect("root path frame");
-                let start = u32::try_from(edges.len()).unwrap_or(u32::MAX);
-                flatten_path(path, *transform, scale, origin_px, false, &mut edges);
-                let count = u32::try_from(edges.len()).unwrap_or(u32::MAX) - start;
-                if count == 0 {
-                    order += 1;
-                    continue;
-                }
-                let Some(bounds) = edge_bounds(&edges[start as usize..]) else {
-                    order += 1;
-                    continue;
-                };
-                let width = (stroke.style.width * scale) as f32;
-                let stroke_bounds = expand_bounds(bounds, width * 0.5);
-                if viewport.intersects(stroke_bounds) {
-                    let paint = path_paint(
-                        &stroke.paint,
-                        *transform,
-                        scale,
-                        origin_px,
-                        frame.opacity,
-                        &mut gradient_stops,
-                    );
-                    paths.push(DrawPath {
-                        start,
-                        count,
-                        rule: 0,
-                        geometry: 1,
-                        paint: paint.paint,
-                        color: paint.color,
-                        width,
-                        clip_start: frame.clip.map_or(0, |value| value.0),
-                        clip_count: frame.clip.map_or(0, |value| value.1),
-                        clip_rule: frame.clip.map_or(0, |value| value.2),
-                        end_color: paint.end_color,
-                        gradient: paint.gradient,
-                        radial_start: paint.radial_start,
-                        radial_end: paint.radial_end,
-                        ellipse: paint.ellipse,
-                        shading: paint.shading,
-                        stop_start: paint.stop_start,
-                        stop_count: paint.stop_count,
-                        bbox: stroke_bounds,
-                        order,
-                    });
-                }
-                order += 1;
-            }
-            PreparedCommand::DrawText { .. } | PreparedCommand::DrawImage { .. } => {
-                order += 1;
-            }
-        }
-    }
-    (edges, paths, gradient_stops)
-}
-
-#[derive(Clone, Copy)]
-struct PathFrame {
-    clip: Option<(u32, u32, u32)>,
-    opacity: f32,
-}
-
-/// One ordered text or image draw from the prepared scene.
-enum Decoration {
-    Text {
-        text: Box<ofdbox_folio_ir::TextElement>,
-        world: Matrix,
-        opacity: f32,
-        clip: Option<[f32; 4]>,
-        clip_path: Option<ClipDraw>,
-        _order: u32,
-    },
-    Image {
-        draw: ImageDraw,
-        clip: Option<[f32; 4]>,
-        clip_path: Option<ClipDraw>,
-        _order: u32,
-    },
-}
-
-#[derive(Clone)]
-struct DecorationFrame {
-    clip: Option<[f32; 4]>,
-    clip_path: Option<ClipDraw>,
-    opacity: f32,
-}
-
-/// Collect text and image draws from a prepared scene.
-///
-/// Paths are still collected separately and drawn first; this ordering is used to
-/// preserve the relative stacking of images and text.
-#[allow(clippy::too_many_arguments)]
-fn collect_decorations(
-    prepared: &PreparedScene,
-    device_plan: Option<&crate::prepared::DevicePlan>,
-    dpi: f64,
-    origin_px: (f64, f64),
-    width: u32,
-    height: u32,
-) -> Vec<Decoration> {
-    let viewport = Viewport {
-        min_x: -1.0,
-        min_y: -1.0,
-        max_x: width as f32 + 1.0,
-        max_y: height as f32 + 1.0,
-    };
-    let scale = dpi / 25.4;
-    let mut decorations = Vec::new();
-    let mut frames = vec![DecorationFrame {
-        clip: None,
-        clip_path: None,
-        opacity: 1.0,
-    }];
-    let mut skip_depth = 0_usize;
-    let mut order = 0_u32;
-    for (command_index, command) in prepared.commands.iter().enumerate() {
-        if device_plan.is_some_and(|plan| !plan.is_visible(command_index)) {
-            if command.bounds().is_some() {
-                order += 1;
-            }
-            continue;
-        }
-        match command {
-            PreparedCommand::DrawKnockoutGroup { .. } | PreparedCommand::DrawTiling { .. } => {
-                continue;
-            }
-            PreparedCommand::PushLayer {
-                clip,
-                opacity,
-                blend: _,
-                isolated: _,
-                mask: _,
-            } => {
-                if skip_depth > 0 {
-                    skip_depth += 1;
-                    continue;
-                }
-                let parent = frames.last().expect("root decoration frame");
-                let combined_opacity = parent.opacity * opacity.clamp(0.0, 1.0);
-                if combined_opacity <= 0.0 {
-                    skip_depth = 1;
-                    continue;
-                }
-                let mut frame = DecorationFrame {
-                    clip: parent.clip,
-                    clip_path: parent.clip_path.clone(),
-                    opacity: combined_opacity,
-                };
-                if let Some(clip) = clip {
-                    let Some((intersected, clip_path)) =
-                        prepared_clip(clip, scale, origin_px, viewport, frame.clip)
-                    else {
-                        skip_depth = 1;
-                        continue;
-                    };
-                    frame.clip = Some(intersected);
-                    frame.clip_path = Some(clip_path);
-                }
-                frames.push(frame);
-            }
-            PreparedCommand::PopLayer => {
-                if skip_depth > 0 {
-                    skip_depth -= 1;
-                } else if frames.len() > 1 {
-                    frames.pop();
-                }
-            }
-            PreparedCommand::DrawText {
-                font,
-                font_size,
-                transform,
-                run,
-                fill,
-                stroke,
-                ..
-            } => {
-                if skip_depth > 0 {
-                    order += 1;
-                    continue;
-                }
-                let frame = frames.last().expect("root decoration frame");
-                let element = ofdbox_folio_ir::TextElement {
-                    font: Arc::clone(font),
-                    font_size: *font_size,
-                    transform: *transform,
-                    run: Arc::clone(run),
-                    fill: fill.clone(),
-                    stroke: stroke.clone(),
-                };
-                decorations.push(Decoration::Text {
-                    text: Box::new(element),
-                    world: *transform,
-                    opacity: frame.opacity,
-                    clip: frame.clip,
-                    clip_path: frame.clip_path.clone(),
-                    _order: order,
-                });
-                order += 1;
-            }
-            PreparedCommand::DrawImage {
-                image,
-                rect,
-                transform,
-                alpha,
-                ..
-            } => {
-                if skip_depth > 0 {
-                    order += 1;
-                    continue;
-                }
-                let frame = frames.last().expect("root decoration frame");
-                let element = ofdbox_folio_ir::ImageElement {
-                    image: Arc::clone(image),
-                    rect: *rect,
-                    transform: *transform,
-                    alpha: *alpha,
-                };
-                if let Some(draw) = image_draw(
-                    &element,
-                    Matrix::IDENTITY,
-                    frame.opacity,
-                    frame.clip,
-                    scale,
-                    origin_px,
-                    viewport,
-                ) {
-                    decorations.push(Decoration::Image {
-                        draw,
-                        clip: frame.clip,
-                        clip_path: frame.clip_path.clone(),
-                        _order: order,
-                    });
-                }
-                order += 1;
-            }
-            PreparedCommand::FillPath { .. } | PreparedCommand::StrokePath { .. } => {
-                if skip_depth == 0 {
-                    order += 1;
-                }
-            }
-        }
-    }
-    decorations
-}
-
-fn prepared_clip(
-    clip: &PreparedClip,
-    scale: f64,
-    origin_px: (f64, f64),
-    viewport: Viewport,
-    parent: Option<[f32; 4]>,
-) -> Option<([f32; 4], ClipDraw)> {
-    let mut edges = Vec::new();
-    flatten_path(
-        &clip.path,
-        clip.transform,
-        scale,
-        origin_px,
-        true,
-        &mut edges,
-    );
-    let bounds = edge_bounds(&edges)?;
-    let intersected = intersect_bounds(parent.unwrap_or(bounds), bounds)?;
-    if !viewport.intersects(intersected) {
-        return None;
-    }
-    Some((
-        intersected,
-        ClipDraw {
-            path: Arc::clone(&clip.path),
-            transform: clip.transform,
-            rule: clip.rule,
-        },
-    ))
-}
-
 /// Paint data shared by every glyph of one text element.
 #[derive(Clone, Copy)]
 struct TextPaint {
@@ -2990,10 +1695,8 @@ fn text_stroke_style_key(
 fn emit_text_instances(
     text: &ofdbox_folio_ir::TextElement,
     world: Matrix,
-    opacity: f32,
-    clip: Option<[f32; 4]>,
-    scale: f64,
-    origin_px: (f64, f64),
+    clip_range_start: u32,
+    clip_range_count: u32,
     viewport: Viewport,
     glyph_cache: &Mutex<GlyphCache>,
     font_faces: &Mutex<HashMap<(u64, u32), Arc<CachedFace>>>,
@@ -3064,9 +1767,10 @@ fn emit_text_instances(
     if !(determinant.is_finite() && determinant > 1.0e-12) {
         return;
     }
-    // Rasterize at the size the glyph occupies on the page, including any scale
-    // in the text transform. Rotations/shears are applied by the quad axes below.
-    let em_px = text.font_size * scale * determinant.sqrt();
+    // Rasterize at the size the glyph occupies on the target, including any
+    // scale in the text transform. Rotations/shears are applied by the quad
+    // axes below.
+    let em_px = text.font_size * determinant.sqrt();
     let Some(pixel_size) = glyph_pixel_size(em_px) else {
         return;
     };
@@ -3074,145 +1778,132 @@ fn emit_text_instances(
     let fill_paint = text
         .fill
         .as_ref()
-        .and_then(|fill| text_paint(fill, world, scale, origin_px, opacity, gradient_stops));
+        .and_then(|fill| text_paint(fill, world, 1.0, (0.0, 0.0), 1.0, gradient_stops));
     let stroke_pass = text.stroke.as_ref().and_then(|stroke| {
         let (style, hash) = text_stroke_style_key(&stroke.style, units, text.font_size)?;
-        let paint = text_paint(
-            &stroke.paint,
-            world,
-            scale,
-            origin_px,
-            opacity,
-            gradient_stops,
-        )?;
+        let paint = text_paint(&stroke.paint, world, 1.0, (0.0, 0.0), 1.0, gradient_stops)?;
         Some((paint, style, hash))
     });
     if fill_paint.is_none() && stroke_pass.is_none() {
         return;
     }
-    let mut emit =
-        |paint: &TextPaint, variant: GlyphVariant, stroke_style: Option<&StrokeStyle>| {
-            for glyph in &text.run.glyphs {
-                let Ok(glyph_id) = u16::try_from(glyph.id) else {
-                    continue;
-                };
-                let key = (font_key, glyph_id);
-                let glyph_path = {
-                    let mut cache = glyph_cache
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if let Some(path) = cache.get(key) {
-                        path
-                    } else {
-                        let mut builder = GlyphPathBuilder::default();
-                        if face
-                            .outline_glyph(ttf_parser::GlyphId(glyph_id), &mut builder)
-                            .is_none()
-                            || builder.path.is_empty()
-                        {
-                            continue;
-                        }
-                        let path = Arc::new(builder.path);
-                        cache.insert(
-                            key,
-                            CachedGlyph {
-                                _font: Arc::clone(&text.font),
-                                path: Arc::clone(&path),
-                            },
-                        );
-                        path
+    let mut emit = |paint: &TextPaint,
+                    variant: GlyphVariant,
+                    stroke_style: Option<&StrokeStyle>| {
+        for glyph in &text.run.glyphs {
+            let Ok(glyph_id) = u16::try_from(glyph.id) else {
+                continue;
+            };
+            let key = (font_key, glyph_id);
+            let glyph_path = {
+                let mut cache = glyph_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(path) = cache.get(key) {
+                    path
+                } else {
+                    let mut builder = GlyphPathBuilder::default();
+                    if face
+                        .outline_glyph(ttf_parser::GlyphId(glyph_id), &mut builder)
+                        .is_none()
+                        || builder.path.is_empty()
+                    {
+                        continue;
                     }
-                };
-                let Some((packed, raster_size)) = atlas.glyph(
-                    font_key,
-                    glyph_id,
-                    pixel_size,
-                    variant,
-                    stroke_style,
-                    &glyph_path,
-                    units,
-                ) else {
-                    continue;
-                };
-                if packed.width <= 0.0 || packed.height <= 0.0 {
-                    continue;
+                    let path = Arc::new(builder.path);
+                    cache.insert(
+                        key,
+                        CachedGlyph {
+                            _font: Arc::clone(&text.font),
+                            path: Arc::clone(&path),
+                        },
+                    );
+                    path
                 }
-                let factor = scale * text.font_size / f64::from(raster_size);
-                let x_axis = (world.a * factor, world.b * factor);
-                let y_axis = (world.c * factor, world.d * factor);
-                let baseline = world.apply(Point::new(glyph.x, glyph.y));
-                let origin_x = baseline.x * scale - origin_px.0
-                    + x_axis.0 * f64::from(packed.left)
-                    + y_axis.0 * f64::from(packed.top);
-                let origin_y = baseline.y * scale - origin_px.1
-                    + x_axis.1 * f64::from(packed.left)
-                    + y_axis.1 * f64::from(packed.top);
-                let x_advance = (
-                    x_axis.0 * f64::from(packed.width),
-                    x_axis.1 * f64::from(packed.width),
-                );
-                let y_advance = (
-                    y_axis.0 * f64::from(packed.height),
-                    y_axis.1 * f64::from(packed.height),
-                );
-                let corners = [
-                    (origin_x, origin_y),
-                    (origin_x + x_advance.0, origin_y + x_advance.1),
-                    (
-                        origin_x + x_advance.0 + y_advance.0,
-                        origin_y + x_advance.1 + y_advance.1,
-                    ),
-                    (origin_x + y_advance.0, origin_y + y_advance.1),
-                ];
-                let mut min_x = f32::INFINITY;
-                let mut min_y = f32::INFINITY;
-                let mut max_x = f32::NEG_INFINITY;
-                let mut max_y = f32::NEG_INFINITY;
-                for (x, y) in corners {
-                    min_x = min_x.min(x as f32);
-                    min_y = min_y.min(y as f32);
-                    max_x = max_x.max(x as f32);
-                    max_y = max_y.max(y as f32);
-                }
-                let bounds = [min_x, min_y, max_x, max_y];
-                if !bounds.iter().all(|value| value.is_finite()) || !viewport.intersects(bounds) {
-                    continue;
-                }
-                if let Some(clip) = clip
-                    && intersect_bounds(bounds, clip).is_none()
-                {
-                    continue;
-                }
-                let instance = GlyphInstance {
-                    origin: [origin_x as f32, origin_y as f32],
-                    x_axis: [x_advance.0 as f32, x_advance.1 as f32],
-                    y_axis: [y_advance.0 as f32, y_advance.1 as f32],
-                    uv0: [packed.u0, packed.v0],
-                    uv1: [packed.u1, packed.v1],
-                    _pad: [0.0; 2],
-                    color: paint.color,
-                    gradient: paint.gradient,
-                    end_color: paint.end_color,
-                    mode: paint.mode,
-                    _pad_a: 0.0,
-                    _pad_b: 0.0,
-                    _pad_c: 0.0,
-                    clip_start: 0,
-                    clip_count: 0,
-                    clip_rule: 0,
-                    _clip_pad: 0,
-                    ellipse: paint.ellipse,
-                    radial_end: paint.radial_end,
-                    atlas_layer: packed.layer,
-                    _atlas_pad: [0; 3],
-                    shading: paint.shading,
-                    stop_start: paint.stop_start,
-                    stop_count: paint.stop_count,
-                    _gradient_pad: [0; 2],
-                };
-                instances.push(instance);
+            };
+            let Some((packed, raster_size)) = atlas.glyph(
+                font_key,
+                glyph_id,
+                pixel_size,
+                variant,
+                stroke_style,
+                &glyph_path,
+                units,
+            ) else {
+                continue;
+            };
+            if packed.width <= 0.0 || packed.height <= 0.0 {
+                continue;
             }
-        };
+            let factor = text.font_size / f64::from(raster_size);
+            let x_axis = (world.a * factor, world.b * factor);
+            let y_axis = (world.c * factor, world.d * factor);
+            let baseline = world.apply(Point::new(glyph.x, glyph.y));
+            let origin_x =
+                baseline.x + x_axis.0 * f64::from(packed.left) + y_axis.0 * f64::from(packed.top);
+            let origin_y =
+                baseline.y + x_axis.1 * f64::from(packed.left) + y_axis.1 * f64::from(packed.top);
+            let x_advance = (
+                x_axis.0 * f64::from(packed.width),
+                x_axis.1 * f64::from(packed.width),
+            );
+            let y_advance = (
+                y_axis.0 * f64::from(packed.height),
+                y_axis.1 * f64::from(packed.height),
+            );
+            let corners = [
+                (origin_x, origin_y),
+                (origin_x + x_advance.0, origin_y + x_advance.1),
+                (
+                    origin_x + x_advance.0 + y_advance.0,
+                    origin_y + x_advance.1 + y_advance.1,
+                ),
+                (origin_x + y_advance.0, origin_y + y_advance.1),
+            ];
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for (x, y) in corners {
+                min_x = min_x.min(x as f32);
+                min_y = min_y.min(y as f32);
+                max_x = max_x.max(x as f32);
+                max_y = max_y.max(y as f32);
+            }
+            let bounds = [min_x, min_y, max_x, max_y];
+            if !bounds.iter().all(|value| value.is_finite()) || !viewport.intersects(bounds) {
+                continue;
+            }
+            let instance = GlyphInstance {
+                origin: [origin_x as f32, origin_y as f32],
+                x_axis: [x_advance.0 as f32, x_advance.1 as f32],
+                y_axis: [y_advance.0 as f32, y_advance.1 as f32],
+                uv0: [packed.u0, packed.v0],
+                uv1: [packed.u1, packed.v1],
+                _pad: [0.0; 2],
+                color: paint.color,
+                gradient: paint.gradient,
+                end_color: paint.end_color,
+                mode: paint.mode,
+                _pad_a: 0.0,
+                _pad_b: 0.0,
+                _pad_c: 0.0,
+                clip_range_start,
+                clip_range_count,
+                _clip_pad: 0,
+                _clip_pad2: 0,
+                ellipse: paint.ellipse,
+                radial_end: paint.radial_end,
+                atlas_layer: packed.layer,
+                _atlas_pad: [0; 3],
+                shading: paint.shading,
+                stop_start: paint.stop_start,
+                stop_count: paint.stop_count,
+                _gradient_pad: [0; 2],
+            };
+            instances.push(instance);
+        }
+    };
     if let Some(paint) = &fill_paint {
         emit(paint, GlyphVariant::Fill, None);
     }
@@ -3233,86 +1924,6 @@ fn image_draw_tier(draw: &ImageDraw) -> u32 {
         tier *= 2;
     }
     tier
-}
-
-fn image_draw(
-    element: &ImageElement,
-    parent: Matrix,
-    opacity: f32,
-    clip: Option<[f32; 4]>,
-    scale: f64,
-    origin_px: (f64, f64),
-    viewport: Viewport,
-) -> Option<ImageDraw> {
-    let width = element
-        .rect
-        .width
-        .is_finite()
-        .then_some(element.rect.width)
-        .filter(|width| *width > 0.0)
-        .unwrap_or(f64::from(element.image.pixel_width));
-    let height = element
-        .rect
-        .height
-        .is_finite()
-        .then_some(element.rect.height)
-        .filter(|height| *height > 0.0)
-        .unwrap_or(f64::from(element.image.pixel_height));
-    if width <= 0.0 || height <= 0.0 {
-        return None;
-    }
-    let world = element.transform.then(parent);
-    let x_axis = (world.a * width * scale, world.b * width * scale);
-    let y_axis = (world.c * height * scale, world.d * height * scale);
-    let origin = (world.e * scale - origin_px.0, world.f * scale - origin_px.1);
-    let corners = [
-        (origin.0, origin.1),
-        (origin.0 + x_axis.0, origin.1 + x_axis.1),
-        (
-            origin.0 + x_axis.0 + y_axis.0,
-            origin.1 + x_axis.1 + y_axis.1,
-        ),
-        (origin.0 + y_axis.0, origin.1 + y_axis.1),
-    ];
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for (x, y) in corners {
-        min_x = min_x.min(x as f32);
-        min_y = min_y.min(y as f32);
-        max_x = max_x.max(x as f32);
-        max_y = max_y.max(y as f32);
-    }
-    let bounds = [min_x, min_y, max_x, max_y];
-    if !bounds.iter().all(|value| value.is_finite()) || !viewport.intersects(bounds) {
-        return None;
-    }
-    if let Some(clip) = clip
-        && intersect_bounds(bounds, clip).is_none()
-    {
-        return None;
-    }
-    Some(ImageDraw {
-        origin: [origin.0 as f32, origin.1 as f32],
-        x_axis: [x_axis.0 as f32, x_axis.1 as f32],
-        y_axis: [y_axis.0 as f32, y_axis.1 as f32],
-        alpha: element.alpha.clamp(0.0, 1.0) * opacity,
-        image: Arc::clone(&element.image),
-        clip_start: 0,
-        clip_count: 0,
-        clip_rule: 0,
-    })
-}
-
-fn intersect_bounds(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
-    let bounds = [
-        a[0].max(b[0]),
-        a[1].max(b[1]),
-        a[2].min(b[2]),
-        a[3].min(b[3]),
-    ];
-    (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
 }
 
 /// Visible pixel rectangle with a one-pixel bleed for antialiasing.
@@ -3495,7 +2106,7 @@ impl ttf_parser::OutlineBuilder for GlyphPathBuilder {
 
 const SHADER: &str = r#"
 struct Edge { a: vec2f, b: vec2f };
-struct PathInfo { start: u32, count: u32, rule: u32, geometry: u32, color: vec4f, width: f32, clip_start: u32, clip_count: u32, clip_rule: u32, end_color: vec4f, gradient: vec4f, bbox: vec4f, radial_start: vec4f, radial_end: vec4f, ellipse: vec4f, shading: vec4f, stop_start: u32, stop_count: u32, paint: u32, _pad: u32 };
+struct PathInfo { start: u32, count: u32, rule: u32, geometry: u32, color: vec4f, width: f32, clip_range_start: u32, clip_range_count: u32, _clip_pad: u32, end_color: vec4f, gradient: vec4f, bbox: vec4f, radial_start: vec4f, radial_end: vec4f, ellipse: vec4f, shading: vec4f, stop_start: u32, stop_count: u32, paint: u32, _pad: u32 };
 struct Params { width: u32, height: u32, count: u32, scale: f32 };
 
 @group(0) @binding(0) var<storage, read> edges: array<Edge>;
@@ -3503,6 +2114,7 @@ struct Params { width: u32, height: u32, count: u32, scale: f32 };
 @group(0) @binding(2) var<storage, read> params: Params;
 @group(0) @binding(3) var output: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(4) var<storage, read> gradient_stops: array<vec4f>;
+@group(0) @binding(5) var<storage, read> clip_ranges: array<vec4u>;
 
 fn inside_range(p: vec2f, start: u32, count: u32, rule: u32) -> bool {
     var winding: i32 = 0;
@@ -3520,6 +2132,16 @@ fn inside_range(p: vec2f, start: u32, count: u32, rule: u32) -> bool {
     }
     if (rule != 0u) { return (winding & 1) != 0; }
     return winding != 0;
+}
+
+fn inside_clips(p: vec2f, start: u32, count: u32) -> bool {
+    for (var i = 0u; i < count; i = i + 1u) {
+        let range = clip_ranges[start + i];
+        if (!inside_range(p, range.x, range.y, range.z)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn gradient_stop_offset(start: u32, index: u32) -> f32 {
@@ -3655,8 +2277,8 @@ fn inside_fill(p: vec2f, info: PathInfo) -> bool {
 }
 
 fn inside_clip(p: vec2f, info: PathInfo) -> bool {
-    if (info.clip_count == 0u) { return true; }
-    return inside_range(p, info.clip_start, info.clip_count, info.clip_rule);
+    if (info.clip_range_count == 0u) { return true; }
+    return inside_clips(p, info.clip_range_start, info.clip_range_count);
 }
 
 fn stroke_coverage(p: vec2f, info: PathInfo) -> f32 {
@@ -3707,9 +2329,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 result = vec4f(color.rgb * a + result.rgb * (1.0 - a), 1.0);
             }
         }
-    }
-    if (layer && result.a > 0.0) {
-        result = vec4f(result.rgb / result.a, result.a);
     }
     textureStore(output, vec2i(i32(id.x), i32(id.y)), result);
 }
@@ -3780,12 +2399,55 @@ mod tests {
             .expect("copy");
     }
 
-    use super::{CachedGlyph, GlyphCache, WgpuBackend, WgpuContext, WgpuTarget, collect_paths};
+    use super::{CachedGlyph, GlyphCache, WgpuBackend, WgpuContext, WgpuTarget};
     use crate::prepared::PreparedScene;
+    use crate::renderer::{CpuRenderer, RasterTarget};
     use ofdbox_folio_ir::{
-        BlendMode, Element, FillRule, GradientExtend, GradientStop, Group, LinearGradient, Matrix,
-        Paint, Path, PathElement, Point, RadialGradient, RadialShading, Rgba, Scene, Size,
+        BlendMode, Clip, Element, FillRule, GradientExtend, GradientStop, Group, LinearGradient,
+        Matrix, Paint, Path, PathElement, Point, RadialGradient, RadialShading, Rect, Rgba, Scene,
+        Size, SoftMask, SoftMaskMode, TilingElement,
     };
+
+    fn rect_path(x: f64, y: f64, width: f64, height: f64) -> std::sync::Arc<Path> {
+        let mut path = Path::new();
+        path.move_to(Point::new(x, y));
+        path.line_to(Point::new(x + width, y));
+        path.line_to(Point::new(x + width, y + height));
+        path.line_to(Point::new(x, y + height));
+        path.close();
+        std::sync::Arc::new(path)
+    }
+
+    fn square(x: f64, y: f64, width: f64, height: f64, color: Rgba) -> PathElement {
+        PathElement {
+            path: rect_path(x, y, width, height),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(color)),
+            stroke: None,
+            rule: FillRule::NonZero,
+        }
+    }
+
+    fn pixel_at(pixels: &[u8], width: u32, height: u32, x_mm: f64, y_mm: f64) -> [u8; 4] {
+        let scale = 96.0 / 25.4;
+        let x = ((x_mm * scale) as u32).min(width - 1);
+        let y = ((y_mm * scale) as u32).min(height - 1);
+        let index = ((y * width + x) * 4) as usize;
+        [
+            pixels[index],
+            pixels[index + 1],
+            pixels[index + 2],
+            pixels[index + 3],
+        ]
+    }
+
+    fn assert_gpu_path_used(backend: &WgpuBackend) {
+        let stats = backend.cache_stats_detailed();
+        assert!(
+            stats.path_runs > 0 && stats.compute_passes > 0,
+            "expected the GPU path pipeline, got {stats:?}"
+        );
+    }
 
     fn rectangle(x: f64, y: f64) -> PathElement {
         let mut path = Path::new();
@@ -3804,7 +2466,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_blend_mode_groups_via_cpu_fallback() {
+    fn renders_blend_mode_groups_on_gpu() {
         let Ok(context) = WgpuContext::new_blocking() else {
             return;
         };
@@ -3839,10 +2501,11 @@ mod tests {
             "multiply result blue: {}",
             pixels[index + 2]
         );
+        assert_gpu_path_used(&backend);
     }
 
     #[test]
-    fn renders_group_shadow_via_cpu_fallback() {
+    fn renders_group_shadow_on_gpu() {
         let Ok(context) = WgpuContext::new_blocking() else {
             return;
         };
@@ -3881,6 +2544,662 @@ mod tests {
         };
         assert_eq!(pixel(10.0, 10.0), [255, 0, 0, 255]);
         assert_eq!(pixel(17.0, 17.0), [0, 0, 0, 255]);
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn nested_clips_intersect_paths() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let outer_clip = std::sync::Arc::new(Clip {
+            path: rect_path(0.0, 0.0, 20.0, 20.0),
+            rule: FillRule::NonZero,
+        });
+        let inner_clip = std::sync::Arc::new(Clip {
+            path: rect_path(10.0, 10.0, 20.0, 20.0),
+            rule: FillRule::NonZero,
+        });
+        let inner = Group {
+            clip: Some(inner_clip),
+            children: vec![Element::Path(square(
+                0.0,
+                0.0,
+                30.0,
+                30.0,
+                Rgba::from_rgb(255, 0, 0),
+            ))],
+            ..Group::default()
+        };
+        let outer = Group {
+            clip: Some(outer_clip),
+            children: vec![Element::Group(inner)],
+            ..Group::default()
+        };
+        let scene = Scene {
+            size: Size::new(30.0, 30.0),
+            root: Group {
+                children: vec![Element::Group(outer)],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = target.width();
+        let height = target.height();
+        let inside = pixel_at(&pixels, width, height, 15.0, 15.0);
+        assert!(inside[0] > 200 && inside[1] < 40, "inside: {inside:?}");
+        for (x, y) in [(5.0, 5.0), (15.0, 5.0), (5.0, 15.0), (25.0, 25.0)] {
+            let outside = pixel_at(&pixels, width, height, x, y);
+            assert!(
+                outside[0] > 200 && outside[1] > 200,
+                "outside at {x},{y}: {outside:?}"
+            );
+        }
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn group_opacity_composites_overlapping_children_together() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    opacity: 0.5,
+                    children: vec![
+                        Element::Path(square(0.0, 0.0, 10.0, 10.0, Rgba::from_rgb(255, 0, 0))),
+                        Element::Path(square(5.0, 5.0, 10.0, 10.0, Rgba::from_rgb(255, 0, 0))),
+                    ],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = target.width();
+        let height = target.height();
+        let single = pixel_at(&pixels, width, height, 2.0, 2.0);
+        let overlap = pixel_at(&pixels, width, height, 7.0, 7.0);
+        for pixel in [single, overlap] {
+            assert!(pixel[0] > 245, "red: {pixel:?}");
+            assert!((115..=140).contains(&pixel[1]), "green: {pixel:?}");
+            assert!((115..=140).contains(&pixel[2]), "blue: {pixel:?}");
+            assert_eq!(pixel[3], 255);
+        }
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn supports_soft_masks_and_transfer_tables_on_gpu() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let make_mask = |mode: SoftMaskMode, transfer: Option<Vec<u8>>| {
+            let mask_paint = match mode {
+                SoftMaskMode::Alpha => Rgba::new(255, 255, 255, 128),
+                SoftMaskMode::Luminosity => Rgba::new(128, 128, 128, 255),
+            };
+            std::sync::Arc::new(SoftMask {
+                group: std::sync::Arc::new(Group {
+                    children: vec![Element::Path(square(0.0, 0.0, 10.0, 10.0, mask_paint))],
+                    ..Group::default()
+                }),
+                mode,
+                backdrop: None,
+                transfer,
+            })
+        };
+        let build = |x: f64, mode: SoftMaskMode, transfer: Option<Vec<u8>>| {
+            Element::Group(Group {
+                transform: Matrix::translate(x, 0.0),
+                mask: Some(make_mask(mode, transfer)),
+                children: vec![Element::Path(square(
+                    0.0,
+                    0.0,
+                    10.0,
+                    10.0,
+                    Rgba::from_rgb(255, 0, 0),
+                ))],
+                ..Group::default()
+            })
+        };
+        let build_with_backdrop = || {
+            Element::Group(Group {
+                transform: Matrix::translate(60.0, 0.0),
+                mask: Some(std::sync::Arc::new(SoftMask {
+                    group: std::sync::Arc::new(Group::default()),
+                    mode: SoftMaskMode::Luminosity,
+                    backdrop: Some(Rgba::new(255, 255, 255, 255)),
+                    transfer: None,
+                })),
+                children: vec![Element::Path(square(
+                    0.0,
+                    0.0,
+                    10.0,
+                    10.0,
+                    Rgba::from_rgb(255, 0, 0),
+                ))],
+                ..Group::default()
+            })
+        };
+        let scene = Scene {
+            size: Size::new(80.0, 20.0),
+            root: Group {
+                children: vec![
+                    build(0.0, SoftMaskMode::Luminosity, None),
+                    build(20.0, SoftMaskMode::Alpha, None),
+                    build(40.0, SoftMaskMode::Luminosity, Some(vec![0; 256])),
+                    build_with_backdrop(),
+                ],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = target.width();
+        let height = target.height();
+        for x in [5.0, 25.0] {
+            let pixel = pixel_at(&pixels, width, height, x, 5.0);
+            assert!(pixel[0] > 245, "masked red: {pixel:?}");
+            assert!((115..=140).contains(&pixel[1]), "masked green: {pixel:?}");
+            assert!((115..=140).contains(&pixel[2]), "masked blue: {pixel:?}");
+        }
+        let hidden = pixel_at(&pixels, width, height, 45.0, 5.0);
+        assert!(
+            hidden[0] > 245 && hidden[1] > 245 && hidden[2] > 245,
+            "hidden: {hidden:?}"
+        );
+        let backdrop = pixel_at(&pixels, width, height, 65.0, 5.0);
+        assert!(
+            backdrop[0] > 245 && backdrop[1] < 20 && backdrop[2] < 20,
+            "backdrop: {backdrop:?}"
+        );
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn transparent_target_preserves_straight_alpha() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            root: Group {
+                children: vec![Element::Path(square(
+                    0.0,
+                    0.0,
+                    10.0,
+                    10.0,
+                    Rgba::new(255, 0, 0, 128),
+                ))],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0)
+            .expect("target")
+            .with_transparent_background();
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let pixel = pixel_at(&pixels, target.width(), target.height(), 5.0, 5.0);
+        assert!(pixel[0] >= 253, "red: {pixel:?}");
+        assert!(pixel[1] <= 2 && pixel[2] <= 2, "green/blue: {pixel:?}");
+        assert!((126..=130).contains(&pixel[3]), "alpha: {pixel:?}");
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn draws_tiling_patterns_on_gpu() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let tiling = TilingElement {
+            children: vec![Element::Path(square(
+                0.0,
+                0.0,
+                5.0,
+                5.0,
+                Rgba::from_rgb(255, 0, 0),
+            ))],
+            transform: Matrix::IDENTITY,
+            bbox: Some(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            bbox_clip: Some(std::sync::Arc::new(Clip {
+                path: rect_path(0.0, 0.0, 5.0, 5.0),
+                rule: FillRule::NonZero,
+            })),
+            cell_width: 5.0,
+            cell_height: 5.0,
+            tiling_type: 1,
+            isolated: false,
+            paint_bounds: Some(Rect::new(0.0, 0.0, 15.0, 15.0)),
+            scene_size: Size::new(15.0, 15.0),
+        };
+        let scene = Scene {
+            size: Size::new(15.0, 15.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    tiling: Some(std::sync::Arc::new(tiling)),
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = target.width();
+        let height = target.height();
+        for (x, y) in [(2.5, 2.5), (7.5, 2.5), (2.5, 7.5), (12.5, 12.5)] {
+            let pixel = pixel_at(&pixels, width, height, x, y);
+            assert!(pixel[0] > 200 && pixel[1] < 40, "tile {x},{y}: {pixel:?}");
+        }
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn draws_knockout_groups_on_gpu() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    knockout: true,
+                    children: vec![
+                        Element::Path(square(0.0, 0.0, 10.0, 10.0, Rgba::from_rgb(255, 0, 0))),
+                        Element::Path(square(5.0, 5.0, 10.0, 10.0, Rgba::new(0, 0, 255, 128))),
+                    ],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = target.width();
+        let height = target.height();
+        let knockout = pixel_at(&pixels, width, height, 7.0, 7.0);
+        assert!(
+            knockout[0] > 100 && knockout[0] < 160,
+            "knockout red: {knockout:?}"
+        );
+        assert!(
+            knockout[1] > 100 && knockout[1] < 160,
+            "knockout green: {knockout:?}"
+        );
+        assert!(knockout[2] > 240, "knockout blue: {knockout:?}");
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn draws_image_shadow_on_gpu() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer
+                .write_image_data(&[255, 0, 0, 255])
+                .expect("png data");
+        }
+        let image = std::sync::Arc::new(ofdbox_folio_ir::ImageAsset::new(
+            ofdbox_folio_ir::ImageFormat::Png,
+            std::sync::Arc::from(encoded.into_boxed_slice()),
+            1,
+            1,
+        ));
+        let scene = Scene {
+            size: Size::new(25.0, 25.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::from_rgb(0, 0, 0),
+                        offset: (5.0, 5.0),
+                        blur: 0.0,
+                    }),
+                    children: vec![Element::Image(ofdbox_folio_ir::ImageElement {
+                        image,
+                        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                        transform: Matrix::translate(5.0, 5.0),
+                        alpha: 1.0,
+                    })],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = target.width();
+        let height = target.height();
+        let solid = pixel_at(&pixels, width, height, 10.0, 10.0);
+        let shadow = pixel_at(&pixels, width, height, 17.0, 17.0);
+        assert!(solid[0] > 200 && solid[1] < 40, "solid image: {solid:?}");
+        assert!(
+            shadow[0] < 40 && shadow[1] < 40 && shadow[2] < 40,
+            "shadow: {shadow:?}"
+        );
+        let stats = backend.cache_stats_detailed();
+        assert!(
+            stats.decor_runs > 0,
+            "expected GPU image draws, got {stats:?}"
+        );
+    }
+
+    #[test]
+    fn blend_modes_match_cpu() {
+        let modes = [
+            BlendMode::Normal,
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Overlay,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+            BlendMode::ColorDodge,
+            BlendMode::ColorBurn,
+            BlendMode::HardLight,
+            BlendMode::SoftLight,
+            BlendMode::Difference,
+            BlendMode::Exclusion,
+            BlendMode::Hue,
+            BlendMode::Saturation,
+            BlendMode::Color,
+            BlendMode::Luminosity,
+        ];
+        for mode in modes {
+            let scene = Scene {
+                size: Size::new(10.0, 10.0),
+                root: Group {
+                    children: vec![
+                        Element::Path(square(0.0, 0.0, 10.0, 10.0, Rgba::from_rgb(30, 120, 220))),
+                        Element::Group(Group {
+                            blend: mode,
+                            children: vec![Element::Path(square(
+                                0.0,
+                                0.0,
+                                10.0,
+                                10.0,
+                                Rgba::from_rgb(210, 60, 40),
+                            ))],
+                            ..Group::default()
+                        }),
+                    ],
+                    ..Group::default()
+                },
+                diagnostics: Vec::new(),
+            };
+            let Ok(context) = WgpuContext::new_blocking() else {
+                return;
+            };
+            let backend = WgpuBackend::new(context).expect("backend");
+            let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+            backend.render_to_target(&scene, &target).expect("render");
+            let pixels = target.read_rgba(backend.context()).expect("read");
+            let gpu = pixel_at(&pixels, target.width(), target.height(), 5.0, 5.0);
+            let mut cpu_target = RasterTarget::from_size(scene.size, 96.0).expect("cpu target");
+            CpuRenderer::new(crate::RenderOptions::default())
+                .render_scene(&scene, &mut cpu_target)
+                .expect("cpu render");
+            let cpu = pixel_at(
+                cpu_target.data(),
+                u32::from(cpu_target.width()),
+                u32::from(cpu_target.height()),
+                5.0,
+                5.0,
+            );
+            for channel in 0..3 {
+                assert!(
+                    i32::from(gpu[channel]).abs_diff(i32::from(cpu[channel])) <= 16,
+                    "mode {mode:?} channel {channel}: gpu {gpu:?}, cpu {cpu:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_clips_restrict_text_and_images() {
+        let Ok(font_data) = std::fs::read("C:/Windows/Fonts/arial.ttf") else {
+            return;
+        };
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer
+                .write_image_data(&[255, 0, 0, 255])
+                .expect("png data");
+        }
+        let image = std::sync::Arc::new(ofdbox_folio_ir::ImageAsset::new(
+            ofdbox_folio_ir::ImageFormat::Png,
+            std::sync::Arc::from(encoded.into_boxed_slice()),
+            1,
+            1,
+        ));
+        let font = std::sync::Arc::new(ofdbox_folio_ir::FontAsset::new(
+            std::sync::Arc::from(font_data.into_boxed_slice()),
+            0,
+        ));
+        let image_group = Group {
+            clip: Some(std::sync::Arc::new(Clip {
+                path: rect_path(0.0, 0.0, 20.0, 20.0),
+                rule: FillRule::NonZero,
+            })),
+            children: vec![Element::Group(Group {
+                clip: Some(std::sync::Arc::new(Clip {
+                    path: rect_path(5.0, 5.0, 10.0, 10.0),
+                    rule: FillRule::NonZero,
+                })),
+                children: vec![Element::Image(ofdbox_folio_ir::ImageElement {
+                    image,
+                    rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                    transform: Matrix::IDENTITY,
+                    alpha: 1.0,
+                })],
+                ..Group::default()
+            })],
+            ..Group::default()
+        };
+        let text_group = Group {
+            clip: Some(std::sync::Arc::new(Clip {
+                path: rect_path(25.0, 0.0, 20.0, 30.0),
+                rule: FillRule::NonZero,
+            })),
+            children: vec![Element::Group(Group {
+                clip: Some(std::sync::Arc::new(Clip {
+                    path: rect_path(35.0, 0.0, 10.0, 30.0),
+                    rule: FillRule::NonZero,
+                })),
+                children: vec![text_element(&font, 'A', 30.0, 20.0)],
+                ..Group::default()
+            })],
+            ..Group::default()
+        };
+        let scene = Scene {
+            size: Size::new(50.0, 30.0),
+            root: Group {
+                children: vec![Element::Group(image_group), Element::Group(text_group)],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = target.width();
+        let height = target.height();
+        let inside_image = pixel_at(&pixels, width, height, 10.0, 10.0);
+        assert!(inside_image[0] > 200 && inside_image[1] < 40);
+        for (x, y) in [(2.0, 10.0), (18.0, 10.0), (10.0, 2.0), (10.0, 18.0)] {
+            let outside = pixel_at(&pixels, width, height, x, y);
+            assert!(
+                outside[0] > 200 && outside[1] > 200 && outside[2] > 200,
+                "image clip at {x},{y}: {outside:?}"
+            );
+        }
+        let px_per_mm: f64 = 96.0 / 25.4;
+        let left = ((35.0 * px_per_mm).floor() as u32).saturating_sub(1);
+        let right = ((45.0 * px_per_mm).ceil() as u32).min(width);
+        let top = 0;
+        let bottom = ((30.0 * px_per_mm).ceil() as u32).min(height);
+        let mut dark_inside = 0;
+        for y in top..bottom {
+            for x in left..right {
+                let index = ((y * width + x) * 4) as usize;
+                if pixels[index] < 128 {
+                    dark_inside += 1;
+                }
+            }
+        }
+        let mut dark_left = 0;
+        for y in 0..bottom {
+            for x in ((25.0 * px_per_mm) as u32)..left.saturating_sub(1) {
+                let index = ((y * width + x) * 4) as usize;
+                if pixels[index] < 200 {
+                    dark_left += 1;
+                }
+            }
+        }
+        assert_eq!(dark_left, 0, "text escaped the left nested clip");
+        assert!(
+            dark_inside > 5,
+            "expected clipped glyph ink, got {dark_inside}"
+        );
+        for y in top..bottom {
+            for x in left..width {
+                let index = ((y * width + x) * 4) as usize;
+                if x > right {
+                    assert!(
+                        pixels[index] > 200 && pixels[index + 1] > 200 && pixels[index + 2] > 200,
+                        "text escaped clip at ({x}, {y})"
+                    );
+                }
+            }
+        }
+        let stats = backend.cache_stats_detailed();
+        assert!(
+            stats.decor_runs > 0,
+            "expected GPU image/text draws, got {stats:?}"
+        );
+    }
+
+    #[test]
+    fn blurs_group_shadows_on_gpu() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let scene = Scene {
+            size: Size::new(30.0, 30.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::new(0, 0, 0, 255),
+                        offset: (0.0, 0.0),
+                        blur: 1.5,
+                    }),
+                    children: vec![Element::Path(square(
+                        10.0,
+                        10.0,
+                        10.0,
+                        10.0,
+                        Rgba::from_rgb(255, 0, 0),
+                    ))],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let width = target.width();
+        let height = target.height();
+        let solid = pixel_at(&pixels, width, height, 15.0, 15.0);
+        assert!(solid[0] > 200 && solid[1] < 40, "solid: {solid:?}");
+        let blurred = pixel_at(&pixels, width, height, 9.5, 15.0);
+        assert!(
+            blurred[0] < 245 && blurred[0] == blurred[1] && blurred[1] == blurred[2],
+            "blurred shadow: {blurred:?}"
+        );
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn draws_text_shadow_on_gpu() {
+        let Ok(font_data) = std::fs::read("C:/Windows/Fonts/arial.ttf") else {
+            return;
+        };
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let font = std::sync::Arc::new(ofdbox_folio_ir::FontAsset::new(
+            std::sync::Arc::from(font_data.into_boxed_slice()),
+            0,
+        ));
+        let scene = Scene {
+            size: Size::new(40.0, 40.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::from_rgb(0, 0, 255),
+                        offset: (5.0, 5.0),
+                        blur: 0.0,
+                    }),
+                    children: vec![text_element(&font, 'A', 5.0, 20.0)],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let blue = pixels
+            .chunks(4)
+            .filter(|pixel| pixel[2] > 150 && pixel[0] < 80 && pixel[1] < 80)
+            .count();
+        assert!(blue > 5, "expected blue text shadow pixels, got {blue}");
+        let stats = backend.cache_stats_detailed();
+        assert!(
+            stats.decor_runs > 0,
+            "expected GPU text shadow draws, got {stats:?}"
+        );
     }
 
     #[test]
@@ -3897,8 +3216,12 @@ mod tests {
             diagnostics: Vec::new(),
         };
         let prepared = PreparedScene::from_scene(&scene);
-        let (_, paths, _) = collect_paths(&prepared, None, 96.0, (0.0, 0.0), 100, 100);
-        assert_eq!(paths.len(), 1, "the right-hand path is outside the tile");
+        let plan = super::scene::FramePlan::build(&prepared.commands, 100, 100, 96.0, (0.0, 0.0));
+        assert_eq!(
+            plan.paths.len(),
+            1,
+            "the right-hand path is outside the tile"
+        );
     }
 
     #[test]

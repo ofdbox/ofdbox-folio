@@ -932,11 +932,11 @@ pub(crate) struct GlyphInstance {
     pub _pad_a: f32,
     pub _pad_b: f32,
     pub _pad_c: f32,
-    /// Clip edge range and fill rule; clip_count == 0 means unclipped.
-    pub clip_start: u32,
-    pub clip_count: u32,
-    pub clip_rule: u32,
+    /// Clip range-list entries; clip_range_count == 0 means unclipped.
+    pub clip_range_start: u32,
+    pub clip_range_count: u32,
     pub _clip_pad: u32,
+    pub _clip_pad2: u32,
     /// 2x2 inverse transform from page pixels to gradient space.
     pub ellipse: [f32; 4],
     /// End center/radius for two-point radial gradients.
@@ -972,10 +972,10 @@ impl GlyphInstance {
             out.extend_from_slice(&value.to_ne_bytes());
         }
         for value in [
-            self.clip_start,
-            self.clip_count,
-            self.clip_rule,
+            self.clip_range_start,
+            self.clip_range_count,
             self._clip_pad,
+            self._clip_pad2,
         ] {
             out.extend_from_slice(&value.to_ne_bytes());
         }

@@ -79,6 +79,16 @@ impl TextPipeline {
                     },
                     count: None,
                 },
+                wgpu_lib::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu_lib::ShaderStages::FRAGMENT,
+                    ty: wgpu_lib::BindingType::Buffer {
+                        ty: wgpu_lib::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         #[cfg(feature = "wgpu30")]
@@ -150,10 +160,10 @@ struct Instance {
     _pad_a: f32,
     _pad_b: f32,
     _pad_c: f32,
-    clip_start: u32,
-    clip_count: u32,
-    clip_rule: u32,
+    clip_range_start: u32,
+    clip_range_count: u32,
     _clip_pad: u32,
+    _clip_pad2: u32,
     ellipse: vec4f,
     radial_end: vec4f,
     atlas_layer: u32,
@@ -175,15 +185,14 @@ struct VOut {
     @location(3) end_color: vec4f,
     @location(4) gradient: vec4f,
     @location(5) mode: f32,
-    @location(6) @interpolate(flat) clip_start: u32,
-    @location(7) @interpolate(flat) clip_count: u32,
-    @location(8) @interpolate(flat) clip_rule: u32,
-    @location(9) ellipse: vec4f,
-    @location(10) radial_end: vec4f,
-    @location(11) @interpolate(flat) atlas_layer: u32,
-    @location(12) shading: vec4f,
-    @location(13) @interpolate(flat) stop_start: u32,
-    @location(14) @interpolate(flat) stop_count: u32,
+    @location(6) @interpolate(flat) clip_range_start: u32,
+    @location(7) @interpolate(flat) clip_range_count: u32,
+    @location(8) ellipse: vec4f,
+    @location(9) radial_end: vec4f,
+    @location(10) @interpolate(flat) atlas_layer: u32,
+    @location(11) shading: vec4f,
+    @location(12) @interpolate(flat) stop_start: u32,
+    @location(13) @interpolate(flat) stop_count: u32,
 };
 
 @group(0) @binding(0) var<storage, read> instances: array<Instance>;
@@ -192,6 +201,7 @@ struct VOut {
 @group(0) @binding(3) var<uniform> params: Params;
 @group(0) @binding(4) var<storage, read> clip_edges: array<vec4f>;
 @group(0) @binding(5) var<storage, read> gradient_stops: array<vec4f>;
+@group(0) @binding(6) var<storage, read> clip_ranges: array<vec4u>;
 
 fn inside_range(p: vec2f, start: u32, count: u32, rule: u32) -> bool {
     var winding: i32 = 0;
@@ -209,6 +219,16 @@ fn inside_range(p: vec2f, start: u32, count: u32, rule: u32) -> bool {
     }
     if (rule != 0u) { return (winding & 1) != 0; }
     return winding != 0;
+}
+
+fn inside_clips(p: vec2f, start: u32, count: u32) -> bool {
+    for (var i = 0u; i < count; i = i + 1u) {
+        let range = clip_ranges[start + i];
+        if (!inside_range(p, range.x, range.y, range.z)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn gradient_stop_offset(start: u32, index: u32) -> f32 {
@@ -336,9 +356,8 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     out.end_color = instance.end_color;
     out.gradient = instance.gradient;
     out.mode = instance.mode;
-    out.clip_start = instance.clip_start;
-    out.clip_count = instance.clip_count;
-    out.clip_rule = instance.clip_rule;
+    out.clip_range_start = instance.clip_range_start;
+    out.clip_range_count = instance.clip_range_count;
     out.ellipse = instance.ellipse;
     out.radial_end = instance.radial_end;
     out.atlas_layer = instance.atlas_layer;
@@ -354,7 +373,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
     if (coverage <= 0.0) {
         discard;
     }
-    if (in.clip_count > 0u && !inside_range(in.page, in.clip_start, in.clip_count, in.clip_rule)) {
+    if (in.clip_range_count > 0u && !inside_clips(in.page, in.clip_range_start, in.clip_range_count)) {
         discard;
     }
     var color = in.color;

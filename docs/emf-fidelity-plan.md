@@ -322,10 +322,9 @@ Do not prioritize these ahead of P0 or P1:
 - tiny-skia outer-shadow support (path, stroke, text and image shadows now
   render in the tiny-skia backend; blur is approximated with a 3x3 weighted
   spread rather than the CPU backend's Gaussian layer filter);
-- GPU-only visual differences that the CPU renderer already paints correctly
-  (shadows, non-normal blend modes, isolated layers, soft masks, knockout
-  groups and tiling route through the CPU fallback; a GPU shadow-fallback
-  regression test now covers the shadow path);
+- GPU/CPU visual parity, now covered by GPU compositing and regression tests for
+  shadows, blend modes, isolated layers, soft masks, knockout groups, tiling and
+  nested clips;
 - rare legacy/WMF records and advanced StringFormat decoration flags (WMF
   `TextOut`/`ExtTextOut` with glyph-source recovery, `Arc`/`Pie`/`Chord` are
   now drawn; DrawString clipping now separates `NoClip`/`FitBlackBox` from
