@@ -318,6 +318,15 @@ pub enum RenderCommand {
         /// Shadow to draw beneath the glyphs.
         shadow: Option<ShadowPaint>,
     },
+    /// Draw a group whose children cast one shared drop shadow.
+    ShadowGroup {
+        /// Shadow parameters in page space.
+        shadow: ShadowPaint,
+        /// Group commands rendered once as the shadow silhouette and once normally.
+        children: Vec<RenderCommand>,
+        /// Page-space bounds including the shadow offset and blur.
+        bounds: Rect,
+    },
 }
 
 /// A page-sized, backend-neutral command list.
@@ -426,7 +435,8 @@ impl RenderCommand {
             Self::FillPath { bounds, .. }
             | Self::StrokePath { bounds, .. }
             | Self::DrawImage { bounds, .. }
-            | Self::DrawText { bounds, .. } => Some(*bounds),
+            | Self::DrawText { bounds, .. }
+            | Self::ShadowGroup { bounds, .. } => Some(*bounds),
             Self::DrawKnockoutGroup { children, .. } => children
                 .iter()
                 .filter_map(|child| commands_bounds(child))
@@ -442,105 +452,115 @@ pub(crate) fn coverage_commands(commands: &[RenderCommand]) -> Vec<RenderCommand
     let white = Paint::Color(Rgba::WHITE);
     commands
         .iter()
-        .map(|command| match command {
-            RenderCommand::PushLayer { clip, mask, .. } => RenderCommand::PushLayer {
-                clip: clip.clone(),
-                opacity: 1.0,
-                blend: BlendMode::Normal,
-                isolated: true,
-                mask: mask.clone(),
-            },
-            RenderCommand::PopLayer => RenderCommand::PopLayer,
-            RenderCommand::DrawKnockoutGroup {
-                clip,
-                mask,
-                children,
-                ..
-            } => RenderCommand::DrawKnockoutGroup {
-                clip: clip.clone(),
-                opacity: 1.0,
-                blend: BlendMode::Normal,
-                isolated: true,
-                mask: mask.clone(),
-                children: children
-                    .iter()
-                    .map(|child| coverage_commands(child))
-                    .collect(),
-            },
-            RenderCommand::DrawTiling { tiling } => RenderCommand::DrawTiling {
-                tiling: Arc::new(RenderTiling {
-                    commands: coverage_commands(&tiling.commands),
-                    ..tiling.as_ref().clone()
-                }),
-            },
-            RenderCommand::FillPath {
-                path,
-                transform,
-                rule,
-                bounds,
-                ..
-            } => RenderCommand::FillPath {
-                path: Arc::clone(path),
-                transform: *transform,
-                paint: white.clone(),
-                rule: *rule,
-                bounds: *bounds,
-                shadow: None,
-            },
-            RenderCommand::StrokePath {
-                path,
-                transform,
-                stroke,
-                bounds,
-                ..
-            } => RenderCommand::StrokePath {
-                path: Arc::clone(path),
-                transform: *transform,
-                stroke: StrokePaint {
-                    paint: white.clone(),
-                    style: stroke.style.clone(),
-                },
-                bounds: *bounds,
-                shadow: None,
-            },
-            RenderCommand::DrawImage {
-                image,
-                rect,
-                transform,
-                bounds,
-                ..
-            } => RenderCommand::DrawImage {
-                image: Arc::clone(image),
-                rect: *rect,
-                transform: *transform,
-                alpha: 1.0,
-                bounds: *bounds,
-                shadow: None,
-            },
-            RenderCommand::DrawText {
-                font,
-                font_size,
-                transform,
-                run,
-                fill,
-                stroke,
-                bounds,
-                ..
-            } => RenderCommand::DrawText {
-                font: Arc::clone(font),
-                font_size: *font_size,
-                transform: *transform,
-                run: Arc::clone(run),
-                fill: fill.as_ref().map(|_| white.clone()),
-                stroke: stroke.as_ref().map(|stroke| StrokePaint {
-                    paint: white.clone(),
-                    style: stroke.style.clone(),
-                }),
-                bounds: *bounds,
-                shadow: None,
-            },
+        .flat_map(|command| match command {
+            RenderCommand::ShadowGroup { children, .. } => coverage_commands(children),
+            other => vec![coverage_single(other, &white)],
         })
         .collect()
+}
+
+fn coverage_single(command: &RenderCommand, white: &Paint) -> RenderCommand {
+    match command {
+        RenderCommand::ShadowGroup { .. } => {
+            unreachable!("shadow groups are flattened before coverage conversion")
+        }
+        RenderCommand::PushLayer { clip, mask, .. } => RenderCommand::PushLayer {
+            clip: clip.clone(),
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            isolated: true,
+            mask: mask.clone(),
+        },
+        RenderCommand::PopLayer => RenderCommand::PopLayer,
+        RenderCommand::DrawKnockoutGroup {
+            clip,
+            mask,
+            children,
+            ..
+        } => RenderCommand::DrawKnockoutGroup {
+            clip: clip.clone(),
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            isolated: true,
+            mask: mask.clone(),
+            children: children
+                .iter()
+                .map(|child| coverage_commands(child))
+                .collect(),
+        },
+        RenderCommand::DrawTiling { tiling } => RenderCommand::DrawTiling {
+            tiling: Arc::new(RenderTiling {
+                commands: coverage_commands(&tiling.commands),
+                ..tiling.as_ref().clone()
+            }),
+        },
+        RenderCommand::FillPath {
+            path,
+            transform,
+            rule,
+            bounds,
+            ..
+        } => RenderCommand::FillPath {
+            path: Arc::clone(path),
+            transform: *transform,
+            paint: (*white).clone(),
+            rule: *rule,
+            bounds: *bounds,
+            shadow: None,
+        },
+        RenderCommand::StrokePath {
+            path,
+            transform,
+            stroke,
+            bounds,
+            ..
+        } => RenderCommand::StrokePath {
+            path: Arc::clone(path),
+            transform: *transform,
+            stroke: StrokePaint {
+                paint: (*white).clone(),
+                style: stroke.style.clone(),
+            },
+            bounds: *bounds,
+            shadow: None,
+        },
+        RenderCommand::DrawImage {
+            image,
+            rect,
+            transform,
+            bounds,
+            ..
+        } => RenderCommand::DrawImage {
+            image: Arc::clone(image),
+            rect: *rect,
+            transform: *transform,
+            alpha: 1.0,
+            bounds: *bounds,
+            shadow: None,
+        },
+        RenderCommand::DrawText {
+            font,
+            font_size,
+            transform,
+            run,
+            fill,
+            stroke,
+            bounds,
+            ..
+        } => RenderCommand::DrawText {
+            font: Arc::clone(font),
+            font_size: *font_size,
+            transform: *transform,
+            run: Arc::clone(run),
+            fill: fill.as_ref().map(|_| (*white).clone()),
+            stroke: stroke.as_ref().map(|stroke| StrokePaint {
+                paint: (*white).clone(),
+                style: stroke.style.clone(),
+            }),
+            bounds: *bounds,
+            shadow: None,
+        },
+    }
 }
 
 /// Whether a page-space rectangle intersects a device-space target.
@@ -1000,9 +1020,9 @@ fn tiling_bounds(tiling: &TilingElement) -> Option<Rect> {
 fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) {
     let transform = group.transform.then(parent);
     if let Some(shadow) = &group.shadow {
-        // The shadow of a group is the silhouette of everything the group paints,
-        // so the group's commands are emitted twice: once wearing the shadow and
-        // once as themselves.
+        // The shadow of a group is the union of everything the group paints.
+        // Keep the group commands as one shadowed unit so backends render one
+        // silhouette instead of darkening overlaps child by child.
         let mut inner = Vec::new();
         walk_group_body(group, transform, &mut inner);
         let scale = (transform.a * transform.d - transform.b * transform.c)
@@ -1016,12 +1036,24 @@ fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) 
             ),
             blur: shadow.blur * scale,
         };
-        let start = commands.len();
-        commands.extend(inner.iter().cloned());
-        for command in &mut commands[start..] {
-            command.add_shadow(paint);
+        if let Some(children_bounds) = commands_bounds(&inner) {
+            let blur = 3.0 * paint.blur;
+            let pad_x = paint.offset.0.abs() + blur;
+            let pad_y = paint.offset.1.abs() + blur;
+            let bounds = Rect::new(
+                children_bounds.x - pad_x,
+                children_bounds.y - pad_y,
+                children_bounds.width + 2.0 * pad_x,
+                children_bounds.height + 2.0 * pad_y,
+            );
+            commands.push(RenderCommand::ShadowGroup {
+                shadow: paint,
+                children: inner,
+                bounds,
+            });
+        } else {
+            commands.append(&mut inner);
         }
-        commands.append(&mut inner);
         return;
     }
     walk_group_body(group, transform, commands);
@@ -1176,45 +1208,7 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
     }
 }
 
-impl RenderCommand {
-    /// Wears a shadow: the command keeps its content but gets the drop shadow
-    /// drawn beneath it, and its bounds grow so the blur is not culled.
-    fn add_shadow(&mut self, shadow: ShadowPaint) {
-        let blur = 3.0 * shadow.blur;
-        let (pad_x, pad_y) = (shadow.offset.0.abs() + blur, shadow.offset.1.abs() + blur);
-        match self {
-            Self::FillPath {
-                shadow: slot,
-                bounds,
-                ..
-            }
-            | Self::StrokePath {
-                shadow: slot,
-                bounds,
-                ..
-            }
-            | Self::DrawImage {
-                shadow: slot,
-                bounds,
-                ..
-            }
-            | Self::DrawText {
-                shadow: slot,
-                bounds,
-                ..
-            } => {
-                *slot = Some(shadow);
-                *bounds = Rect::new(
-                    bounds.x - pad_x,
-                    bounds.y - pad_y,
-                    bounds.width + 2.0 * pad_x,
-                    bounds.height + 2.0 * pad_y,
-                );
-            }
-            _ => {}
-        }
-    }
-}
+impl RenderCommand {}
 
 pub(crate) fn scene_fingerprint(scene: &Scene) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1701,6 +1695,28 @@ mod tests {
         }));
         let snapshot = PageSnapshot::from_page(page);
         assert_eq!(snapshot.plan.commands.len(), 2);
+    }
+
+    #[test]
+    fn group_shadow_emits_one_shared_silhouette_command() {
+        let plan = RenderPlan::from_scene(&scene(vec![Element::Group(Group {
+            shadow: Some(ofdbox_folio_ir::Shadow {
+                color: ofdbox_folio_ir::Rgba::new(0, 0, 0, 128),
+                offset: (2.0, 3.0),
+                blur: 1.0,
+            }),
+            children: vec![path_element(0.0), path_element(5.0)],
+            ..Group::default()
+        })]));
+        assert_eq!(plan.commands.len(), 1);
+        let RenderCommand::ShadowGroup {
+            shadow, children, ..
+        } = &plan.commands[0]
+        else {
+            panic!("group shadow should be planned as one ShadowGroup command");
+        };
+        assert_eq!(shadow.color.a, 128);
+        assert_eq!(children.len(), 2);
     }
 
     #[test]

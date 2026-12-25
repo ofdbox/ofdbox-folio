@@ -599,6 +599,7 @@ const BLUR_SHADER: &str = r#"
 struct BlurParams {
     info: vec4f,
     dir_size: vec4f,
+    color: vec4f,
 };
 @group(0) @binding(0) var<uniform> params: BlurParams;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
@@ -632,7 +633,12 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         total = total + weight;
         if (sample_pixel.x >= 0 && sample_pixel.y >= 0 &&
             sample_pixel.x < dimensions.x && sample_pixel.y < dimensions.y) {
-            sum = sum + textureLoad(src_tex, sample_pixel, 0) * weight;
+            var sample = textureLoad(src_tex, sample_pixel, 0);
+            if (params.info.w > 0.5) {
+                let alpha = sample.a * params.color.a;
+                sample = vec4f(params.color.rgb * alpha, alpha);
+            }
+            sum = sum + sample * weight;
         }
     }
     return sum / max(total, 0.000001);

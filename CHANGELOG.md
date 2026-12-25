@@ -4,6 +4,14 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Rendering**: group drop shadows now render one shared silhouette across all
+  backends (CPU, tiny-skia and wgpu), with the shadow offset and blur applied
+  once per group, so overlapping children no longer darken overlapping shadow
+  regions.
 ## [0.5.0] - 2026-12-25
 
 ### Added

@@ -336,6 +336,13 @@ impl TinySkiaRenderer {
                     });
                     layers.push((clip.clone(), soft_mask, *opacity, needs_layer, *blend));
                 }
+                PreparedCommand::ShadowGroup {
+                    shadow, children, ..
+                } => {
+                    self.draw_shadow_group(
+                        frames, layers, shadow, children, device, width, height,
+                    )?;
+                }
                 PreparedCommand::PopLayer => {
                     let Some(layer) = frames.pop() else {
                         continue;
@@ -579,6 +586,48 @@ impl TinySkiaRenderer {
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shadow_group(
+        &mut self,
+        frames: &mut Vec<Option<Pixmap>>,
+        layers: &mut Vec<TinyLayerState>,
+        shadow: &ShadowPaint,
+        children: &[RenderCommand],
+        device: Matrix,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        if shadow.color.a > 0 {
+            let shadow_device = Matrix::translate(shadow.offset.0, shadow.offset.1).then(device);
+            let content = self.render_commands_target(children, shadow_device, width, height)?;
+            let silhouette =
+                shadow_target_pixmap(&content, shadow.color).ok_or(RenderError::InvalidPage)?;
+            if let Some(frame) = frames.last_mut().and_then(|frame| frame.as_mut()) {
+                let samples = shadow_samples(&ShadowPaint {
+                    offset: (0.0, 0.0),
+                    ..*shadow
+                });
+                let origin = device.transform_point(Point::new(0.0, 0.0));
+                for (dx, dy, factor) in samples {
+                    let shifted = device.transform_point(Point::new(dx, dy));
+                    let transform = Matrix::translate(shifted.x - origin.x, shifted.y - origin.y);
+                    frame.draw_pixmap(
+                        0,
+                        0,
+                        silhouette.as_ref(),
+                        &PixmapPaint {
+                            opacity: factor,
+                            ..PixmapPaint::default()
+                        },
+                        to_skia_transform(transform),
+                        None,
+                    );
+                }
+            }
+        }
+        self.draw_commands_into_frames(children, device, frames, layers, width, height, None)
     }
 
     fn render_commands_target(
@@ -1215,6 +1264,28 @@ fn shadow_color(color: Rgba, factor: f32) -> Rgba {
     )
 }
 
+/// The premultiplied shadow silhouette of an offscreen group render.
+fn shadow_target_pixmap(target: &RasterTarget, color: Rgba) -> Option<Pixmap> {
+    let mut silhouette = Pixmap::new(u32::from(target.width()), u32::from(target.height()))?;
+    for (pixel, source) in silhouette
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(target.data().as_chunks::<4>().0)
+    {
+        let alpha = (u32::from(source[3]) * u32::from(color.a) + 127) / 255;
+        let channel = |value: u8| -> u8 {
+            u8::try_from((u32::from(value) * alpha + 127) / 255).unwrap_or(255)
+        };
+        pixel[0] = channel(color.r);
+        pixel[1] = channel(color.g);
+        pixel[2] = channel(color.b);
+        pixel[3] = alpha as u8;
+    }
+    Some(silhouette)
+}
+
 /// The premultiplied silhouette of an image in the shadow colour.
 fn shadow_silhouette(image: &Pixmap, color: Rgba) -> Pixmap {
     let mut silhouette = Pixmap::new(image.width(), image.height()).expect("shadow pixmap");
@@ -1277,6 +1348,50 @@ mod tests {
         let index = (y * usize::from(target.width()) + x) * 4;
         assert!(target.data()[index] > 200);
         assert!(target.data()[index + 1] < 40);
+    }
+
+    #[test]
+    fn overlapping_group_children_render_one_shadow() {
+        let shadowed = Element::Group(Group {
+            shadow: Some(ofdbox_folio_ir::Shadow {
+                color: Rgba::new(0, 0, 0, 128),
+                offset: (8.0, 8.0),
+                blur: 0.0,
+            }),
+            children: vec![
+                rect_element(5.0, 5.0, 10.0, 10.0),
+                rect_element(10.0, 10.0, 10.0, 10.0),
+            ],
+            ..Group::default()
+        });
+        let mut scene = scene(vec![shadowed]);
+        scene.size = Size::new(40.0, 40.0);
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = TinySkiaRenderer::with_defaults();
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let height = usize::from(target.height());
+        let pixel = |x_mm: f64, y_mm: f64| {
+            let x = ((x_mm / 25.4 * 96.0) as usize).min(width - 1);
+            let y = ((y_mm / 25.4 * 96.0) as usize).min(height - 1);
+            let index = (y * width + x) * 4;
+            [
+                target.data()[index],
+                target.data()[index + 1],
+                target.data()[index + 2],
+                target.data()[index + 3],
+            ]
+        };
+        let single = pixel(15.0, 21.0);
+        let overlap = pixel(21.0, 21.0);
+        assert!(
+            single[0] > 90 && single[0] < 170 && single[0] == single[1] && single[1] == single[2],
+            "single shadow should be translucent gray: {single:?}"
+        );
+        assert!(
+            overlap[0].abs_diff(single[0]) <= 4,
+            "overlapping children must cast one silhouette, single={single:?} overlap={overlap:?}"
+        );
     }
 
     #[test]
