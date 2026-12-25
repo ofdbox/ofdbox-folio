@@ -1677,11 +1677,16 @@ fn honors_ocg_base_state_off_and_on_list() {
     let (mut document, pages_id, pages) = blank_document(1);
     let first = document.add_object(dictionary! {
         "Type" => "OCG",
-        "Name" => Object::String(b"One".to_vec(), StringFormat::Literal)
+        "Name" => Object::String(b"One".to_vec(), StringFormat::Literal),
+        "Intent" => Object::Array(vec![
+            Object::Name(b"Design".to_vec()),
+            Object::Name(b"View".to_vec())
+        ])
     });
     let second = document.add_object(dictionary! {
         "Type" => "OCG",
-        "Name" => Object::String(b"Two".to_vec(), StringFormat::Literal)
+        "Name" => Object::String(b"Two".to_vec(), StringFormat::Literal),
+        "Intent" => "View"
     });
     let content_id = document.add_object(Stream::new(
         dictionary! {},
@@ -1747,6 +1752,14 @@ fn honors_ocg_base_state_off_and_on_list() {
     assert!(info.optional_content_groups[1].visible);
     assert!(info.optional_content_groups[0].locked);
     assert!(!info.optional_content_groups[1].locked);
+    assert_eq!(
+        info.optional_content_groups[0].intents,
+        vec!["Design".to_owned(), "View".to_owned()]
+    );
+    assert_eq!(
+        info.optional_content_groups[1].intents,
+        vec!["View".to_owned()]
+    );
     assert_eq!(
         info.optional_content_properties.rbgroups,
         vec![vec!["One".to_owned(), "Two".to_owned()]]
