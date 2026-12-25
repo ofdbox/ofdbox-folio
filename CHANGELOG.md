@@ -6,23 +6,6 @@ All notable changes to this workspace are recorded here. The format follows
 
 ## [Unreleased]
 
-- **OFD annotations**: `AnnotationInfo` now carries the OFD `Parameters` list, so
-  `DocumentInfo.annotations` exposes the same metadata that
-  `Element::Annotation` already retained. The OFD frontend reuses this field when
-  building annotation elements.
-- **PDF optional content**: optional-content groups now preserve `/Intent`
-  arrays (for example `View` and `Design`) through `OptionalContentGroupInfo`
-  and the PDF writer. The hayro reader accepts both the single-name and array
-  forms.
-- **tiny-skia rendering**: text strokes now render on the tiny-skia backend,
-  including stroke-only text, transformed glyphs, dash patterns and strokes
-  layered after fills. The stroke style is converted from document units into
-  glyph units before rasterization, and synthetic bold remains unsupported.
-- **PDF optional content**: `/RBGroups` and `/ListMode` now round-trip through
-  `FixedDocument::optional_content_properties` (default `/OCProperties /D`)
-  and each alternate optional-content configuration. The hayro reader parses
-  both, and the PDF writer emits them with the existing `/ON`/`/OFF`,
-  `/Locked`, `/Order` and `/Configs` metadata.
 ### Added
 
 - **GPU rendering**: `WgpuBackend::diagnostics()` / `take_diagnostics()` expose
@@ -38,13 +21,31 @@ All notable changes to this workspace are recorded here. The format follows
   return only the cropped logical tile. This keeps Gaussian shadows continuous
   across tile boundaries when the margin covers the blur radius and shadow
   offset.
+- **PDF optional content**: `/RBGroups` and `/ListMode` now round-trip through
+  `FixedDocument::optional_content_properties` (default `/OCProperties /D`)
+  and each alternate optional-content configuration. The hayro reader parses
+  both, and the PDF writer emits them with the existing `/ON`/`/OFF`,
+  `/Locked`, `/Order` and `/Configs` metadata.
+- **PDF optional content**: optional-content groups preserve `/Intent` arrays
+  (for example `View` and `Design`) through `OptionalContentGroupInfo` and the
+  PDF writer. The hayro reader accepts both the single-name and array forms.
+- **OFD annotations**: `AnnotationInfo` carries the OFD `Parameters` list, so
+  `DocumentInfo.annotations` exposes the same metadata that
+  `Element::Annotation` already retained. The OFD frontend reuses this field
+  when building annotation elements.
+- **tiny-skia rendering**: text strokes render on the tiny-skia backend,
+  including stroke-only text, transformed glyphs, dash patterns and strokes
+  layered after fills. The stroke style is converted from document units into
+  glyph units before rasterization, so synthetic bold encoded as a thin text
+  stroke renders on this backend as well.
 
 ### Fixed
 
-- **Rendering**: group drop shadows now render one shared silhouette across all
+- **Rendering**: group drop shadows render one shared silhouette across all
   backends (CPU, tiny-skia and wgpu), with the shadow offset and blur applied
   once per group, so overlapping children no longer darken overlapping shadow
   regions.
+
 ## [0.5.0] - 2026-12-25
 
 ### Added
