@@ -6,7 +6,7 @@
 
 ## Implemented API (F1–F3)
 
-- `WgpuCapture`: reusable target (texture/view) + readback buffer for fixed `(width, height, dpi)`; created via `WgpuBackend::create_capture` or `WgpuCapture::new`.
+- `WgpuCapture`: reusable target (texture/view) + readback buffer for fixed `(width, height, dpi)`; created via `WgpuBackend::create_capture` or `WgpuCapture::new`. `WgpuBackend::create_capture_with_margin` / `WgpuCapture::new_with_margin` reserve a per-side render margin; origins remain logical tile coordinates, backing resources are padded, and `try_wait`/`wait` crop back to the logical output. Use a margin of at least `ceil(3*sigma) + ceil(abs(offset))` device pixels to keep blurred shadows continuous across tiles.
   - `start_capture_region`, `start_capture_page_region`, `start_capture_plan_region`: encode the scene render and texture-to-buffer copy into one command buffer and submit once.
   - `try_wait()` polls without blocking; `wait()` blocks and returns compacted dense RGBA8 (row padding removed); `capture_*` convenience methods combine start + wait.
   - One in-flight submission per capture; starting another is rejected. Background can be reset between captures (`set_background`); dimensions/DPI are fixed per capture. Multiple captures may be in flight concurrently (unit-tested), enabling overlap of GPU work for one tile with CPU work for another.
@@ -86,11 +86,11 @@ An independent audit rerun on the same host measured a **1.5x–5.7x** GPU-captu
 
 ## Bounds and known full-scene limitations
 
-- Per-capture memory is target + readback: 512 = 2 MiB, 1024 = 8 MiB, 2048 = 32 MiB, 4096 = 128 MiB. Each capture permanently owns those buffers until dropped or cleared. Each in-flight frame additionally holds `slot_count` full-target slot textures plus scratch buffers; plans fail explicitly when `slot_count * width * height * 4` exceeds 256 MiB.
+- Per-capture memory is target + readback: 512 = 2 MiB, 1024 = 8 MiB, 2048 = 32 MiB, 4096 = 128 MiB; a capture margin pads both sides, so a 1024 tile with a 48px margin allocates 1120x1120 resources (about 9.6 MiB). Each capture permanently owns those buffers until dropped or cleared. Each in-flight frame additionally holds `slot_count` full-target slot textures plus scratch buffers; plans fail explicitly when `slot_count * width * height * 4` exceeds 256 MiB.
 - The shared path-layer texture pool holds at most 8 textures **and** 64 MiB total; `clear_caches` releases it. Default `WgpuOptions` also includes a ~64 MiB glyph atlas and 64 MiB image cache; mobile readers should override options and pool captures by bytes (the reader experiment uses ~8 MiB).
 - `FrameResources` drops per-op buffers/bind groups after each capture instead of pooling them, so temporary memory scales with ops per tile x captures in flight; further pooling should be driven by device profile data.
 - `isolated` group behavior is ignored by both CPU and GPU backends: non-isolated PDF transparency groups with blend/opacity do not composite against inherited backdrops in isolation.
-- Group shadows use one shared silhouette across their children. Gaussian shadow blur is tile-local at target boundaries, where samples outside the tile contribute transparent weight and can show seams.
+- Group shadows use one shared silhouette across their children. Gaussian shadow blur is tile-local at target boundaries, where samples outside the tile contribute transparent weight and can show seams; `create_capture_with_margin` provides the padded context for seamless tiled captures and crops the logical tile on return.
 - GPU image-decode failures and unknown future `Paint`/`BlendMode` variants are
   recorded through `WgpuBackend::diagnostics()`/`take_diagnostics()`; zero-size
   image commands are still skipped without a diagnostic.

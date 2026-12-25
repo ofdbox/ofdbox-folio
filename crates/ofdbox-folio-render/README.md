@@ -35,6 +35,15 @@ let tile_b = match capture.try_wait()? {
 };
 ```
 
+Tiles whose scene contains blurred shadows can reserve context around each
+logical tile:
+
+```rust
+let mut tile = backend.create_capture_with_margin(1024, 1024, 48, 144.0)?;
+let pixels = backend.capture_page_region(&mut tile, &page, (0.0, 0.0))?;
+// `pixels` is 1024x1024; the backing target and readback are 1120x1120.
+```
+
 ## Coverage
 
 ### CPU Renderer
@@ -158,11 +167,13 @@ the API contract, benchmark procedure, and host measurements.
 - Full-scene GPU compositing has documented parity limitations: `isolated`
   group behavior is ignored by both CPU and GPU backends (non-isolated PDF
   transparency groups do not isolate inherited backdrops), and Gaussian shadow
-  blur is tile-local and cannot sample neighboring tiles at target boundaries.
+  blur is tile-local and cannot sample neighboring tiles at target boundaries
+  unless captures reserve context with `create_capture_with_margin`.
   GPU image-decode failures and unknown future paint/blend variants are
   reported through `WgpuBackend::diagnostics()`/`take_diagnostics()`; zero-size
   image commands are still skipped silently, and `supports_isolated_groups()`
-  remains `false`.
+  remains `false`. Captures without a margin still clip blur at their target
+  boundary.
 - GPU tests that need an adapter, or the Windows Arial font for text tests,
   skip when those resources are unavailable, so a CI runner without a GPU
   adapter does not exercise the GPU pipeline.

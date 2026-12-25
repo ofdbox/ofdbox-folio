@@ -15,6 +15,13 @@ All notable changes to this workspace are recorded here. The format follows
   `supports_tiling_patterns()`, `supports_drop_shadows()` and
   `supports_isolated_groups()` helper methods without changing its public
   fields.
+- **GPU rendering**: `WgpuCapture` and `WgpuBackend::create_capture_with_margin()`
+  support a per-side render margin. Origins stay logical tile coordinates,
+  backing target/readback allocate the padded size, and `try_wait()` / `wait()`
+  return only the cropped logical tile. This keeps Gaussian shadows continuous
+  across tile boundaries when the margin covers the blur radius and shadow
+  offset.
+
 ### Fixed
 
 - **Rendering**: group drop shadows now render one shared silhouette across all
