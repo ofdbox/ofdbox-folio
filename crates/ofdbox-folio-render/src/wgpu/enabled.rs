@@ -888,9 +888,16 @@ type PathLayerPool = Arc<Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>>;
 /// variant), then either [`wait`](Self::wait) or poll [`try_wait`](Self::try_wait).
 /// The target and readback buffer are reused by later captures; a second start
 /// while one is in flight is rejected.
+///
+/// A capture can reserve a pixel margin on every side of its logical output.
+/// The margin gives shadows and other sampling operations context from
+/// neighboring tiles; [`try_wait`](Self::try_wait) and [`wait`](Self::wait)
+/// return only the logical output rectangle. [`target`](Self::target) and
+/// [`readback`](Self::readback) expose the larger padded backing resources.
 pub struct WgpuCapture {
     context: Arc<WgpuContext>,
     pool: Option<PathLayerPool>,
+    margin: u32,
     target: WgpuTarget,
     readback: WgpuReadback,
     receiver: Option<std::sync::mpsc::Receiver<Result<(), wgpu_lib::BufferAsyncError>>>,
@@ -900,8 +907,9 @@ pub struct WgpuCapture {
 impl std::fmt::Debug for WgpuCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WgpuCapture")
-            .field("width", &self.target.width)
-            .field("height", &self.target.height)
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .field("margin", &self.margin)
             .field("dpi", &self.target.dpi)
             .field("in_flight", &self.is_in_flight())
             .finish_non_exhaustive()
@@ -919,11 +927,43 @@ impl WgpuCapture {
         height: u32,
         dpi: f64,
     ) -> Result<Self, RenderError> {
-        let target = WgpuTarget::from_pixels(&context, width, height, dpi)?;
-        let readback = WgpuReadback::new(&context, width, height)?;
+        Self::new_with_margin(context, width, height, 0, dpi)
+    }
+
+    /// Creates a reusable capture for a logical output size plus a per-side
+    /// render margin.
+    ///
+    /// The backing target and readback buffer are
+    /// `(width + 2 * margin) x (height + 2 * margin)` pixels; capture origins
+    /// are interpreted in logical tile coordinates and results are cropped to
+    /// `width x height`. Use this to keep Gaussian shadows continuous across
+    /// tiled captures. The padded target is still subject to the normal
+    /// [`WgpuTarget`] dimension and pixel limits.
+    pub fn new_with_margin(
+        context: Arc<WgpuContext>,
+        width: u32,
+        height: u32,
+        margin: u32,
+        dpi: f64,
+    ) -> Result<Self, RenderError> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::InvalidPage);
+        }
+        let side_margin = margin
+            .checked_mul(2)
+            .ok_or_else(|| RenderError::Backend("capture margin is too large".to_owned()))?;
+        let target_width = width
+            .checked_add(side_margin)
+            .ok_or_else(|| RenderError::Backend("capture dimensions overflow".to_owned()))?;
+        let target_height = height
+            .checked_add(side_margin)
+            .ok_or_else(|| RenderError::Backend("capture dimensions overflow".to_owned()))?;
+        let target = WgpuTarget::from_pixels(&context, target_width, target_height, dpi)?;
+        let readback = WgpuReadback::new(&context, target_width, target_height)?;
         Ok(Self {
             context,
             pool: None,
+            margin,
             target,
             readback,
             receiver: None,
@@ -946,14 +986,19 @@ impl WgpuCapture {
         &self.readback
     }
 
-    /// Target width in pixels.
+    /// Logical output width in pixels, excluding the capture margin.
     pub fn width(&self) -> u32 {
-        self.target.width
+        self.target.width - 2 * self.margin
     }
 
-    /// Target height in pixels.
+    /// Logical output height in pixels, excluding the capture margin.
     pub fn height(&self) -> u32 {
-        self.target.height
+        self.target.height - 2 * self.margin
+    }
+
+    /// Per-side render margin in pixels.
+    pub fn margin(&self) -> u32 {
+        self.margin
     }
 
     /// Target DPI.
@@ -977,7 +1022,10 @@ impl WgpuCapture {
     ) -> Result<Vec<u8>, RenderError> {
         self.receiver = None;
         let outcome = match result {
-            Ok(()) => self.readback.read_mapped(),
+            Ok(()) => match self.readback.read_mapped() {
+                Ok(pixels) => Ok(self.crop_output(pixels)),
+                Err(error) => Err(error),
+            },
             Err(error) => {
                 self.readback.reset_mapping();
                 Err(RenderError::Backend(format!("wgpu readback: {error}")))
@@ -989,6 +1037,22 @@ impl WgpuCapture {
             resources.recycle(pool);
         }
         outcome
+    }
+
+    fn crop_output(&self, pixels: Vec<u8>) -> Vec<u8> {
+        if self.margin == 0 {
+            return pixels;
+        }
+        let margin = self.margin as usize;
+        let target_width = self.target.width as usize;
+        let output_width = self.width() as usize;
+        let output_height = self.height() as usize;
+        let mut output = Vec::with_capacity(output_width * output_height * 4);
+        for row in margin..margin + output_height {
+            let start = (row * target_width + margin) * 4;
+            output.extend_from_slice(&pixels[start..start + output_width * 4]);
+        }
+        output
     }
 
     fn fail_pending<T>(&mut self, error: RenderError) -> Result<T, RenderError> {
@@ -1625,7 +1689,26 @@ impl WgpuBackend {
         height: u32,
         dpi: f64,
     ) -> Result<WgpuCapture, RenderError> {
-        let mut capture = WgpuCapture::new(Arc::clone(&self.context), width, height, dpi)?;
+        self.create_capture_with_margin(width, height, 0, dpi)
+    }
+
+    /// Creates a reusable capture with a per-side render margin around the
+    /// logical output tile.
+    ///
+    /// Capture origins remain logical tile coordinates; the backing target is
+    /// padded by `margin` pixels on each side and returned pixels are cropped
+    /// back to `width x height`. A shadow with blur sigma `s` needs a margin of
+    /// at least `ceil(3 * s) + ceil(abs(offset))` device pixels to be continuous
+    /// across neighboring tiles.
+    pub fn create_capture_with_margin(
+        &self,
+        width: u32,
+        height: u32,
+        margin: u32,
+        dpi: f64,
+    ) -> Result<WgpuCapture, RenderError> {
+        let mut capture =
+            WgpuCapture::new_with_margin(Arc::clone(&self.context), width, height, margin, dpi)?;
         capture.pool = Some(Arc::clone(&self.path_layer_pool));
         Ok(capture)
     }
@@ -1662,7 +1745,9 @@ impl WgpuBackend {
     ) -> Result<(), RenderError> {
         self.validate_capture_start(capture, origin_px)?;
         capture.pool = Some(Arc::clone(&self.path_layer_pool));
-        let encoded = scene::encode_prepared(self, &prepared, capture.target(), origin_px)?;
+        let margin = f64::from(capture.margin);
+        let padded_origin = (origin_px.0 - margin, origin_px.1 - margin);
+        let encoded = scene::encode_prepared(self, &prepared, capture.target(), padded_origin)?;
         let scene::EncodedFrame {
             mut encoder,
             resources,
@@ -5339,6 +5424,112 @@ mod tests {
             )
             .expect("capture empty scene");
         assert_eq!(&green[center..center + 4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn capture_margin_crops_output_and_pads_resources() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let mut capture = backend
+            .create_capture_with_margin(32, 24, 8, 96.0)
+            .expect("margin capture");
+        assert_eq!((capture.width(), capture.height()), (32, 24));
+        assert_eq!(capture.margin(), 8);
+        assert_eq!(
+            (capture.target().width(), capture.target().height()),
+            (48, 40)
+        );
+        assert_eq!(
+            (capture.readback().width(), capture.readback().height()),
+            (48, 40)
+        );
+        let scene = solid_scene(Size::new(40.0, 20.0), Rgba::from_rgb(255, 0, 0));
+        let pixels = backend
+            .capture_region(&mut capture, &scene, (0.0, 0.0))
+            .expect("capture");
+        assert_eq!(pixels.len(), 32 * 24 * 4);
+        for pixel in pixels.as_chunks::<4>().0 {
+            assert_eq!(pixel, &[255, 0, 0, 255]);
+        }
+        let error = backend
+            .create_capture_with_margin(u32::MAX, 8, 1, 96.0)
+            .expect_err("overflowing capture size must fail");
+        assert!(!error.to_string().is_empty());
+        let error = backend
+            .create_capture_with_margin(0, 8, 1, 96.0)
+            .expect_err("zero logical capture size must fail");
+        assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn capture_margin_keeps_shadow_continuous_across_tiles() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let scene = Scene {
+            size: Size::new(40.0, 20.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::new(0, 0, 0, 255),
+                        offset: (0.5, 0.5),
+                        blur: 1.0,
+                    }),
+                    children: vec![Element::Path(square(
+                        15.5,
+                        7.0,
+                        2.0,
+                        2.0,
+                        Rgba::from_rgb(255, 0, 0),
+                    ))],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let full_target =
+            WgpuTarget::from_pixels(backend.context(), 128, 64, 96.0).expect("full target");
+        backend
+            .render_to_target(&scene, &full_target)
+            .expect("full render");
+        let full = full_target.read_rgba(backend.context()).expect("full read");
+
+        let render_tiles = |backend: &WgpuBackend, capture: &mut super::WgpuCapture| {
+            let mut assembled = vec![0_u8; 128 * 64 * 4];
+            for (origin_x, origin_y) in [(0usize, 0usize), (64, 0)] {
+                let pixels = backend
+                    .capture_region(capture, &scene, (origin_x as f64, origin_y as f64))
+                    .expect("tile capture");
+                assert_eq!(pixels.len(), 64 * 64 * 4);
+                for row in 0..64_usize {
+                    let source = row * 64 * 4;
+                    let destination = ((origin_y + row) * 128 + origin_x) * 4;
+                    assembled[destination..destination + 64 * 4]
+                        .copy_from_slice(&pixels[source..source + 64 * 4]);
+                }
+            }
+            assembled
+        };
+
+        let mut padded = backend
+            .create_capture_with_margin(64, 64, 16, 96.0)
+            .expect("padded capture");
+        let assembled = render_tiles(&backend, &mut padded);
+        assert_eq!(
+            assembled, full,
+            "padded tile captures should match the full shadow render"
+        );
+
+        let mut unpadded = backend.create_capture(64, 64, 96.0).expect("plain capture");
+        let unpadded = render_tiles(&backend, &mut unpadded);
+        assert_ne!(
+            unpadded, full,
+            "tile captures without a margin should show the shadow seam this test guards"
+        );
     }
 
     #[test]
