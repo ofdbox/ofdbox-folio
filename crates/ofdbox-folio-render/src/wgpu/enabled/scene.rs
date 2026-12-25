@@ -92,6 +92,9 @@ enum PlanOp {
         dest: usize,
         sigma: f32,
         horizontal: bool,
+        /// When set, replace sampled RGB with this shadow colour while
+        /// preserving source alpha (`alpha` is multiplied by the colour alpha).
+        colorize: Option<Rgba>,
     },
     KnockoutAccum {
         accum_src: usize,
@@ -189,6 +192,9 @@ fn contains_non_normal_blend(commands: &[RenderCommand]) -> bool {
                 }
             }
             RenderCommand::DrawTiling { tiling } if contains_non_normal_blend(&tiling.commands) => {
+                return true;
+            }
+            RenderCommand::ShadowGroup { children, .. } if contains_non_normal_blend(children) => {
                 return true;
             }
             _ => {}
@@ -623,6 +629,7 @@ impl PlanBuilder {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_shadow(
         &mut self,
         dest: usize,
@@ -630,8 +637,25 @@ impl PlanBuilder {
         device: Matrix,
         shadow: &super::ShadowPaint,
         layer: usize,
+        colorize: bool,
     ) {
         let sigma = shadow.blur * device.a.abs().max(device.d.abs());
+        if colorize && sigma <= 0.01 {
+            // A zero-radius pass still converts the content layer's alpha to
+            // the shadow colour before compositing.
+            let temp = self.alloc_slot();
+            self.ops.push(PlanOp::Blur {
+                src: layer,
+                dest: temp,
+                sigma: 0.0,
+                horizontal: true,
+                colorize: Some(shadow.color),
+            });
+            self.composite_shadow_layer(dest, clips, temp);
+            self.release_slot(temp);
+            self.release_slot(layer);
+            return;
+        }
         if sigma > 0.01 {
             let temp = self.alloc_slot();
             self.ops.push(PlanOp::Blur {
@@ -639,26 +663,32 @@ impl PlanBuilder {
                 dest: temp,
                 sigma: sigma as f32,
                 horizontal: true,
+                colorize: colorize.then_some(shadow.color),
             });
             self.ops.push(PlanOp::Blur {
                 src: temp,
                 dest: layer,
                 sigma: sigma as f32,
                 horizontal: false,
+                colorize: None,
             });
             self.release_slot(temp);
         }
+        self.composite_shadow_layer(dest, clips, layer);
+        self.release_slot(layer);
+    }
+
+    fn composite_shadow_layer(&mut self, dest: usize, clips: &[ClipEntry], src: usize) {
         let (clip_range_start, clip_range_count) = self.clip_ranges(clips);
         self.ops.push(PlanOp::Composite {
             dest,
-            src: layer,
+            src,
             opacity: 1.0,
             blend: BlendMode::Normal,
             mask: None,
             clip_range_start,
             clip_range_count,
         });
-        self.release_slot(layer);
     }
 
     fn plan_mask(&mut self, mask: &RenderMask, device: Matrix) -> usize {
@@ -769,6 +799,26 @@ impl PlanBuilder {
                     index = child_end + 1;
                 }
                 RenderCommand::PopLayer => {
+                    index += 1;
+                }
+                RenderCommand::ShadowGroup {
+                    shadow,
+                    children,
+                    bounds,
+                } => {
+                    if !self.bounds_visible(*bounds, device) {
+                        index += 1;
+                        continue;
+                    }
+                    self.flush_pending(dest, pending);
+                    let layer = self.alloc_layer([0.0; 4]);
+                    let mut shadow_pending = Vec::new();
+                    let shadow_device =
+                        Matrix::translate(shadow.offset.0, shadow.offset.1).then(device);
+                    self.plan_commands(children, shadow_device, clips, layer, &mut shadow_pending);
+                    self.flush_pending(layer, &mut shadow_pending);
+                    self.finish_shadow(dest, clips, device, shadow, layer, true);
+                    self.plan_commands(children, device, clips, dest, pending);
                     index += 1;
                 }
                 RenderCommand::DrawTiling { tiling } => {
@@ -882,7 +932,7 @@ impl PlanBuilder {
                             *rule,
                         );
                         self.flush_pending(layer, &mut shadow_pending);
-                        self.finish_shadow(dest, clips, device, shadow, layer);
+                        self.finish_shadow(dest, clips, device, shadow, layer, false);
                     }
                     self.push_fill_leaf(pending, clips, device, path, *transform, paint, *rule);
                     index += 1;
@@ -915,7 +965,7 @@ impl PlanBuilder {
                             &shadow_stroke,
                         );
                         self.flush_pending(layer, &mut shadow_pending);
-                        self.finish_shadow(dest, clips, device, shadow, layer);
+                        self.finish_shadow(dest, clips, device, shadow, layer, false);
                     }
                     self.push_stroke_leaf(pending, clips, device, path, *transform, stroke);
                     index += 1;
@@ -947,7 +997,7 @@ impl PlanBuilder {
                             Some(shadow.color),
                         );
                         self.flush_pending(layer, &mut shadow_pending);
-                        self.finish_shadow(dest, clips, device, shadow, layer);
+                        self.finish_shadow(dest, clips, device, shadow, layer, false);
                     }
                     self.push_image_leaf(
                         pending, clips, device, image, *rect, *transform, *alpha, None,
@@ -984,7 +1034,7 @@ impl PlanBuilder {
                             None,
                         );
                         self.flush_pending(layer, &mut shadow_pending);
-                        self.finish_shadow(dest, clips, device, shadow, layer);
+                        self.finish_shadow(dest, clips, device, shadow, layer, false);
                     }
                     self.push_text_leaf(
                         pending,
@@ -1924,21 +1974,31 @@ pub(super) fn encode_prepared(
                 dest,
                 sigma,
                 horizontal,
+                colorize,
             } => {
-                let sigma = sigma.max(0.0001_f32);
-                let radius = ((sigma * 3.0).ceil() as i64).clamp(1, 1_048_576) as i32;
+                let raw_sigma = sigma.max(0.0);
+                let sigma = raw_sigma.max(0.0001_f32);
+                let radius = if raw_sigma <= 0.0 {
+                    0
+                } else {
+                    ((raw_sigma * 3.0).ceil() as i64).clamp(1, 1_048_576) as i32
+                };
                 let step = ((radius + 63) / 64).max(1);
-                let mut params = Vec::with_capacity(32);
+                let mut params = Vec::with_capacity(48);
                 for value in [
                     sigma,
                     radius as f32,
                     step as f32,
-                    0.0,
+                    if colorize.is_some() { 1.0 } else { 0.0 },
                     if *horizontal { 1.0 } else { 0.0 },
                     if *horizontal { 0.0 } else { 1.0 },
                     width as f32,
                     height as f32,
                 ] {
+                    params.extend_from_slice(&value.to_ne_bytes());
+                }
+                let color = colorize.map(color_float).unwrap_or([0.0; 4]);
+                for value in color {
                     params.extend_from_slice(&value.to_ne_bytes());
                 }
                 let params_buffer = create_data_buffer(

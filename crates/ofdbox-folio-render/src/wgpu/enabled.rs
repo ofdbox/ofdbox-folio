@@ -2996,6 +2996,45 @@ mod tests {
     }
 
     #[test]
+    fn group_shadow_uses_one_silhouette_for_overlapping_children() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let scene = Scene {
+            size: Size::new(40.0, 40.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::new(0, 0, 0, 128),
+                        offset: (8.0, 8.0),
+                        blur: 0.0,
+                    }),
+                    children: vec![
+                        Element::Path(square(5.0, 5.0, 10.0, 10.0, Rgba::from_rgb(255, 0, 0))),
+                        Element::Path(square(10.0, 10.0, 10.0, 10.0, Rgba::from_rgb(0, 0, 255))),
+                    ],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let (pixels, width, height) = render_scene_pixels(&backend, &scene);
+        let single = pixel_at(&pixels, width, height, 15.0, 21.0);
+        let overlap = pixel_at(&pixels, width, height, 21.0, 21.0);
+        assert!(
+            single[0] > 90 && single[0] < 170 && single[0] == single[1] && single[1] == single[2],
+            "single shadow should be translucent gray: {single:?}"
+        );
+        assert!(
+            overlap[0].abs_diff(single[0]) <= 4,
+            "overlapping children must cast one silhouette, single={single:?} overlap={overlap:?}"
+        );
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
     fn renders_group_shadow_on_gpu() {
         let Ok(context) = WgpuContext::new_blocking() else {
             return;

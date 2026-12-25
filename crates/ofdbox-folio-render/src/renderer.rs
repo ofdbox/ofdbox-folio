@@ -277,6 +277,29 @@ fn shadow_pixmap(pixmap: &Pixmap, color: Rgba) -> Pixmap {
     )
 }
 
+/// The premultiplied shadow silhouette of an offscreen group render.
+fn shadow_target_silhouette(target: &RasterTarget, color: Rgba) -> Pixmap {
+    let mut data = Vec::with_capacity(target.data().len());
+    for pixel in target.data().as_chunks::<4>().0 {
+        let alpha = (u32::from(pixel[3]) * u32::from(color.a) + 127) / 255;
+        let channel = |value: u8| -> u8 {
+            u8::try_from((u32::from(value) * alpha + 127) / 255).unwrap_or(255)
+        };
+        data.extend_from_slice(&[
+            channel(color.r),
+            channel(color.g),
+            channel(color.b),
+            alpha as u8,
+        ]);
+    }
+    Pixmap::from_parts(
+        data,
+        target.width(),
+        target.height(),
+        PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, true),
+    )
+}
+
 impl CpuRenderer {
     /// Creates a renderer.
     pub fn new(options: RenderOptions) -> Self {
@@ -555,6 +578,11 @@ impl CpuRenderer {
                         None,
                     );
                 }
+                PreparedCommand::ShadowGroup {
+                    shadow, children, ..
+                } => {
+                    self.draw_shadow_group(context, shadow, children, device, width, height)?;
+                }
                 PreparedCommand::PopLayer => context.pop_layer(),
                 PreparedCommand::DrawTiling { tiling } => {
                     let transforms = tiling.tile_device_transforms_checked(
@@ -734,6 +762,41 @@ impl CpuRenderer {
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shadow_group(
+        &mut self,
+        context: &mut RenderContext,
+        shadow: &ShadowPaint,
+        children: &[RenderCommand],
+        device: Matrix,
+        width: u16,
+        height: u16,
+    ) -> Result<(), RenderError> {
+        if shadow.color.a > 0 {
+            let shadow_device = Matrix::translate(shadow.offset.0, shadow.offset.1).then(device);
+            let content = self.render_commands_target(children, shadow_device, width, height)?;
+            let silhouette = Arc::new(shadow_target_silhouette(&content, shadow.color));
+            push_shadow_layer(context, shadow, device);
+            context.set_transform(Affine::IDENTITY);
+            context.set_paint_transform(Affine::IDENTITY);
+            context.set_paint(Brush::Image(ImageBrush {
+                image: ImageSource::Pixmap(silhouette),
+                sampler: ImageSampler {
+                    alpha: 1.0,
+                    ..ImageSampler::default()
+                },
+            }));
+            context.fill_rect(&KurboRect::new(
+                0.0,
+                0.0,
+                f64::from(width),
+                f64::from(height),
+            ));
+            context.pop_layer();
+        }
+        self.draw_command_list(context, children, device, width, height, None)
     }
 
     fn render_prepared_with(
@@ -3098,6 +3161,70 @@ mod tests {
         assert_eq!(pixel(10.0, 10.0), [255, 0, 0, 255]);
         assert_eq!(pixel(17.0, 17.0), [0, 0, 0, 255]);
         assert_eq!(pixel(2.0, 2.0), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn overlapping_group_children_render_one_shadow() {
+        let rect = |x: f64, y: f64, color: Rgba| {
+            let mut path = Path::new();
+            path.move_to(Point::new(x, y));
+            path.line_to(Point::new(x + 10.0, y));
+            path.line_to(Point::new(x + 10.0, y + 10.0));
+            path.line_to(Point::new(x, y + 10.0));
+            path.close();
+            Element::Path(PathElement {
+                path: Arc::new(path),
+                transform: Matrix::IDENTITY,
+                fill: Some(Paint::Color(color)),
+                stroke: None,
+                rule: FillRule::NonZero,
+            })
+        };
+        let scene = Scene {
+            size: Size::new(40.0, 40.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::new(0, 0, 0, 128),
+                        offset: (8.0, 8.0),
+                        blur: 0.0,
+                    }),
+                    children: vec![
+                        rect(5.0, 5.0, Rgba::from_rgb(255, 0, 0)),
+                        rect(10.0, 10.0, Rgba::from_rgb(0, 0, 255)),
+                    ],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = CpuRenderer::new(RenderOptions::default());
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let height = usize::from(target.height());
+        let pixel = |x_mm: f64, y_mm: f64| {
+            let x = ((x_mm / 25.4 * 96.0) as usize).min(width - 1);
+            let y = ((y_mm / 25.4 * 96.0) as usize).min(height - 1);
+            let index = (y * width + x) * 4;
+            [
+                target.data()[index],
+                target.data()[index + 1],
+                target.data()[index + 2],
+                target.data()[index + 3],
+            ]
+        };
+        let single = pixel(15.0, 21.0);
+        let overlap = pixel(21.0, 21.0);
+        assert!(
+            single[0] > 90 && single[0] < 170 && single[0] == single[1] && single[1] == single[2],
+            "single shadow should be translucent gray: {single:?}"
+        );
+        assert!(
+            overlap[0].abs_diff(single[0]) <= 4,
+            "overlapping children must cast one silhouette, single={single:?} overlap={overlap:?}"
+        );
     }
 
     #[test]
