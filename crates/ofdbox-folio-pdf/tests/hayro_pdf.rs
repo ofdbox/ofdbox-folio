@@ -1681,12 +1681,42 @@ fn honors_ocg_base_state_off_and_on_list() {
         "Intent" => Object::Array(vec![
             Object::Name(b"Design".to_vec()),
             Object::Name(b"View".to_vec())
-        ])
+        ]),
+        "Usage" => dictionary! {
+            "CreatorInfo" => dictionary! {
+                "Creator" => Object::String(b"Test".to_vec(), StringFormat::Literal),
+                "Subtype" => "Artwork"
+            },
+            "Language" => dictionary! {
+                "Lang" => Object::String(b"en-US".to_vec(), StringFormat::Literal),
+                "Preferred" => "ON"
+            },
+            "Export" => dictionary! { "ExportState" => "ON" },
+            "Print" => dictionary! { "Subtype" => "Watermark", "PrintState" => "OFF" },
+            "View" => dictionary! { "ViewState" => "ON" },
+            "User" => dictionary! {
+                "Type" => "Ind",
+                "Name" => Object::Array(vec![
+                    Object::String(b"Alice".to_vec(), StringFormat::Literal),
+                    Object::String(b"Bob".to_vec(), StringFormat::Literal)
+                ])
+            },
+            "PageElement" => dictionary! { "Subtype" => "HF" }
+        }
     });
     let second = document.add_object(dictionary! {
         "Type" => "OCG",
         "Name" => Object::String(b"Two".to_vec(), StringFormat::Literal),
-        "Intent" => "View"
+        "Intent" => "View",
+        "Usage" => dictionary! {
+            "Language" => dictionary! {
+                "Lang" => Object::String(b"fr-FR".to_vec(), StringFormat::Literal)
+            },
+            "User" => dictionary! {
+                "Type" => "Org",
+                "Name" => Object::String(b"Example Org".to_vec(), StringFormat::Literal)
+            }
+        }
     });
     let content_id = document.add_object(Stream::new(
         dictionary! {},
@@ -1760,6 +1790,23 @@ fn honors_ocg_base_state_off_and_on_list() {
         info.optional_content_groups[1].intents,
         vec!["View".to_owned()]
     );
+    let usage = &info.optional_content_groups[0].usage;
+    assert_eq!(usage.creator.as_deref(), Some("Test"));
+    assert_eq!(usage.creator_subtype.as_deref(), Some("Artwork"));
+    assert_eq!(usage.language.as_deref(), Some("en-US"));
+    assert_eq!(usage.language_preferred.as_deref(), Some("ON"));
+    assert_eq!(usage.export_state.as_deref(), Some("ON"));
+    assert_eq!(usage.print_subtype.as_deref(), Some("Watermark"));
+    assert_eq!(usage.print_state.as_deref(), Some("OFF"));
+    assert_eq!(usage.view_state.as_deref(), Some("ON"));
+    assert_eq!(usage.user_type.as_deref(), Some("Ind"));
+    assert_eq!(usage.user_names, vec!["Alice".to_owned(), "Bob".to_owned()]);
+    assert_eq!(usage.page_element.as_deref(), Some("HF"));
+    let usage = &info.optional_content_groups[1].usage;
+    assert_eq!(usage.language.as_deref(), Some("fr-FR"));
+    assert_eq!(usage.language_preferred, None);
+    assert_eq!(usage.user_type.as_deref(), Some("Org"));
+    assert_eq!(usage.user_names, vec!["Example Org".to_owned()]);
     assert_eq!(
         info.optional_content_properties.rbgroups,
         vec![vec!["One".to_owned(), "Two".to_owned()]]

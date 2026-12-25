@@ -13,8 +13,8 @@ use hayro_syntax::object::{
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime, Destination, DssVriInfo,
     FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo,
-    OptionalContentGroupInfo, OptionalContentProperties, OutlineItem, Point, Rect, Rgba,
-    SignatureInfo,
+    OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo, OutlineItem,
+    Point, Rect, Rgba, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -190,6 +190,59 @@ fn ocg_intents(group: &Dict<'_>) -> Vec<String> {
     intents
 }
 
+fn usage_text(dict: &Dict<'_>, key: &[u8]) -> Option<String> {
+    dict.get::<Object<'_>>(key)
+        .and_then(|object| pdf_object_text(&object))
+        .filter(|value| !value.is_empty())
+}
+
+fn ocg_usage(group: &Dict<'_>) -> OptionalContentUsageInfo {
+    let Some(usage) = group.get::<Dict<'_>>(b"Usage") else {
+        return OptionalContentUsageInfo::default();
+    };
+    let mut info = OptionalContentUsageInfo::default();
+    if let Some(creator) = usage.get::<Dict<'_>>(b"CreatorInfo") {
+        info.creator = usage_text(&creator, b"Creator");
+        info.creator_subtype = usage_text(&creator, b"Subtype");
+    }
+    if let Some(language) = usage.get::<Dict<'_>>(b"Language") {
+        info.language = usage_text(&language, b"Lang");
+        info.language_preferred = usage_text(&language, b"Preferred");
+    }
+    if let Some(export) = usage.get::<Dict<'_>>(b"Export") {
+        info.export_state = usage_text(&export, b"ExportState");
+    }
+    if let Some(print) = usage.get::<Dict<'_>>(b"Print") {
+        info.print_subtype = usage_text(&print, b"Subtype");
+        info.print_state = usage_text(&print, b"PrintState");
+    }
+    if let Some(view) = usage.get::<Dict<'_>>(b"View") {
+        info.view_state = usage_text(&view, b"ViewState");
+    }
+    if let Some(user) = usage.get::<Dict<'_>>(b"User") {
+        info.user_type = usage_text(&user, b"Type");
+        match user.get::<Object<'_>>(b"Name") {
+            Some(Object::Array(names)) => {
+                info.user_names = names
+                    .iter::<Object<'_>>()
+                    .filter_map(|name| pdf_object_text(&name))
+                    .filter(|name| !name.is_empty())
+                    .collect();
+            }
+            Some(name) => {
+                if let Some(name) = pdf_object_text(&name).filter(|name| !name.is_empty()) {
+                    info.user_names.push(name);
+                }
+            }
+            None => {}
+        }
+    }
+    if let Some(page_element) = usage.get::<Dict<'_>>(b"PageElement") {
+        info.page_element = usage_text(&page_element, b"Subtype");
+    }
+    info
+}
+
 pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     let Some(catalog) = root_catalog(pdf) else {
         return CatalogData::empty();
@@ -212,6 +265,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
         let mut all: Vec<(ObjectIdentifier, String)> = Vec::new();
         let mut all_ids = HashSet::new();
         let mut intents = HashMap::new();
+        let mut usages = HashMap::new();
         if let Some(groups) = properties.get::<Array>(b"OCGs") {
             for group in groups.iter::<Dict<'_>>() {
                 if let Some(id) = group.obj_id()
@@ -222,6 +276,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                         .and_then(|object| pdf_object_text(&object))
                         .unwrap_or_default();
                     intents.insert(id, ocg_intents(&group));
+                    usages.insert(id, ocg_usage(&group));
                     all.push((id, name));
                 }
             }
@@ -290,6 +345,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 visible: !hidden.contains(&id),
                 locked: locked_ids.contains(&id),
                 intents: intents.remove(&id).unwrap_or_default(),
+                usage: usages.remove(&id).unwrap_or_default(),
             })
             .collect();
         if let Some(configurations) = properties.get::<Array>(b"Configs") {

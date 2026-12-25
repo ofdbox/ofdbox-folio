@@ -9,9 +9,9 @@ use ofdbox_folio_ir::{
     Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea,
     LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OptionalContentProperties, Page, PageInfo, Paint, Path, PathElement, PatternFill,
-    PatternReflect, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation,
-    Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
+    OptionalContentProperties, OptionalContentUsageInfo, Page, PageInfo, Paint, Path, PathElement,
+    PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba,
+    Rotation, Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -558,12 +558,31 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
             visible: true,
             locked: true,
             intents: vec!["Design".to_owned(), "View".to_owned()],
+            usage: OptionalContentUsageInfo {
+                creator: Some("Writer".to_owned()),
+                creator_subtype: Some("Artwork".to_owned()),
+                language: Some("en-US".to_owned()),
+                language_preferred: Some("ON".to_owned()),
+                export_state: Some("ON".to_owned()),
+                print_subtype: Some("Watermark".to_owned()),
+                print_state: Some("OFF".to_owned()),
+                view_state: Some("ON".to_owned()),
+                user_type: Some("Ind".to_owned()),
+                user_names: vec!["Alice".to_owned(), "Bob".to_owned()],
+                page_element: Some("HF".to_owned()),
+            },
         },
         OptionalContentGroupInfo {
             name: "Two".to_owned(),
             visible: false,
             locked: false,
             intents: vec!["View".to_owned()],
+            usage: OptionalContentUsageInfo {
+                language: Some("fr-FR".to_owned()),
+                user_type: Some("Org".to_owned()),
+                user_names: vec!["Example Org".to_owned()],
+                ..OptionalContentUsageInfo::default()
+            },
         },
     ];
     document.optional_content_configurations = vec![OptionalContentConfigurationInfo {
@@ -585,6 +604,31 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
     assert!(text.contains("/Locked ["), "{text}");
     assert!(text.contains("/Intent [/Design /View]"), "{text}");
     assert!(text.contains("/Intent [/View]"), "{text}");
+    assert!(text.contains("/Usage <<"), "{text}");
+    assert!(
+        text.contains("/CreatorInfo << /Creator (Writer) /Subtype /Artwork >>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/Language << /Lang (en-US) /Preferred /ON >>"),
+        "{text}"
+    );
+    assert!(text.contains("/Language << /Lang (fr-FR) >>"), "{text}");
+    assert!(text.contains("/Export << /ExportState /ON >>"), "{text}");
+    assert!(
+        text.contains("/Print << /Subtype /Watermark /PrintState /OFF >>"),
+        "{text}"
+    );
+    assert!(text.contains("/View << /ViewState /ON >>"), "{text}");
+    assert!(
+        text.contains("/User << /Type /Ind /Name [(Alice) (Bob)] >>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/User << /Type /Org /Name (Example Org) >>"),
+        "{text}"
+    );
+    assert!(text.contains("/PageElement << /Subtype /HF >>"), "{text}");
     assert!(text.contains("/RBGroups [["), "{text}");
     assert!(text.contains("/ListMode /AllPages"), "{text}");
     assert!(text.contains("/ListMode /VisiblePages"), "{text}");
@@ -614,6 +658,22 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
             info.optional_content_groups[1].intents,
             vec!["View".to_owned()]
         );
+        let usage = &info.optional_content_groups[0].usage;
+        assert_eq!(usage.creator.as_deref(), Some("Writer"));
+        assert_eq!(usage.creator_subtype.as_deref(), Some("Artwork"));
+        assert_eq!(usage.language.as_deref(), Some("en-US"));
+        assert_eq!(usage.language_preferred.as_deref(), Some("ON"));
+        assert_eq!(usage.export_state.as_deref(), Some("ON"));
+        assert_eq!(usage.print_subtype.as_deref(), Some("Watermark"));
+        assert_eq!(usage.print_state.as_deref(), Some("OFF"));
+        assert_eq!(usage.view_state.as_deref(), Some("ON"));
+        assert_eq!(usage.user_type.as_deref(), Some("Ind"));
+        assert_eq!(usage.user_names, vec!["Alice".to_owned(), "Bob".to_owned()]);
+        assert_eq!(usage.page_element.as_deref(), Some("HF"));
+        let usage = &info.optional_content_groups[1].usage;
+        assert_eq!(usage.language.as_deref(), Some("fr-FR"));
+        assert_eq!(usage.user_type.as_deref(), Some("Org"));
+        assert_eq!(usage.user_names, vec!["Example Org".to_owned()]);
         assert_eq!(info.optional_content_configurations.len(), 1);
         let configuration = &info.optional_content_configurations[0];
         assert_eq!(configuration.name.as_deref(), Some("Alternate"));
