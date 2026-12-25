@@ -4,10 +4,39 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-25
 
 ### Added
 
+- **IR**: `Page.templates` retains OFD template pages as background/foreground
+  layers and `Page::composed_scene` composes them for rendering and export.
+  Optional content round-trips through `Element::OptionalContent` and its
+  `visible` flag; `FixedDocument` carries optional-content groups and
+  configurations, including per-configuration `/Locked` lists.
+  `Element::Annotation` keeps annotation info, parameters and appearance;
+  `DocumentInfo` exposes OFD signature metadata. `SoftMask` gains a luminosity
+  backdrop and transfer table, `PatternFill` records page-relative origins,
+  `MeshFill` keeps explicit triangle indices, and fixed PDF metadata carries
+  creation/modification dates, language and page labels.
+- **OFD**: annotation indexes and descriptions are read into `DocumentInfo`
+  and native `Element::Annotation` elements, with annotation page/ID fallback
+  and appearance placement; OFD writer emits annotation XML and per-page
+  annotation files. Template page references round-trip natively, signature
+  metadata (provider, method, signing time, references, seals and signed
+  values) is exposed through `DocumentInfo`, and compact OFD timestamps parse.
+- **PDF**: the writer emits native link annotations and top-level annotations
+  (including annotations nested under translation-only groups), document
+  attachments, metadata dates/language/page labels, transparency-group forms
+  and group opacity, tiling patterns and cross-format `NativeFill::Pattern`
+  fills (including reflective and page-relative patterns), Type 4 Gouraud mesh
+  shadings (including varying-alpha soft masks and meshes up to 65,536
+  triangles), optional content including hidden content and per-configuration
+  metadata, soft-mask backdrops and transfer tables, TIFF images, image colour
+  effects, and composes template layers on export.
+- **PDF reading**: 12/16-bit grayscale JPEG images, CMYK color-key masks and
+  optional-content metadata/configurations are decoded; annotations, links,
+  metadata and hidden optional content are retained; soft-mask backdrops and
+  transfer functions are applied by the CPU and tiny-skia renderers.
 - **GPU rendering**: full-scene compositing on the wgpu backend (#129).
   Groups with blend modes, group opacity, soft masks, knockout groups, nested
   clip stacks, tiling patterns, drop shadows, atlas-backed text and RGBA images
@@ -23,9 +52,9 @@ All notable changes to this workspace are recorded here. The format follows
   `wgpu_text_bench` modes compare fresh targets, render-only, reused-target
   render-only, fresh captures, reused captures, the CPU baseline, or all modes
   in one process (#130).
-- **GPU rendering**: target limits and capture APIs validate context ownership,
-  row padding, in-flight starts, and large 1024/2048 targets; 1024 capture output
-  matches four 512 crops.
+- **Documentation**: a format/IR capability matrix records read, IR, render and
+  write coverage; the GPU tile report documents capture APIs, host benchmarks
+  and memory/parity limits.
 
 ### Changed
 
@@ -37,13 +66,21 @@ All notable changes to this workspace are recorded here. The format follows
   The shared path-layer texture pool is capped at 64 MiB in addition to eight
   textures, and a frame plan rejects layer stacks whose full-target slots
   would exceed 256 MiB.
+- **GPU rendering**: zoomed gradient text uses a quantized glyph raster ladder,
+  remembers smaller atlas tiers when full, and evaluates clips/gradients only
+  for nonzero glyph coverage, reducing zoomed GPU frame cost (#127). Target
+  and capture APIs validate context ownership, row padding, in-flight starts,
+  large 1024/2048 targets and readback buffer limits; 1024 capture output
+  matches four 512 crops.
+- **CPU rendering**: radial-shading fallback images are evaluated only for the
+  visible part of the target tile while preserving the full-image sampling grid.
 
 ### Fixed
 
 - **CPU rendering**: prepared text command bounds now use each glyph's ink box and
   stroke margin, including trailing zero-advance glyphs, so tile culling no
   longer drops the overhanging part of gradient or stroked text at some zoom
-  ratios.
+  ratios (#128).
 - **GPU rendering**: path strokes now follow `StrokeStyle` (widths, butt/round/
   square caps, miter/round/bevel joins, miter limits, dash arrays and dash
   offsets) as filled outlines, and paths/clips flatten quadratic and cubic
@@ -63,6 +100,25 @@ All notable changes to this workspace are recorded here. The format follows
   state and unmap buffers, readbacks validate context/target ownership and the
   device `max_buffer_size`, and `WgpuBackend::capabilities()` reflects device
   limits required by the pipelines instead of returning unconditional `true`.
+- **PDF**: AcroForm radio groups preserve existing appearance states and route
+  selection to the matching widget; nested/translated annotations no longer
+  lose native placement; template layers, image colour effects and CMYK
+  color-key masks are preserved on export.
+- **OFD**: template pages and annotations survive read/write round-trips;
+  annotation placement handles absent boundaries and mismatched page IDs.
+
+### Notes
+
+- The GPU backend remains opt-in (`gpu` is off by default). Android/GLES device
+  verification and reader-side integration are still pending; keep conservative
+  reader gates until device evidence is collected. Known full-scene GPU limits
+  are documented in the renderer README and `docs/wgpu-tile-performance.md`
+  (isolated groups, per-child group shadows, tile-local shadow blur and skipped
+  GPU diagnostics/tests without an adapter).
+- Annotation actions/forms and OFD signature writeback remain unsupported;
+  PDF optional-content `/RBGroups`, `ListMode` and usage-intent metadata are not
+  yet round-tripped, and some unclipped/transformed pattern and mesh output
+  still uses approximation children.
 
 ## [0.4.1] - 2026-12-23
 
