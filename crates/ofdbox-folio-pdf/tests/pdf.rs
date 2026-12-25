@@ -213,6 +213,7 @@ fn writes_native_pdf_annotations() {
                 border_width: Some(2.0),
                 border_dash: vec![4.0, 2.0],
                 additional_actions: Vec::new(),
+                parameters: Vec::new(),
             },
             appearance,
             parameters: vec![("custom".to_owned(), "value".to_owned())],

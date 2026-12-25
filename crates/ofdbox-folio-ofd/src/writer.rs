@@ -2541,6 +2541,10 @@ mod tests {
                 utc_offset_minutes: 0,
             })
         );
+        assert_eq!(
+            info.parameters,
+            vec![("Author".to_owned(), "root".to_owned())]
+        );
 
         let page = reader.load_page(0).expect("load page");
         let annotation = page

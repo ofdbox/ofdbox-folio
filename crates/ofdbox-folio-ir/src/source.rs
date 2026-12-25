@@ -146,6 +146,8 @@ pub struct AnnotationInfo {
     pub border_dash: Vec<f64>,
     /// Additional-actions dictionary keys (`/AA`), sorted.
     pub additional_actions: Vec<String>,
+    /// Format-specific annotation parameters, in document order.
+    pub parameters: Vec<(String, String)>,
 }
 
 impl AnnotationInfo {
