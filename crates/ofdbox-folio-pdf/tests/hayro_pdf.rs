@@ -1711,13 +1711,23 @@ fn honors_ocg_base_state_off_and_on_list() {
                 "OCGs" => vec![Object::Reference(first), Object::Reference(second)],
                 "D" => dictionary! {
                     "BaseState" => "OFF",
-                    "ON" => vec![Object::Reference(second)]
+                    "ON" => vec![Object::Reference(second)],
+                    "RBGroups" => Object::Array(vec![Object::Array(vec![
+                        Object::Reference(first),
+                        Object::Reference(second)
+                    ])]),
+                    "ListMode" => "AllPages"
                 },
                 "Configs" => Object::Array(vec![Object::Dictionary(dictionary! {
                     "Name" => Object::String(b"MyConfig".to_vec(), StringFormat::Literal),
                     "BaseState" => "ON",
                     "ON" => vec![Object::Reference(first)],
                     "OFF" => vec![Object::Reference(second)],
+                    "RBGroups" => Object::Array(vec![Object::Array(vec![
+                        Object::Reference(second),
+                        Object::Reference(first)
+                    ])]),
+                    "ListMode" => "VisiblePages",
                     "Order" => Object::Array(vec![
                         Object::Reference(second),
                         Object::Array(vec![Object::Reference(first)])
@@ -1737,6 +1747,14 @@ fn honors_ocg_base_state_off_and_on_list() {
     assert!(info.optional_content_groups[1].visible);
     assert!(info.optional_content_groups[0].locked);
     assert!(!info.optional_content_groups[1].locked);
+    assert_eq!(
+        info.optional_content_properties.rbgroups,
+        vec![vec!["One".to_owned(), "Two".to_owned()]]
+    );
+    assert_eq!(
+        info.optional_content_properties.list_mode.as_deref(),
+        Some("AllPages")
+    );
     assert_eq!(info.optional_content_configurations.len(), 1);
     let configuration = &info.optional_content_configurations[0];
     assert_eq!(configuration.name.as_deref(), Some("MyConfig"));
@@ -1747,6 +1765,11 @@ fn honors_ocg_base_state_off_and_on_list() {
         configuration.order,
         vec!["Two".to_owned(), "One".to_owned()]
     );
+    assert_eq!(
+        configuration.rbgroups,
+        vec![vec!["Two".to_owned(), "One".to_owned()]]
+    );
+    assert_eq!(configuration.list_mode.as_deref(), Some("VisiblePages"));
     let default_bounds = page
         .content
         .root

@@ -8,10 +8,10 @@ use ofdbox_folio_ir::{
     DateTime, DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop,
     Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea,
     LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
-    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo, Page,
-    PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient,
-    RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode,
-    TemplateId, TemplateLayer, TemplateZOrder,
+    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
+    OptionalContentProperties, Page, PageInfo, Paint, Path, PathElement, PatternFill,
+    PatternReflect, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation,
+    Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -570,10 +570,19 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
         off: vec!["One".to_owned()],
         order: vec!["Two".to_owned(), "One".to_owned()],
         locked: vec!["Two".to_owned()],
+        rbgroups: vec![vec!["One".to_owned(), "Two".to_owned()]],
+        list_mode: Some("VisiblePages".to_owned()),
     }];
+    document.optional_content_properties = OptionalContentProperties {
+        rbgroups: vec![vec!["One".to_owned(), "Two".to_owned()]],
+        list_mode: Some("AllPages".to_owned()),
+    };
     let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
     assert!(text.contains("/Locked ["), "{text}");
+    assert!(text.contains("/RBGroups [["), "{text}");
+    assert!(text.contains("/ListMode /AllPages"), "{text}");
+    assert!(text.contains("/ListMode /VisiblePages"), "{text}");
     assert!(
         text.contains("/Configs [<< /Name (Alternate) /BaseState /OFF /ON ["),
         "{text}"
@@ -603,6 +612,19 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
             vec!["Two".to_owned(), "One".to_owned()]
         );
         assert_eq!(configuration.locked, vec!["Two".to_owned()]);
+        assert_eq!(
+            configuration.rbgroups,
+            vec![vec!["One".to_owned(), "Two".to_owned()]]
+        );
+        assert_eq!(configuration.list_mode.as_deref(), Some("VisiblePages"));
+        assert_eq!(
+            info.optional_content_properties.rbgroups,
+            vec![vec!["One".to_owned(), "Two".to_owned()]]
+        );
+        assert_eq!(
+            info.optional_content_properties.list_mode.as_deref(),
+            Some("AllPages")
+        );
 
         let page = reader.load_page(0).expect("page");
         let optional = page

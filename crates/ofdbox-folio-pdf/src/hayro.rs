@@ -473,6 +473,7 @@ impl HayroPdfDocument {
             signatures,
             optional_content_groups: catalog.optional_content_groups,
             optional_content_configurations: catalog.optional_content_configurations,
+            optional_content_properties: catalog.optional_content_properties,
             annotations: catalog.annotations,
             acroform: catalog.acroform,
         };

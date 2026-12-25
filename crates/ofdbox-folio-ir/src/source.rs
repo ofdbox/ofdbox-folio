@@ -50,6 +50,8 @@ pub struct DocumentInfo {
     pub optional_content_groups: Vec<OptionalContentGroupInfo>,
     /// Alternate optional content configurations (`/OCProperties /Configs`).
     pub optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
+    /// Default optional content configuration properties (`/OCProperties /D`).
+    pub optional_content_properties: OptionalContentProperties,
     /// Metadata for page annotations.
     pub annotations: Vec<AnnotationInfo>,
     /// AcroForm document-level flags.
@@ -156,6 +158,15 @@ impl AnnotationInfo {
     }
 }
 
+/// Document-default optional content configuration metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OptionalContentProperties {
+    /// Groups whose visibility is mutually exclusive (`/RBGroups`), by name.
+    pub rbgroups: Vec<Vec<String>>,
+    /// Optional content list display mode (`/ListMode`).
+    pub list_mode: Option<String>,
+}
+
 /// Metadata for one optional content group.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptionalContentGroupInfo {
@@ -182,6 +193,11 @@ pub struct OptionalContentConfigurationInfo {
     pub order: Vec<String>,
     /// Groups locked in this configuration (`/Locked`), by name.
     pub locked: Vec<String>,
+    /// Group sets whose visibility is mutually exclusive in this configuration
+    /// (`/RBGroups`), by name.
+    pub rbgroups: Vec<Vec<String>>,
+    /// Optional content list display mode (`/ListMode`) for this configuration.
+    pub list_mode: Option<String>,
 }
 
 /// Metadata for one AcroForm field.
@@ -453,6 +469,7 @@ impl FixedDocumentSource {
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
+            optional_content_properties: document.optional_content_properties.clone(),
             annotations: Vec::new(),
             acroform: AcroFormInfo::default(),
         };

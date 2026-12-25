@@ -16,9 +16,9 @@ use ofdbox_folio_ir::{
     GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
     LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OutlineItem, Page, Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point,
-    RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement,
-    apply_image_effects, apply_image_mask, subset_truetype,
+    OptionalContentProperties, OutlineItem, Page, Paint, Path, PathElement, PathSegment,
+    PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba, Scene,
+    SoftMaskMode, StrokeStyle, TextElement, apply_image_effects, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -131,6 +131,7 @@ pub fn write_fixed(document: &FixedDocument, options: &PdfOptions) -> Result<Vec
         document.optional_content_groups.clone(),
         document.optional_content_configurations.clone(),
     );
+    writer.set_optional_content_properties(document.optional_content_properties.clone());
     writer.outlines = outline_tree(&document.outline);
     for attachment in &document.attachments {
         writer.add_attachment(attachment.clone());
@@ -268,6 +269,7 @@ pub struct Writer {
     ocg_memberships: HashMap<(Vec<String>, bool), u32>,
     optional_content_groups: Vec<OptionalContentGroupInfo>,
     optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
+    optional_content_properties: OptionalContentProperties,
     attachments: Vec<Attachment>,
 }
 
@@ -289,6 +291,7 @@ impl Writer {
             ocg_memberships: HashMap::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
+            optional_content_properties: OptionalContentProperties::default(),
             attachments: Vec::new(),
         }
     }
@@ -316,6 +319,12 @@ impl Writer {
         }
         self.optional_content_groups = groups;
         self.optional_content_configurations = configurations;
+    }
+
+    /// Sets default optional content configuration properties (`/RBGroups` and
+    /// `/ListMode` under `/OCProperties /D`).
+    pub fn set_optional_content_properties(&mut self, properties: OptionalContentProperties) {
+        self.optional_content_properties = properties;
     }
 
     /// Adds a bookmark; the page index is zero-based.
@@ -1078,14 +1087,6 @@ impl Writer {
                     locked.push(reference);
                 }
             }
-            let mut default_config = format!(
-                "/Name (Default) /Order [{all_references}] /ON [{}] /OFF [{}]",
-                on.join(" "),
-                off.join(" ")
-            );
-            if !locked.is_empty() {
-                default_config.push_str(&format!(" /Locked [{}]", locked.join(" ")));
-            }
             let references_for = |names: &[String]| {
                 names
                     .iter()
@@ -1094,6 +1095,41 @@ impl Writer {
                     .collect::<Vec<_>>()
                     .join(" ")
             };
+            let rbgroups_for = |groups: &[Vec<String>]| {
+                groups
+                    .iter()
+                    .filter_map(|group| {
+                        let count = group
+                            .iter()
+                            .filter(|name| self.ocg_objects.contains_key(*name))
+                            .count();
+                        let references = references_for(group);
+                        (count >= 2).then(|| format!("[{references}]"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let mut default_config = format!(
+                "/Name (Default) /Order [{all_references}] /ON [{}] /OFF [{}]",
+                on.join(" "),
+                off.join(" ")
+            );
+            if !locked.is_empty() {
+                default_config.push_str(&format!(" /Locked [{}]", locked.join(" ")));
+            }
+            let rbgroups = rbgroups_for(&self.optional_content_properties.rbgroups);
+            if !rbgroups.is_empty() {
+                default_config.push_str(&format!(" /RBGroups [{rbgroups}]"));
+            }
+            if let Some(list_mode) = self
+                .optional_content_properties
+                .list_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|mode| !mode.is_empty())
+            {
+                default_config.push_str(&format!(" /ListMode {}", pdf_name(list_mode)));
+            }
             let mut configurations = Vec::new();
             for configuration in &self.optional_content_configurations {
                 let mut body = String::new();
@@ -1129,6 +1165,18 @@ impl Writer {
                         " /Locked [{}]",
                         references_for(&configuration.locked)
                     ));
+                }
+                let rbgroups = rbgroups_for(&configuration.rbgroups);
+                if !rbgroups.is_empty() {
+                    body.push_str(&format!(" /RBGroups [{rbgroups}]"));
+                }
+                if let Some(list_mode) = configuration
+                    .list_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|mode| !mode.is_empty())
+                {
+                    body.push_str(&format!(" /ListMode {}", pdf_name(list_mode)));
                 }
                 configurations.push(format!("<<{body} >>"));
             }

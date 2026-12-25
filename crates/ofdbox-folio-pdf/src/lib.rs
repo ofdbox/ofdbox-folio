@@ -103,6 +103,7 @@ impl PdfDocument {
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
+            optional_content_properties: ofdbox_folio_ir::OptionalContentProperties::default(),
             annotations: Vec::new(),
             acroform: ofdbox_folio_ir::AcroFormInfo::default(),
         };
