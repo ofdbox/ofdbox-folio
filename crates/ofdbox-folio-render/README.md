@@ -66,7 +66,7 @@ at zoom-aware tolerance. The scene planner builds source-ordered GPU operations
 and composites explicit offscreen layers in one submit; no render command falls
 back to the CPU renderer.
 
-`WgpuTarget::from_texture()` wraps a caller-owned `Rgba8Unorm` texture (storage + render attachment usage) so rendering can complete without `read_rgba()`; `texture()` and `view()` expose the backing target; `copy_to_texture()` performs the GPU-side copy into a display texture; `with_transparent_background()` / `with_background()` control the clear color used before wgpu rendering. Embedded renderers should share the host device with `WgpuContext::from_device_queue` + `WgpuBackend::from_shared` instead of creating a second GPU device. `WgpuContext::new()` deliberately disables backend validation/debug layers; wgpu 27 can otherwise enable the D3D12 debug layer in debug builds and reset the GPU in processes that already own a display device.
+`WgpuTarget::from_texture()` wraps a caller-owned `Rgba8Unorm` texture (storage + render attachment usage) so rendering can complete without `read_rgba()`; `texture()` and `view()` expose the backing target; `copy_to_texture()` performs the GPU-side copy into a display texture; `with_transparent_background()` / `with_background()` control the clear color used before wgpu rendering. Embedded renderers should share the host device with `WgpuContext::from_device_queue` + `WgpuBackend::from_shared` instead of creating a second GPU device. `WgpuContext::new()` deliberately disables backend validation/debug layers; wgpu 27 can otherwise enable the D3D12 debug layer in debug builds and reset the GPU in processes that already own a display device. `WgpuBackend::diagnostics()` returns deduplicated warnings (for example image decode failures and unknown future paint/blend variants) and `take_diagnostics()` drains them; `WgpuCapabilities` keeps its existing fields and adds helper methods such as `supports_soft_masks()`, `supports_knockout_groups()`, `supports_tiling_patterns()`, `supports_drop_shadows()` and `supports_isolated_groups()`.
 
 The backend's scene planner emits source-ordered GPU operations for paths, text,
 images, layers, masks, tiling cells, knockout groups, clipped clip stacks and
@@ -157,11 +157,12 @@ the API contract, benchmark procedure, and host measurements.
   ellipse squash/rotation.
 - Full-scene GPU compositing has documented parity limitations: `isolated`
   group behavior is ignored by both CPU and GPU backends (non-isolated PDF
-  transparency groups do not isolate inherited backdrops), group shadows are
-  emitted per child so overlapping children can darken the shadow, Gaussian
-  shadow blur is tile-local and cannot sample neighboring tiles at target
-  boundaries, and GPU image-decode failures or unknown future paint/blend
-  variants are skipped or mapped to defaults without CPU-style diagnostics.
+  transparency groups do not isolate inherited backdrops), and Gaussian shadow
+  blur is tile-local and cannot sample neighboring tiles at target boundaries.
+  GPU image-decode failures and unknown future paint/blend variants are
+  reported through `WgpuBackend::diagnostics()`/`take_diagnostics()`; zero-size
+  image commands are still skipped silently, and `supports_isolated_groups()`
+  remains `false`.
 - GPU tests that need an adapter, or the Windows Arial font for text tests,
   skip when those resources are unavailable, so a CI runner without a GPU
   adapter does not exercise the GPU pipeline.
