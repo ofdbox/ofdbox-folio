@@ -6,6 +6,15 @@ All notable changes to this workspace are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **GPU rendering**: `WgpuBackend::diagnostics()` / `take_diagnostics()` expose
+  deduplicated warnings for image decode and mask failures, empty decoded
+  images and unknown future paint/blend variants. `WgpuCapabilities` adds
+  `supports_soft_masks()`, `supports_knockout_groups()`,
+  `supports_tiling_patterns()`, `supports_drop_shadows()` and
+  `supports_isolated_groups()` helper methods without changing its public
+  fields.
 ### Fixed
 
 - **Rendering**: group drop shadows now render one shared silhouette across all

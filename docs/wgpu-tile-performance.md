@@ -91,8 +91,13 @@ An independent audit rerun on the same host measured a **1.5x–5.7x** GPU-captu
 - `FrameResources` drops per-op buffers/bind groups after each capture instead of pooling them, so temporary memory scales with ops per tile x captures in flight; further pooling should be driven by device profile data.
 - `isolated` group behavior is ignored by both CPU and GPU backends: non-isolated PDF transparency groups with blend/opacity do not composite against inherited backdrops in isolation.
 - Group shadows use one shared silhouette across their children. Gaussian shadow blur is tile-local at target boundaries, where samples outside the tile contribute transparent weight and can show seams.
-- GPU image-decode failures and zero-size images are skipped without CPU-style diagnostics; unknown future `Paint`/`BlendMode` variants fall back to defaults.
-- `WgpuCapabilities` keeps its existing public field set for reader compatibility; fields reflect the device limits required by all supported pipelines, and there are no separate capability fields for soft masks, tiling, knockout, shadows or isolation.
+- GPU image-decode failures and unknown future `Paint`/`BlendMode` variants are
+  recorded through `WgpuBackend::diagnostics()`/`take_diagnostics()`; zero-size
+  image commands are still skipped without a diagnostic.
+- `WgpuCapabilities` keeps its existing public field set for reader
+  compatibility; fields reflect the device limits required by all supported
+  pipelines. Additive helper methods report soft masks, knockout groups, tiling
+  patterns and drop shadows; `supports_isolated_groups()` remains `false`.
 - GPU pipelines were exercised on a real Windows host adapter; Android/GLES devices remain unverified, and CI runners without an adapter skip the GPU tests.
 
 ## Verification performed

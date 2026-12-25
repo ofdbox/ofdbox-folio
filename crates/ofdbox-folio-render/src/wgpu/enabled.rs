@@ -13,14 +13,15 @@ use wgpu27 as wgpu_lib;
 use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
 use ofdbox_folio_ir::{
-    GradientExtend, GradientStop, ImageAsset, LinearGradient, Matrix, Paint, Path, Point,
-    RadialGradient, RadialShading, Rgba, Scene, Size, StrokeStyle, apply_image_effects,
+    Diagnostic, DiagnosticCode, GradientExtend, GradientStop, ImageAsset, LinearGradient, Matrix,
+    Paint, Path, Point, RadialGradient, RadialShading, Rgba, Scene, Size, StrokeStyle,
+    apply_image_effects,
 };
 
 use crate::RenderError;
 use crate::cache_budget::{CacheBudget, SharedByteCache};
 use crate::image::{decode_image, decode_image_tier};
-use crate::prepared::{PreparedScene, ShadowPaint, scene_fingerprint};
+use crate::prepared::{PreparedScene, RenderCommand, ShadowPaint, scene_fingerprint};
 use crate::renderer::RenderCacheStats;
 
 use super::atlas::{GlyphInstance, GlyphVariant, GpuAtlas, glyph_pixel_size};
@@ -370,6 +371,49 @@ pub struct WgpuCapabilities {
     pub images: bool,
     /// Blend modes.
     pub blend_modes: bool,
+}
+
+impl WgpuCapabilities {
+    fn base_supported(&self) -> bool {
+        self.solid_paths
+            && self.strokes
+            && self.linear_gradients
+            && self.radial_gradients
+            && self.clips
+            && self.text_outlines
+            && self.images
+            && self.blend_modes
+    }
+
+    /// Whether soft masks (alpha/luminosity coverage and transfer tables) are
+    /// supported. This requires the same device limits as the base pipelines.
+    pub fn supports_soft_masks(&self) -> bool {
+        self.base_supported()
+    }
+
+    /// Whether knockout groups are supported.
+    pub fn supports_knockout_groups(&self) -> bool {
+        self.base_supported()
+    }
+
+    /// Whether tiling patterns are supported.
+    pub fn supports_tiling_patterns(&self) -> bool {
+        self.base_supported()
+    }
+
+    /// Whether drop shadows are supported.
+    pub fn supports_drop_shadows(&self) -> bool {
+        self.base_supported()
+    }
+
+    /// Whether non-isolated transparency groups inherit their backdrop.
+    ///
+    /// The current renderers treat a layered group as isolated and do not
+    /// reproduce non-isolated PDF group backdrop semantics, so this remains
+    /// `false` even when the base pipelines are available.
+    pub fn supports_isolated_groups(&self) -> bool {
+        false
+    }
 }
 
 /// A wgpu render target.
@@ -1164,6 +1208,8 @@ pub struct WgpuBackend {
     /// Reusable full-target path-layer textures, keyed by dimensions.
     path_layer_pool: Arc<Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>>,
     render_stats: RenderStats,
+    /// Diagnostics emitted since the last `take_diagnostics` call.
+    diagnostics: Mutex<Vec<Diagnostic>>,
     options: WgpuOptions,
 }
 
@@ -1316,6 +1362,7 @@ impl WgpuBackend {
             image_sampler,
             path_layer_pool: Arc::new(Mutex::new(Vec::new())),
             render_stats: RenderStats::default(),
+            diagnostics: Mutex::new(Vec::new()),
             options,
         })
     }
@@ -1550,6 +1597,7 @@ impl WgpuBackend {
             return Arc::clone(prepared);
         }
         let prepared = Arc::new(PreparedScene::from_scene(scene));
+        self.record_prepared_diagnostics(&prepared);
         if cache.len() > self.options.max_prepared_scenes {
             cache.clear();
         }
@@ -1730,17 +1778,36 @@ impl WgpuBackend {
         if let Some(cached) = SharedByteCache::get(&self.image_cache, &key) {
             return Some(cached);
         }
-        let mut decoded =
-            decode_image_tier(image.format, &image.encoded, 64_000_000, max_dim).ok()?;
+        let mut decoded = match decode_image_tier(image.format, &image.encoded, 64_000_000, max_dim)
+        {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                self.record_diagnostic(
+                    DiagnosticCode::Image,
+                    format!("image could not be decoded, skipping it: {error}"),
+                );
+                return None;
+            }
+        };
         if !image.effects.is_empty() {
             apply_image_effects(&mut decoded.rgba, &image.effects);
         }
-        if let Some(mask) = &image.mask
-            && let Ok(mask) = decode_image(mask.format, &mask.encoded, 64_000_000)
-        {
-            let _ = decoded.apply_mask(&mask);
+        if let Some(mask) = &image.mask {
+            match decode_image(mask.format, &mask.encoded, 64_000_000) {
+                Ok(mask) => {
+                    let _ = decoded.apply_mask(&mask);
+                }
+                Err(error) => self.record_diagnostic(
+                    DiagnosticCode::Image,
+                    format!("image mask could not be decoded, skipping it: {error}"),
+                ),
+            }
         }
         if decoded.width == 0 || decoded.height == 0 {
+            self.record_diagnostic(
+                DiagnosticCode::Image,
+                "image decoded to an empty bitmap, skipping it".to_owned(),
+            );
             return None;
         }
         let width = decoded.width;
@@ -1832,9 +1899,125 @@ impl WgpuBackend {
         self.context.take_device_lost()
     }
 
+    /// Returns diagnostics emitted by GPU scene preparation and rendering.
+    ///
+    /// Diagnostics are deduplicated by code and message until
+    /// [`Self::take_diagnostics`] is called. Image decode failures and unknown
+    /// future paint/blend variants are reported here instead of failing the
+    /// whole target.
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Takes the diagnostics emitted since the previous call.
+    pub fn take_diagnostics(&self) -> Vec<Diagnostic> {
+        std::mem::take(
+            &mut *self
+                .diagnostics
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    fn record_diagnostic(&self, code: DiagnosticCode, message: String) {
+        let mut diagnostics = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == code && diagnostic.message == message)
+        {
+            diagnostics.push(Diagnostic::warning(code, message));
+        }
+    }
+
+    fn record_prepared_diagnostics(&self, prepared: &PreparedScene) {
+        visit_prepared_diagnostics(self, &prepared.commands);
+    }
+
     /// Returns the shared wgpu context.
     pub fn context(&self) -> &WgpuContext {
         &self.context
+    }
+}
+
+fn visit_prepared_diagnostics(backend: &WgpuBackend, commands: &[RenderCommand]) {
+    for command in commands {
+        match command {
+            RenderCommand::PushLayer { blend, .. } => record_blend_diagnostic(backend, *blend),
+            RenderCommand::DrawKnockoutGroup {
+                blend, children, ..
+            } => {
+                record_blend_diagnostic(backend, *blend);
+                for child in children {
+                    visit_prepared_diagnostics(backend, child);
+                }
+            }
+            RenderCommand::DrawTiling { tiling } => {
+                visit_prepared_diagnostics(backend, &tiling.commands);
+            }
+            RenderCommand::ShadowGroup { children, .. } => {
+                visit_prepared_diagnostics(backend, children);
+            }
+            RenderCommand::FillPath { paint, .. } => record_paint_diagnostic(backend, paint),
+            RenderCommand::StrokePath { stroke, .. } => {
+                record_paint_diagnostic(backend, &stroke.paint);
+            }
+            RenderCommand::DrawText { fill, stroke, .. } => {
+                if let Some(fill) = fill {
+                    record_paint_diagnostic(backend, fill);
+                }
+                if let Some(stroke) = stroke {
+                    record_paint_diagnostic(backend, &stroke.paint);
+                }
+            }
+            RenderCommand::PopLayer | RenderCommand::DrawImage { .. } => {}
+        }
+    }
+}
+
+fn record_blend_diagnostic(backend: &WgpuBackend, blend: ofdbox_folio_ir::BlendMode) {
+    let known = matches!(
+        blend,
+        ofdbox_folio_ir::BlendMode::Normal
+            | ofdbox_folio_ir::BlendMode::Multiply
+            | ofdbox_folio_ir::BlendMode::Screen
+            | ofdbox_folio_ir::BlendMode::Overlay
+            | ofdbox_folio_ir::BlendMode::Darken
+            | ofdbox_folio_ir::BlendMode::Lighten
+            | ofdbox_folio_ir::BlendMode::ColorDodge
+            | ofdbox_folio_ir::BlendMode::ColorBurn
+            | ofdbox_folio_ir::BlendMode::HardLight
+            | ofdbox_folio_ir::BlendMode::SoftLight
+            | ofdbox_folio_ir::BlendMode::Difference
+            | ofdbox_folio_ir::BlendMode::Exclusion
+            | ofdbox_folio_ir::BlendMode::Hue
+            | ofdbox_folio_ir::BlendMode::Saturation
+            | ofdbox_folio_ir::BlendMode::Color
+            | ofdbox_folio_ir::BlendMode::Luminosity
+    );
+    if !known {
+        backend.record_diagnostic(
+            DiagnosticCode::Unsupported,
+            format!("unsupported GPU blend mode {blend:?}; using Normal"),
+        );
+    }
+}
+
+fn record_paint_diagnostic(backend: &WgpuBackend, paint: &Paint) {
+    let known = matches!(
+        paint,
+        Paint::Color(_) | Paint::LinearGradient(_) | Paint::RadialGradient(_)
+    );
+    if !known {
+        backend.record_diagnostic(
+            DiagnosticCode::Paint,
+            "unsupported GPU paint variant; rendering may be incomplete".to_owned(),
+        );
     }
 }
 
@@ -2993,6 +3176,64 @@ mod tests {
             pixels[index + 2]
         );
         assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn capability_helpers_require_the_base_pipelines() {
+        let supported = super::WgpuCapabilities {
+            solid_paths: true,
+            strokes: true,
+            linear_gradients: true,
+            radial_gradients: true,
+            clips: true,
+            text_outlines: true,
+            images: true,
+            blend_modes: true,
+        };
+        assert!(supported.supports_soft_masks());
+        assert!(supported.supports_knockout_groups());
+        assert!(supported.supports_tiling_patterns());
+        assert!(supported.supports_drop_shadows());
+        assert!(!supported.supports_isolated_groups());
+        let unsupported = super::WgpuCapabilities {
+            solid_paths: false,
+            ..supported
+        };
+        assert!(!unsupported.supports_soft_masks());
+        assert!(!unsupported.supports_drop_shadows());
+    }
+
+    #[test]
+    fn gpu_records_image_decode_diagnostics_once() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let image = std::sync::Arc::new(ofdbox_folio_ir::ImageAsset::new(
+            ofdbox_folio_ir::ImageFormat::Png,
+            std::sync::Arc::from(&b"broken"[..]),
+            4,
+            4,
+        ));
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![Element::Image(ofdbox_folio_ir::ImageElement {
+                    image,
+                    rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    transform: Matrix::IDENTITY,
+                    alpha: 1.0,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        render_scene_pixels(&backend, &scene);
+        render_scene_pixels(&backend, &scene);
+        let diagnostics = backend.take_diagnostics();
+        assert_eq!(diagnostics.len(), 1, "diagnostics should be deduplicated");
+        assert_eq!(diagnostics[0].code, ofdbox_folio_ir::DiagnosticCode::Image);
+        assert!(backend.take_diagnostics().is_empty());
     }
 
     #[test]
