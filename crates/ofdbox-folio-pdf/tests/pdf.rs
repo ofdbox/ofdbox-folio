@@ -556,11 +556,13 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
             name: "One".to_owned(),
             visible: true,
             locked: true,
+            intents: vec!["Design".to_owned(), "View".to_owned()],
         },
         OptionalContentGroupInfo {
             name: "Two".to_owned(),
             visible: false,
             locked: false,
+            intents: vec!["View".to_owned()],
         },
     ];
     document.optional_content_configurations = vec![OptionalContentConfigurationInfo {
@@ -580,6 +582,8 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
     let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
     assert!(text.contains("/Locked ["), "{text}");
+    assert!(text.contains("/Intent [/Design /View]"), "{text}");
+    assert!(text.contains("/Intent [/View]"), "{text}");
     assert!(text.contains("/RBGroups [["), "{text}");
     assert!(text.contains("/ListMode /AllPages"), "{text}");
     assert!(text.contains("/ListMode /VisiblePages"), "{text}");
@@ -598,9 +602,17 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
         assert_eq!(info.optional_content_groups[0].name, "One");
         assert!(info.optional_content_groups[0].visible);
         assert!(info.optional_content_groups[0].locked);
+        assert_eq!(
+            info.optional_content_groups[0].intents,
+            vec!["Design".to_owned(), "View".to_owned()]
+        );
         assert_eq!(info.optional_content_groups[1].name, "Two");
         assert!(!info.optional_content_groups[1].visible);
         assert!(!info.optional_content_groups[1].locked);
+        assert_eq!(
+            info.optional_content_groups[1].intents,
+            vec!["View".to_owned()]
+        );
         assert_eq!(info.optional_content_configurations.len(), 1);
         let configuration = &info.optional_content_configurations[0];
         assert_eq!(configuration.name.as_deref(), Some("Alternate"));

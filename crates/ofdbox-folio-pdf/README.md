@@ -188,13 +188,14 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   back as an `/AllOff` membership dictionary so default rendering remains hidden. When
   `FixedDocument` (or `Writer::set_optional_content_metadata`) supplies
   `optional_content_groups` and `optional_content_configurations`, the writer emits default
-  `/ON`/`/OFF` visibility, `/D /Locked`, and alternate `/Configs` entries (name, base state,
-  ON/OFF, flat order and per-configuration `/Locked`), and hidden content on default-off groups
+  `/ON`/`/OFF` visibility, `/D /Locked`, `/RBGroups`, `/ListMode`, OCG `/Intent`
+  arrays, and alternate `/Configs` entries (name, base state, ON/OFF, flat order and
+  per-configuration `/Locked`, `/RBGroups`, `/ListMode`), and hidden content on default-off groups
   uses its group state directly. `/RBGroups` and `/ListMode` are represented on
   `FixedDocument::optional_content_properties` and on each alternate
   configuration and round-trip through the hayro reader and the PDF writer;
-  usage intents and automatic import of PDF metadata into `FixedDocument` remain
-  unrepresented.
+  OCG `/Intent` arrays also round-trip. `/Usage` dictionaries and automatic import
+  of PDF metadata into `FixedDocument` remain unrepresented.
 - The PDF writer emits non-normal blend modes, isolated groups, knockout groups, soft masks
   and group opacity as Form XObjects. Group opacity uses the nonstroking alpha constant at
   the form invocation rather than distributing it to child paints.

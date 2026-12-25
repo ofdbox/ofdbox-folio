@@ -170,6 +170,26 @@ fn ocg_list_mode(configuration: &Dict<'_>) -> Option<String> {
         .filter(|mode| !mode.is_empty())
 }
 
+fn ocg_intents(group: &Dict<'_>) -> Vec<String> {
+    let Some(intent) = group.get::<Object<'_>>(b"Intent") else {
+        return Vec::new();
+    };
+    let mut intents = Vec::new();
+    match intent {
+        Object::Name(name) => intents.push(String::from_utf8_lossy(&name).into_owned()),
+        Object::Array(array) => {
+            for value in array.iter::<Object<'_>>() {
+                if let Object::Name(name) = value {
+                    intents.push(String::from_utf8_lossy(&name).into_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    intents.retain(|intent| !intent.is_empty());
+    intents
+}
+
 pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     let Some(catalog) = root_catalog(pdf) else {
         return CatalogData::empty();
@@ -191,6 +211,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     if let Some(properties) = catalog.get::<Dict>(b"OCProperties") {
         let mut all: Vec<(ObjectIdentifier, String)> = Vec::new();
         let mut all_ids = HashSet::new();
+        let mut intents = HashMap::new();
         if let Some(groups) = properties.get::<Array>(b"OCGs") {
             for group in groups.iter::<Dict<'_>>() {
                 if let Some(id) = group.obj_id()
@@ -200,6 +221,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                         .get::<Object<'_>>(b"Name")
                         .and_then(|object| pdf_object_text(&object))
                         .unwrap_or_default();
+                    intents.insert(id, ocg_intents(&group));
                     all.push((id, name));
                 }
             }
@@ -267,6 +289,7 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                 name,
                 visible: !hidden.contains(&id),
                 locked: locked_ids.contains(&id),
+                intents: intents.remove(&id).unwrap_or_default(),
             })
             .collect();
         if let Some(configurations) = properties.get::<Array>(b"Configs") {

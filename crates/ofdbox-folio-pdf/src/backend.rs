@@ -266,6 +266,7 @@ pub struct Writer {
     font_assets: HashMap<AssetId, Arc<FontAsset>>,
     ocg_objects: HashMap<String, u32>,
     ocg_order: Vec<String>,
+    ocg_intents: HashMap<String, Vec<String>>,
     ocg_memberships: HashMap<(Vec<String>, bool), u32>,
     optional_content_groups: Vec<OptionalContentGroupInfo>,
     optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
@@ -288,6 +289,7 @@ impl Writer {
             font_assets: HashMap::new(),
             ocg_objects: HashMap::new(),
             ocg_order: Vec::new(),
+            ocg_intents: HashMap::new(),
             ocg_memberships: HashMap::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
@@ -307,11 +309,19 @@ impl Writer {
     }
 
     /// Sets document-level optional content group metadata and alternate configurations.
+    ///
+    /// Call this before adding pages so group `/Intent` arrays are written on
+    /// the OCG objects created while the pages are added.
     pub fn set_optional_content_metadata(
         &mut self,
         groups: Vec<OptionalContentGroupInfo>,
         configurations: Vec<OptionalContentConfigurationInfo>,
     ) {
+        self.ocg_intents = groups
+            .iter()
+            .filter(|group| !group.intents.is_empty())
+            .map(|group| (group.name.clone(), group.intents.clone()))
+            .collect();
         for group in &groups {
             if !group.name.is_empty() {
                 self.ensure_ocg(&group.name);
@@ -1370,9 +1380,20 @@ impl Writer {
         if let Some(id) = self.ocg_objects.get(name) {
             return *id;
         }
-        let id = self
-            .writer
-            .add(format!("<< /Type /OCG /Name {} >>", pdf_text_string(name)).into_bytes());
+        let mut object = format!("<< /Type /OCG /Name {}", pdf_text_string(name));
+        if let Some(intents) = self.ocg_intents.get(name) {
+            let intents = intents
+                .iter()
+                .map(|intent| intent.trim())
+                .filter(|intent| !intent.is_empty())
+                .map(pdf_name)
+                .collect::<Vec<_>>();
+            if !intents.is_empty() {
+                object.push_str(&format!(" /Intent [{}]", intents.join(" ")));
+            }
+        }
+        object.push_str(" >>");
+        let id = self.writer.add(object.into_bytes());
         self.ocg_objects.insert(name.to_owned(), id);
         self.ocg_order.push(name.to_owned());
         id

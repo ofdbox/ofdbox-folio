@@ -6,6 +6,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ## [Unreleased]
 
+- **PDF optional content**: optional-content groups now preserve `/Intent`
+  arrays (for example `View` and `Design`) through `OptionalContentGroupInfo`
+  and the PDF writer. The hayro reader accepts both the single-name and array
+  forms.
 - **tiny-skia rendering**: text strokes now render on the tiny-skia backend,
   including stroke-only text, transformed glyphs, dash patterns and strokes
   layered after fills. The stroke style is converted from document units into

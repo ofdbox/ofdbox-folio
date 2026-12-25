@@ -176,6 +176,8 @@ pub struct OptionalContentGroupInfo {
     pub visible: bool,
     /// Whether the group is locked (`/OCProperties /Locked`).
     pub locked: bool,
+    /// Usage intents (`/Intent`), such as `View` and `Design`.
+    pub intents: Vec<String>,
 }
 
 /// Metadata for one named optional content configuration.
