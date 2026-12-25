@@ -17,7 +17,8 @@ All notable changes to this workspace are recorded here. The format follows
 - **tiny-skia rendering**: text strokes now render on the tiny-skia backend,
   including stroke-only text, transformed glyphs, dash patterns and strokes
   layered after fills. The stroke style is converted from document units into
-  glyph units before rasterization, and synthetic bold remains unsupported.
+  glyph units before rasterization, so synthetic bold encoded as a thin text
+  stroke now renders on this backend as well.
 - **PDF optional content**: `/RBGroups` and `/ListMode` now round-trip through
   `FixedDocument::optional_content_properties` (default `/OCProperties /D`)
   and each alternate optional-content configuration. The hayro reader parses
