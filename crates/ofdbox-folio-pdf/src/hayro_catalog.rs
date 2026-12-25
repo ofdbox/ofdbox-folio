@@ -13,7 +13,8 @@ use hayro_syntax::object::{
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime, Destination, DssVriInfo,
     FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo,
-    OptionalContentGroupInfo, OutlineItem, Point, Rect, Rgba, SignatureInfo,
+    OptionalContentGroupInfo, OptionalContentProperties, OutlineItem, Point, Rect, Rgba,
+    SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -39,6 +40,8 @@ pub(crate) struct CatalogData {
     pub(crate) optional_content_groups: Vec<OptionalContentGroupInfo>,
     /// Alternate optional content configurations.
     pub(crate) optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
+    /// Default optional content configuration properties (`/OCProperties /D`).
+    pub(crate) optional_content_properties: OptionalContentProperties,
     /// Hidden OCG object ids for each named alternate configuration.
     pub(crate) ocg_config_hidden: HashMap<String, HashSet<ObjectIdentifier>>,
     /// Metadata for page annotations.
@@ -74,6 +77,7 @@ impl CatalogData {
             signatures: Vec::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
+            optional_content_properties: OptionalContentProperties::default(),
             ocg_config_hidden: HashMap::new(),
             annotations: Vec::new(),
             acroform: AcroFormInfo::default(),
@@ -118,6 +122,52 @@ fn flatten_ocg_order(
             _ => {}
         }
     }
+}
+
+fn ocg_name_for(group: &Dict<'_>, names: &HashMap<ObjectIdentifier, String>) -> Option<String> {
+    group
+        .obj_id()
+        .and_then(|id| names.get(&id))
+        .cloned()
+        .or_else(|| {
+            group
+                .get::<Object<'_>>(b"Name")
+                .and_then(|object| pdf_object_text(&object))
+        })
+}
+
+fn ocg_rbgroups(
+    configuration: &Dict<'_>,
+    names: &HashMap<ObjectIdentifier, String>,
+) -> Vec<Vec<String>> {
+    let Some(groups) = configuration.get::<Array<'_>>(b"RBGroups") else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for entry in groups.iter::<Object<'_>>() {
+        let Object::Array(group) = entry else {
+            continue;
+        };
+        let mut members = Vec::new();
+        for entry in group.iter::<Object<'_>>() {
+            if let Object::Dict(member) = entry
+                && let Some(name) = ocg_name_for(&member, names)
+            {
+                members.push(name);
+            }
+        }
+        if members.len() >= 2 {
+            result.push(members);
+        }
+    }
+    result
+}
+
+fn ocg_list_mode(configuration: &Dict<'_>) -> Option<String> {
+    configuration
+        .get::<Name<'_>>(b"ListMode")
+        .map(|mode| String::from_utf8_lossy(mode.as_ref()).into_owned())
+        .filter(|mode| !mode.is_empty())
 }
 
 pub(crate) fn read(pdf: &Pdf) -> CatalogData {
@@ -193,6 +243,12 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
             .collect();
         let names: HashMap<ObjectIdentifier, String> =
             all.iter().map(|(id, name)| (*id, name.clone())).collect();
+        if let Some(default) = properties.get::<Dict>(b"D") {
+            data.optional_content_properties = OptionalContentProperties {
+                rbgroups: ocg_rbgroups(&default, &names),
+                list_mode: ocg_list_mode(&default),
+            };
+        }
         let locked = properties
             .get::<Dict<'_>>(b"D")
             .and_then(|default| default.get::<Array<'_>>(b"Locked"))
@@ -282,6 +338,8 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
                         off: group_names(b"OFF"),
                         order,
                         locked: group_names(b"Locked"),
+                        rbgroups: ocg_rbgroups(&configuration, &names),
+                        list_mode: ocg_list_mode(&configuration),
                     });
             }
         }

@@ -6,6 +6,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ## [Unreleased]
 
+- **PDF optional content**: `/RBGroups` and `/ListMode` now round-trip through
+  `FixedDocument::optional_content_properties` (default `/OCProperties /D`)
+  and each alternate optional-content configuration. The hayro reader parses
+  both, and the PDF writer emits them with the existing `/ON`/`/OFF`,
+  `/Locked`, `/Order` and `/Configs` metadata.
 ### Added
 
 - **GPU rendering**: `WgpuBackend::diagnostics()` / `take_diagnostics()` expose

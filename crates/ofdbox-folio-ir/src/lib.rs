@@ -60,8 +60,8 @@ pub use path::{Path, PathBuilder, PathSegment};
 pub use source::{
     AcroFormInfo, AnnotationInfo, DocumentError, DocumentInfo, DocumentSource, DssCertificateInfo,
     DssVriInfo, FieldMdpInfo, FixedDocumentSource, FormFieldInfo, FormFieldWidgetInfo, Limits,
-    OptionalContentConfigurationInfo, OptionalContentGroupInfo, PageError, SignatureInfo,
-    SourceFormat,
+    OptionalContentConfigurationInfo, OptionalContentGroupInfo, OptionalContentProperties,
+    PageError, SignatureInfo, SourceFormat,
 };
 pub use text::{
     Cluster, Glyph, GlyphRun, SearchHit, SearchQuery, Selection, TextItem, TextLayer, TextLine,
