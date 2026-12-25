@@ -6,6 +6,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ## [Unreleased]
 
+- **OFD annotations**: `AnnotationInfo` now carries the OFD `Parameters` list, so
+  `DocumentInfo.annotations` exposes the same metadata that
+  `Element::Annotation` already retained. The OFD frontend reuses this field when
+  building annotation elements.
 - **PDF optional content**: optional-content groups now preserve `/Intent`
   arrays (for example `View` and `Design`) through `OptionalContentGroupInfo`
   and the PDF writer. The hayro reader accepts both the single-name and array

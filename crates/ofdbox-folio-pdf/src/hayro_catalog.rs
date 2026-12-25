@@ -836,6 +836,7 @@ fn page_annotations(
                 border_width,
                 border_dash,
                 additional_actions: additional_action_keys(&annotation),
+                parameters: Vec::new(),
             });
             if subtype == "Widget"
                 && let Some(id) = annotation.obj_id()

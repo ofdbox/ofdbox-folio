@@ -1872,17 +1872,7 @@ impl Builder<'_> {
                 if annot.appearance.boundary.is_none() {
                     appearance.transform = Matrix::translate(-info.rect.x, -info.rect.y);
                 }
-                let parameters = annot
-                    .parameters
-                    .as_ref()
-                    .map(|parameters| {
-                        parameters
-                            .parameters
-                            .iter()
-                            .map(|parameter| (parameter.name.clone(), parameter.value.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let parameters = info.parameters.clone();
                 output.push(Element::Annotation(AnnotationElement {
                     info,
                     appearance,

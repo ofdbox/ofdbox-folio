@@ -4,7 +4,8 @@
 //! `AnnotationInfo::appearance_state`. The visibility, print, zoom, rotation and read-only
 //! attributes are packed into the existing annotation flag bits. The appearance boundary
 //! supplies the rectangle; when it is omitted, the union of the appearance object boundaries
-//! is used. OFD annotation `Parameters` are not mapped yet. An annotation index entry whose
+//! is used. OFD annotation `Parameters` are exposed through
+//! `AnnotationInfo::parameters`. An annotation index entry whose
 //! `PageID` matches no page falls back to a `Page_<n>` file-path segment so malformed writers do
 //! not hide otherwise valid annotations.
 
@@ -107,6 +108,17 @@ pub(crate) fn annotation_info(page: usize, annot: &Annot) -> AnnotationInfo {
         border_width: None,
         border_dash: Vec::new(),
         additional_actions: Vec::new(),
+        parameters: annot
+            .parameters
+            .as_ref()
+            .map(|parameters| {
+                parameters
+                    .parameters
+                    .iter()
+                    .map(|parameter| (parameter.name.clone(), parameter.value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
