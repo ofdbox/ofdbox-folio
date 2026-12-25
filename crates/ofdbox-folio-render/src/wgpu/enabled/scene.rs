@@ -17,8 +17,7 @@ use ofdbox_folio_ir::{
 use super::wgpu_lib;
 use super::{
     CachedImage, DrawPath, GlyphInstance, ImageDraw, Viewport, WgpuBackend, WgpuTarget,
-    color_float, edge_bounds, emit_text_instances, expand_bounds, flatten_path, image_draw_tier,
-    path_paint,
+    color_float, edge_bounds, emit_text_instances, flatten_path, image_draw_tier, path_paint,
 };
 
 use crate::RenderError;
@@ -126,6 +125,7 @@ struct PlanBuilder {
     free_slots: Vec<usize>,
     path_layer: Option<usize>,
     text_leaf_count: usize,
+    error: Option<RenderError>,
 }
 
 impl FramePlan {
@@ -136,7 +136,7 @@ impl FramePlan {
         height: u32,
         dpi: f64,
         origin_px: (f64, f64),
-    ) -> Self {
+    ) -> Result<Self, RenderError> {
         let scale = dpi / 25.4;
         let device =
             Matrix::scale(scale, scale).then(Matrix::translate(-origin_px.0, -origin_px.1));
@@ -144,7 +144,22 @@ impl FramePlan {
         let mut pending = Vec::new();
         builder.plan_commands(commands, device, &[], 0, &mut pending);
         builder.flush_pending(0, &mut pending);
-        Self {
+        if let Some(error) = builder.error {
+            return Err(error);
+        }
+        let bytes = u128::from(width)
+            .saturating_mul(u128::from(height))
+            .saturating_mul(4)
+            .saturating_mul(builder.slot_count as u128);
+        const MAX_FRAME_LAYER_BYTES: u128 = 256 * 1024 * 1024;
+        if bytes > MAX_FRAME_LAYER_BYTES {
+            return Err(RenderError::Backend(format!(
+                "GPU scene needs {} full-target layers ({:.1} MiB, limit 256 MiB)",
+                builder.slot_count,
+                bytes as f64 / (1024.0 * 1024.0)
+            )));
+        }
+        Ok(Self {
             edges: builder.edges,
             clip_ranges: builder.clip_ranges,
             path_stops: builder.path_stops,
@@ -152,7 +167,7 @@ impl FramePlan {
             ops: builder.ops,
             slot_count: builder.slot_count,
             text_leaf_count: builder.text_leaf_count,
-        }
+        })
     }
 }
 
@@ -224,6 +239,7 @@ impl PlanBuilder {
             free_slots: Vec::new(),
             path_layer: None,
             text_leaf_count: 0,
+            error: None,
         }
     }
 
@@ -468,8 +484,27 @@ impl PlanBuilder {
         stroke: &StrokePaint,
     ) {
         let full = transform.then(device);
+        let scale = uniform_scale(full);
+        if !(scale.is_finite() && scale > 1.0e-12)
+            || !(stroke.style.width.is_finite() && stroke.style.width > 1.0e-9)
+        {
+            return;
+        }
         let start = self.edges.len();
-        flatten_path(path, full, 1.0, (0.0, 0.0), false, &mut self.edges);
+        let outline = vello_cpu::kurbo::stroke(
+            crate::renderer::to_bez_path(path)
+                .elements()
+                .iter()
+                .copied(),
+            &crate::renderer::kurbo_stroke_scaled(&stroke.style, 1.0),
+            &vello_cpu::kurbo::StrokeOpts::default(),
+            (0.25 / scale).max(1.0e-6),
+        );
+        if outline.elements().is_empty() {
+            return;
+        }
+        let outline_path = crate::renderer::bez_to_path(&outline);
+        flatten_path(&outline_path, full, 1.0, (0.0, 0.0), true, &mut self.edges);
         let count = self.edges.len().saturating_sub(start);
         if count == 0 {
             return;
@@ -478,9 +513,7 @@ impl PlanBuilder {
             self.edges.truncate(start);
             return;
         };
-        let width = stroke.style.width * uniform_scale(full);
-        let stroke_bounds = expand_bounds(bounds, (width * 0.5) as f32);
-        if !self.viewport.intersects(stroke_bounds) {
+        if !self.viewport.intersects(bounds) {
             self.edges.truncate(start);
             return;
         }
@@ -498,10 +531,10 @@ impl PlanBuilder {
             start: start as u32,
             count: count as u32,
             rule: 0,
-            geometry: 1,
+            geometry: 0,
             paint: paint.paint,
             color: paint.color,
-            width: width as f32,
+            width: 0.0,
             clip_range_start,
             clip_range_count,
             _clip_pad: 0,
@@ -513,7 +546,7 @@ impl PlanBuilder {
             shading: paint.shading,
             stop_start: paint.stop_start,
             stop_count: paint.stop_count,
-            bbox: stroke_bounds,
+            bbox: bounds,
         });
         pending.push(PendingLeaf::Path(index));
     }
@@ -669,6 +702,9 @@ impl PlanBuilder {
         dest: usize,
         pending: &mut Vec<PendingLeaf>,
     ) {
+        if self.error.is_some() {
+            return;
+        }
         let mut index = 0_usize;
         while index < commands.len() {
             match &commands[index] {
@@ -736,9 +772,23 @@ impl PlanBuilder {
                     index += 1;
                 }
                 RenderCommand::DrawTiling { tiling } => {
-                    let transforms = tiling.tile_device_transforms(device, self.width, self.height);
-                    for tile_device in transforms {
-                        self.plan_commands(&tiling.commands, tile_device, clips, dest, pending);
+                    match tiling.tile_device_transforms_checked(device, self.width, self.height) {
+                        Ok(transforms) => {
+                            for tile_device in transforms {
+                                self.plan_commands(
+                                    &tiling.commands,
+                                    tile_device,
+                                    clips,
+                                    dest,
+                                    pending,
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            if self.error.is_none() {
+                                self.error = Some(error);
+                            }
+                        }
                     }
                     index += 1;
                 }
@@ -1220,15 +1270,14 @@ pub(super) struct EncodedFrame {
 /// completion, and then recycle [`FrameResources`] through the owning backend pool.
 pub(super) fn encode_prepared(
     backend: &WgpuBackend,
-    prepared: &PreparedScene,
+    prepared: &Arc<PreparedScene>,
     target: &WgpuTarget,
     origin_px: (f64, f64),
 ) -> Result<EncodedFrame, RenderError> {
     let key = (
-        prepared as *const PreparedScene as usize,
+        Arc::as_ptr(prepared) as usize,
         target.dpi.to_bits(),
-        origin_px.0.round() as i32,
-        origin_px.1.round() as i32,
+        (origin_px.0.to_bits(), origin_px.1.to_bits()),
         target.width,
         target.height,
     );
@@ -1237,7 +1286,7 @@ pub(super) fn encode_prepared(
             .path_cache
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(cached) = cache.get(&key) {
+        if let Some((cached, _)) = cache.get(&key) {
             Arc::clone(cached)
         } else {
             let plan = Arc::new(FramePlan::build(
@@ -1246,11 +1295,11 @@ pub(super) fn encode_prepared(
                 target.height,
                 target.dpi,
                 origin_px,
-            ));
+            )?);
             if cache.len() > backend.options.max_tile_cache_entries {
                 cache.clear();
             }
-            cache.insert(key, Arc::clone(&plan));
+            cache.insert(key, (Arc::clone(&plan), Arc::clone(prepared)));
             plan
         }
     };
@@ -1876,12 +1925,14 @@ pub(super) fn encode_prepared(
                 sigma,
                 horizontal,
             } => {
-                let radius = ((sigma * 3.0).ceil() as i32).clamp(1, 64);
+                let sigma = sigma.max(0.0001_f32);
+                let radius = ((sigma * 3.0).ceil() as i64).clamp(1, 1_048_576) as i32;
+                let step = ((radius + 63) / 64).max(1);
                 let mut params = Vec::with_capacity(32);
                 for value in [
-                    *sigma,
+                    sigma,
                     radius as f32,
-                    0.0,
+                    step as f32,
                     0.0,
                     if *horizontal { 1.0 } else { 0.0 },
                     if *horizontal { 0.0 } else { 1.0 },
@@ -2068,7 +2119,7 @@ pub(super) fn encode_prepared(
 /// Renders a prepared command list entirely on the GPU.
 pub(super) fn render_prepared(
     backend: &WgpuBackend,
-    prepared: &PreparedScene,
+    prepared: &Arc<PreparedScene>,
     target: &WgpuTarget,
     origin_px: (f64, f64),
 ) -> Result<(), RenderError> {

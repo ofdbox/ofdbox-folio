@@ -8,6 +8,13 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **GPU rendering**: full-scene compositing on the wgpu backend (#129).
+  Groups with blend modes, group opacity, soft masks, knockout groups, nested
+  clip stacks, tiling patterns, drop shadows, atlas-backed text and RGBA images
+  are planned and composited on the GPU without falling back to the CPU
+  renderer. Path and text fills/strokes support solid, linear-gradient and
+  radial-gradient paint, including two-point radial shading parameter ranges
+  and eccentricity.
 - **GPU rendering**: reusable `WgpuCapture` targets and `WgpuReadback` buffers
   encode a tile render and its readback in one submission, with blocking
   `wait`, non-blocking `try_wait` polling, reused staging buffers, and dense
@@ -15,10 +22,21 @@ All notable changes to this workspace are recorded here. The format follows
   16,777,216 pixels with explicit errors for oversized allocations. The new
   `wgpu_text_bench` modes compare fresh targets, render-only, reused-target
   render-only, fresh captures, reused captures, the CPU baseline, or all modes
-  in one process.
+  in one process (#130).
 - **GPU rendering**: target limits and capture APIs validate context ownership,
   row padding, in-flight starts, and large 1024/2048 targets; 1024 capture output
   matches four 512 crops.
+
+### Changed
+
+- **GPU rendering**: target, readback and capture allocations are hard-capped at
+  4096 pixels per side and 16,777,216 pixels, below what some devices
+  previously accepted; requests above the cap now fail explicitly. Through
+  `WgpuTarget::new(Size)`, a zero-sized request still clamps to a 1x1 target,
+  while `from_pixels` and the capture/readback limits reject zero dimensions.
+  The shared path-layer texture pool is capped at 64 MiB in addition to eight
+  textures, and a frame plan rejects layer stacks whose full-target slots
+  would exceed 256 MiB.
 
 ### Fixed
 
@@ -26,6 +44,25 @@ All notable changes to this workspace are recorded here. The format follows
   stroke margin, including trailing zero-advance glyphs, so tile culling no
   longer drops the overhanging part of gradient or stroked text at some zoom
   ratios.
+- **GPU rendering**: path strokes now follow `StrokeStyle` (widths, butt/round/
+  square caps, miter/round/bevel joins, miter limits, dash arrays and dash
+  offsets) as filled outlines, and paths/clips flatten quadratic and cubic
+  curves and SVG arcs at zoom-aware tolerance instead of fixed subdivisions or
+  straight lines.
+- **GPU rendering**: tiling patterns expand only cells intersecting the paint
+  area and target viewport, return every visible cell for moderately dense
+  patterns, and reject extremely dense patterns explicitly instead of drawing
+  a single cell. Composite, text and image clip sampling now uses the same
+  4-subsample coverage as path fills, and large drop-shadow blur radii are no
+  longer clamped at 64 pixels.
+- **GPU rendering**: the tile-plan cache retains its `PreparedScene` and keys
+  fractional origins at full precision, and the prepared-scene fingerprint now
+  includes paint, stroke, clip-rule and image transform/alpha fields, avoiding
+  stale cached plans when calls share an address or change styles.
+- **GPU rendering**: readback and capture poll/map failures clear in-flight
+  state and unmap buffers, readbacks validate context/target ownership and the
+  device `max_buffer_size`, and `WgpuBackend::capabilities()` reflects device
+  limits required by the pipelines instead of returning unconditional `true`.
 
 ## [0.4.1] - 2026-12-23
 

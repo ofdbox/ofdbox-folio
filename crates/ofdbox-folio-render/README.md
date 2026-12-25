@@ -59,23 +59,25 @@ cargo build -p ofdbox-folio-render --features tiny-skia
 The `wgpu` feature of `ofdbox-folio-render` (facade `gpu`) provides the compute backend; `gpu` is off by default.
 
 The GPU backend renders full Fixed IR scenes: solid and gradient paths and text,
-nested clipping, blend modes, isolated groups, group opacity, soft masks,
-tiling patterns, knockout groups, drop shadows and RGBA images. The scene planner
-builds source-ordered GPU operations and composites explicit offscreen layers in
-one submit; no render command falls back to the CPU renderer.
+nested clipping, blend modes, group opacity, soft masks, tiling patterns,
+knockout groups, drop shadows and RGBA images. Path strokes honor line caps,
+joins, miter limits, dashes and dash offsets, and curves and arcs are flattened
+at zoom-aware tolerance. The scene planner builds source-ordered GPU operations
+and composites explicit offscreen layers in one submit; no render command falls
+back to the CPU renderer.
 
 `WgpuTarget::from_texture()` wraps a caller-owned `Rgba8Unorm` texture (storage + render attachment usage) so rendering can complete without `read_rgba()`; `texture()` and `view()` expose the backing target; `copy_to_texture()` performs the GPU-side copy into a display texture; `with_transparent_background()` / `with_background()` control the clear color used before wgpu rendering. Embedded renderers should share the host device with `WgpuContext::from_device_queue` + `WgpuBackend::from_shared` instead of creating a second GPU device. `WgpuContext::new()` deliberately disables backend validation/debug layers; wgpu 27 can otherwise enable the D3D12 debug layer in debug builds and reset the GPU in processes that already own a display device.
 
 The backend's scene planner emits source-ordered GPU operations for paths, text,
 images, layers, masks, tiling cells, knockout groups, clipped clip stacks and
-shadows. Group opacity, blend modes, isolated layers, soft masks and clipping
-composite explicit premultiplied RGBA offscreen textures on the GPU; all PDF
-blend modes are evaluated in a compositing shader, soft masks convert alpha or
-luminosity coverage with optional transfer tables, and shadows render a
-silhouette layer and separable Gaussian blur before compositing. Nested clips are
-retained as clip range lists evaluated per fragment by paths, text, images and
-layer composites. Tiling pattern cells are expanded against the device grid
-without leaving the GPU. Glyphs are batched into one instanced text draw, and all
+shadows. Group opacity, blend modes, soft masks and clipping composite
+explicit premultiplied RGBA offscreen textures on the GPU; all PDF blend modes
+are evaluated in a compositing shader, soft masks convert alpha or luminosity
+coverage with optional transfer tables, and shadows render per-child silhouette
+layers with a separable Gaussian blur before compositing. Nested clips are
+retained as clip range lists evaluated with 4-subsample coverage per fragment by
+paths, text, images and layer composites. Tiling pattern cells are expanded
+against the device grid and target viewport without leaving the GPU. Glyphs are batched into one instanced text draw, and all
 image quads share one render pass. Text glyphs are rasterized into a four-layer R8 atlas array that persists across pages and
 reclaims space by evicting the least recently used glyph into a reused
 rectangle, so changing pages no longer resets the atlas; glyphs used by the
@@ -114,20 +116,27 @@ padding removed and is independent of the reused staging buffer. Readback only
 needs a `COPY_SRC` target texture; `WgpuReadback` can also be used directly with
 any same-size `WgpuTarget` through `read_target`.
 
-Targets and readbacks are limited to `WgpuTarget::MAX_DIMENSION` (4096 pixels
-per side, additionally clamped by the device's `max_texture_dimension_2d`) and
-`WgpuTarget::MAX_PIXELS` (16,777,216 pixels); oversized or zero targets fail with
-an explicit error before allocation. Pages larger than that are rendered as
-tiles, never as a hidden page-sized GPU target. The 1024 target output matches
-four 512 tiles exactly or within one channel level from projection rounding, and
-2048 targets are supported for manual experiments; choosing target size remains
-a caller policy.
+Targets, readbacks and captures are limited to `WgpuTarget::MAX_DIMENSION`
+(4096 pixels per side, additionally clamped by the device's
+`max_texture_dimension_2d`) and `WgpuTarget::MAX_PIXELS` (16,777,216 pixels);
+this is a hard cap below some device limits. Oversized requests and zero
+dimensions passed to `from_pixels`, readback or capture constructors fail with
+an explicit error before allocation; `WgpuTarget::new(Size)` clamps a zero-sized
+request to a 1x1 target. Pages larger than that are rendered as tiles, never as
+a hidden page-sized GPU target. Readback allocation also checks the device
+`max_buffer_size`. The 1024 target output matches four 512 tiles exactly or
+within one channel level from projection rounding, and 2048 targets are
+supported for manual experiments; choosing target size remains a caller policy.
 
 Per-tile GPU resources are bounded: `WgpuOptions` caps glyph outlines, prepared
 scenes, tile plans, glyph atlas layers and image bytes; the shared path-layer
-texture pool keeps at most eight textures, and full-target slot textures are
-returned from the retained frame after completion. Tile plans are culled in
-device space so off-screen leaves do not flatten geometry or rasterize glyphs.
+texture pool keeps at most eight textures within a 64 MiB byte budget, full
+target slot textures are capped at 256 MiB per planned frame and are returned
+from the retained frame after completion. Tile plans are culled in device space
+so off-screen leaves do not flatten geometry or rasterize glyphs. Context
+ownership is checked for targets, readbacks, captures and GPU copies, and
+`WgpuBackend::capabilities()` is derived from the device limits required by the
+pipelines instead of returning unconditional `true`.
 `examples/wgpu_text_bench.rs` in the facade compares fresh-target, synchronous
 render, reused-target render, fresh-capture, reused-capture, and CPU modes (or
 all modes in one process) with per-tile `start`/`wait` breakdowns (`legacy`,
@@ -146,6 +155,16 @@ the API contract, benchmark procedure, and host measurements.
   paths; layer clips are applied during GPU layer compositing.
 - Radial text gradients support the two-point conical form plus optional
   ellipse squash/rotation.
+- Full-scene GPU compositing has documented parity limitations: `isolated`
+  group behavior is ignored by both CPU and GPU backends (non-isolated PDF
+  transparency groups do not isolate inherited backdrops), group shadows are
+  emitted per child so overlapping children can darken the shadow, Gaussian
+  shadow blur is tile-local and cannot sample neighboring tiles at target
+  boundaries, and GPU image-decode failures or unknown future paint/blend
+  variants are skipped or mapped to defaults without CPU-style diagnostics.
+- GPU tests that need an adapter, or the Windows Arial font for text tests,
+  skip when those resources are unavailable, so a CI runner without a GPU
+  adapter does not exercise the GPU pipeline.
 - The CPU renderer remains the reference implementation for pixel-parity tests.
 - The GPU backend exists only with the `wgpu` feature; the default build exposes a placeholder `WgpuBackend` that reports `Unsupported`.
 

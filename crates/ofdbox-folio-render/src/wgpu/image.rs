@@ -177,6 +177,26 @@ fn inside_clips(p: vec2f, start: u32, count: u32) -> bool {
     return true;
 }
 
+fn clip_coverage(p: vec2f, start: u32, count: u32) -> f32 {
+    if (count == 0u) {
+        return 1.0;
+    }
+    let offsets = array<vec2f, 4>(
+        vec2f(0.25, 0.25),
+        vec2f(0.75, 0.25),
+        vec2f(0.25, 0.75),
+        vec2f(0.75, 0.75),
+    );
+    let base = floor(p);
+    var coverage = 0.0;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        if (inside_clips(base + offsets[i], start, count)) {
+            coverage = coverage + 0.25;
+        }
+    }
+    return coverage;
+}
+
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     var corners = array<vec2f, 6>(
@@ -195,14 +215,14 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
-    if (params.clip_range_count > 0u &&
-        !inside_clips(in.page, params.clip_range_start, params.clip_range_count)) {
+    let clip = clip_coverage(in.page, params.clip_range_start, params.clip_range_count);
+    if (clip <= 0.0) {
         discard;
     }
     let texel = textureSample(image, image_sampler, in.uv);
     if (params.mode != 0u) {
-        return vec4f(params.tint.rgb, texel.a * params.alpha * params.tint.a);
+        return vec4f(params.tint.rgb, texel.a * params.alpha * params.tint.a * clip);
     }
-    return vec4f(texel.rgb, texel.a * params.alpha);
+    return vec4f(texel.rgb, texel.a * params.alpha * clip);
 }
 "#;
