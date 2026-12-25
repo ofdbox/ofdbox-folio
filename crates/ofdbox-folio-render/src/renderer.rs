@@ -557,8 +557,11 @@ impl CpuRenderer {
                 }
                 PreparedCommand::PopLayer => context.pop_layer(),
                 PreparedCommand::DrawTiling { tiling } => {
-                    let transforms =
-                        tiling.tile_device_transforms(device, u32::from(width), u32::from(height));
+                    let transforms = tiling.tile_device_transforms_checked(
+                        device,
+                        u32::from(width),
+                        u32::from(height),
+                    )?;
                     for tile_device in transforms {
                         self.draw_command_list(
                             context,

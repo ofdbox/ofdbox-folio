@@ -397,7 +397,9 @@ impl TinySkiaRenderer {
                     );
                 }
                 PreparedCommand::DrawTiling { tiling } => {
-                    for tile_device in tiling.tile_device_transforms(device, width, height) {
+                    for tile_device in
+                        tiling.tile_device_transforms_checked(device, width, height)?
+                    {
                         self.draw_commands_into_frames(
                             &tiling.commands,
                             tile_device,

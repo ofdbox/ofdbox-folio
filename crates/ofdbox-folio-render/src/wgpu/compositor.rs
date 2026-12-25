@@ -396,6 +396,26 @@ fn inside_clips(p: vec2f) -> bool {
     return true;
 }
 
+fn clip_coverage(p: vec2f) -> f32 {
+    if (params.clip_range_count == 0u) {
+        return 1.0;
+    }
+    let offsets = array<vec2f, 4>(
+        vec2f(0.25, 0.25),
+        vec2f(0.75, 0.25),
+        vec2f(0.25, 0.75),
+        vec2f(0.75, 0.75),
+    );
+    let base = floor(p);
+    var coverage = 0.0;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        if (inside_clips(base + offsets[i])) {
+            coverage = coverage + 0.25;
+        }
+    }
+    return coverage;
+}
+
 fn luminance(c: vec3f) -> f32 {
     return dot(c, vec3f(0.3, 0.59, 0.11));
 }
@@ -509,8 +529,8 @@ fn fs_normal(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     if (params.mask_enabled != 0u) {
         factor = factor * textureLoad(mask_tex, pixel, 0).r;
     }
-    if (params.clip_range_count != 0u && !inside_clips(pos.xy)) {
-        factor = 0.0;
+    if (params.clip_range_count != 0u) {
+        factor = factor * clip_coverage(pos.xy);
     }
     return textureLoad(src_tex, pixel, 0) * factor;
 }
@@ -522,8 +542,8 @@ fn fs_blend(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     if (params.mask_enabled != 0u) {
         factor = factor * textureLoad(mask_tex, pixel, 0).r;
     }
-    if (params.clip_range_count != 0u && !inside_clips(pos.xy)) {
-        factor = 0.0;
+    if (params.clip_range_count != 0u) {
+        factor = factor * clip_coverage(pos.xy);
     }
     let source = textureLoad(src_tex, pixel, 0) * factor;
     let backdrop = textureLoad(backdrop_tex, pixel, 0);
@@ -596,17 +616,19 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
 fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let sigma = max(params.info.x, 0.0001);
     let radius = i32(params.info.y);
+    let step = max(i32(params.info.z), 1);
     let center = vec2i(i32(pos.x), i32(pos.y));
     let dimensions = vec2i(i32(params.dir_size.z), i32(params.dir_size.w));
     var sum = vec4f(0.0);
     var total = 0.0;
-    for (var i = -radius; i <= radius; i = i + 1) {
+    for (var i = -radius; i <= radius; i = i + step) {
+        let sample_offset = f32(i);
         let offset = vec2i(
-            i32(params.dir_size.x * f32(i)),
-            i32(params.dir_size.y * f32(i)),
+            i32(params.dir_size.x * sample_offset),
+            i32(params.dir_size.y * sample_offset),
         );
         let sample_pixel = center + offset;
-        let weight = exp(-0.5 * f32(i * i) / (sigma * sigma));
+        let weight = exp(-0.5 * sample_offset * sample_offset / (sigma * sigma));
         total = total + weight;
         if (sample_pixel.x >= 0 && sample_pixel.y >= 0 &&
             sample_pixel.x < dimensions.x && sample_pixel.y < dimensions.y) {

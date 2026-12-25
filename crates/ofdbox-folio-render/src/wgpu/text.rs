@@ -231,6 +231,26 @@ fn inside_clips(p: vec2f, start: u32, count: u32) -> bool {
     return true;
 }
 
+fn clip_coverage(p: vec2f, start: u32, count: u32) -> f32 {
+    if (count == 0u) {
+        return 1.0;
+    }
+    let offsets = array<vec2f, 4>(
+        vec2f(0.25, 0.25),
+        vec2f(0.75, 0.25),
+        vec2f(0.25, 0.75),
+        vec2f(0.75, 0.75),
+    );
+    let base = floor(p);
+    var coverage = 0.0;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        if (inside_clips(base + offsets[i], start, count)) {
+            coverage = coverage + 0.25;
+        }
+    }
+    return coverage;
+}
+
 fn gradient_stop_offset(start: u32, index: u32) -> f32 {
     return gradient_stops[start + index * 2u].x;
 }
@@ -373,7 +393,8 @@ fn fs(in: VOut) -> @location(0) vec4f {
     if (coverage <= 0.0) {
         discard;
     }
-    if (in.clip_range_count > 0u && !inside_clips(in.page, in.clip_range_start, in.clip_range_count)) {
+    let clip = clip_coverage(in.page, in.clip_range_start, in.clip_range_count);
+    if (clip <= 0.0) {
         discard;
     }
     var color = in.color;
@@ -388,7 +409,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
         let parameter = dot(in.page - in.gradient.xy, axis) / max(dot(axis, axis), 0.0001);
         color = gradient_color(in.stop_start, in.stop_count, gradient_phase(parameter, in.shading.z, in.shading.w));
     }
-    let alpha = coverage * color.a;
+    let alpha = coverage * color.a * clip;
     return vec4f(color.rgb, alpha);
 }
 "#;

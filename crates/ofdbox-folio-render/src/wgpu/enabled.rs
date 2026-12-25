@@ -13,8 +13,8 @@ use wgpu27 as wgpu_lib;
 use owned_ttf_parser::{AsFaceRef, OwnedFace};
 
 use ofdbox_folio_ir::{
-    GradientExtend, GradientStop, ImageAsset, LinearGradient, Matrix, Paint, Path, PathSegment,
-    Point, RadialGradient, RadialShading, Rgba, Scene, Size, StrokeStyle, apply_image_effects,
+    GradientExtend, GradientStop, ImageAsset, LinearGradient, Matrix, Paint, Path, Point,
+    RadialGradient, RadialShading, Rgba, Scene, Size, StrokeStyle, apply_image_effects,
 };
 
 use crate::RenderError;
@@ -96,10 +96,13 @@ impl Default for PathPaint {
 
 /// A wgpu device context.
 pub struct WgpuContext {
+    id: u64,
     device: wgpu_lib::Device,
     queue: wgpu_lib::Queue,
     device_lost: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
+
+static NEXT_CONTEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Options for creating an embedded wgpu context.
 pub use wgpu_lib::MemoryHints;
@@ -166,6 +169,7 @@ impl WgpuContext {
         let device_lost = std::sync::Arc::new(std::sync::Mutex::new(None));
         install_device_lost_handler(&device, &device_lost);
         Ok(Self {
+            id: NEXT_CONTEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             device,
             queue,
             device_lost,
@@ -200,6 +204,7 @@ impl WgpuContext {
         let device_lost = std::sync::Arc::new(std::sync::Mutex::new(None));
         install_device_lost_handler(&device, &device_lost);
         Ok(Self {
+            id: NEXT_CONTEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             device,
             queue,
             device_lost,
@@ -229,6 +234,7 @@ impl WgpuContext {
     /// share textures.
     pub fn from_device_queue(device: wgpu_lib::Device, queue: wgpu_lib::Queue) -> Self {
         Self {
+            id: NEXT_CONTEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             device,
             queue,
             device_lost: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -376,6 +382,7 @@ pub fn live_targets() -> usize {
 
 /// A render target backed by a wgpu texture, view and buffers.
 pub struct WgpuTarget {
+    context_id: u64,
     texture: wgpu_lib::Texture,
     view: wgpu_lib::TextureView,
     width: u32,
@@ -451,6 +458,7 @@ impl WgpuTarget {
         let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
         LIVE_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
+            context_id: context.id,
             texture,
             view,
             width,
@@ -509,9 +517,9 @@ impl WgpuTarget {
         let height = texture.height();
         validate_target_size(context, width, height)?;
         let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
-        let _ = context;
         LIVE_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
+            context_id: context.id,
             texture,
             view,
             width,
@@ -530,6 +538,11 @@ impl WgpuTarget {
         context: &WgpuContext,
         destination: &wgpu_lib::Texture,
     ) -> Result<(), RenderError> {
+        if context.id != self.context_id {
+            return Err(RenderError::Backend(
+                "target belongs to a different wgpu context".to_owned(),
+            ));
+        }
         if destination.format() != wgpu_lib::TextureFormat::Rgba8Unorm
             || destination.width() != self.width
             || destination.height() != self.height
@@ -605,6 +618,7 @@ impl WgpuTarget {
         let view = texture.create_view(&wgpu_lib::TextureViewDescriptor::default());
         LIVE_TARGETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
+            context_id: context.id,
             texture,
             view,
             width,
@@ -652,6 +666,7 @@ impl WgpuTarget {
 /// the wgpu 256-byte row alignment and compacted on the CPU; callers cannot
 /// start a second copy before the previous mapped buffer is unmapped.
 pub struct WgpuReadback {
+    context_id: u64,
     buffer: wgpu_lib::Buffer,
     width: u32,
     height: u32,
@@ -665,13 +680,21 @@ impl WgpuReadback {
         let row = width * 4;
         let padded = row.div_ceil(wgpu_lib::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu_lib::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let size = u64::from(padded) * u64::from(height);
+        let limit = context.device.limits().max_buffer_size;
+        if size > limit {
+            return Err(RenderError::Backend(format!(
+                "readback buffer needs {size} bytes (device max_buffer_size {limit})"
+            )));
+        }
         let buffer = context.device.create_buffer(&wgpu_lib::BufferDescriptor {
             label: Some("ofdbox-wgpu-readback"),
-            size: u64::from(padded) * u64::from(height),
+            size,
             usage: wgpu_lib::BufferUsages::COPY_DST | wgpu_lib::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         Ok(Self {
+            context_id: context.id,
             buffer,
             width,
             height,
@@ -748,13 +771,19 @@ impl WgpuReadback {
         receiver
     }
 
+    fn reset_mapping(&self) {
+        self.buffer.unmap();
+    }
+
     fn read_mapped(&self) -> Result<Vec<u8>, RenderError> {
         #[cfg(feature = "wgpu30")]
-        let mapped = self
-            .buffer
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|error| RenderError::Backend(format!("wgpu map range: {error}")))?;
+        let mapped = match self.buffer.slice(..).get_mapped_range() {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                self.reset_mapping();
+                return Err(RenderError::Backend(format!("wgpu map range: {error}")));
+            }
+        };
         #[cfg(feature = "wgpu27")]
         let mapped = self.buffer.slice(..).get_mapped_range();
         let mut output = Vec::with_capacity((self.width * self.height * 4) as usize);
@@ -775,6 +804,11 @@ impl WgpuReadback {
         context: &WgpuContext,
         target: &WgpuTarget,
     ) -> Result<Vec<u8>, RenderError> {
+        if context.id != self.context_id || target.context_id != self.context_id {
+            return Err(RenderError::Backend(
+                "readback, target, and context must share the same wgpu device".to_owned(),
+            ));
+        }
         let mut encoder =
             context
                 .device
@@ -784,17 +818,24 @@ impl WgpuReadback {
         self.encode_copy(&mut encoder, target)?;
         context.queue.submit([encoder.finish()]);
         let receiver = self.start_map();
-        context
-            .device
-            .poll(wgpu_lib::PollType::wait_indefinitely())
-            .map_err(|error| RenderError::Backend(format!("wgpu poll: {error}")))?;
-        receiver
-            .recv()
-            .map_err(|_| RenderError::Backend("wgpu readback channel".to_owned()))?
-            .map_err(|error| RenderError::Backend(format!("wgpu readback: {error}")))?;
+        if let Err(error) = context.device.poll(wgpu_lib::PollType::wait_indefinitely()) {
+            self.reset_mapping();
+            return Err(RenderError::Backend(format!("wgpu poll: {error}")));
+        }
+        let mapped = match receiver.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(RenderError::Backend(format!("wgpu readback: {error}"))),
+            Err(_) => Err(RenderError::Backend("wgpu readback channel".to_owned())),
+        };
+        if let Err(error) = mapped {
+            self.reset_mapping();
+            return Err(error);
+        }
         self.read_mapped()
     }
 }
+
+type PathLayerPool = Arc<Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>>;
 
 /// A reusable GPU target plus staging buffer for asynchronous tile capture.
 ///
@@ -805,7 +846,7 @@ impl WgpuReadback {
 /// while one is in flight is rejected.
 pub struct WgpuCapture {
     context: Arc<WgpuContext>,
-    pool: Arc<Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>>,
+    pool: Option<PathLayerPool>,
     target: WgpuTarget,
     readback: WgpuReadback,
     receiver: Option<std::sync::mpsc::Receiver<Result<(), wgpu_lib::BufferAsyncError>>>,
@@ -838,7 +879,7 @@ impl WgpuCapture {
         let readback = WgpuReadback::new(&context, width, height)?;
         Ok(Self {
             context,
-            pool: Arc::new(Mutex::new(Vec::new())),
+            pool: None,
             target,
             readback,
             receiver: None,
@@ -893,20 +934,28 @@ impl WgpuCapture {
         self.receiver = None;
         let outcome = match result {
             Ok(()) => self.readback.read_mapped(),
-            Err(error) => Err(RenderError::Backend(format!("wgpu readback: {error}"))),
+            Err(error) => {
+                self.readback.reset_mapping();
+                Err(RenderError::Backend(format!("wgpu readback: {error}")))
+            }
         };
-        if let Some(resources) = self.pending_resources.take() {
-            resources.recycle(self.pool.as_ref());
+        if let Some(resources) = self.pending_resources.take()
+            && let Some(pool) = self.pool.as_deref()
+        {
+            resources.recycle(pool);
         }
         outcome
     }
 
-    fn abort_pending<T>(&mut self) -> Result<T, RenderError> {
+    fn fail_pending<T>(&mut self, error: RenderError) -> Result<T, RenderError> {
         self.receiver = None;
-        if let Some(resources) = self.pending_resources.take() {
-            resources.recycle(self.pool.as_ref());
-        }
-        Err(RenderError::Backend(
+        self.pending_resources.take();
+        self.readback.reset_mapping();
+        Err(error)
+    }
+
+    fn abort_pending<T>(&mut self) -> Result<T, RenderError> {
+        self.fail_pending(RenderError::Backend(
             "wgpu readback channel was disconnected".to_owned(),
         ))
     }
@@ -920,10 +969,9 @@ impl WgpuCapture {
         if self.receiver.is_none() {
             return Ok(None);
         }
-        self.context
-            .device
-            .poll(wgpu_lib::PollType::Poll)
-            .map_err(|error| RenderError::Backend(format!("wgpu poll: {error}")))?;
+        if let Err(error) = self.context.device.poll(wgpu_lib::PollType::Poll) {
+            return self.fail_pending(RenderError::Backend(format!("wgpu poll: {error}")));
+        }
         let received = self
             .receiver
             .as_ref()
@@ -943,10 +991,13 @@ impl WgpuCapture {
         if self.receiver.is_none() {
             return Err(RenderError::Backend("no capture is in flight".to_owned()));
         }
-        self.context
+        if let Err(error) = self
+            .context
             .device
             .poll(wgpu_lib::PollType::wait_indefinitely())
-            .map_err(|error| RenderError::Backend(format!("wgpu poll: {error}")))?;
+        {
+            return self.fail_pending(RenderError::Backend(format!("wgpu poll: {error}")));
+        }
         let received = self
             .receiver
             .as_ref()
@@ -960,10 +1011,10 @@ impl WgpuCapture {
 }
 
 /// Key for the flattened-geometry cache.
-type TileCacheKey = (usize, u64, i32, i32, u32, u32);
+type TileCacheKey = (usize, u64, (u64, u64), u32, u32);
 
 /// Flattened edges plus draw paths for one tile.
-type CachedGeometry = Arc<scene::FramePlan>;
+type CachedGeometry = (Arc<scene::FramePlan>, Arc<PreparedScene>);
 
 /// A parsed font face, keeping its font alive while the pointer key is used.
 struct CachedFace {
@@ -1067,6 +1118,9 @@ struct RenderStats {
     draws: std::sync::atomic::AtomicU64,
 }
 
+/// Byte budget for the shared full-target path/layer texture pool.
+pub const PATH_LAYER_POOL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Returns a layer texture to the bounded shared pool.
 pub(super) fn recycle_path_layer_to(
     pool: &Mutex<Vec<(u32, u32, wgpu_lib::Texture)>>,
@@ -1075,7 +1129,12 @@ pub(super) fn recycle_path_layer_to(
     height: u32,
 ) {
     let mut pool = pool.lock().unwrap_or_else(|error| error.into_inner());
-    if pool.len() < 8 {
+    let bytes = u64::from(width) * u64::from(height) * 4;
+    let used: u64 = pool
+        .iter()
+        .map(|(pool_width, pool_height, _)| u64::from(*pool_width) * u64::from(*pool_height) * 4)
+        .sum();
+    if pool.len() < 8 && used.saturating_add(bytes) <= PATH_LAYER_POOL_BYTES {
         pool.push((width, height, texture));
     }
 }
@@ -1519,7 +1578,7 @@ impl WgpuBackend {
         dpi: f64,
     ) -> Result<WgpuCapture, RenderError> {
         let mut capture = WgpuCapture::new(Arc::clone(&self.context), width, height, dpi)?;
-        capture.pool = Arc::clone(&self.path_layer_pool);
+        capture.pool = Some(Arc::clone(&self.path_layer_pool));
         Ok(capture)
     }
 
@@ -1536,7 +1595,10 @@ impl WgpuBackend {
                 "a capture is still in flight for this target".to_owned(),
             ));
         }
-        if !Arc::ptr_eq(&self.context, &capture.context) {
+        if !Arc::ptr_eq(&self.context, &capture.context)
+            || capture.target.context_id != self.context.id
+            || capture.readback.context_id != self.context.id
+        {
             return Err(RenderError::Backend(
                 "capture belongs to a different wgpu context".to_owned(),
             ));
@@ -1551,7 +1613,7 @@ impl WgpuBackend {
         origin_px: (f64, f64),
     ) -> Result<(), RenderError> {
         self.validate_capture_start(capture, origin_px)?;
-        capture.pool = Arc::clone(&self.path_layer_pool);
+        capture.pool = Some(Arc::clone(&self.path_layer_pool));
         let encoded = scene::encode_prepared(self, &prepared, capture.target(), origin_px)?;
         let scene::EncodedFrame {
             mut encoder,
@@ -1740,15 +1802,28 @@ impl WgpuBackend {
 
     /// Returns the supported capabilities.
     pub fn capabilities(&self) -> WgpuCapabilities {
+        let limits = self.context.device.limits();
+        let supported = limits.max_storage_buffers_per_shader_stage >= 4
+            && limits.max_storage_textures_per_shader_stage >= 1
+            && limits.max_uniform_buffers_per_shader_stage >= 1
+            && limits.max_sampled_textures_per_shader_stage >= 3
+            && limits.max_bindings_per_bind_group >= 7
+            && limits.max_bind_groups >= 1
+            && limits.max_color_attachments >= 1
+            && limits.max_compute_workgroup_size_x >= 8
+            && limits.max_compute_workgroup_size_y >= 8
+            && limits.max_compute_invocations_per_workgroup >= 64
+            && limits.max_texture_dimension_2d >= 1
+            && limits.max_texture_array_layers >= 1;
         WgpuCapabilities {
-            solid_paths: true,
-            strokes: true,
-            linear_gradients: true,
-            radial_gradients: true,
-            clips: true,
-            text_outlines: true,
-            images: true,
-            blend_modes: true,
+            solid_paths: supported,
+            strokes: supported,
+            linear_gradients: supported,
+            radial_gradients: supported,
+            clips: supported,
+            text_outlines: supported,
+            images: supported,
+            blend_modes: supported,
         }
     }
 
@@ -2374,15 +2449,6 @@ fn edge_bounds(edges: &[[f32; 4]]) -> Option<[f32; 4]> {
     bounds[0].is_finite().then_some(bounds)
 }
 
-fn expand_bounds(bounds: [f32; 4], padding: f32) -> [f32; 4] {
-    [
-        bounds[0] - padding,
-        bounds[1] - padding,
-        bounds[2] + padding,
-        bounds[3] + padding,
-    ]
-}
-
 fn color_float(color: Rgba) -> [f32; 4] {
     [
         f32::from(color.r) / 255.0,
@@ -2406,85 +2472,77 @@ pub(crate) fn flatten_path(
     close: bool,
     edges: &mut Vec<[f32; 4]>,
 ) {
-    let mut current = Point::default();
-    let mut start = Point::default();
-    let push = |edges: &mut Vec<[f32; 4]>, from: Point, to: Point| {
-        let from = transform.apply(from);
-        let to = transform.apply(to);
+    if !(scale.is_finite() && scale.abs() > 1.0e-12) {
+        return;
+    }
+    let mut bez = crate::renderer::to_bez_path(path);
+    let affine = vello_cpu::kurbo::Affine::new([
+        transform.a,
+        transform.b,
+        transform.c,
+        transform.d,
+        transform.e,
+        transform.f,
+    ]);
+    bez.apply_affine(affine);
+    let tolerance = (0.25 / scale.abs()).max(1.0e-6);
+    let mut current = (0.0_f64, 0.0_f64);
+    let mut start = (0.0_f64, 0.0_f64);
+    let mut open = false;
+    let push = |edges: &mut Vec<[f32; 4]>, from: (f64, f64), to: (f64, f64)| {
+        if from == to {
+            return;
+        }
         edges.push([
-            (from.x * scale - origin_px.0) as f32,
-            (from.y * scale - origin_px.1) as f32,
-            (to.x * scale - origin_px.0) as f32,
-            (to.y * scale - origin_px.1) as f32,
+            (from.0 * scale - origin_px.0) as f32,
+            (from.1 * scale - origin_px.1) as f32,
+            (to.0 * scale - origin_px.0) as f32,
+            (to.1 * scale - origin_px.1) as f32,
         ]);
     };
-    for segment in path.segments() {
-        match segment {
-            PathSegment::MoveTo(point) => {
-                if close && current != start {
+    vello_cpu::kurbo::flatten(
+        bez.elements().iter().copied(),
+        tolerance,
+        |element| match element {
+            vello_cpu::kurbo::PathEl::MoveTo(point) => {
+                if open && close {
                     push(edges, current, start);
                 }
-                current = *point;
-                start = *point;
+                current = (point.x, point.y);
+                start = current;
+                open = true;
             }
-            PathSegment::LineTo(point) => {
-                push(edges, current, *point);
-                current = *point;
-            }
-            PathSegment::QuadTo(control, to) => {
-                let from = current;
-                for index in 1..=8 {
-                    let t = f64::from(index) / 8.0;
-                    let point = quadratic(from, *control, *to, t);
-                    push(edges, current, point);
-                    current = point;
+            vello_cpu::kurbo::PathEl::LineTo(point) => {
+                let next = (point.x, point.y);
+                if open {
+                    push(edges, current, next);
+                    current = next;
+                } else {
+                    current = next;
+                    start = next;
+                    open = true;
                 }
             }
-            PathSegment::CubicTo(control1, control2, to) => {
-                let from = current;
-                for index in 1..=16 {
-                    let t = f64::from(index) / 16.0;
-                    let point = cubic(from, *control1, *control2, *to, t);
-                    push(edges, current, point);
-                    current = point;
+            vello_cpu::kurbo::PathEl::QuadTo(_, point)
+            | vello_cpu::kurbo::PathEl::CurveTo(_, _, point) => {
+                let next = (point.x, point.y);
+                if open {
+                    push(edges, current, next);
+                    current = next;
                 }
             }
-            PathSegment::ArcTo { to, .. } => {
-                push(edges, current, *to);
-                current = *to;
-            }
-            PathSegment::Close => {
-                push(edges, current, start);
+            vello_cpu::kurbo::PathEl::ClosePath => {
+                if open {
+                    push(edges, current, start);
+                }
                 current = start;
+                open = false;
             }
-            _ => {}
-        }
-    }
-    if close && current != start {
+        },
+    );
+    if open && close {
         push(edges, current, start);
     }
-}
-
-fn quadratic(from: Point, control: Point, to: Point, t: f64) -> Point {
-    let mt = 1.0 - t;
-    Point::new(
-        mt * mt * from.x + 2.0 * mt * t * control.x + t * t * to.x,
-        mt * mt * from.y + 2.0 * mt * t * control.y + t * t * to.y,
-    )
-}
-
-fn cubic(from: Point, c1: Point, c2: Point, to: Point, t: f64) -> Point {
-    let mt = 1.0 - t;
-    Point::new(
-        mt * mt * mt * from.x
-            + 3.0 * mt * mt * t * c1.x
-            + 3.0 * mt * t * t * c2.x
-            + t * t * t * to.x,
-        mt * mt * mt * from.y
-            + 3.0 * mt * mt * t * c1.y
-            + 3.0 * mt * t * t * c2.y
-            + t * t * t * to.y,
-    )
 }
 
 #[derive(Default)]
@@ -2784,6 +2842,26 @@ mod tests {
     }
 
     #[test]
+    fn readback_rejects_targets_from_another_context() {
+        let Ok(first) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let Ok(second) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let target = WgpuTarget::from_pixels(&first, 8, 8, 96.0).expect("target");
+        let mut readback = WgpuReadback::new(&second, 8, 8).expect("readback");
+        let error = readback
+            .read_target(&second, &target)
+            .expect_err("cross-context readback must fail");
+        assert!(
+            error.to_string().contains("same wgpu device"),
+            "unexpected readback error: {error}"
+        );
+        assert!(target.read_rgba(&second).is_err());
+    }
+
+    #[test]
     fn target_can_copy_to_a_display_texture() {
         // CI runners have no GPU adapter; skip instead of failing the suite.
         let Ok(context) = WgpuContext::new_blocking() else {
@@ -2816,9 +2894,9 @@ mod tests {
     use crate::prepared::PreparedScene;
     use crate::renderer::{CpuRenderer, RasterTarget};
     use ofdbox_folio_ir::{
-        BlendMode, Clip, Element, FillRule, GradientExtend, GradientStop, Group, LinearGradient,
-        Matrix, Paint, Path, PathElement, Point, RadialGradient, RadialShading, Rect, Rgba, Scene,
-        Size, SoftMask, SoftMaskMode, TilingElement,
+        BlendMode, Clip, Element, FillRule, GradientExtend, GradientStop, Group, LineCap, LineJoin,
+        LinearGradient, Matrix, Paint, Path, PathElement, Point, RadialGradient, RadialShading,
+        Rect, Rgba, Scene, Size, SoftMask, SoftMaskMode, StrokePaint, StrokeStyle, TilingElement,
     };
 
     fn rect_path(x: f64, y: f64, width: f64, height: f64) -> std::sync::Arc<Path> {
@@ -3629,7 +3707,8 @@ mod tests {
             diagnostics: Vec::new(),
         };
         let prepared = PreparedScene::from_scene(&scene);
-        let plan = super::scene::FramePlan::build(&prepared.commands, 100, 100, 96.0, (0.0, 0.0));
+        let plan = super::scene::FramePlan::build(&prepared.commands, 100, 100, 96.0, (0.0, 0.0))
+            .expect("tile plan");
         assert_eq!(
             plan.paths.len(),
             1,
@@ -5144,5 +5223,337 @@ mod tests {
         let center = ((8 * 16 + 8) * 4) as usize;
         assert_eq!(&first_pixels[center..center + 4], &[255, 0, 0, 255]);
         assert_eq!(&second_pixels[center..center + 4], &[0, 0, 255, 255]);
+    }
+
+    fn render_scene_pixels(backend: &WgpuBackend, scene: &Scene) -> (Vec<u8>, u32, u32) {
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend
+            .render_to_target(scene, &target)
+            .expect("render scene");
+        let pixels = target.read_rgba(backend.context()).expect("read pixels");
+        (pixels, target.width(), target.height())
+    }
+
+    fn styled_stroke_scene(size: Size, path: std::sync::Arc<Path>, style: StrokeStyle) -> Scene {
+        Scene {
+            size,
+            root: Group {
+                children: vec![Element::Path(PathElement {
+                    path,
+                    transform: Matrix::IDENTITY,
+                    fill: None,
+                    stroke: Some(StrokePaint {
+                        paint: Paint::Color(Rgba::from_rgb(0, 0, 0)),
+                        style,
+                    }),
+                    rule: FillRule::NonZero,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fractional_origin_does_not_reuse_rounded_tile_plan() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let scene = Scene {
+            size: Size::new(60.0, 40.0),
+            root: Group {
+                children: vec![Element::Path(square(
+                    20.0,
+                    10.0,
+                    10.0,
+                    10.0,
+                    Rgba::from_rgb(255, 0, 0),
+                ))],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let prepared = std::sync::Arc::new(PreparedScene::from_scene(&scene));
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend
+            .render_plan_region(std::sync::Arc::clone(&prepared), &target, (0.0, 0.0))
+            .expect("origin 0");
+        let first = target.read_rgba(backend.context()).expect("read first");
+        backend
+            .render_plan_region(std::sync::Arc::clone(&prepared), &target, (0.4, 0.0))
+            .expect("origin 0.4");
+        let second = target.read_rgba(backend.context()).expect("read second");
+        assert_ne!(
+            first, second,
+            "fractional origins sharing a rounded cache key must use distinct plans"
+        );
+    }
+
+    #[test]
+    fn gpu_path_strokes_honor_dashes_caps_and_joins() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let mut line = Path::new();
+        line.move_to(Point::new(10.0, 20.0));
+        line.line_to(Point::new(50.0, 20.0));
+        let line = std::sync::Arc::new(line);
+        let solid = styled_stroke_scene(
+            Size::new(60.0, 40.0),
+            std::sync::Arc::clone(&line),
+            StrokeStyle {
+                width: 4.0,
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                miter_limit: 4.0,
+            },
+        );
+        let (solid_pixels, width, height) = render_scene_pixels(&backend, &solid);
+        let solid_center = pixel_at(&solid_pixels, width, height, 22.0, 20.0);
+        assert!(
+            solid_center[0] < 80 && solid_center[1] < 80,
+            "solid stroke: {solid_center:?}"
+        );
+        let dashed = styled_stroke_scene(
+            Size::new(60.0, 40.0),
+            std::sync::Arc::clone(&line),
+            StrokeStyle {
+                width: 4.0,
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: vec![8.0, 8.0],
+                dash_offset: 0.0,
+                miter_limit: 4.0,
+            },
+        );
+        let (dashed_pixels, width, height) = render_scene_pixels(&backend, &dashed);
+        let gap = pixel_at(&dashed_pixels, width, height, 22.0, 20.0);
+        assert!(
+            gap[0] > 220 && gap[1] > 220,
+            "dash gap should be clear: {gap:?}"
+        );
+        let dash = pixel_at(&dashed_pixels, width, height, 14.0, 20.0);
+        assert!(dash[0] < 80, "first dash should be dark: {dash:?}");
+
+        let offset = styled_stroke_scene(
+            Size::new(60.0, 40.0),
+            std::sync::Arc::clone(&line),
+            StrokeStyle {
+                width: 4.0,
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: vec![8.0, 8.0],
+                dash_offset: 8.0,
+                miter_limit: 4.0,
+            },
+        );
+        let (offset_pixels, width, height) = render_scene_pixels(&backend, &offset);
+        let offset_gap = pixel_at(&offset_pixels, width, height, 14.0, 20.0);
+        assert!(
+            offset_gap[0] > 220,
+            "dash offset should skip the first dash: {offset_gap:?}"
+        );
+        let offset_dash = pixel_at(&offset_pixels, width, height, 22.0, 20.0);
+        assert!(
+            offset_dash[0] < 80,
+            "dash offset should start the second dash: {offset_dash:?}"
+        );
+
+        let mut cap_line = Path::new();
+        cap_line.move_to(Point::new(20.0, 20.0));
+        cap_line.line_to(Point::new(40.0, 20.0));
+        let cap_line = std::sync::Arc::new(cap_line);
+        for (cap, expected_dark) in [
+            (LineCap::Butt, false),
+            (LineCap::Square, true),
+            (LineCap::Round, true),
+        ] {
+            let scene = styled_stroke_scene(
+                Size::new(60.0, 40.0),
+                std::sync::Arc::clone(&cap_line),
+                StrokeStyle {
+                    width: 4.0,
+                    cap,
+                    join: LineJoin::Miter,
+                    dash: Vec::new(),
+                    dash_offset: 0.0,
+                    miter_limit: 4.0,
+                },
+            );
+            let (pixels, width, height) = render_scene_pixels(&backend, &scene);
+            let pixel = pixel_at(&pixels, width, height, 19.0, 20.0);
+            if expected_dark {
+                assert!(
+                    pixel[0] < 80,
+                    "{cap:?} cap should cover the start: {pixel:?}"
+                );
+            } else {
+                assert!(
+                    pixel[0] > 220,
+                    "{cap:?} cap should not cover the start: {pixel:?}"
+                );
+            }
+        }
+
+        let mut corner = Path::new();
+        corner.move_to(Point::new(20.0, 30.0));
+        corner.line_to(Point::new(30.0, 20.0));
+        corner.line_to(Point::new(40.0, 30.0));
+        let corner = std::sync::Arc::new(corner);
+        let miter_scene = styled_stroke_scene(
+            Size::new(60.0, 40.0),
+            std::sync::Arc::clone(&corner),
+            StrokeStyle {
+                width: 4.0,
+                cap: LineCap::Butt,
+                join: LineJoin::Miter,
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                miter_limit: 4.0,
+            },
+        );
+        let (miter_pixels, width, height) = render_scene_pixels(&backend, &miter_scene);
+        let miter_tip = pixel_at(&miter_pixels, width, height, 30.0, 17.6);
+        assert!(
+            miter_tip[0] < 80,
+            "miter join should fill the outer corner: {miter_tip:?}"
+        );
+        let bevel_scene = styled_stroke_scene(
+            Size::new(60.0, 40.0),
+            std::sync::Arc::clone(&corner),
+            StrokeStyle {
+                width: 4.0,
+                cap: LineCap::Butt,
+                join: LineJoin::Bevel,
+                dash: Vec::new(),
+                dash_offset: 0.0,
+                miter_limit: 4.0,
+            },
+        );
+        let (bevel_pixels, width, height) = render_scene_pixels(&backend, &bevel_scene);
+        let bevel_tip = pixel_at(&bevel_pixels, width, height, 30.0, 17.6);
+        assert!(
+            bevel_tip[0] > 220,
+            "bevel join should cut the outer corner: {bevel_tip:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_arc_paths_render_curved_fills() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let mut path = Path::new();
+        path.move_to(Point::new(10.0, 20.0));
+        path.arc_to(10.0, 10.0, 0.0, false, true, Point::new(30.0, 20.0));
+        path.close();
+        let scene = Scene {
+            size: Size::new(40.0, 40.0),
+            root: Group {
+                children: vec![Element::Path(PathElement {
+                    path: std::sync::Arc::new(path),
+                    transform: Matrix::IDENTITY,
+                    fill: Some(Paint::Color(Rgba::from_rgb(255, 0, 0))),
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (pixels, _, _) = render_scene_pixels(&backend, &scene);
+        let red_pixels = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80)
+            .count();
+        assert!(
+            red_pixels > 500,
+            "arc path should fill a curved region, got {red_pixels} pixels"
+        );
+        assert_gpu_path_used(&backend);
+    }
+
+    #[test]
+    fn gpu_clip_edges_are_antialiased() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let scene = Scene {
+            size: Size::new(60.0, 40.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    clip: Some(std::sync::Arc::new(Clip {
+                        path: rect_path(10.15, 5.0, 30.0, 20.0),
+                        rule: FillRule::NonZero,
+                    })),
+                    children: vec![Element::Path(square(
+                        0.0,
+                        0.0,
+                        60.0,
+                        40.0,
+                        Rgba::from_rgb(255, 0, 0),
+                    ))],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (pixels, width, _height) = render_scene_pixels(&backend, &scene);
+        let index = ((20 * width + 38) * 4) as usize;
+        let edge = [
+            pixels[index],
+            pixels[index + 1],
+            pixels[index + 2],
+            pixels[index + 3],
+        ];
+        assert!(
+            edge[0] > 245 && edge[1] > 80 && edge[1] < 235,
+            "fractional clip edge should blend, got {edge:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_large_shadow_blur_is_not_clamped_to_64_pixels() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let scene = Scene {
+            size: Size::new(100.0, 100.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::new(0, 0, 0, 255),
+                        offset: (0.0, 0.0),
+                        blur: 30.0,
+                    }),
+                    children: vec![Element::Path(square(
+                        40.0,
+                        40.0,
+                        10.0,
+                        10.0,
+                        Rgba::from_rgb(255, 0, 0),
+                    ))],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (pixels, width, height) = render_scene_pixels(&backend, &scene);
+        let far = pixel_at(&pixels, width, height, 68.5, 45.0);
+        assert!(
+            far[0] < 255 && far[0] == far[1] && far[1] == far[2],
+            "large blur should reach 70 px from the caster, got {far:?}"
+        );
     }
 }

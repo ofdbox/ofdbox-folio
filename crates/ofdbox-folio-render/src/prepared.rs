@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::RenderError;
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, Element, FillRule, FontAsset, GlyphRun, Group, ImageAsset, LinkArea,
     Matrix, Page, PageInfo, Paint, Path, Point, Rect, Rgba, Scene, Size, SoftMaskMode, StrokePaint,
@@ -76,14 +77,34 @@ pub struct RenderTiling {
 
 impl RenderTiling {
     /// Returns one pattern-space-to-device transform per visible tile.
-    pub fn tile_device_transforms(&self, device: Matrix, _width: u32, _height: u32) -> Vec<Matrix> {
+    ///
+    /// This compatibility wrapper returns an empty list when the visible cell
+    /// count exceeds the renderer limit. Rendering callers should use
+    /// [`Self::tile_device_transforms_checked`] to receive the explicit error.
+    pub fn tile_device_transforms(&self, device: Matrix, width: u32, height: u32) -> Vec<Matrix> {
+        self.tile_device_transforms_checked(device, width, height)
+            .unwrap_or_default()
+    }
+
+    /// Returns one pattern-space-to-device transform per visible tile.
+    ///
+    /// Only cells intersecting both the painted area and the target viewport
+    /// are returned. Extremely dense patterns fail explicitly instead of
+    /// silently dropping cells.
+    pub fn tile_device_transforms_checked(
+        &self,
+        device: Matrix,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<Matrix>, RenderError> {
+        const MAX_TILING_CELLS: u64 = 262_144;
         let Some(bbox) = self.bbox else {
-            return vec![self.transform.then(device)];
+            return Ok(vec![self.transform.then(device)]);
         };
         let Some(inverse) = self.transform.invert() else {
-            return vec![self.transform.then(device)];
+            return Ok(vec![self.transform.then(device)]);
         };
-        let area = match self.paint_bounds {
+        let mut area = match self.paint_bounds {
             Some(bounds) if bounds.width > 0.0 && bounds.height > 0.0 => {
                 inverse.transform_rect(bounds)
             }
@@ -94,10 +115,27 @@ impl RenderTiling {
                 self.scene_size.height,
             )),
         };
+        let full = self.transform.then(device);
+        if let Some(inverse_full) = full.invert() {
+            let visible = inverse_full.transform_rect(Rect::new(
+                0.0,
+                0.0,
+                f64::from(width),
+                f64::from(height),
+            ));
+            let left = area.x.max(visible.x);
+            let top = area.y.max(visible.y);
+            let right = (area.x + area.width).min(visible.x + visible.width);
+            let bottom = (area.y + area.height).min(visible.y + visible.height);
+            if right <= left || bottom <= top {
+                return Ok(Vec::new());
+            }
+            area = Rect::new(left, top, right - left, bottom - top);
+        }
         if !(area.width > 0.0 && area.height > 0.0)
             || !(self.cell_width > 1.0e-6 && self.cell_height > 1.0e-6)
         {
-            return vec![self.transform.then(device)];
+            return Ok(vec![self.transform.then(device)]);
         }
         let columns_start = ((area.x - bbox.right()) / self.cell_width).floor() as i64;
         let columns_end = ((area.x + area.width - bbox.x) / self.cell_width).ceil() as i64;
@@ -105,12 +143,15 @@ impl RenderTiling {
         let rows_end = ((area.y + area.height - bbox.y) / self.cell_height).ceil() as i64;
         let columns = columns_end - columns_start;
         let rows = rows_end - rows_start;
-        let (columns_start, columns_end, rows_start, rows_end) =
-            if columns <= 0 || rows <= 0 || columns.saturating_mul(rows) > 4096 {
-                (columns_start, columns_start + 1, rows_start, rows_start + 1)
-            } else {
-                (columns_start, columns_end, rows_start, rows_end)
-            };
+        if columns <= 0 || rows <= 0 {
+            return Ok(Vec::new());
+        }
+        let cell_count = (columns as u128).saturating_mul(rows as u128);
+        if cell_count > u128::from(MAX_TILING_CELLS) {
+            return Err(RenderError::Backend(format!(
+                "tiling pattern requires {cell_count} visible cells (limit {MAX_TILING_CELLS})"
+            )));
+        }
         let full = self.transform.then(device);
         let mut transforms = Vec::with_capacity(
             (columns_end - columns_start) as usize * (rows_end - rows_start) as usize,
@@ -172,7 +213,7 @@ impl RenderTiling {
                 transforms.push(transform);
             }
         }
-        transforms
+        Ok(transforms)
     }
 }
 
@@ -562,13 +603,13 @@ fn uniform_scale(matrix: Matrix) -> f64 {
     (matrix.a * matrix.d - matrix.b * matrix.c).abs().sqrt()
 }
 
-fn path_bounds(path: &Path, transform: Matrix, stroke_width: f64) -> Rect {
+fn path_bounds(path: &Path, transform: Matrix, stroke_width: f64, miter_limit: f64) -> Rect {
     let Some(local) = path.bounds() else {
         return Rect::new(0.0, 0.0, 0.0, 0.0);
     };
     let rect = transform.transform_rect(local);
     if stroke_width > 0.0 {
-        let padding = stroke_width * uniform_scale(transform) * 0.5;
+        let padding = stroke_width * uniform_scale(transform) * 0.5 * miter_limit.max(1.0);
         Rect::new(
             rect.x - padding,
             rect.y - padding,
@@ -1084,17 +1125,21 @@ fn walk_element(element: &Element, transform: Matrix, commands: &mut Vec<RenderC
                     transform,
                     paint: paint.clone(),
                     rule: path.rule,
-                    bounds: path_bounds(&path.path, transform, 0.0),
+                    bounds: path_bounds(&path.path, transform, 0.0, 1.0),
                     shadow: None,
                 });
             }
             if let Some(stroke) = &path.stroke {
-                let width = stroke.style.width * uniform_scale(transform);
+                let miter_limit = if matches!(stroke.style.join, ofdbox_folio_ir::LineJoin::Miter) {
+                    stroke.style.miter_limit.max(1.0)
+                } else {
+                    1.0
+                };
                 commands.push(RenderCommand::StrokePath {
                     path: Arc::clone(&path.path),
                     transform,
                     stroke: stroke.clone(),
-                    bounds: path_bounds(&path.path, transform, width),
+                    bounds: path_bounds(&path.path, transform, stroke.style.width, miter_limit),
                     shadow: None,
                 });
             }
@@ -1222,12 +1267,108 @@ fn hash_group(group: &Group, hasher: &mut impl Hasher) {
     group
         .clip
         .as_ref()
-        .map(|clip| Arc::as_ptr(&clip.path) as usize)
+        .map(|clip| (Arc::as_ptr(&clip.path) as usize, clip.rule))
         .hash(hasher);
     group.children.len().hash(hasher);
     for element in &group.children {
         hash_element(element, hasher);
     }
+}
+
+fn hash_f64(value: f64, hasher: &mut impl Hasher) {
+    value.to_bits().hash(hasher);
+}
+
+fn hash_paint_option(paint: &Option<Paint>, hasher: &mut impl Hasher) {
+    let Some(paint) = paint else {
+        0_u8.hash(hasher);
+        return;
+    };
+    1_u8.hash(hasher);
+    hash_paint_ref(paint, hasher);
+}
+
+fn hash_paint_ref(paint: &Paint, hasher: &mut impl Hasher) {
+    match paint {
+        Paint::Color(color) => {
+            0_u8.hash(hasher);
+            color.hash(hasher);
+        }
+        Paint::LinearGradient(gradient) => {
+            1_u8.hash(hasher);
+            for value in [
+                gradient.start.x,
+                gradient.start.y,
+                gradient.end.x,
+                gradient.end.y,
+            ] {
+                hash_f64(value, hasher);
+            }
+            gradient.extend.hash(hasher);
+            gradient.extend_start.hash(hasher);
+            gradient.extend_end.hash(hasher);
+            gradient.stops.len().hash(hasher);
+            for stop in &gradient.stops {
+                hash_f64(stop.offset, hasher);
+                stop.color.hash(hasher);
+            }
+        }
+        Paint::RadialGradient(gradient) => {
+            2_u8.hash(hasher);
+            for value in [
+                gradient.start_center.x,
+                gradient.start_center.y,
+                gradient.start_radius,
+                gradient.end_center.x,
+                gradient.end_center.y,
+                gradient.end_radius,
+                gradient.eccentricity,
+                gradient.angle,
+            ] {
+                hash_f64(value, hasher);
+            }
+            gradient.extend.hash(hasher);
+            gradient.extend_start.hash(hasher);
+            gradient.extend_end.hash(hasher);
+            match gradient.shading {
+                Some(shading) => {
+                    1_u8.hash(hasher);
+                    for value in [
+                        shading.parameter_start,
+                        shading.parameter_end,
+                        shading.color_frequency,
+                    ] {
+                        hash_f64(value, hasher);
+                    }
+                }
+                None => 0_u8.hash(hasher),
+            }
+            gradient.stops.len().hash(hasher);
+            for stop in &gradient.stops {
+                hash_f64(stop.offset, hasher);
+                stop.color.hash(hasher);
+            }
+        }
+        _ => 255_u8.hash(hasher),
+    }
+}
+
+fn hash_stroke_option(stroke: &Option<StrokePaint>, hasher: &mut impl Hasher) {
+    let Some(stroke) = stroke else {
+        0_u8.hash(hasher);
+        return;
+    };
+    1_u8.hash(hasher);
+    hash_paint_ref(&stroke.paint, hasher);
+    hash_f64(stroke.style.width, hasher);
+    stroke.style.cap.hash(hasher);
+    stroke.style.join.hash(hasher);
+    stroke.style.dash.len().hash(hasher);
+    for value in &stroke.style.dash {
+        hash_f64(*value, hasher);
+    }
+    hash_f64(stroke.style.dash_offset, hasher);
+    hash_f64(stroke.style.miter_limit, hasher);
 }
 
 fn hash_element(element: &Element, hasher: &mut impl Hasher) {
@@ -1249,6 +1390,9 @@ fn hash_element(element: &Element, hasher: &mut impl Hasher) {
             ] {
                 value.to_bits().hash(hasher);
             }
+            hash_paint_option(&path.fill, hasher);
+            hash_stroke_option(&path.stroke, hasher);
+            path.rule.hash(hasher);
         }
         Element::Text(text) => {
             3_u8.hash(hasher);
@@ -1265,6 +1409,8 @@ fn hash_element(element: &Element, hasher: &mut impl Hasher) {
             ] {
                 value.to_bits().hash(hasher);
             }
+            hash_paint_option(&text.fill, hasher);
+            hash_stroke_option(&text.stroke, hasher);
         }
         Element::Image(image) => {
             4_u8.hash(hasher);
@@ -1274,8 +1420,15 @@ fn hash_element(element: &Element, hasher: &mut impl Hasher) {
                 image.rect.y,
                 image.rect.width,
                 image.rect.height,
+                image.transform.a,
+                image.transform.b,
+                image.transform.c,
+                image.transform.d,
+                image.transform.e,
+                image.transform.f,
+                f64::from(image.alpha),
             ] {
-                value.to_bits().hash(hasher);
+                hash_f64(value, hasher);
             }
         }
         Element::Annotation(annotation) => {
@@ -1421,6 +1574,51 @@ mod tests {
         let type1 = type1.tile_device_transforms(device, 100, 100);
         let type1_x: Vec<f64> = type1.iter().take(4).map(|transform| transform.e).collect();
         assert_eq!(type1_x, vec![-12.5, 0.0, 12.5, 25.0]);
+    }
+
+    fn dense_tiling(cell: f64, paint_bounds: Rect) -> RenderTiling {
+        RenderTiling {
+            commands: Vec::new(),
+            transform: Matrix::IDENTITY,
+            bbox: Some(Rect::new(0.0, 0.0, cell, cell)),
+            cell_width: cell,
+            cell_height: cell,
+            tiling_type: 1,
+            paint_bounds: Some(paint_bounds),
+            scene_size: Size::new(10.0, 10.0),
+            bounds: Some(paint_bounds),
+        }
+    }
+
+    #[test]
+    fn tiling_returns_all_visible_cells_instead_of_collapsing_to_one() {
+        let tiling = dense_tiling(0.1, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let transforms = tiling
+            .tile_device_transforms_checked(Matrix::IDENTITY, 7, 7)
+            .expect("tiling transforms");
+        assert_eq!(transforms.len(), 71 * 71);
+        assert!(transforms.len() > 4096);
+        let bounded = dense_tiling(0.1, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let transforms = bounded
+            .tile_device_transforms_checked(Matrix::IDENTITY, 7, 7)
+            .expect("bounded tiling transforms");
+        assert_eq!(transforms.len(), 71 * 71);
+        let empty = bounded
+            .tile_device_transforms_checked(Matrix::IDENTITY, 0, 7)
+            .expect("empty viewport");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn tiling_rejects_extremely_dense_visible_cells() {
+        let tiling = dense_tiling(0.001, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let error = tiling
+            .tile_device_transforms_checked(Matrix::IDENTITY, 7, 7)
+            .expect_err("dense tiling should fail explicitly");
+        assert!(
+            error.to_string().contains("visible cells"),
+            "unexpected tiling error: {error}"
+        );
     }
 
     #[test]
