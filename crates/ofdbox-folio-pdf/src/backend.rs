@@ -16,9 +16,10 @@ use ofdbox_folio_ir::{
     GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
     LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OptionalContentProperties, OutlineItem, Page, Paint, Path, PathElement, PathSegment,
-    PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba, Scene,
-    SoftMaskMode, StrokeStyle, TextElement, apply_image_effects, apply_image_mask, subset_truetype,
+    OptionalContentProperties, OptionalContentUsageInfo, OutlineItem, Page, Paint, Path,
+    PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
+    Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
+    apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -267,6 +268,7 @@ pub struct Writer {
     ocg_objects: HashMap<String, u32>,
     ocg_order: Vec<String>,
     ocg_intents: HashMap<String, Vec<String>>,
+    ocg_usage: HashMap<String, OptionalContentUsageInfo>,
     ocg_memberships: HashMap<(Vec<String>, bool), u32>,
     optional_content_groups: Vec<OptionalContentGroupInfo>,
     optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
@@ -290,6 +292,7 @@ impl Writer {
             ocg_objects: HashMap::new(),
             ocg_order: Vec::new(),
             ocg_intents: HashMap::new(),
+            ocg_usage: HashMap::new(),
             ocg_memberships: HashMap::new(),
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
@@ -321,6 +324,10 @@ impl Writer {
             .iter()
             .filter(|group| !group.intents.is_empty())
             .map(|group| (group.name.clone(), group.intents.clone()))
+            .collect();
+        self.ocg_usage = groups
+            .iter()
+            .map(|group| (group.name.clone(), group.usage.clone()))
             .collect();
         for group in &groups {
             if !group.name.is_empty() {
@@ -1391,6 +1398,13 @@ impl Writer {
             if !intents.is_empty() {
                 object.push_str(&format!(" /Intent [{}]", intents.join(" ")));
             }
+        }
+        if let Some(usage) = self
+            .ocg_usage
+            .get(name)
+            .and_then(optional_content_usage_entry)
+        {
+            object.push_str(&usage);
         }
         object.push_str(" >>");
         let id = self.writer.add(object.into_bytes());
@@ -3886,6 +3900,129 @@ fn pdf_name(value: &str) -> String {
         }
     }
     name
+}
+
+fn optional_content_usage_entry(usage: &OptionalContentUsageInfo) -> Option<String> {
+    let mut body = String::new();
+    if let (Some(creator), Some(subtype)) = (
+        usage
+            .creator
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        usage
+            .creator_subtype
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    ) {
+        body.push_str(&format!(
+            " /CreatorInfo << /Creator {} /Subtype {} >>",
+            pdf_text_string(creator),
+            pdf_name(subtype)
+        ));
+    }
+    if let Some(language) = usage
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        body.push_str(&format!(
+            " /Language << /Lang {}",
+            pdf_text_string(language)
+        ));
+        if let Some(preferred) = usage
+            .language_preferred
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            body.push_str(&format!(" /Preferred {}", pdf_name(preferred)));
+        }
+        body.push_str(" >>");
+    }
+    if let Some(state) = usage
+        .export_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        body.push_str(&format!(" /Export << /ExportState {} >>", pdf_name(state)));
+    }
+    let print_subtype = usage
+        .print_subtype
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let print_state = usage
+        .print_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if print_subtype.is_some() || print_state.is_some() {
+        body.push_str(" /Print <<");
+        if let Some(subtype) = print_subtype {
+            body.push_str(&format!(" /Subtype {}", pdf_name(subtype)));
+        }
+        if let Some(state) = print_state {
+            body.push_str(&format!(" /PrintState {}", pdf_name(state)));
+        }
+        body.push_str(" >>");
+    }
+    if let Some(state) = usage
+        .view_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        body.push_str(&format!(" /View << /ViewState {} >>", pdf_name(state)));
+    }
+    let user_type = usage
+        .user_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let user_names: Vec<&str> = usage
+        .user_names
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if let Some(user_type) = user_type
+        && !user_names.is_empty()
+    {
+        let names = if user_names.len() == 1 {
+            pdf_text_string(user_names[0])
+        } else {
+            format!(
+                "[{}]",
+                user_names
+                    .iter()
+                    .map(|name| pdf_text_string(name))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        body.push_str(&format!(
+            " /User << /Type {} /Name {} >>",
+            pdf_name(user_type),
+            names
+        ));
+    }
+    if let Some(page_element) = usage
+        .page_element
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        body.push_str(&format!(
+            " /PageElement << /Subtype {} >>",
+            pdf_name(page_element)
+        ));
+    }
+    (!body.is_empty()).then(|| format!(" /Usage <<{body} >>"))
 }
 
 fn annotation_key(annotation: &AnnotationElement) -> usize {

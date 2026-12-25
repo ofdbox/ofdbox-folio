@@ -169,6 +169,37 @@ pub struct OptionalContentProperties {
     pub list_mode: Option<String>,
 }
 
+/// One optional-content usage dictionary (`/Usage`).
+///
+/// Each entry corresponds to the common entry of the same PDF name; fields are
+/// `None`/empty when the source omitted that usage entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OptionalContentUsageInfo {
+    /// Application that created the group (`/CreatorInfo /Creator`).
+    pub creator: Option<String>,
+    /// Content kind in the creator dictionary (`/CreatorInfo /Subtype`).
+    pub creator_subtype: Option<String>,
+    /// Preferred language tag (`/Language /Lang`).
+    pub language: Option<String>,
+    /// Language preference state (`/Language /Preferred`, `ON` or `OFF`).
+    pub language_preferred: Option<String>,
+    /// State when exporting to a format without optional content
+    /// (`/Export /ExportState`).
+    pub export_state: Option<String>,
+    /// Content kind for printing (`/Print /Subtype`).
+    pub print_subtype: Option<String>,
+    /// State when printing (`/Print /PrintState`).
+    pub print_state: Option<String>,
+    /// State when the document is first viewed (`/View /ViewState`).
+    pub view_state: Option<String>,
+    /// User kind (`/User /Type`: `Ind`, `Ttl` or `Org`).
+    pub user_type: Option<String>,
+    /// One or more user names (`/User /Name`).
+    pub user_names: Vec<String>,
+    /// Page-element kind (`/PageElement /Subtype`).
+    pub page_element: Option<String>,
+}
+
 /// Metadata for one optional content group.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptionalContentGroupInfo {
@@ -180,6 +211,8 @@ pub struct OptionalContentGroupInfo {
     pub locked: bool,
     /// Usage intents (`/Intent`), such as `View` and `Design`.
     pub intents: Vec<String>,
+    /// Usage dictionary metadata (`/Usage`).
+    pub usage: OptionalContentUsageInfo,
 }
 
 /// Metadata for one named optional content configuration.

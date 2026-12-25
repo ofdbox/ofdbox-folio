@@ -194,8 +194,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   uses its group state directly. `/RBGroups` and `/ListMode` are represented on
   `FixedDocument::optional_content_properties` and on each alternate
   configuration and round-trip through the hayro reader and the PDF writer;
-  OCG `/Intent` arrays also round-trip. `/Usage` dictionaries and automatic import
-  of PDF metadata into `FixedDocument` remain unrepresented.
+  OCG `/Intent` arrays and the common `/Usage` entries (creator, language,
+  export, print, view, user and page-element) also round-trip. The `/Usage`
+  Zoom entry, arbitrary creator entries and automatic import of PDF metadata
+  into `FixedDocument` remain unrepresented.
 - The PDF writer emits non-normal blend modes, isolated groups, knockout groups, soft masks
   and group opacity as Form XObjects. Group opacity uses the nonstroking alpha constant at
   the form invocation rather than distributing it to child paints.

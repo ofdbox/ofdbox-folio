@@ -61,7 +61,7 @@ pub use source::{
     AcroFormInfo, AnnotationInfo, DocumentError, DocumentInfo, DocumentSource, DssCertificateInfo,
     DssVriInfo, FieldMdpInfo, FixedDocumentSource, FormFieldInfo, FormFieldWidgetInfo, Limits,
     OptionalContentConfigurationInfo, OptionalContentGroupInfo, OptionalContentProperties,
-    PageError, SignatureInfo, SourceFormat,
+    OptionalContentUsageInfo, PageError, SignatureInfo, SourceFormat,
 };
 pub use text::{
     Cluster, Glyph, GlyphRun, SearchHit, SearchQuery, Selection, TextItem, TextLayer, TextLine,

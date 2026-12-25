@@ -29,6 +29,11 @@ All notable changes to this workspace are recorded here. The format follows
 - **PDF optional content**: optional-content groups preserve `/Intent` arrays
   (for example `View` and `Design`) through `OptionalContentGroupInfo` and the
   PDF writer. The hayro reader accepts both the single-name and array forms.
+- **PDF optional content**: `OptionalContentUsageInfo` preserves the common
+  `/Usage` entries through `OptionalContentGroupInfo` and the PDF writer:
+  creator info, language preference, export state, print state and subtype,
+  view state, user type/names and page-element subtype. The hayro reader parses
+  the corresponding `/Usage` subdictionaries.
 - **OFD annotations**: `AnnotationInfo` carries the OFD `Parameters` list, so
   `DocumentInfo.annotations` exposes the same metadata that
   `Element::Annotation` already retained. The OFD frontend reuses this field
