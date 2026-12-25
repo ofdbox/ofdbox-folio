@@ -836,9 +836,9 @@ impl TinySkiaRenderer {
         parent: Matrix,
         mask: Option<&Mask>,
     ) {
-        let Some(fill) = &element.fill else {
+        if element.fill.is_none() && element.stroke.is_none() {
             return;
-        };
+        }
         let Some(face) = self.face(&element.font) else {
             return;
         };
@@ -869,16 +869,41 @@ impl TinySkiaRenderer {
                 .then(text_transform);
             draws.push((glyph_path, transform));
         }
-        let mut paint = self.skia_paint(fill);
-        paint.anti_alias = true;
+        let fill_paint = element.fill.as_ref().map(|fill| {
+            let mut paint = self.skia_paint(fill);
+            paint.anti_alias = true;
+            paint
+        });
+        let stroke_paint = element.stroke.as_ref().map(|stroke| {
+            let mut paint = self.skia_paint(&stroke.paint);
+            paint.anti_alias = true;
+            paint
+        });
+        // Glyph paths are in font units while stroke styles are in document
+        // units, so scale the style into glyph space before stroking.
+        let glyph_stroke = element.stroke.as_ref().and_then(|stroke| {
+            if !(glyph_scale.is_finite() && glyph_scale > 0.0) {
+                return None;
+            }
+            let mut style = stroke.style.clone();
+            style.width /= glyph_scale;
+            style.dash = style
+                .dash
+                .into_iter()
+                .map(|value| value / glyph_scale)
+                .collect();
+            style.dash_offset /= glyph_scale;
+            (style.width.is_finite() && style.width > 0.0)
+                .then(|| to_skia_stroke(&style, style.width as f32))
+        });
         for (glyph_path, transform) in draws {
-            pixmap.fill_path(
-                &glyph_path,
-                &paint,
-                SkFillRule::Winding,
-                to_skia_transform(transform),
-                mask,
-            );
+            let device = to_skia_transform(transform);
+            if let Some(paint) = &fill_paint {
+                pixmap.fill_path(&glyph_path, paint, SkFillRule::Winding, device, mask);
+            }
+            if let (Some(paint), Some(stroke)) = (&stroke_paint, &glyph_stroke) {
+                pixmap.stroke_path(&glyph_path, paint, stroke, device, mask);
+            }
         }
     }
 
@@ -1675,6 +1700,60 @@ mod tests {
             .count();
         assert!(dark > 5, "expected glyph pixels, got {dark}");
     }
+    #[test]
+    fn renders_text_stroke_without_fill() {
+        let Ok(font_data) = std::fs::read("C:/Windows/Fonts/arial.ttf") else {
+            return;
+        };
+        let font = Arc::new(FontAsset::new(Arc::from(font_data.into_boxed_slice()), 0));
+        let face = ttf_parser::Face::parse(font.data(), 0).expect("face");
+        let glyph_id = face.glyph_index('A').expect("glyph").0;
+        let run = Arc::new(ofdbox_folio_ir::GlyphRun::new(
+            "A",
+            vec![ofdbox_folio_ir::Glyph {
+                id: u32::from(glyph_id),
+                x: 0.0,
+                y: 0.0,
+                advance: 6.0,
+            }],
+            Vec::new(),
+        ));
+        let render = |width: f64| {
+            let element = Element::Text(TextElement {
+                font: Arc::clone(&font),
+                font_size: 10.0,
+                transform: Matrix::translate(5.0, 15.0),
+                run: Arc::clone(&run),
+                fill: None,
+                stroke: Some(StrokePaint {
+                    paint: Paint::Color(Rgba::from_rgb(220, 0, 0)),
+                    style: StrokeStyle {
+                        width,
+                        ..StrokeStyle::default()
+                    },
+                }),
+            });
+            let scene = scene(vec![element]);
+            let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+            let mut renderer = TinySkiaRenderer::with_defaults();
+            renderer.render_scene(&scene, &mut target).expect("render");
+            target
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > 150 && pixel[1] < 120 && pixel[2] < 120)
+                .count()
+        };
+        let thin = render(0.4);
+        let thick = render(1.2);
+        assert!(thin > 5, "stroke-only text should paint pixels: {thin}");
+        assert!(
+            thick > thin,
+            "a wider text stroke should paint more pixels: {thin} vs {thick}"
+        );
+    }
+
     #[test]
     fn renders_image_quad() {
         let mut encoded = Vec::new();

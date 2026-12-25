@@ -156,8 +156,8 @@ the API contract, benchmark procedure, and host measurements.
 
 ## Known Limitations
 
-- The tiny-skia backend currently draws text fills only: text strokes and
-  synthetic bold text are not yet implemented.
+- The tiny-skia backend draws text fills and strokes; synthetic bold text is
+  not yet implemented.
 - GPU text supports solid, linear-gradient and radial-gradient fills; synthetic
   bold is rendered by dilating the glyph coverage bitmap.
 - Path and text clipping is evaluated per fragment against all active clip
