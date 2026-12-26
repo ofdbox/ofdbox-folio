@@ -1042,6 +1042,7 @@ fn annotation_actions(pdf: &Pdf, annotation: &Dict<'_>) -> Vec<AnnotationAction>
             kind: "GoTo".to_owned(),
             target: Some(LinkTarget::Page(destination.page)),
             parameters: Vec::new(),
+            next: Vec::new(),
         });
     }
     if let Some(additional) = annotation.get::<Dict<'_>>(b"AA") {
@@ -1062,6 +1063,21 @@ fn annotation_actions(pdf: &Pdf, annotation: &Dict<'_>) -> Vec<AnnotationAction>
 }
 
 fn annotation_action(pdf: &Pdf, action: &Dict<'_>, event: &str) -> Option<AnnotationAction> {
+    let mut remaining = 128usize;
+    annotation_action_inner(pdf, action, event, 0, &mut remaining)
+}
+
+fn annotation_action_inner(
+    pdf: &Pdf,
+    action: &Dict<'_>,
+    event: &str,
+    depth: usize,
+    remaining: &mut usize,
+) -> Option<AnnotationAction> {
+    if depth > 16 || *remaining == 0 {
+        return None;
+    }
+    *remaining -= 1;
     let kind = action.get::<Name<'_>>(b"S")?;
     let kind = String::from_utf8_lossy(kind.as_ref()).into_owned();
     let target = match kind.as_str() {
@@ -1084,6 +1100,7 @@ fn annotation_action(pdf: &Pdf, action: &Dict<'_>, event: &str) -> Option<Annota
     for (key, _) in action.entries() {
         let key = String::from_utf8_lossy(key.as_ref()).into_owned();
         if key == "S"
+            || key == "Next"
             || (key == "URI" && kind == "URI" && target.is_some())
             || (key == "D" && kind == "GoTo" && target.is_some())
         {
@@ -1097,11 +1114,39 @@ fn annotation_action(pdf: &Pdf, action: &Dict<'_>, event: &str) -> Option<Annota
         }
     }
     parameters.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut next = Vec::new();
+    if depth < 16
+        && let Some(next_object) = action.get::<Object<'_>>(b"Next")
+    {
+        match next_object {
+            Object::Dict(next_action) => {
+                if let Some(action) =
+                    annotation_action_inner(pdf, &next_action, event, depth + 1, remaining)
+                {
+                    next.push(action);
+                }
+            }
+            Object::Array(next_actions) => {
+                for next_action in next_actions.iter::<Dict<'_>>() {
+                    if *remaining == 0 {
+                        break;
+                    }
+                    if let Some(action) =
+                        annotation_action_inner(pdf, &next_action, event, depth + 1, remaining)
+                    {
+                        next.push(action);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     Some(AnnotationAction {
         event: event.to_owned(),
         kind,
         target,
         parameters,
+        next,
     })
 }
 

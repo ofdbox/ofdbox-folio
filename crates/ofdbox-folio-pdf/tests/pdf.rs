@@ -220,6 +220,7 @@ fn writes_native_pdf_annotations() {
                         kind: "URI".to_owned(),
                         target: Some(LinkTarget::Uri("https://example.test".to_owned())),
                         parameters: Vec::new(),
+                        next: Vec::new(),
                     },
                     AnnotationAction {
                         event: "E".to_owned(),
@@ -229,12 +230,23 @@ fn writes_native_pdf_annotations() {
                             "JS".to_owned(),
                             AnnotationActionValue::Text("app.alert('hi')".to_owned()),
                         )],
+                        next: vec![AnnotationAction {
+                            event: "E".to_owned(),
+                            kind: "Named".to_owned(),
+                            target: None,
+                            parameters: vec![(
+                                "N".to_owned(),
+                                AnnotationActionValue::Name("NextPage".to_owned()),
+                            )],
+                            next: Vec::new(),
+                        }],
                     },
                     AnnotationAction {
                         event: "U".to_owned(),
                         kind: "GoTo".to_owned(),
                         target: Some(LinkTarget::Page(0)),
                         parameters: Vec::new(),
+                        next: Vec::new(),
                     },
                 ],
                 parameters: Vec::new(),
@@ -257,6 +269,10 @@ fn writes_native_pdf_annotations() {
         "{text}"
     );
     assert!(text.contains("/AA << /E << /S /JavaScript"), "{text}");
+    assert!(
+        text.contains("/Next << /S /Named /N /NextPage >>"),
+        "{text}"
+    );
     assert!(text.contains("/U << /S /GoTo /D ["), "{text}");
     assert!(text.contains("/custom (value)"), "{text}");
     assert!(text.contains("/M (D:20260203040506+00'00')"), "{text}");
@@ -294,6 +310,7 @@ fn writes_native_pdf_annotations() {
                     kind: "URI".to_owned(),
                     target: Some(LinkTarget::Uri("https://example.test".to_owned())),
                     parameters: Vec::new(),
+                    next: Vec::new(),
                 },
                 AnnotationAction {
                     event: "E".to_owned(),
@@ -303,12 +320,23 @@ fn writes_native_pdf_annotations() {
                         "JS".to_owned(),
                         AnnotationActionValue::Text("app.alert('hi')".to_owned()),
                     )],
+                    next: vec![AnnotationAction {
+                        event: "E".to_owned(),
+                        kind: "Named".to_owned(),
+                        target: None,
+                        parameters: vec![(
+                            "N".to_owned(),
+                            AnnotationActionValue::Name("NextPage".to_owned()),
+                        )],
+                        next: Vec::new(),
+                    }],
                 },
                 AnnotationAction {
                     event: "U".to_owned(),
                     kind: "GoTo".to_owned(),
                     target: Some(LinkTarget::Page(0)),
                     parameters: Vec::new(),
+                    next: Vec::new(),
                 },
             ]
         );

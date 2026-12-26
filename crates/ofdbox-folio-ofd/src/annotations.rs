@@ -201,6 +201,7 @@ pub(crate) fn map_action(
         kind: kind.to_owned(),
         target: Some(target),
         parameters: Vec::new(),
+        next: Vec::new(),
     })
 }
 
