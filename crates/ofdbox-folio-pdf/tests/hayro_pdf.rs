@@ -4456,6 +4456,94 @@ fn clips_sampled_shading_patterns_to_bbox() {
     assert!((bounds.y - 5.25).abs() < 0.001, "{bounds:?}");
     assert!((bounds.width - 0.5).abs() < 0.001, "{bounds:?}");
     assert!((bounds.height - 0.5).abs() < 0.001, "{bounds:?}");
+    let mesh = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_native_mesh)
+        .expect("sampled type 1 pattern native mesh");
+    assert_eq!(mesh.points.len(), 64 * 64);
+    let mut fixed = FixedDocument::default();
+    fixed.pages.push(page);
+    let written = write_fixed(&fixed, &PdfOptions::default()).expect("write");
+    let text = String::from_utf8_lossy(&written);
+    assert!(text.contains("/ShadingType 4"), "{text}");
+}
+
+#[test]
+fn retains_native_mesh_in_shading_patterns() {
+    let (rows, columns) = (4usize, 4usize);
+    let mut data = Vec::with_capacity(rows * columns * 5);
+    for row in 0..rows {
+        for column in 0..columns {
+            data.push((column * 255 / (columns - 1)) as u8);
+            data.push((row * 255 / (rows - 1)) as u8);
+            data.extend_from_slice(&[255, 0, 0]);
+        }
+    }
+    let (mut document, pages_id, pages) = blank_document(1);
+    let shading_id = document.add_object(Stream::new(
+        dictionary! {
+            "ShadingType" => 5,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerCoordinate" => 8,
+            "BitsPerComponent" => 8,
+            "BitsPerFlag" => 8,
+            "VerticesPerRow" => columns as i32,
+            "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Decode" => vec![
+                0.into(), 100.into(), 0.into(), 100.into(), 0.into(), 1.into(), 0.into(), 1.into(),
+                0.into(), 1.into()
+            ],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()]
+        },
+        data,
+    ));
+    let pattern_id = document.add_object(Stream::new(
+        dictionary! {
+            "PatternType" => 2,
+            "Shading" => Object::Reference(shading_id)
+        },
+        Vec::new(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Pattern cs /P1 scn 0 0 100 100 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! { "Pattern" => "Pattern" },
+            "Pattern" => dictionary! { "P1" => pattern_id }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let mesh = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_native_mesh)
+        .expect("mesh shading pattern native mesh");
+    assert_eq!(
+        mesh.triangles.as_ref().map(Vec::len),
+        Some(2 * (rows - 1) * (columns - 1))
+    );
+    let mut fixed = FixedDocument::default();
+    fixed.pages.push(page);
+    let written = write_fixed(&fixed, &PdfOptions::default()).expect("write");
+    let text = String::from_utf8_lossy(&written);
+    assert!(text.contains("/ShadingType 4"), "{text}");
 }
 
 #[test]

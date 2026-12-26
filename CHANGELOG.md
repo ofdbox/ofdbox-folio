@@ -85,8 +85,9 @@ All notable changes to this workspace are recorded here. The format follows
 - **PDF mesh shadings**: mesh extraction now retains up to 1,048,576 triangles
   (raised from 65,536) as `NativeFill::Mesh` for PDF writeback, so larger
   lattice and patch meshes no longer fall back to sampled-only output. Direct
-  Type 1 `/sh` function shadings now also keep a 64x64-vertex native triangle
-  mesh alongside their sampled image.
+  Type 1 `/sh` function shadings and type-1 shading patterns now also keep a
+  64x64-vertex native triangle mesh alongside their sampled image, and mesh
+  shading patterns retain their native triangle mesh for writeback.
 - **Regression fixtures**: added static OFD fixtures for annotation actions,
   template pages and signature metadata, plus PDF fixtures for hidden optional
   content and alpha soft masks, with reader/render tests.
