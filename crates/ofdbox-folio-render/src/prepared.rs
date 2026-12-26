@@ -390,6 +390,26 @@ impl RenderPlan {
         }
     }
 
+    /// Conservative per-side capture margin needed to keep shadows continuous
+    /// across tiles at the given DPI.
+    ///
+    /// The value accounts for every shadow offset and blur in the plan, using
+    /// the same `3 * sigma` blur radius the renderers use, plus one spare pixel.
+    /// Use it with `WgpuBackend::create_capture_with_margin` when rendering
+    /// fixed-size tiles.
+    pub fn shadow_margin_px(&self, dpi: f64) -> u32 {
+        if !(dpi.is_finite() && dpi > 0.0) {
+            return 0;
+        }
+        let scale = dpi / 25.4;
+        let mut margin = 0.0_f64;
+        collect_shadow_margin(&self.commands, scale, &mut margin);
+        if !(margin.is_finite() && margin > 0.0) {
+            return 0;
+        }
+        (margin.ceil() + 1.0).clamp(0.0, f64::from(u32::MAX)) as u32
+    }
+
     /// Number of emitted commands.
     pub fn len(&self) -> usize {
         self.commands.len()
@@ -444,6 +464,52 @@ impl RenderCommand {
             Self::DrawTiling { tiling } => tiling.bounds,
             Self::PushLayer { .. } | Self::PopLayer => None,
         }
+    }
+}
+
+/// Accumulates the largest shadow reach in device pixels.
+fn collect_shadow_margin(commands: &[RenderCommand], scale: f64, margin: &mut f64) {
+    for command in commands {
+        match command {
+            RenderCommand::FillPath { shadow, .. }
+            | RenderCommand::StrokePath { shadow, .. }
+            | RenderCommand::DrawImage { shadow, .. }
+            | RenderCommand::DrawText { shadow, .. } => {
+                if let Some(shadow) = shadow {
+                    shadow_margin_for(shadow, scale, margin);
+                }
+            }
+            RenderCommand::ShadowGroup {
+                shadow, children, ..
+            } => {
+                shadow_margin_for(shadow, scale, margin);
+                collect_shadow_margin(children, scale, margin);
+            }
+            RenderCommand::DrawKnockoutGroup { children, .. } => {
+                for child in children {
+                    collect_shadow_margin(child, scale, margin);
+                }
+            }
+            RenderCommand::DrawTiling { tiling } => {
+                collect_shadow_margin(&tiling.commands, scale, margin);
+            }
+            RenderCommand::PushLayer { .. } | RenderCommand::PopLayer => {}
+        }
+    }
+}
+
+fn shadow_margin_for(shadow: &ShadowPaint, scale: f64, margin: &mut f64) {
+    if !(shadow.blur.is_finite()
+        && shadow.blur >= 0.0
+        && shadow.offset.0.is_finite()
+        && shadow.offset.1.is_finite())
+    {
+        return;
+    }
+    let offset = shadow.offset.0.abs().max(shadow.offset.1.abs());
+    let reach = (offset + 3.0 * shadow.blur) * scale;
+    if reach.is_finite() {
+        *margin = margin.max(reach);
     }
 }
 
@@ -1717,6 +1783,25 @@ mod tests {
         };
         assert_eq!(shadow.color.a, 128);
         assert_eq!(children.len(), 2);
+    }
+
+    #[test]
+    fn shadow_margin_covers_offset_and_blur_at_dpi() {
+        let plan = RenderPlan::from_scene(&scene(vec![Element::Group(Group {
+            shadow: Some(ofdbox_folio_ir::Shadow {
+                color: ofdbox_folio_ir::Rgba::new(0, 0, 0, 128),
+                offset: (2.0, 3.0),
+                blur: 1.0,
+            }),
+            children: vec![path_element(0.0)],
+            ..Group::default()
+        })]));
+        // (max(2, 3) + 3 * 1) mm at 96 dpi is 22.68 px, ceil 23 plus one spare.
+        assert_eq!(plan.shadow_margin_px(96.0), 24);
+        assert_eq!(plan.shadow_margin_px(0.0), 0);
+        assert_eq!(plan.shadow_margin_px(f64::NAN), 0);
+        let plain = RenderPlan::from_scene(&scene(vec![path_element(0.0)]));
+        assert_eq!(plain.shadow_margin_px(96.0), 0);
     }
 
     #[test]

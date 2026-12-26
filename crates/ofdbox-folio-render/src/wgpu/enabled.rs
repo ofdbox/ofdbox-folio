@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(all(feature = "wgpu30", not(feature = "wgpu27")))]
 use wgpu as wgpu_lib;
@@ -1274,6 +1274,8 @@ pub struct WgpuBackend {
     render_stats: RenderStats,
     /// Diagnostics emitted since the last `take_diagnostics` call.
     diagnostics: Mutex<Vec<Diagnostic>>,
+    /// Prepared scenes already inspected for diagnostics, keyed by address.
+    diagnosed_prepared: Mutex<HashMap<usize, Weak<PreparedScene>>>,
     options: WgpuOptions,
 }
 
@@ -1427,6 +1429,7 @@ impl WgpuBackend {
             path_layer_pool: Arc::new(Mutex::new(Vec::new())),
             render_stats: RenderStats::default(),
             diagnostics: Mutex::new(Vec::new()),
+            diagnosed_prepared: Mutex::new(HashMap::new()),
             options,
         })
     }
@@ -1454,6 +1457,10 @@ impl WgpuBackend {
             .unwrap_or_else(|error| error.into_inner())
             .clear();
         self.prepared_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.diagnosed_prepared
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
@@ -1661,12 +1668,20 @@ impl WgpuBackend {
             return Arc::clone(prepared);
         }
         let prepared = Arc::new(PreparedScene::from_scene(scene));
-        self.record_prepared_diagnostics(&prepared);
         if cache.len() > self.options.max_prepared_scenes {
             cache.clear();
         }
         cache.insert(key, Arc::clone(&prepared));
         prepared
+    }
+
+    /// Returns the conservative per-side capture margin needed for the scene's
+    /// shadows at the given DPI.
+    ///
+    /// Pass the result to [`Self::create_capture_with_margin`] to keep shadows
+    /// continuous across tiled captures.
+    pub fn shadow_margin_px(&self, scene: &Scene, dpi: f64) -> u32 {
+        self.prepared_scene(scene).shadow_margin_px(dpi)
     }
 
     /// Renders a prepared RenderPlan region into an offscreen texture.
@@ -2024,6 +2039,26 @@ impl WgpuBackend {
         visit_prepared_diagnostics(self, &prepared.commands);
     }
 
+    fn record_prepared_diagnostics_once(&self, prepared: &Arc<PreparedScene>) {
+        let pointer = Arc::as_ptr(prepared) as usize;
+        let mut diagnosed = self
+            .diagnosed_prepared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = diagnosed
+            .get(&pointer)
+            .and_then(Weak::upgrade)
+            .filter(|existing| Arc::ptr_eq(existing, prepared))
+        {
+            let _ = existing;
+            return;
+        }
+        diagnosed.retain(|_, weak| weak.strong_count() > 0);
+        diagnosed.insert(pointer, Arc::downgrade(prepared));
+        drop(diagnosed);
+        self.record_prepared_diagnostics(prepared);
+    }
+
     /// Returns the shared wgpu context.
     pub fn context(&self) -> &WgpuContext {
         &self.context
@@ -2060,7 +2095,27 @@ fn visit_prepared_diagnostics(backend: &WgpuBackend, commands: &[RenderCommand])
                     record_paint_diagnostic(backend, &stroke.paint);
                 }
             }
-            RenderCommand::PopLayer | RenderCommand::DrawImage { .. } => {}
+            RenderCommand::DrawImage { image, rect, .. } => {
+                let width = rect
+                    .width
+                    .is_finite()
+                    .then_some(rect.width)
+                    .filter(|width| *width > 0.0)
+                    .unwrap_or(f64::from(image.pixel_width));
+                let height = rect
+                    .height
+                    .is_finite()
+                    .then_some(rect.height)
+                    .filter(|height| *height > 0.0)
+                    .unwrap_or(f64::from(image.pixel_height));
+                if width <= 0.0 || height <= 0.0 {
+                    backend.record_diagnostic(
+                        DiagnosticCode::Image,
+                        "image command has no drawable size, skipping it".to_owned(),
+                    );
+                }
+            }
+            RenderCommand::PopLayer => {}
         }
     }
 }
@@ -3286,6 +3341,76 @@ mod tests {
         };
         assert!(!unsupported.supports_soft_masks());
         assert!(!unsupported.supports_drop_shadows());
+    }
+
+    #[test]
+    fn gpu_direct_plan_records_empty_image_diagnostic() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let image = std::sync::Arc::new(ofdbox_folio_ir::ImageAsset::new(
+            ofdbox_folio_ir::ImageFormat::Png,
+            std::sync::Arc::from(&b""[..]),
+            0,
+            0,
+        ));
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![Element::Image(ofdbox_folio_ir::ImageElement {
+                    image,
+                    rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                    transform: Matrix::IDENTITY,
+                    alpha: 1.0,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let plan = std::sync::Arc::new(PreparedScene::from_scene(&scene));
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend
+            .render_plan_region(plan, &target, (0.0, 0.0))
+            .expect("direct plan render");
+        let diagnostics = backend.take_diagnostics();
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == ofdbox_folio_ir::DiagnosticCode::Image
+                && diagnostic.message.contains("no drawable size")
+        }));
+        assert!(backend.take_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn gpu_shadow_margin_helper_matches_plan() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    shadow: Some(ofdbox_folio_ir::Shadow {
+                        color: Rgba::new(0, 0, 0, 128),
+                        offset: (2.0, 3.0),
+                        blur: 1.0,
+                    }),
+                    children: vec![Element::Path(square(
+                        1.0,
+                        1.0,
+                        5.0,
+                        5.0,
+                        Rgba::from_rgb(255, 0, 0),
+                    ))],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        assert_eq!(backend.shadow_margin_px(&scene, 96.0), 24);
+        assert_eq!(backend.shadow_margin_px(&scene, 144.0), 36);
     }
 
     #[test]
