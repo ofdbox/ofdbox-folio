@@ -78,6 +78,10 @@ All notable changes to this workspace are recorded here. The format follows
   alternate configurations into `DocumentInfo`, alongside the properties it
   already exposed, so metadata on a wrapped `FixedDocument` is immediately
   available through the reader API.
+- **Optional content metadata import**: `FixedDocument::import_optional_content_metadata`
+  and the `DocumentSource::import_optional_content_metadata` convenience copy
+  OCG group defaults, alternate configurations and properties from a source
+  (for example a PDF reader) into a `FixedDocument`.
 
 ## [0.5.0] - 2026-12-25
 

@@ -513,6 +513,15 @@ pub trait DocumentSource {
 
     /// Clear the source's internal caches; called by the reader after fonts or policies change.
     fn clear_caches(&mut self) {}
+
+    /// Copies this source's optional-content metadata into `document`.
+    ///
+    /// This is a convenience for callers that build a [`FixedDocument`] from a
+    /// source (for example while converting a PDF) and want its OCG group
+    /// defaults, alternate configurations and properties to travel with it.
+    fn import_optional_content_metadata(&self, document: &mut FixedDocument) {
+        document.import_optional_content_metadata(self.info());
+    }
 }
 
 /// A [`DocumentSource`] backed by an already laid-out [`FixedDocument`].
@@ -643,6 +652,20 @@ mod tests {
                 .list_mode
                 .as_deref(),
             Some("AllPages")
+        );
+        let mut target = crate::fixed::FixedDocument::default();
+        source.import_optional_content_metadata(&mut target);
+        assert_eq!(
+            target.optional_content_groups,
+            source.info().optional_content_groups
+        );
+        assert_eq!(
+            target.optional_content_configurations,
+            source.info().optional_content_configurations
+        );
+        assert_eq!(
+            target.optional_content_properties,
+            source.info().optional_content_properties
         );
     }
 

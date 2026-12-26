@@ -18,7 +18,7 @@ use crate::meta::{Metadata, Report};
 use crate::paint::{BlendMode, FillRule, Paint, Rgba, Shadow, StrokePaint};
 use crate::path::Path;
 use crate::source::{
-    AnnotationInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
+    AnnotationInfo, DocumentInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
     OptionalContentProperties,
 };
 use crate::text::{GlyphRun, TextLayer};
@@ -65,6 +65,19 @@ impl Default for FixedDocument {
             optional_content_properties: OptionalContentProperties::default(),
             engine: EngineInfo::default(),
         }
+    }
+}
+
+impl FixedDocument {
+    /// Copies optional-content metadata from document-level information.
+    ///
+    /// The group defaults, alternate configurations and default configuration
+    /// properties are replaced with the source values; pages and other
+    /// document metadata are left untouched.
+    pub fn import_optional_content_metadata(&mut self, info: &DocumentInfo) {
+        self.optional_content_groups = info.optional_content_groups.clone();
+        self.optional_content_configurations = info.optional_content_configurations.clone();
+        self.optional_content_properties = info.optional_content_properties.clone();
     }
 }
 
