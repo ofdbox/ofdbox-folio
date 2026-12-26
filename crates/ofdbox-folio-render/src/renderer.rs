@@ -238,6 +238,14 @@ pub struct CpuRenderer {
     device_plans: crate::prepared::DevicePlanCache,
 }
 
+/// One local CPU layer, with the commands and backdrop needed to snapshot it.
+#[derive(Clone)]
+struct CpuLayerFrame {
+    commands: Vec<RenderCommand>,
+    device: Matrix,
+    seed: Option<Arc<Pixmap>>,
+}
+
 fn pixmap_bytes(pixmap: &Pixmap) -> u64 {
     u64::from(pixmap.width()) * u64::from(pixmap.height()) * 4
 }
@@ -529,6 +537,59 @@ impl CpuRenderer {
         self.render_prepared_with(prepared, target, device_plan.device(), Some(&device_plan))
     }
 
+    fn paint_backdrop(
+        &self,
+        context: &mut RenderContext,
+        backdrop: Arc<Pixmap>,
+        width: u16,
+        height: u16,
+    ) {
+        context.set_transform(Affine::IDENTITY);
+        context.set_paint_transform(Affine::IDENTITY);
+        context.set_paint(Brush::Image(ImageBrush {
+            image: ImageSource::Pixmap(backdrop),
+            sampler: ImageSampler {
+                alpha: 1.0,
+                ..Default::default()
+            },
+        }));
+        context.fill_rect(&KurboRect::new(
+            0.0,
+            0.0,
+            f64::from(width),
+            f64::from(height),
+        ));
+        context.set_paint_transform(Affine::IDENTITY);
+    }
+
+    /// Renders one local layer's accumulated content, including its seeded backdrop,
+    /// so a nested non-isolated group can inherit it while the parent layer is open.
+    fn snapshot_local_frame(
+        &mut self,
+        frame: &CpuLayerFrame,
+        width: u16,
+        height: u16,
+    ) -> Result<Arc<Pixmap>, RenderError> {
+        let mut context = RenderContext::new(width, height);
+        context.set_transform(Affine::IDENTITY);
+        if let Some(seed) = frame.seed.clone() {
+            self.paint_backdrop(&mut context, seed, width, height);
+        }
+        self.draw_command_list(
+            &mut context,
+            &frame.commands,
+            frame.device,
+            width,
+            height,
+            None,
+            0,
+        )?;
+        context.flush();
+        let mut pixmap = Pixmap::new(width, height);
+        context.render(&mut pixmap, &mut self.resources);
+        Ok(Arc::new(pixmap))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_command_list(
         &mut self,
@@ -542,6 +603,7 @@ impl CpuRenderer {
     ) -> Result<(), RenderError> {
         let mut layer_depth = outer_layers;
         let mut layer_pushes = Vec::new();
+        let mut frames: Vec<CpuLayerFrame> = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             if device_plan.is_some_and(|plan| !plan.is_visible(index)) {
                 continue;
@@ -555,6 +617,11 @@ impl CpuRenderer {
                 )
             {
                 continue;
+            }
+            if !matches!(command, PreparedCommand::PushLayer { .. }) {
+                for frame in &mut frames {
+                    frame.commands.push(command.clone());
+                }
             }
             match command {
                 PreparedCommand::PushLayer {
@@ -583,6 +650,9 @@ impl CpuRenderer {
                             });
                             context.push_clip_path(&path);
                             layer_pushes.push(false);
+                            for frame in &mut frames {
+                                frame.commands.push(command.clone());
+                            }
                             continue;
                         }
                     }
@@ -596,14 +666,24 @@ impl CpuRenderer {
                         path.apply_affine(affine(clip.transform.then(device)));
                         path
                     });
-                    let backdrop = if !*isolated && layer_depth == 0 {
-                        context.flush();
-                        let mut pixmap = Pixmap::new(width, height);
-                        context.render(&mut pixmap, &mut self.resources);
-                        Some(Arc::new(pixmap))
+                    let backdrop = if !*isolated {
+                        if let Some(frame) = frames.last() {
+                            let frame = frame.clone();
+                            Some(self.snapshot_local_frame(&frame, width, height)?)
+                        } else if layer_depth == 0 {
+                            context.flush();
+                            let mut pixmap = Pixmap::new(width, height);
+                            context.render(&mut pixmap, &mut self.resources);
+                            Some(Arc::new(pixmap))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
+                    for frame in &mut frames {
+                        frame.commands.push(command.clone());
+                    }
                     context.push_layer(
                         clip_path.as_ref(),
                         (*blend != BlendMode::Normal).then(|| peniko_blend(*blend)),
@@ -613,23 +693,13 @@ impl CpuRenderer {
                     );
                     layer_depth += 1;
                     layer_pushes.push(true);
+                    frames.push(CpuLayerFrame {
+                        commands: Vec::new(),
+                        device,
+                        seed: backdrop.clone(),
+                    });
                     if let Some(backdrop) = backdrop {
-                        context.set_transform(Affine::IDENTITY);
-                        context.set_paint_transform(Affine::IDENTITY);
-                        context.set_paint(Brush::Image(ImageBrush {
-                            image: ImageSource::Pixmap(backdrop),
-                            sampler: ImageSampler {
-                                alpha: 1.0,
-                                ..Default::default()
-                            },
-                        }));
-                        context.fill_rect(&KurboRect::new(
-                            0.0,
-                            0.0,
-                            f64::from(width),
-                            f64::from(height),
-                        ));
-                        context.set_paint_transform(Affine::IDENTITY);
+                        self.paint_backdrop(context, backdrop, width, height);
                     }
                 }
                 PreparedCommand::ShadowGroup {
@@ -649,6 +719,7 @@ impl CpuRenderer {
                     if layer_pushes.pop().unwrap_or(true) {
                         context.pop_layer();
                         layer_depth = layer_depth.saturating_sub(1);
+                        frames.pop();
                     } else {
                         context.pop_clip();
                     }
@@ -2182,6 +2253,57 @@ mod tests {
             data[index] < 40 && data[index + 2] < 40,
             "multiply should inherit the blue backdrop: {:?}",
             &data[index..index + 4]
+        );
+    }
+
+    #[test]
+    fn applies_nested_non_isolated_group_backdrop_in_cpu_renderer() {
+        let rect = |r: u8, g: u8, b: u8| {
+            let mut path = Path::new();
+            path.move_to(Point::new(0.0, 0.0));
+            path.line_to(Point::new(20.0, 0.0));
+            path.line_to(Point::new(20.0, 20.0));
+            path.line_to(Point::new(0.0, 20.0));
+            path.close();
+            Element::Path(PathElement {
+                path: Arc::new(path),
+                transform: Matrix::IDENTITY,
+                fill: Some(Paint::Color(Rgba::from_rgb(r, g, b))),
+                stroke: None,
+                rule: FillRule::NonZero,
+            })
+        };
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    opacity: 0.5,
+                    isolated: false,
+                    children: vec![
+                        rect(0, 0, 255),
+                        Element::Group(Group {
+                            blend: ofdbox_folio_ir::BlendMode::Multiply,
+                            children: vec![rect(255, 0, 0)],
+                            ..Group::default()
+                        }),
+                    ],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (data, width, _) = render_scene(&scene);
+        let x = (10.0_f64 / 25.4 * 96.0) as usize;
+        let y = (10.0_f64 / 25.4 * 96.0) as usize;
+        let index = (y * width as usize + x) * 4;
+        let pixel = &data[index..index + 4];
+        assert!(
+            pixel[0] < 200
+                && pixel[1] < 200
+                && pixel[2] < 200
+                && (i16::from(pixel[0]) - i16::from(pixel[1])).abs() < 40,
+            "nested multiply should inherit the outer layer's blue content: {pixel:?}"
         );
     }
 
