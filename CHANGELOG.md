@@ -43,6 +43,10 @@ All notable changes to this workspace are recorded here. The format follows
   `/Usage /Zoom` bounds and scalar extra entries from `/CreatorInfo` (text,
   name, number and boolean values). The hayro reader parses them and the PDF
   writer emits them with their original scalar types.
+- **PDF optional content**: the PDF writer now infers missing default
+  metadata for groups found in content. Groups used only by hidden content
+  become default-off and their content toggles with the group state, while
+  groups shared with visible content keep `/AllOff` memberships.
 - **OFD annotations**: `AnnotationInfo` carries the OFD `Parameters` list, so
   `DocumentInfo.annotations` exposes the same metadata that
   `Element::Annotation` already retained. The OFD frontend reuses this field

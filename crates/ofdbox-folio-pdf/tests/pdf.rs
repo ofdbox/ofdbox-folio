@@ -454,6 +454,8 @@ fn writes_optional_content_memberships() {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].name, "One");
         assert_eq!(groups[1].name, "Two");
+        assert!(groups[0].visible);
+        assert!(groups[1].visible);
         let page = reader.load_page(0).expect("page");
         let optional = page
             .content
@@ -486,8 +488,8 @@ fn writes_hidden_optional_content() {
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
     assert!(text.contains("/Type /OCG"), "{text}");
-    assert!(text.contains("/Type /OCMD"), "{text}");
-    assert!(text.contains("/P /AllOff"), "{text}");
+    assert!(text.contains("/OFF ["), "{text}");
+    assert!(!text.contains("/P /AllOff"), "{text}");
     assert!(text.contains("/OC /OH0 BDC"), "{text}");
     assert!(text.contains("(Hidden Layer)"), "{text}");
 
@@ -497,6 +499,7 @@ fn writes_hidden_optional_content() {
         let groups = &reader.info().optional_content_groups;
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].name, "Hidden Layer");
+        assert!(!groups[0].visible);
         let page = reader.load_page(0).expect("page");
         let optional = page
             .content
@@ -526,6 +529,14 @@ fn writes_hidden_optional_content() {
             .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80 && pixel[3] > 0)
             .count();
         assert_eq!(red, 0, "hidden optional content must not render by default");
+
+        assert!(reader.set_optional_content_group_visibility("Hidden Layer", true));
+        let page = reader.load_page(0).expect("toggled page");
+        assert_eq!(
+            count_paths(&page.content.root),
+            1,
+            "toggling the inferred default-off group on should reveal its content"
+        );
     }
 }
 
