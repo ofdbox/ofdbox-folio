@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::asset::AttachmentId;
 use crate::fixed::{FixedDocument, OutlineItem, Page, PageInfo};
+use crate::flow::LinkTarget;
 use crate::geometry::Rect;
 use crate::meta::{AttachmentInfo, DateTime, Metadata};
 use crate::paint::Rgba;
@@ -146,8 +147,23 @@ pub struct AnnotationInfo {
     pub border_dash: Vec<f64>,
     /// Additional-actions dictionary keys (`/AA`), sorted.
     pub additional_actions: Vec<String>,
+    /// Annotation actions mapped to their click or additional-action events.
+    ///
+    /// The event is `A` for the main click action (PDF `/A`, OFD `CLICK`),
+    /// otherwise the PDF `/AA` key or OFD action event string. Targets are
+    /// mapped to [`LinkTarget`] when the source uses a URI or page destination.
+    pub actions: Vec<AnnotationAction>,
     /// Format-specific annotation parameters, in document order.
     pub parameters: Vec<(String, String)>,
+}
+
+/// A mapped annotation action with its trigger event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnnotationAction {
+    /// Trigger event: `A` for the main click action, or an `/AA`/OFD event key.
+    pub event: String,
+    /// Resolved URI or in-document page target.
+    pub target: LinkTarget,
 }
 
 impl AnnotationInfo {

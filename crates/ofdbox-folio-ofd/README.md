@@ -42,8 +42,10 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
   from their approximation children because OFD Gouraud points do not preserve those triangles.
 - Group transparency is distributed to the alpha of child element colors, so independent layer semantics are not preserved.
 - OFD annotations round-trip metadata, parameters and local appearance as `Element::Annotation`;
-  `DocumentInfo.annotations` exposes the same metadata including parameters. Annotation
-  actions, forms and signature writeback are not preserved. Signature metadata is read
+  `DocumentInfo.annotations` exposes the same metadata including parameters. URI/Goto
+  actions on annotation appearance objects are retained as `AnnotationInfo.actions` and
+  written back to the first appearance object; other action kinds, forms and signature
+  writeback are not preserved. Signature metadata is read
   from the package, but rewriting an OFD package invalidates its signatures, so the
   writer does not emit signatures.
 

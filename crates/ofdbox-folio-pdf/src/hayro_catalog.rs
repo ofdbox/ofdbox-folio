@@ -11,10 +11,11 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime, Destination, DssVriInfo,
-    FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo,
-    OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo,
-    OptionalContentUsageValue, OutlineItem, Point, Rect, Rgba, SignatureInfo,
+    AcroFormInfo, AnnotationAction, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime,
+    Destination, DssVriInfo, FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, LinkTarget,
+    OptionalContentConfigurationInfo, OptionalContentGroupInfo, OptionalContentProperties,
+    OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem, Point, Rect, Rgba,
+    SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -928,7 +929,8 @@ fn page_annotations(
                 border_width,
                 border_dash,
                 additional_actions: additional_action_keys(&annotation),
-                parameters: Vec::new(),
+                actions: annotation_actions(pdf, &annotation),
+                parameters: annotation_parameters(&annotation),
             });
             if subtype == "Widget"
                 && let Some(id) = annotation.obj_id()
@@ -1024,6 +1026,116 @@ fn additional_action_keys(dict: &Dict<'_>) -> Vec<String> {
         .collect();
     keys.sort();
     keys
+}
+
+fn annotation_actions(pdf: &Pdf, annotation: &Dict<'_>) -> Vec<AnnotationAction> {
+    let mut actions = Vec::new();
+    if let Some(action) = annotation.get::<Dict<'_>>(b"A")
+        && let Some(action) = annotation_action(pdf, &action, "A")
+    {
+        actions.push(action);
+    } else if annotation.get::<Array<'_>>(b"Dest").is_some()
+        && let Some(destination) = link_destination(pdf, annotation)
+    {
+        actions.push(AnnotationAction {
+            event: "A".to_owned(),
+            target: LinkTarget::Page(destination.page),
+        });
+    }
+    if let Some(additional) = annotation.get::<Dict<'_>>(b"AA") {
+        let mut keys = additional
+            .keys()
+            .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
+            .collect::<Vec<_>>();
+        keys.sort();
+        for key in keys {
+            if let Some(action) = additional.get::<Dict<'_>>(key.as_bytes())
+                && let Some(action) = annotation_action(pdf, &action, &key)
+            {
+                actions.push(action);
+            }
+        }
+    }
+    actions
+}
+
+fn annotation_action(pdf: &Pdf, action: &Dict<'_>, event: &str) -> Option<AnnotationAction> {
+    let kind = action.get::<Name<'_>>(b"S")?;
+    let kind: &[u8] = &kind;
+    let target = match kind {
+        b"URI" => match action.get::<Object<'_>>(b"URI")? {
+            Object::String(uri) => {
+                let uri = String::from_utf8_lossy(uri.as_bytes()).into_owned();
+                (!uri.is_empty()).then_some(LinkTarget::Uri(uri))?
+            }
+            _ => return None,
+        },
+        b"GoTo" => {
+            let target = action.get::<Object<'_>>(b"D")?;
+            let destination = action_destination(pdf, target)?;
+            LinkTarget::Page(destination.page)
+        }
+        _ => return None,
+    };
+    Some(AnnotationAction {
+        event: event.to_owned(),
+        target,
+    })
+}
+
+fn action_destination(pdf: &Pdf, target: Object<'_>) -> Option<Destination> {
+    let catalog = root_catalog(pdf)?;
+    let indices = page_indices(pdf);
+    let walker = OutlineWalker {
+        pdf,
+        page_indices: indices,
+        destinations: named_destinations(&catalog),
+        seen: HashSet::new(),
+        count: 0,
+    };
+    walker.resolve_destination(target)
+}
+
+fn annotation_parameters(annotation: &Dict<'_>) -> Vec<(String, String)> {
+    const KNOWN: &[&str] = &[
+        "AA",
+        "AP",
+        "AS",
+        "A",
+        "Border",
+        "CA",
+        "Contents",
+        "C",
+        "F",
+        "M",
+        "NM",
+        "OC",
+        "P",
+        "Rect",
+        "StructParent",
+        "Subtype",
+        "T",
+        "Type",
+    ];
+    let mut parameters = Vec::new();
+    for (key, _) in annotation.entries() {
+        let key = String::from_utf8_lossy(key.as_ref()).into_owned();
+        if KNOWN.contains(&key.as_str()) {
+            continue;
+        }
+        if let Some(value) = annotation.get::<Object<'_>>(key.as_bytes()) {
+            let value = match &value {
+                Object::String(_) | Object::Name(_) | Object::Boolean(_) => pdf_object_text(&value),
+                Object::Number(number) => Some(number.as_f64().to_string()),
+                _ => None,
+            };
+            if let Some(value) = value {
+                parameters.push((key, value));
+            }
+        }
+    }
+    parameters.sort_by(|left, right| left.0.cmp(&right.0));
+    parameters
 }
 
 fn annotation_rect(annotation: &Dict<'_>) -> Option<Rect> {
@@ -1572,7 +1684,10 @@ impl<'a> OutlineWalker<'a> {
         };
         let crop = self.pdf.pages().get(page)?.intersected_crop_box();
         let mut arguments = array.iter::<Object<'a>>();
-        arguments.next()?;
+        // The first element is the page object reference; for indirect references
+        // `iter::<Object>` may skip it, so discard whatever it yields before the
+        // destination type instead of requiring a value.
+        let _ = arguments.next();
         let kind = match arguments.next()? {
             Object::Name(name) => name,
             _ => return None,

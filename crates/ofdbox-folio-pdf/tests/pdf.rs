@@ -4,10 +4,10 @@ use std::io::{Cursor, Read as _};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationElement, AnnotationInfo, Attachment, AttachmentId, AttachmentInfo, BlendMode, Clip,
-    DateTime, DocumentSource, Element, FillRule, FixedDocument, GradientExtend, GradientStop,
-    Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea,
-    LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
+    AnnotationAction, AnnotationElement, AnnotationInfo, Attachment, AttachmentId, AttachmentInfo,
+    BlendMode, Clip, DateTime, DocumentSource, Element, FillRule, FixedDocument, GradientExtend,
+    GradientStop, Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient,
+    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, Page, PageInfo,
     Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
@@ -214,6 +214,16 @@ fn writes_native_pdf_annotations() {
                 border_width: Some(2.0),
                 border_dash: vec![4.0, 2.0],
                 additional_actions: Vec::new(),
+                actions: vec![
+                    AnnotationAction {
+                        event: "A".to_owned(),
+                        target: LinkTarget::Uri("https://example.test".to_owned()),
+                    },
+                    AnnotationAction {
+                        event: "U".to_owned(),
+                        target: LinkTarget::Page(0),
+                    },
+                ],
                 parameters: Vec::new(),
             },
             appearance,
@@ -229,6 +239,12 @@ fn writes_native_pdf_annotations() {
     assert!(text.contains("/AS /On"), "{text}");
     assert!(text.contains("/C [1 0 0]"), "{text}");
     assert!(text.contains("/CA 0.5"), "{text}");
+    assert!(
+        text.contains("/A << /S /URI /URI (https://example.test) >>"),
+        "{text}"
+    );
+    assert!(text.contains("/AA << /U << /S /GoTo /D ["), "{text}");
+    assert!(text.contains("/custom (value)"), "{text}");
     assert!(text.contains("/M (D:20260203040506+00'00')"), "{text}");
     assert!(text.contains("/Border [0 0 2 [ 4 2 ]]"), "{text}");
     assert!(text.contains("/AP << /N "), "{text}");
@@ -256,7 +272,24 @@ fn writes_native_pdf_annotations() {
         assert_eq!(note.modified_at, Some(modified));
         assert_eq!(note.border_width, Some(2.0));
         assert_eq!(note.border_dash, vec![4.0, 2.0]);
-        assert!(note.additional_actions.is_empty());
+        assert_eq!(
+            note.actions,
+            vec![
+                AnnotationAction {
+                    event: "A".to_owned(),
+                    target: LinkTarget::Uri("https://example.test".to_owned()),
+                },
+                AnnotationAction {
+                    event: "U".to_owned(),
+                    target: LinkTarget::Page(0),
+                },
+            ]
+        );
+        assert_eq!(
+            note.parameters,
+            vec![("custom".to_owned(), "value".to_owned())]
+        );
+        assert_eq!(note.additional_actions, vec!["U".to_owned()]);
         let mm = 72.0 / 25.4;
         assert!(
             (note.rect.x - 30.0 * mm).abs() < 1.0e-3,

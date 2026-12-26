@@ -2,7 +2,7 @@
 
 use std::io::{Cursor, Write};
 
-use ofdbox_folio_ir::{DocumentSource, Element, Matrix};
+use ofdbox_folio_ir::{AnnotationAction, DocumentSource, Element, LinkTarget, Matrix};
 use ofdbox_folio_ofd::{OfdDocument, OfdReadOptions};
 
 fn ofd_with_annotation(annotation_page_id: &str) -> Vec<u8> {
@@ -56,6 +56,10 @@ fn ofd_with_annotation(annotation_page_id: &str) -> Vec<u8> {
     <ofd:Appearance Boundary="10 20 30 40">
       <ofd:PathObject ID="43" Boundary="0 0 30 40" Fill="true" Stroke="false">
         <ofd:AbbreviatedData>M 0 0 L 30 0 L 30 40 L 0 40 C</ofd:AbbreviatedData>
+        <ofd:Actions>
+          <ofd:Action Event="Click"><ofd:URI URI="https://example.test"/></ofd:Action>
+          <ofd:Action Event="DO"><ofd:Goto><ofd:Dest Type="Fit" PageID="1"/></ofd:Goto></ofd:Action>
+        </ofd:Actions>
       </ofd:PathObject>
     </ofd:Appearance>
   </ofd:Annot>
@@ -100,6 +104,19 @@ fn reads_annotation_metadata_into_document_info() {
         Some("SignatureInFile")
     );
     assert_eq!(annotation.flags, (1 << 1) | (1 << 3) | (1 << 4) | (1 << 6));
+    assert_eq!(
+        annotation.actions,
+        vec![
+            AnnotationAction {
+                event: "A".to_owned(),
+                target: LinkTarget::Uri("https://example.test".to_owned()),
+            },
+            AnnotationAction {
+                event: "DO".to_owned(),
+                target: LinkTarget::Page(0),
+            },
+        ]
+    );
     assert!(annotation.has_appearance);
     let modified = annotation.modified_at.expect("modified date");
     assert_eq!((modified.year, modified.month, modified.day), (2023, 6, 24));
@@ -141,6 +158,7 @@ fn reads_annotation_elements_with_appearance() {
         .collect();
     assert_eq!(annotations.len(), 2);
     assert_eq!(annotations[0].info.name.as_deref(), Some("42"));
+    assert_eq!(annotations[0].info.actions.len(), 2);
     assert_eq!(
         annotations[0].parameters,
         vec![("Author".to_owned(), "root".to_owned())]

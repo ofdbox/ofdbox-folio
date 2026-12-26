@@ -51,6 +51,11 @@ All notable changes to this workspace are recorded here. The format follows
   `DocumentInfo.annotations` exposes the same metadata that
   `Element::Annotation` already retained. The OFD frontend reuses this field
   when building annotation elements.
+- **Annotations**: `AnnotationInfo::actions` retains URI and Goto actions from
+  OFD appearance objects and PDF `/A`/`/AA` action dictionaries, resolving page
+  targets to page indices. The OFD writer attaches them to the first appearance
+  object and the PDF writer emits them as `/A`/`/AA`; custom scalar annotation
+  parameters are written to PDF and read back into `AnnotationInfo::parameters`.
 - **tiny-skia rendering**: text strokes render on the tiny-skia backend,
   including stroke-only text, transformed glyphs, dash patterns and strokes
   layered after fills. The stroke style is converted from document units into
@@ -66,6 +71,9 @@ All notable changes to this workspace are recorded here. The format follows
   backends (CPU, tiny-skia and wgpu), with the shadow offset and blur applied
   once per group, so overlapping children no longer darken overlapping shadow
   regions.
+- **PDF destinations**: internal link and action destinations whose page entry
+  is an indirect reference now resolve correctly instead of leaving the first
+  destination argument unresolved.
 
 ## [0.5.0] - 2026-12-25
 
