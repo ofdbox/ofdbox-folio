@@ -407,12 +407,8 @@ impl WgpuCapabilities {
     }
 
     /// Whether non-isolated transparency groups inherit their backdrop.
-    ///
-    /// The current renderers treat a layered group as isolated and do not
-    /// reproduce non-isolated PDF group backdrop semantics, so this remains
-    /// `false` even when the base pipelines are available.
     pub fn supports_isolated_groups(&self) -> bool {
-        false
+        self.base_supported()
     }
 }
 
@@ -3319,6 +3315,47 @@ mod tests {
     }
 
     #[test]
+    fn renders_non_isolated_group_backdrop_on_gpu() {
+        let Ok(context) = WgpuContext::new_blocking() else {
+            return;
+        };
+        let mut backdrop = rectangle(0.0, 0.0);
+        backdrop.fill = Some(Paint::Color(Rgba::from_rgb(0, 0, 255)));
+        let mut foreground = rectangle(0.0, 0.0);
+        foreground.fill = Some(Paint::Color(Rgba::from_rgb(255, 0, 0)));
+        let root = Group {
+            children: vec![
+                Element::Path(backdrop),
+                Element::Group(Group {
+                    isolated: false,
+                    children: vec![Element::Group(Group {
+                        blend: BlendMode::Multiply,
+                        children: vec![Element::Path(foreground)],
+                        ..Group::default()
+                    })],
+                    ..Group::default()
+                }),
+            ],
+            ..Group::default()
+        };
+        let scene = Scene {
+            size: Size::new(10.0, 10.0),
+            root,
+            diagnostics: Vec::new(),
+        };
+        let backend = WgpuBackend::new(context).expect("backend");
+        let target = WgpuTarget::new(backend.context(), scene.size, 96.0).expect("target");
+        backend.render_to_target(&scene, &target).expect("render");
+        let pixels = target.read_rgba(backend.context()).expect("read");
+        let index = ((target.height() / 2 * target.width() + target.width() / 2) * 4) as usize;
+        assert!(
+            pixels[index] < 40 && pixels[index + 2] < 40,
+            "non-isolated group should inherit blue backdrop: {:?}",
+            &pixels[index..index + 4]
+        );
+    }
+
+    #[test]
     fn capability_helpers_require_the_base_pipelines() {
         let supported = super::WgpuCapabilities {
             solid_paths: true,
@@ -3334,7 +3371,7 @@ mod tests {
         assert!(supported.supports_knockout_groups());
         assert!(supported.supports_tiling_patterns());
         assert!(supported.supports_drop_shadows());
-        assert!(!supported.supports_isolated_groups());
+        assert!(supported.supports_isolated_groups());
         let unsupported = super::WgpuCapabilities {
             solid_paths: false,
             ..supported

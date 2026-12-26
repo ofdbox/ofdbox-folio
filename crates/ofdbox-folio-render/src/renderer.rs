@@ -529,6 +529,7 @@ impl CpuRenderer {
         self.render_prepared_with(prepared, target, device_plan.device(), Some(&device_plan))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_command_list(
         &mut self,
         context: &mut RenderContext,
@@ -537,7 +538,10 @@ impl CpuRenderer {
         width: u16,
         height: u16,
         device_plan: Option<&crate::prepared::DevicePlan>,
+        outer_layers: usize,
     ) -> Result<(), RenderError> {
+        let mut layer_depth = outer_layers;
+        let mut layer_pushes = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             if device_plan.is_some_and(|plan| !plan.is_visible(index)) {
                 continue;
@@ -557,9 +561,31 @@ impl CpuRenderer {
                     clip,
                     opacity,
                     blend,
-                    isolated: _,
+                    isolated,
                     mask,
                 } => {
+                    let clip_only = !*isolated
+                        && clip.is_some()
+                        && *opacity >= 1.0
+                        && *blend == BlendMode::Normal
+                        && mask.is_none();
+                    if clip_only {
+                        let path = clip.as_ref().map(|clip| {
+                            let mut path = to_bez_path(&clip.path);
+                            path.apply_affine(affine(clip.transform.then(device)));
+                            path
+                        });
+                        if let Some(path) = path {
+                            context.set_transform(Affine::IDENTITY);
+                            context.set_fill_rule(match clip.as_ref().map(|clip| clip.rule) {
+                                Some(FillRule::EvenOdd) => vello_cpu::peniko::Fill::EvenOdd,
+                                _ => vello_cpu::peniko::Fill::NonZero,
+                            });
+                            context.push_clip_path(&path);
+                            layer_pushes.push(false);
+                            continue;
+                        }
+                    }
                     let mask = match mask {
                         Some(mask) => Some(self.render_mask(mask, device, width, height)?),
                         None => None,
@@ -570,6 +596,14 @@ impl CpuRenderer {
                         path.apply_affine(affine(clip.transform.then(device)));
                         path
                     });
+                    let backdrop = if !*isolated && layer_depth == 0 {
+                        context.flush();
+                        let mut pixmap = Pixmap::new(width, height);
+                        context.render(&mut pixmap, &mut self.resources);
+                        Some(Arc::new(pixmap))
+                    } else {
+                        None
+                    };
                     context.push_layer(
                         clip_path.as_ref(),
                         (*blend != BlendMode::Normal).then(|| peniko_blend(*blend)),
@@ -577,13 +611,48 @@ impl CpuRenderer {
                         mask,
                         None,
                     );
+                    layer_depth += 1;
+                    layer_pushes.push(true);
+                    if let Some(backdrop) = backdrop {
+                        context.set_transform(Affine::IDENTITY);
+                        context.set_paint_transform(Affine::IDENTITY);
+                        context.set_paint(Brush::Image(ImageBrush {
+                            image: ImageSource::Pixmap(backdrop),
+                            sampler: ImageSampler {
+                                alpha: 1.0,
+                                ..Default::default()
+                            },
+                        }));
+                        context.fill_rect(&KurboRect::new(
+                            0.0,
+                            0.0,
+                            f64::from(width),
+                            f64::from(height),
+                        ));
+                        context.set_paint_transform(Affine::IDENTITY);
+                    }
                 }
                 PreparedCommand::ShadowGroup {
                     shadow, children, ..
                 } => {
-                    self.draw_shadow_group(context, shadow, children, device, width, height)?;
+                    self.draw_shadow_group(
+                        context,
+                        shadow,
+                        children,
+                        device,
+                        width,
+                        height,
+                        layer_depth,
+                    )?;
                 }
-                PreparedCommand::PopLayer => context.pop_layer(),
+                PreparedCommand::PopLayer => {
+                    if layer_pushes.pop().unwrap_or(true) {
+                        context.pop_layer();
+                        layer_depth = layer_depth.saturating_sub(1);
+                    } else {
+                        context.pop_clip();
+                    }
+                }
                 PreparedCommand::DrawTiling { tiling } => {
                     let transforms = tiling.tile_device_transforms_checked(
                         device,
@@ -598,6 +667,7 @@ impl CpuRenderer {
                             width,
                             height,
                             None,
+                            layer_depth,
                         )?;
                     }
                 }
@@ -773,6 +843,7 @@ impl CpuRenderer {
         device: Matrix,
         width: u16,
         height: u16,
+        outer_layers: usize,
     ) -> Result<(), RenderError> {
         if shadow.color.a > 0 {
             let shadow_device = Matrix::translate(shadow.offset.0, shadow.offset.1).then(device);
@@ -796,7 +867,7 @@ impl CpuRenderer {
             ));
             context.pop_layer();
         }
-        self.draw_command_list(context, children, device, width, height, None)
+        self.draw_command_list(context, children, device, width, height, None, outer_layers)
     }
 
     fn render_prepared_with(
@@ -822,6 +893,7 @@ impl CpuRenderer {
             target.width,
             target.height,
             device_plan,
+            0,
         )?;
 
         context.flush();
@@ -2043,6 +2115,74 @@ mod tests {
             },
             diagnostics: Vec::new(),
         }
+    }
+
+    #[test]
+    fn applies_non_isolated_group_backdrop_in_cpu_renderer() {
+        let mut blue_path = Path::new();
+        blue_path.move_to(Point::new(0.0, 0.0));
+        blue_path.line_to(Point::new(20.0, 0.0));
+        blue_path.line_to(Point::new(20.0, 20.0));
+        blue_path.line_to(Point::new(0.0, 20.0));
+        blue_path.close();
+        let blue = Element::Path(PathElement {
+            path: Arc::new(blue_path),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(Rgba::from_rgb(0, 0, 255))),
+            stroke: None,
+            rule: FillRule::NonZero,
+        });
+        let mut red_path = Path::new();
+        red_path.move_to(Point::new(5.0, 5.0));
+        red_path.line_to(Point::new(15.0, 5.0));
+        red_path.line_to(Point::new(15.0, 15.0));
+        red_path.line_to(Point::new(5.0, 15.0));
+        red_path.close();
+        let red = Element::Path(PathElement {
+            path: Arc::new(red_path),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(Rgba::from_rgb(255, 0, 0))),
+            stroke: None,
+            rule: FillRule::NonZero,
+        });
+        let mut clip_path = Path::new();
+        clip_path.move_to(Point::new(0.0, 0.0));
+        clip_path.line_to(Point::new(20.0, 0.0));
+        clip_path.line_to(Point::new(20.0, 20.0));
+        clip_path.line_to(Point::new(0.0, 20.0));
+        clip_path.close();
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![
+                    blue,
+                    Element::Group(Group {
+                        clip: Some(Arc::new(ofdbox_folio_ir::Clip {
+                            path: Arc::new(clip_path),
+                            rule: FillRule::NonZero,
+                        })),
+                        isolated: false,
+                        children: vec![Element::Group(Group {
+                            blend: ofdbox_folio_ir::BlendMode::Multiply,
+                            children: vec![red],
+                            ..Group::default()
+                        })],
+                        ..Group::default()
+                    }),
+                ],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (data, width, _) = render_scene(&scene);
+        let x = (10.0_f64 / 25.4 * 96.0) as usize;
+        let y = (10.0_f64 / 25.4 * 96.0) as usize;
+        let index = (y * width as usize + x) * 4;
+        assert!(
+            data[index] < 40 && data[index + 2] < 40,
+            "multiply should inherit the blue backdrop: {:?}",
+            &data[index..index + 4]
+        );
     }
 
     #[test]
