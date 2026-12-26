@@ -2928,7 +2928,6 @@ fn group_key(group: &Group) -> usize {
 /// complete fill.
 fn pattern_fill_tiling(group: &Group) -> Option<&Group> {
     if group.transform != Matrix::IDENTITY
-        || group.clip.is_none()
         || group.isolated
         || group.knockout
         || group.blend != BlendMode::Normal
@@ -2945,6 +2944,31 @@ fn pattern_fill_tiling(group: &Group) -> Option<&Group> {
     };
     (tiling_group.transform == Matrix::IDENTITY && tiling_group.tiling.is_some())
         .then_some(tiling_group)
+}
+
+/// Returns the painted region of a tiling-pattern fill.
+///
+/// Unclipped tiling groups derive their visible region from `paint_bounds` or the
+/// scene size, matching the renderers' fallback.
+fn tiling_pattern_clip(group: &Group) -> Option<Arc<ofdbox_folio_ir::Clip>> {
+    if let Some(clip) = &group.clip {
+        return Some(Arc::clone(clip));
+    }
+    let Element::Group(tiling_group) = group.children.first()? else {
+        return None;
+    };
+    let tiling = tiling_group.tiling.as_ref()?;
+    let bounds = match tiling.paint_bounds {
+        Some(bounds) if bounds.width > 0.0 && bounds.height > 0.0 => bounds,
+        _ => Rect::new(0.0, 0.0, tiling.scene_size.width, tiling.scene_size.height),
+    };
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return None;
+    }
+    Some(Arc::new(ofdbox_folio_ir::Clip {
+        path: Arc::new(bounds.to_path()),
+        rule: ofdbox_folio_ir::FillRule::NonZero,
+    }))
 }
 
 fn native_pattern(group: &Group) -> Option<&PatternFill> {
@@ -3351,7 +3375,7 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn pattern_fill(&mut self, group: &Group, pattern: &str, opacity: f32) {
-        let Some(clip) = &group.clip else {
+        let Some(clip) = tiling_pattern_clip(group) else {
             return;
         };
         self.raw("q\n");
