@@ -248,6 +248,28 @@ fn writes_native_pdf_annotations() {
                         parameters: Vec::new(),
                         next: Vec::new(),
                     },
+                    AnnotationAction {
+                        event: "X".to_owned(),
+                        kind: "SubmitForm".to_owned(),
+                        target: None,
+                        parameters: vec![
+                            (
+                                "F".to_owned(),
+                                AnnotationActionValue::Dictionary(vec![(
+                                    "F".to_owned(),
+                                    AnnotationActionValue::Text("dest.pdf".to_owned()),
+                                )]),
+                            ),
+                            (
+                                "Fields".to_owned(),
+                                AnnotationActionValue::Array(vec![
+                                    AnnotationActionValue::Text("field_a".to_owned()),
+                                    AnnotationActionValue::Text("field_b".to_owned()),
+                                ]),
+                            ),
+                        ],
+                        next: Vec::new(),
+                    },
                 ],
                 parameters: Vec::new(),
             },
@@ -274,6 +296,12 @@ fn writes_native_pdf_annotations() {
         "{text}"
     );
     assert!(text.contains("/U << /S /GoTo /D ["), "{text}");
+    assert!(
+        text.contains(
+            "/X << /S /SubmitForm /F << /F (dest.pdf) >> /Fields [(field_a) (field_b)] >>"
+        ),
+        "{text}"
+    );
     assert!(text.contains("/custom (value)"), "{text}");
     assert!(text.contains("/M (D:20260203040506+00'00')"), "{text}");
     assert!(text.contains("/Border [0 0 2 [ 4 2 ]]"), "{text}");
@@ -338,19 +366,37 @@ fn writes_native_pdf_annotations() {
                     parameters: Vec::new(),
                     next: Vec::new(),
                 },
+                AnnotationAction {
+                    event: "X".to_owned(),
+                    kind: "SubmitForm".to_owned(),
+                    target: None,
+                    parameters: vec![
+                        (
+                            "F".to_owned(),
+                            AnnotationActionValue::Dictionary(vec![(
+                                "F".to_owned(),
+                                AnnotationActionValue::Text("dest.pdf".to_owned()),
+                            )]),
+                        ),
+                        (
+                            "Fields".to_owned(),
+                            AnnotationActionValue::Array(vec![
+                                AnnotationActionValue::Text("field_a".to_owned()),
+                                AnnotationActionValue::Text("field_b".to_owned()),
+                            ]),
+                        ),
+                    ],
+                    next: Vec::new(),
+                },
             ]
         );
         assert_eq!(
             note.additional_actions,
-            vec!["E".to_owned(), "U".to_owned()]
+            vec!["E".to_owned(), "U".to_owned(), "X".to_owned()]
         );
         assert_eq!(
             note.parameters,
             vec![("custom".to_owned(), "value".to_owned())]
-        );
-        assert_eq!(
-            note.additional_actions,
-            vec!["E".to_owned(), "U".to_owned()]
         );
         let mm = 72.0 / 25.4;
         assert!(

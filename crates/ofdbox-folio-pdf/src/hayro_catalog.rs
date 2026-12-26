@@ -1151,6 +1151,18 @@ fn annotation_action_inner(
 }
 
 fn annotation_action_value(object: &Object<'_>) -> Option<AnnotationActionValue> {
+    let mut remaining = 256usize;
+    annotation_action_value_inner(object, &mut remaining)
+}
+
+fn annotation_action_value_inner(
+    object: &Object<'_>,
+    remaining: &mut usize,
+) -> Option<AnnotationActionValue> {
+    if *remaining == 0 {
+        return None;
+    }
+    *remaining -= 1;
     match object {
         Object::String(_) => pdf_object_text(object).map(AnnotationActionValue::Text),
         Object::Name(name) => Some(AnnotationActionValue::Name(
@@ -1158,6 +1170,35 @@ fn annotation_action_value(object: &Object<'_>) -> Option<AnnotationActionValue>
         )),
         Object::Number(number) => Some(AnnotationActionValue::Number(number.as_f64().to_string())),
         Object::Boolean(value) => Some(AnnotationActionValue::Boolean(*value)),
+        Object::Null(_) => Some(AnnotationActionValue::Null),
+        Object::Array(array) => {
+            let mut values = Vec::new();
+            for value in array.iter::<Object<'_>>() {
+                if *remaining == 0 {
+                    break;
+                }
+                if let Some(value) = annotation_action_value_inner(&value, remaining) {
+                    values.push(value);
+                }
+            }
+            Some(AnnotationActionValue::Array(values))
+        }
+        Object::Dict(dict) => {
+            let mut values = Vec::new();
+            for (key, _) in dict.entries() {
+                if *remaining == 0 {
+                    break;
+                }
+                let key = String::from_utf8_lossy(key.as_ref()).into_owned();
+                if let Some(value) = dict
+                    .get::<Object<'_>>(key.as_bytes())
+                    .and_then(|value| annotation_action_value_inner(&value, remaining))
+                {
+                    values.push((key, value));
+                }
+            }
+            Some(AnnotationActionValue::Dictionary(values))
+        }
         _ => None,
     }
 }

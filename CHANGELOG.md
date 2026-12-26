@@ -86,7 +86,8 @@ All notable changes to this workspace are recorded here. The format follows
   template pages and signature metadata, plus PDF fixtures for hidden optional
   content and alpha soft masks, with reader/render tests.
 - **Annotations**: `AnnotationAction` now records its action kind, an optional
-  mapped URI/Goto target and scalar parameters. PDF `/A`/`/AA` action
+  mapped URI/Goto target and parameters, including nested arrays and dictionaries.
+  PDF `/A`/`/AA` action
   dictionaries such as JavaScript and Named actions preserve those parameters
   and `/Next` chains and write back as generic action dictionaries; action-only OFD annotations
   receive a zero-size carrier path so their actions survive round-trip.

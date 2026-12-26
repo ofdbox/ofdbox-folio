@@ -157,7 +157,7 @@ pub struct AnnotationInfo {
     pub parameters: Vec<(String, String)>,
 }
 
-/// A scalar value preserved from an annotation action dictionary.
+/// A PDF value preserved from an annotation action dictionary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnnotationActionValue {
     /// PDF text string.
@@ -168,6 +168,12 @@ pub enum AnnotationActionValue {
     Number(String),
     /// PDF boolean.
     Boolean(bool),
+    /// PDF null.
+    Null,
+    /// PDF array.
+    Array(Vec<AnnotationActionValue>),
+    /// PDF dictionary, sorted by key.
+    Dictionary(Vec<(String, AnnotationActionValue)>),
 }
 
 /// A mapped annotation action with its trigger event.
