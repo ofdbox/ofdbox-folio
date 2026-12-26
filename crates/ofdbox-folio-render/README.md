@@ -169,10 +169,11 @@ the API contract, benchmark procedure, and host measurements.
 - Radial text gradients support the two-point conical form plus optional
   ellipse squash/rotation.
 - Full-scene GPU compositing has documented parity limitations: `isolated`
-  group behavior is ignored by both CPU and GPU backends (non-isolated PDF
-  transparency groups do not isolate inherited backdrops), and Gaussian shadow
-  blur is tile-local and cannot sample neighboring tiles at target boundaries
-  unless captures reserve context with `create_capture_with_margin`.
+  group backdrop behavior is unimplemented on CPU, tiny-skia and GPU—a layered
+  transparency group renders isolated, so non-isolated PDF groups whose child
+  blend modes depend on the inherited backdrop are approximated—and Gaussian
+  shadow blur is tile-local and cannot sample neighboring tiles at target
+  boundaries unless captures reserve context with `create_capture_with_margin`.
   GPU image-decode failures, image commands without a drawable size and unknown
   future paint/blend variants are reported through
   `WgpuBackend::diagnostics()`/`take_diagnostics()`; `supports_isolated_groups()`
