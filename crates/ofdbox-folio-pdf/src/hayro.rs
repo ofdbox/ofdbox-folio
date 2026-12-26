@@ -4175,7 +4175,7 @@ fn shading_mesh_stream(
             } else {
                 break;
             }
-            if triangles.len() >= 65_536 {
+            if triangles.len() >= MAX_MESH_TRIANGLES {
                 break;
             }
         }
@@ -4657,7 +4657,7 @@ fn shading_patch_mesh_stream(
     };
     let mut triangles: Vec<[MeshVertex; 3]> = Vec::new();
     let mut previous: Option<MeshPatch> = None;
-    while reader.position + bits_flag <= data.len() * 8 && triangles.len() < 65_536 {
+    while reader.position + bits_flag <= data.len() * 8 && triangles.len() < MAX_MESH_TRIANGLES {
         let Some(flag) = reader.read(bits_flag) else {
             break;
         };
@@ -4700,8 +4700,8 @@ fn shading_patch_mesh_stream(
     mesh_image(triangles, dict, next_asset_id, keep_native_mesh)
 }
 
-/// Maximum triangles kept as native mesh IR for writeback.
-const MAX_NATIVE_MESH_TRIANGLES: usize = 65_536;
+/// Maximum triangles retained while extracting a mesh shading.
+const MAX_MESH_TRIANGLES: usize = 1_048_576;
 
 fn mesh_image(
     triangles: Vec<[MeshVertex; 3]>,
@@ -4793,7 +4793,7 @@ fn mesh_image(
         min_x,
         max_y,
     );
-    let mesh = (keep_native_mesh && triangles.len() <= MAX_NATIVE_MESH_TRIANGLES).then(|| {
+    let mesh = (keep_native_mesh && triangles.len() <= MAX_MESH_TRIANGLES).then(|| {
         let mut points = Vec::with_capacity(triangles.len() * 3);
         let mut indices = Vec::with_capacity(triangles.len());
         for triangle in &triangles {
