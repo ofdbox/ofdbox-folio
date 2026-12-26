@@ -182,6 +182,8 @@ pub struct AnnotationAction {
     pub target: Option<LinkTarget>,
     /// Remaining scalar action parameters, sorted by key.
     pub parameters: Vec<(String, AnnotationActionValue)>,
+    /// Chained actions from a PDF `/Next` entry.
+    pub next: Vec<AnnotationAction>,
 }
 
 impl AnnotationInfo {

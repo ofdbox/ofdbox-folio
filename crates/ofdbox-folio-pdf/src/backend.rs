@@ -4375,6 +4375,16 @@ fn annotation_action_dict(action: &AnnotationAction, page_ids: &[u32]) -> Option
             annotation_action_value_string(value)
         ));
     }
+    let next = action
+        .next
+        .iter()
+        .filter_map(|next| annotation_action_dict(next, page_ids))
+        .collect::<Vec<_>>();
+    match next.as_slice() {
+        [] => {}
+        [only] => body.push_str(&format!(" /Next {only}")),
+        many => body.push_str(&format!(" /Next [{}]", many.join(" "))),
+    }
     Some(format!("<< {body} >>"))
 }
 

@@ -85,7 +85,7 @@ All notable changes to this workspace are recorded here. The format follows
 - **Annotations**: `AnnotationAction` now records its action kind, an optional
   mapped URI/Goto target and scalar parameters. PDF `/A`/`/AA` action
   dictionaries such as JavaScript and Named actions preserve those parameters
-  and write back as generic action dictionaries; action-only OFD annotations
+  and `/Next` chains and write back as generic action dictionaries; action-only OFD annotations
   receive a zero-size carrier path so their actions survive round-trip.
 
 ## [0.5.0] - 2026-12-25
