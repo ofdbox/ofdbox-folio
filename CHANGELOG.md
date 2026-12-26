@@ -74,6 +74,10 @@ All notable changes to this workspace are recorded here. The format follows
 - **PDF destinations**: internal link and action destinations whose page entry
   is an indirect reference now resolve correctly instead of leaving the first
   destination argument unresolved.
+- **Fixed IR**: `FixedDocumentSource` now copies optional-content groups and
+  alternate configurations into `DocumentInfo`, alongside the properties it
+  already exposed, so metadata on a wrapped `FixedDocument` is immediately
+  available through the reader API.
 
 ## [0.5.0] - 2026-12-25
 
