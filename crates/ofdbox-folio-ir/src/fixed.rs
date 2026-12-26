@@ -19,7 +19,7 @@ use crate::paint::{BlendMode, FillRule, Paint, Rgba, Shadow, StrokePaint};
 use crate::path::Path;
 use crate::source::{
     AcroFormInfo, AnnotationInfo, DocumentInfo, FormFieldInfo, OptionalContentConfigurationInfo,
-    OptionalContentGroupInfo, OptionalContentProperties, OutputIntentInfo,
+    OptionalContentGroupInfo, OptionalContentProperties, OutputIntentInfo, SignatureInfo,
 };
 use crate::text::{GlyphRun, TextLayer};
 
@@ -52,6 +52,8 @@ pub struct FixedDocument {
     pub form_fields: Vec<FormFieldInfo>,
     /// PDF AcroForm document-level flags.
     pub acroform: AcroFormInfo,
+    /// OFD signature metadata and signed value payloads.
+    pub signatures: Vec<SignatureInfo>,
     /// Engine version and font fingerprints.
     pub engine: EngineInfo,
 }
@@ -72,6 +74,7 @@ impl Default for FixedDocument {
             output_intents: Vec::new(),
             form_fields: Vec::new(),
             acroform: AcroFormInfo::default(),
+            signatures: Vec::new(),
             engine: EngineInfo::default(),
         }
     }
@@ -98,6 +101,11 @@ impl FixedDocument {
     pub fn import_form_metadata(&mut self, info: &DocumentInfo) {
         self.form_fields = info.form_fields.clone();
         self.acroform = info.acroform.clone();
+    }
+
+    /// Copies OFD signature metadata from document-level information.
+    pub fn import_signatures(&mut self, info: &DocumentInfo) {
+        self.signatures = info.signatures.clone();
     }
 }
 
