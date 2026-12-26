@@ -11,11 +11,11 @@ use hayro_syntax::object::{
     Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream, String as PdfString,
 };
 use ofdbox_folio_ir::{
-    AcroFormInfo, AnnotationAction, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime,
-    Destination, DssVriInfo, FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, LinkTarget,
-    OptionalContentConfigurationInfo, OptionalContentGroupInfo, OptionalContentProperties,
-    OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem, Point, Rect, Rgba,
-    SignatureInfo,
+    AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationInfo, AttachmentId,
+    AttachmentInfo, DateTime, Destination, DssVriInfo, FieldMdpInfo, FormFieldInfo,
+    FormFieldWidgetInfo, LinkTarget, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
+    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem,
+    Point, Rect, Rgba, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -1039,7 +1039,9 @@ fn annotation_actions(pdf: &Pdf, annotation: &Dict<'_>) -> Vec<AnnotationAction>
     {
         actions.push(AnnotationAction {
             event: "A".to_owned(),
-            target: LinkTarget::Page(destination.page),
+            kind: "GoTo".to_owned(),
+            target: Some(LinkTarget::Page(destination.page)),
+            parameters: Vec::new(),
         });
     }
     if let Some(additional) = annotation.get::<Dict<'_>>(b"AA") {
@@ -1061,26 +1063,58 @@ fn annotation_actions(pdf: &Pdf, annotation: &Dict<'_>) -> Vec<AnnotationAction>
 
 fn annotation_action(pdf: &Pdf, action: &Dict<'_>, event: &str) -> Option<AnnotationAction> {
     let kind = action.get::<Name<'_>>(b"S")?;
-    let kind: &[u8] = &kind;
-    let target = match kind {
-        b"URI" => match action.get::<Object<'_>>(b"URI")? {
-            Object::String(uri) => {
-                let uri = String::from_utf8_lossy(uri.as_bytes()).into_owned();
-                (!uri.is_empty()).then_some(LinkTarget::Uri(uri))?
-            }
-            _ => return None,
-        },
-        b"GoTo" => {
-            let target = action.get::<Object<'_>>(b"D")?;
-            let destination = action_destination(pdf, target)?;
-            LinkTarget::Page(destination.page)
-        }
-        _ => return None,
+    let kind = String::from_utf8_lossy(kind.as_ref()).into_owned();
+    let target = match kind.as_str() {
+        "URI" => action
+            .get::<Object<'_>>(b"URI")
+            .and_then(|object| match object {
+                Object::String(uri) => {
+                    let uri = String::from_utf8_lossy(uri.as_bytes()).into_owned();
+                    (!uri.is_empty()).then_some(LinkTarget::Uri(uri))
+                }
+                _ => None,
+            }),
+        "GoTo" => action
+            .get::<Object<'_>>(b"D")
+            .and_then(|target| action_destination(pdf, target))
+            .map(|destination| LinkTarget::Page(destination.page)),
+        _ => None,
     };
+    let mut parameters = Vec::new();
+    for (key, _) in action.entries() {
+        let key = String::from_utf8_lossy(key.as_ref()).into_owned();
+        if key == "S"
+            || (key == "URI" && kind == "URI" && target.is_some())
+            || (key == "D" && kind == "GoTo" && target.is_some())
+        {
+            continue;
+        }
+        if let Some(value) = action
+            .get::<Object<'_>>(key.as_bytes())
+            .and_then(|object| annotation_action_value(&object))
+        {
+            parameters.push((key, value));
+        }
+    }
+    parameters.sort_by(|left, right| left.0.cmp(&right.0));
     Some(AnnotationAction {
         event: event.to_owned(),
+        kind,
         target,
+        parameters,
     })
+}
+
+fn annotation_action_value(object: &Object<'_>) -> Option<AnnotationActionValue> {
+    match object {
+        Object::String(_) => pdf_object_text(object).map(AnnotationActionValue::Text),
+        Object::Name(name) => Some(AnnotationActionValue::Name(
+            String::from_utf8_lossy(name).into_owned(),
+        )),
+        Object::Number(number) => Some(AnnotationActionValue::Number(number.as_f64().to_string())),
+        Object::Boolean(value) => Some(AnnotationActionValue::Boolean(*value)),
+        _ => None,
+    }
 }
 
 fn action_destination(pdf: &Pdf, target: Object<'_>) -> Option<Destination> {

@@ -157,13 +157,31 @@ pub struct AnnotationInfo {
     pub parameters: Vec<(String, String)>,
 }
 
+/// A scalar value preserved from an annotation action dictionary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnnotationActionValue {
+    /// PDF text string.
+    Text(String),
+    /// PDF name.
+    Name(String),
+    /// PDF number formatted as text.
+    Number(String),
+    /// PDF boolean.
+    Boolean(bool),
+}
+
 /// A mapped annotation action with its trigger event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnnotationAction {
     /// Trigger event: `A` for the main click action, or an `/AA`/OFD event key.
     pub event: String,
-    /// Resolved URI or in-document page target.
-    pub target: LinkTarget,
+    /// Action kind, such as `URI`, `GoTo`, `JavaScript` or `Named` for PDF,
+    /// or `Uri`/`Goto` for OFD.
+    pub kind: String,
+    /// Resolved URI or in-document page target for URI/GoTo actions.
+    pub target: Option<LinkTarget>,
+    /// Remaining scalar action parameters, sorted by key.
+    pub parameters: Vec<(String, AnnotationActionValue)>,
 }
 
 impl AnnotationInfo {

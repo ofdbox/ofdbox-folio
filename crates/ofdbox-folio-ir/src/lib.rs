@@ -58,11 +58,11 @@ pub use paint::{
 };
 pub use path::{Path, PathBuilder, PathSegment};
 pub use source::{
-    AcroFormInfo, AnnotationAction, AnnotationInfo, DocumentError, DocumentInfo, DocumentSource,
-    DssCertificateInfo, DssVriInfo, FieldMdpInfo, FixedDocumentSource, FormFieldInfo,
-    FormFieldWidgetInfo, Limits, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
-    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, PageError,
-    SignatureInfo, SourceFormat,
+    AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationInfo, DocumentError,
+    DocumentInfo, DocumentSource, DssCertificateInfo, DssVriInfo, FieldMdpInfo,
+    FixedDocumentSource, FormFieldInfo, FormFieldWidgetInfo, Limits,
+    OptionalContentConfigurationInfo, OptionalContentGroupInfo, OptionalContentProperties,
+    OptionalContentUsageInfo, OptionalContentUsageValue, PageError, SignatureInfo, SourceFormat,
 };
 pub use text::{
     Cluster, Glyph, GlyphRun, SearchHit, SearchQuery, Selection, TextItem, TextLayer, TextLine,

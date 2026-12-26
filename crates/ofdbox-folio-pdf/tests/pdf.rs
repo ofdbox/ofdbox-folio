@@ -4,11 +4,11 @@ use std::io::{Cursor, Read as _};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationAction, AnnotationElement, AnnotationInfo, Attachment, AttachmentId, AttachmentInfo,
-    BlendMode, Clip, DateTime, DocumentSource, Element, FillRule, FixedDocument, GradientExtend,
-    GradientStop, Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient,
-    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
-    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
+    AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Attachment,
+    AttachmentId, AttachmentInfo, BlendMode, Clip, DateTime, DocumentSource, Element, FillRule,
+    FixedDocument, GradientExtend, GradientStop, Group, ImageAsset, ImageEffect, ImageElement,
+    ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata,
+    NativeFill, OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, Page, PageInfo,
     Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
     Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode, TemplateId,
@@ -217,11 +217,24 @@ fn writes_native_pdf_annotations() {
                 actions: vec![
                     AnnotationAction {
                         event: "A".to_owned(),
-                        target: LinkTarget::Uri("https://example.test".to_owned()),
+                        kind: "URI".to_owned(),
+                        target: Some(LinkTarget::Uri("https://example.test".to_owned())),
+                        parameters: Vec::new(),
+                    },
+                    AnnotationAction {
+                        event: "E".to_owned(),
+                        kind: "JavaScript".to_owned(),
+                        target: None,
+                        parameters: vec![(
+                            "JS".to_owned(),
+                            AnnotationActionValue::Text("app.alert('hi')".to_owned()),
+                        )],
                     },
                     AnnotationAction {
                         event: "U".to_owned(),
-                        target: LinkTarget::Page(0),
+                        kind: "GoTo".to_owned(),
+                        target: Some(LinkTarget::Page(0)),
+                        parameters: Vec::new(),
                     },
                 ],
                 parameters: Vec::new(),
@@ -243,7 +256,8 @@ fn writes_native_pdf_annotations() {
         text.contains("/A << /S /URI /URI (https://example.test) >>"),
         "{text}"
     );
-    assert!(text.contains("/AA << /U << /S /GoTo /D ["), "{text}");
+    assert!(text.contains("/AA << /E << /S /JavaScript"), "{text}");
+    assert!(text.contains("/U << /S /GoTo /D ["), "{text}");
     assert!(text.contains("/custom (value)"), "{text}");
     assert!(text.contains("/M (D:20260203040506+00'00')"), "{text}");
     assert!(text.contains("/Border [0 0 2 [ 4 2 ]]"), "{text}");
@@ -277,19 +291,39 @@ fn writes_native_pdf_annotations() {
             vec![
                 AnnotationAction {
                     event: "A".to_owned(),
-                    target: LinkTarget::Uri("https://example.test".to_owned()),
+                    kind: "URI".to_owned(),
+                    target: Some(LinkTarget::Uri("https://example.test".to_owned())),
+                    parameters: Vec::new(),
+                },
+                AnnotationAction {
+                    event: "E".to_owned(),
+                    kind: "JavaScript".to_owned(),
+                    target: None,
+                    parameters: vec![(
+                        "JS".to_owned(),
+                        AnnotationActionValue::Text("app.alert('hi')".to_owned()),
+                    )],
                 },
                 AnnotationAction {
                     event: "U".to_owned(),
-                    target: LinkTarget::Page(0),
+                    kind: "GoTo".to_owned(),
+                    target: Some(LinkTarget::Page(0)),
+                    parameters: Vec::new(),
                 },
             ]
+        );
+        assert_eq!(
+            note.additional_actions,
+            vec!["E".to_owned(), "U".to_owned()]
         );
         assert_eq!(
             note.parameters,
             vec![("custom".to_owned(), "value".to_owned())]
         );
-        assert_eq!(note.additional_actions, vec!["U".to_owned()]);
+        assert_eq!(
+            note.additional_actions,
+            vec!["E".to_owned(), "U".to_owned()]
+        );
         let mm = 72.0 / 25.4;
         assert!(
             (note.rect.x - 30.0 * mm).abs() < 1.0e-3,
