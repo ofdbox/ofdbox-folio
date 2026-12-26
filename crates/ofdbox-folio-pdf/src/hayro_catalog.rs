@@ -4,7 +4,7 @@
 //! (destinations); embedded files follow ISO 32000-2, 7.7.4 (name trees) and
 //! 7.11.4 (file specifications).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use hayro_syntax::Pdf;
 use hayro_syntax::object::{
@@ -24,6 +24,8 @@ use crate::decode_pdf_string;
 const MAX_DEPTH: usize = 64;
 /// Maximum number of outline entries or name tree entries read.
 const MAX_ENTRIES: usize = 10_000;
+/// Maximum nesting depth for values inside `/CreatorInfo`.
+const MAX_USAGE_DEPTH: usize = 16;
 const PT_TO_MM: f64 = 25.4 / 72.0;
 
 /// Catalog-level data attached to a hayro document source.
@@ -197,8 +199,12 @@ fn usage_text(dict: &Dict<'_>, key: &[u8]) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn usage_value(object: &Object<'_>) -> Option<OptionalContentUsageValue> {
+fn usage_value(object: &Object<'_>, depth: usize) -> Option<OptionalContentUsageValue> {
+    if depth == 0 {
+        return None;
+    }
     match object {
+        Object::Null(_) => Some(OptionalContentUsageValue::Null),
         Object::String(_) => pdf_object_text(object).map(OptionalContentUsageValue::Text),
         Object::Name(name) => Some(OptionalContentUsageValue::Name(
             String::from_utf8_lossy(name).into_owned(),
@@ -207,6 +213,25 @@ fn usage_value(object: &Object<'_>) -> Option<OptionalContentUsageValue> {
             number.as_f64().to_string(),
         )),
         Object::Boolean(value) => Some(OptionalContentUsageValue::Boolean(*value)),
+        Object::Array(array) => Some(OptionalContentUsageValue::Array(
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| usage_value(&object, depth - 1))
+                .collect(),
+        )),
+        Object::Dict(dict) => Some(OptionalContentUsageValue::Dictionary(
+            dict.keys()
+                .filter_map(|key| {
+                    let value = dict.get::<Object<'_>>(key.as_ref())?;
+                    Some((
+                        String::from_utf8_lossy(key.as_ref()).into_owned(),
+                        usage_value(&value, depth - 1)?,
+                    ))
+                })
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+        )),
         _ => None,
     }
 }
@@ -226,7 +251,7 @@ fn ocg_usage(group: &Dict<'_>) -> OptionalContentUsageInfo {
             }
             if let Some(value) = creator
                 .get::<Object<'_>>(key.as_ref())
-                .and_then(|object| usage_value(&object))
+                .and_then(|object| usage_value(&object, MAX_USAGE_DEPTH))
             {
                 info.creator_extra.push((key_text, value));
             }

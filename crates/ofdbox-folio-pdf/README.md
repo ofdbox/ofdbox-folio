@@ -207,9 +207,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   `FixedDocument::optional_content_properties` and on each alternate
   configuration and round-trip through the hayro reader and the PDF writer;
   OCG `/Intent` arrays and the common `/Usage` entries (creator, language,
-  export, print, view, user and page-element), `/Usage /Zoom` and scalar
-  `/CreatorInfo` entries also round-trip. Non-scalar creator-info values remain
-  unrepresented. A `DocumentSource` can copy OCG metadata into a `FixedDocument`
+  export, print, view, user and page-element), `/Usage /Zoom` and
+  `/CreatorInfo` entries (including nested arrays, dictionaries and null) also round-trip.
+  A `DocumentSource` can copy OCG metadata into a `FixedDocument`
   with `import_optional_content_metadata`; a complete PDF-to-`FixedDocument`
   conversion remains outside the reader API.
 - The PDF writer emits non-normal blend modes, isolated groups, knockout groups, soft masks

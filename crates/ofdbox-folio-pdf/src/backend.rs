@@ -4326,6 +4326,43 @@ fn pdf_form_value(kind: Option<&str>, value: &str) -> String {
     }
 }
 
+fn optional_content_usage_value(value: &OptionalContentUsageValue) -> String {
+    match value {
+        OptionalContentUsageValue::Text(text) => pdf_text_string(text),
+        OptionalContentUsageValue::Name(name) => pdf_name(name.trim()),
+        OptionalContentUsageValue::Number(text) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(number)
+            .unwrap_or_else(|| pdf_text_string(text)),
+        OptionalContentUsageValue::Boolean(value) => {
+            if *value { "true" } else { "false" }.to_owned()
+        }
+        OptionalContentUsageValue::Null => "null".to_owned(),
+        OptionalContentUsageValue::Array(values) => {
+            let values = values
+                .iter()
+                .map(optional_content_usage_value)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("[{values}]")
+        }
+        OptionalContentUsageValue::Dictionary(entries) => {
+            let mut body = String::from("<<");
+            for (key, value) in entries {
+                body.push_str(&format!(
+                    " {} {}",
+                    pdf_name(key.trim()),
+                    optional_content_usage_value(value)
+                ));
+            }
+            body.push_str(" >>");
+            body
+        }
+    }
+}
+
 fn optional_content_usage_entry(usage: &OptionalContentUsageInfo) -> Option<String> {
     let mut body = String::new();
     let creator = usage
@@ -4352,19 +4389,7 @@ fn optional_content_usage_entry(usage: &OptionalContentUsageInfo) -> Option<Stri
             body.push_str(&format!(" /Subtype {}", pdf_name(subtype)));
         }
         for (key, value) in creator_extra {
-            let value = match value {
-                OptionalContentUsageValue::Text(text) => pdf_text_string(text),
-                OptionalContentUsageValue::Name(name) => pdf_name(name.trim()),
-                OptionalContentUsageValue::Number(text) => text
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|number| number.is_finite())
-                    .map(number)
-                    .unwrap_or_else(|| pdf_text_string(text)),
-                OptionalContentUsageValue::Boolean(value) => {
-                    if *value { "true" } else { "false" }.to_owned()
-                }
-            };
+            let value = optional_content_usage_value(value);
             body.push_str(&format!(" {} {value}", pdf_name(key.trim())));
         }
         body.push_str(" >>");

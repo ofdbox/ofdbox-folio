@@ -230,7 +230,7 @@ pub struct OptionalContentProperties {
     pub list_mode: Option<String>,
 }
 
-/// A scalar value preserved from an arbitrary creator-info entry.
+/// A PDF value preserved from an arbitrary creator-info entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionalContentUsageValue {
     /// PDF text string.
@@ -241,6 +241,12 @@ pub enum OptionalContentUsageValue {
     Number(String),
     /// PDF boolean.
     Boolean(bool),
+    /// PDF null.
+    Null,
+    /// PDF array, in document order.
+    Array(Vec<OptionalContentUsageValue>),
+    /// PDF dictionary, sorted by key.
+    Dictionary(Vec<(String, OptionalContentUsageValue)>),
 }
 
 /// One optional-content usage dictionary (`/Usage`).
@@ -253,8 +259,8 @@ pub struct OptionalContentUsageInfo {
     pub creator: Option<String>,
     /// Content kind in the creator dictionary (`/CreatorInfo /Subtype`).
     pub creator_subtype: Option<String>,
-    /// Additional scalar entries from `/CreatorInfo` that are not `Creator` or
-    /// `Subtype`, sorted by key.
+    /// Additional entries from `/CreatorInfo` that are not `Creator` or
+    /// `Subtype`, sorted by key. Values may be scalars, arrays or dictionaries.
     pub creator_extra: Vec<(String, OptionalContentUsageValue)>,
     /// Minimum recommended zoom at which the group is on (`/Zoom /min`).
     pub zoom_min: Option<f64>,

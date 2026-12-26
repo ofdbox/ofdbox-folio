@@ -729,6 +729,31 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
                         "Version".to_owned(),
                         OptionalContentUsageValue::Number("2".to_owned()),
                     ),
+                    (
+                        "Meta".to_owned(),
+                        OptionalContentUsageValue::Dictionary(vec![
+                            (
+                                "Author".to_owned(),
+                                OptionalContentUsageValue::Text("Writer".to_owned()),
+                            ),
+                            (
+                                "Flags".to_owned(),
+                                OptionalContentUsageValue::Array(vec![
+                                    OptionalContentUsageValue::Boolean(true),
+                                    OptionalContentUsageValue::Name("View".to_owned()),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "Tags".to_owned(),
+                        OptionalContentUsageValue::Array(vec![
+                            OptionalContentUsageValue::Text("tag".to_owned()),
+                            OptionalContentUsageValue::Name("Design".to_owned()),
+                            OptionalContentUsageValue::Number("2".to_owned()),
+                            OptionalContentUsageValue::Null,
+                        ]),
+                    ),
                 ],
                 zoom_min: Some(0.5),
                 zoom_max: Some(4.0),
@@ -784,6 +809,11 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
     assert!(text.contains("/Draft true"), "{text}");
     assert!(text.contains("/Mode /Design"), "{text}");
     assert!(text.contains("/Version 2"), "{text}");
+    assert!(
+        text.contains("/Meta << /Author (Writer) /Flags [true /View] >>"),
+        "{text}"
+    );
+    assert!(text.contains("/Tags [(tag) /Design 2 null]"), "{text}");
     assert!(text.contains("/Zoom << /min 0.5 /max 4 >>"), "{text}");
     assert!(
         text.contains("/Language << /Lang (en-US) /Preferred /ON >>"),
@@ -844,10 +874,35 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
                     "Application".to_owned(),
                     OptionalContentUsageValue::Text("Writer".to_owned()),
                 ),
-                ("Draft".to_owned(), OptionalContentUsageValue::Boolean(true),),
+                ("Draft".to_owned(), OptionalContentUsageValue::Boolean(true)),
+                (
+                    "Meta".to_owned(),
+                    OptionalContentUsageValue::Dictionary(vec![
+                        (
+                            "Author".to_owned(),
+                            OptionalContentUsageValue::Text("Writer".to_owned()),
+                        ),
+                        (
+                            "Flags".to_owned(),
+                            OptionalContentUsageValue::Array(vec![
+                                OptionalContentUsageValue::Boolean(true),
+                                OptionalContentUsageValue::Name("View".to_owned()),
+                            ]),
+                        ),
+                    ]),
+                ),
                 (
                     "Mode".to_owned(),
                     OptionalContentUsageValue::Name("Design".to_owned()),
+                ),
+                (
+                    "Tags".to_owned(),
+                    OptionalContentUsageValue::Array(vec![
+                        OptionalContentUsageValue::Text("tag".to_owned()),
+                        OptionalContentUsageValue::Name("Design".to_owned()),
+                        OptionalContentUsageValue::Number("2".to_owned()),
+                        OptionalContentUsageValue::Null,
+                    ]),
                 ),
                 (
                     "Version".to_owned(),

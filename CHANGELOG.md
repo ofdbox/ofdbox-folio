@@ -92,6 +92,10 @@ All notable changes to this workspace are recorded here. The format follows
   The PDF writer creates `/AcroForm` field and widget objects from that metadata
   with `/NeedAppearances true`, skips native Widget annotations when form
   metadata is supplied, and does not generate appearance streams.
+- **PDF optional content**: `/CreatorInfo` extra entries now preserve nested
+  arrays, dictionaries and null in addition to text, names, numbers and booleans;
+  reader and writer recurse with a depth limit and deterministic dictionary key
+  order.
 - **OFD group opacity**: groups with opacity below one are written as OFD
   `CompositeObject` entries backed by `CompositeGraphicUnit` resources in
   `DocumentRes.xml`, so overlapping children composite as a unit instead of
