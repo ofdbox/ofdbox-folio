@@ -92,6 +92,11 @@ All notable changes to this workspace are recorded here. The format follows
   The PDF writer creates `/AcroForm` field and widget objects from that metadata
   with `/NeedAppearances true`, skips native Widget annotations when form
   metadata is supplied, and does not generate appearance streams.
+- **OFD group opacity**: groups with opacity below one are written as OFD
+  `CompositeObject` entries backed by `CompositeGraphicUnit` resources in
+  `DocumentRes.xml`, so overlapping children composite as a unit instead of
+  distributing opacity to each child. Group blend modes, soft masks and
+  isolation/knockout states remain unrepresented; OFD forms remain unsupported.
 - **OFD signature writeback**: `FixedDocument.signatures` imports OFD signature
   metadata and `SignedValue` bytes; the OFD writer re-emits the signature index,
   description XML and payloads. Rewriting invalidates cryptographic signatures and seal

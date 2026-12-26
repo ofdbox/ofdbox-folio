@@ -14,8 +14,10 @@
 //! since the IR represents each template as one layer. Page annotations are written with their
 //! metadata, parameters, local appearance and URI/Goto annotation actions; other action kinds are not preserved.
 //!
-//! Currently covers paths, text, images, basic resources and gradients; group clipping and opacity
-//! are written out approximated in page coordinates, consistent with the old implementation.
+//! Currently covers paths, text, images, basic resources and gradients; group clipping is
+//! applied to children in page coordinates, while group opacity is written as an OFD
+//! `CompositeObject` with its own alpha so overlapping children composite as a unit.
+//! Group blend modes and soft masks are not represented by OFD.
 //! Group shadows are baked as a hard-edged silhouette of the group's contents shifted by the
 //! shadow offset, since OFD has no blur; the silhouette keeps the group's clip and opacity.
 
@@ -35,13 +37,16 @@ use ofdbox_core::model::document::{
 };
 use ofdbox_core::model::page::{
     AxialShd, Cap, CellContent, CgTransform, Clip, ClipArea, ClipContent, ClipPath, Clips, Color,
-    ColorKind, GouraudPoint, GouraudShd, GraphicObject, GraphicUnit, ImageContent, ImageObject,
-    Join, LaGouraudPoint, LaGouraudShd, Layer, LayerType, MapType, Page as OfdPage, PageBlock,
-    PageContent, PathContent, PathObject, PathRule, Pattern as OfdPattern,
-    PatternReflect as OfdPatternReflect, PatternRelativeTo, RadialShd, ShdSegment, Template,
-    TemplateZOrder as OfdTemplateZOrder, TextCode, TextContent, TextObject,
+    ColorKind, CompositeContent, CompositeObject, GouraudPoint, GouraudShd, GraphicObject,
+    GraphicUnit, ImageContent, ImageObject, Join, LaGouraudPoint, LaGouraudShd, Layer, LayerType,
+    MapType, Page as OfdPage, PageBlock, PageContent, PathContent, PathObject, PathRule,
+    Pattern as OfdPattern, PatternReflect as OfdPatternReflect, PatternRelativeTo, RadialShd,
+    ShdSegment, Template, TemplateZOrder as OfdTemplateZOrder, TextCode, TextContent, TextObject,
 };
-use ofdbox_core::model::res::{Charset, Font, Fonts, MultiMedia, MultiMediaType, MultiMedias, Res};
+use ofdbox_core::model::res::{
+    Charset, CompositeGraphicUnit, CompositeGraphicUnits, Font, Fonts, MultiMedia, MultiMediaType,
+    MultiMedias, Res,
+};
 use ofdbox_core::model::signature::{
     CheckMethod, Provider, Reference, References, Seal, Signature, SignedInfo, StampAnnot,
 };
@@ -107,6 +112,7 @@ pub fn write_fixed(
         font_unmapped: HashSet::new(),
         images: HashMap::new(),
         image_entries: Vec::new(),
+        composite_units: Vec::new(),
     };
 
     // Template pages are registered in the shared ID space and written to Tpls/Tpl_n.
@@ -364,24 +370,31 @@ pub fn write_fixed(
         }
     }
 
-    // Images: DocumentRes.xml + Res/Image_{id}.{ext}.
-    if !state.image_entries.is_empty() {
-        let multi_medias = state
-            .image_entries
-            .iter()
-            .map(|image| MultiMedia {
-                id: StId::new(image.id),
-                media_type: MultiMediaType::Image,
-                format: Some(image_format_name(image.format).to_owned()),
-                media_file: StLoc::new(image.file.clone()),
-            })
-            .collect::<Vec<_>>();
+    // Images and composite group units: DocumentRes.xml + Res/Image_{id}.{ext}.
+    if !state.image_entries.is_empty() || !state.composite_units.is_empty() {
+        let multi_medias = (!state.image_entries.is_empty()).then(|| MultiMedias {
+            multi_medias: state
+                .image_entries
+                .iter()
+                .map(|image| MultiMedia {
+                    id: StId::new(image.id),
+                    media_type: MultiMediaType::Image,
+                    format: Some(image_format_name(image.format).to_owned()),
+                    media_file: StLoc::new(image.file.clone()),
+                })
+                .collect(),
+        });
+        let composite_graphic_units =
+            (!state.composite_units.is_empty()).then(|| CompositeGraphicUnits {
+                units: state.composite_units.clone(),
+            });
         save_res(
             &doc,
             "DocumentRes.xml",
             Res {
                 base_loc: StLoc::new("Res"),
-                multi_medias: Some(MultiMedias { multi_medias }),
+                multi_medias,
+                composite_graphic_units,
                 ..Default::default()
             },
         )?;
@@ -923,6 +936,7 @@ struct State {
     font_unmapped: HashSet<u32>,
     images: HashMap<u64, u32>,
     image_entries: Vec<ImageEntry>,
+    composite_units: Vec<CompositeGraphicUnit>,
 }
 
 impl State {
@@ -991,7 +1005,49 @@ impl PageWriter<'_> {
             });
         }
         let previous_opacity = self.opacity;
-        self.opacity *= group.opacity.clamp(0.0, 1.0);
+        let group_opacity = group.opacity.clamp(0.0, 1.0);
+        if group_opacity < 1.0 && self.silhouette.is_none() {
+            let composite_opacity = previous_opacity * group_opacity;
+            let saved_objects = std::mem::take(&mut self.objects);
+            self.opacity = 1.0;
+            self.group_content(group, transform);
+            self.opacity = previous_opacity;
+            let objects = std::mem::replace(&mut self.objects, saved_objects);
+            if !objects.is_empty() {
+                let unit_id = self.state.alloc();
+                self.state.composite_units.push(CompositeGraphicUnit {
+                    id: StId::new(unit_id),
+                    thumbnail: None,
+                    substitution: None,
+                    content: PageBlock { objects },
+                    width: self.page_width,
+                    height: self.page_height,
+                });
+                let object_id = self.state.alloc();
+                let mut common = self.common(Matrix::IDENTITY);
+                common.alpha = (composite_opacity * 255.0).round().clamp(0.0, 255.0) as i32;
+                self.objects.push(GraphicObject::Composite(CompositeObject {
+                    id: StId::new(object_id),
+                    content: CompositeContent {
+                        graphic: common,
+                        resource_id: StRefId::new(unit_id),
+                    },
+                }));
+            }
+            if clipped {
+                self.clips.pop();
+            }
+            return;
+        }
+        self.opacity = previous_opacity * group_opacity;
+        self.group_content(group, transform);
+        self.opacity = previous_opacity;
+        if clipped {
+            self.clips.pop();
+        }
+    }
+
+    fn group_content(&mut self, group: &Group, transform: Matrix) {
         // A group's shadow is the silhouette of everything below it, shifted
         // by the shadow offset and painted beneath the content. OFD has no
         // blur, so the silhouette is written with a hard edge. `Shadow.offset`
@@ -1011,10 +1067,6 @@ impl PageWriter<'_> {
             self.shadow_shift = previous_shift;
         }
         self.children(group, transform);
-        self.opacity = previous_opacity;
-        if clipped {
-            self.clips.pop();
-        }
     }
 
     fn native_color(&mut self, native: &NativeFill, opacity: f32) -> Option<Color> {
@@ -2285,6 +2337,53 @@ mod tests {
         let page = reader.load_page(0).expect("mesh page");
         assert!(!page.content.root.children.is_empty());
         assert!(!has_native_fill(&Element::Group(page.content.root)));
+    }
+
+    #[test]
+    fn writes_group_opacity_as_a_composite_unit() {
+        let mut page = sample_page();
+        let children = std::mem::take(&mut page.content.root.children);
+        page.content.root.children = vec![Element::Group(Group {
+            opacity: 0.5,
+            children,
+            ..Group::default()
+        })];
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+        let names = entry_names(&bytes);
+        assert!(names.iter().any(|name| name == "Doc_0/DocumentRes.xml"));
+        let resources = read_entry(&bytes, "Doc_0/DocumentRes.xml");
+        assert!(resources.contains("CompositeGraphicUnit"));
+        let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
+        assert!(content.contains("CompositeObject"));
+        assert!(content.contains("Alpha=\"128\""), "{content}");
+        let mut reader =
+            OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("read composite");
+        assert_eq!(reader.page_count(), 1);
+        let page = reader.load_page(0).expect("load composite page");
+        fn visit(group: &Group, found_opacity: &mut bool, path_alphas: &mut Vec<u8>) {
+            if (group.opacity - 0.5).abs() < 0.01 {
+                *found_opacity = true;
+            }
+            for child in &group.children {
+                match child {
+                    Element::Group(child) => visit(child, found_opacity, path_alphas),
+                    Element::Path(path) => {
+                        if let Some(Paint::Color(color)) = &path.fill {
+                            path_alphas.push(color.a);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut found_opacity = false;
+        let mut path_alphas = Vec::new();
+        visit(&page.content.root, &mut found_opacity, &mut path_alphas);
+        assert!(found_opacity);
+        assert!(!path_alphas.is_empty());
+        assert!(path_alphas.iter().all(|alpha| *alpha == 255));
     }
 
     #[test]
