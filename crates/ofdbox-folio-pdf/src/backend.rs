@@ -13,14 +13,14 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, Attachment,
-    BlendMode, DateTime, Element, FixedDocument, FontAsset, FormFieldInfo, GradientExtend,
-    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea,
-    LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentConfigurationInfo,
-    OptionalContentElement, OptionalContentGroupInfo, OptionalContentProperties,
-    OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem, OutputIntentInfo, Page,
-    Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient,
-    RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
-    apply_image_mask, subset_truetype,
+    BlendMode, ColorSource, DateTime, Element, FixedDocument, FontAsset, FormFieldInfo,
+    GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
+    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
+    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
+    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem,
+    OutputIntentInfo, Page, Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect,
+    Point, RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle,
+    TextElement, apply_image_effects, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -4026,21 +4026,55 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn set_fill_color(&mut self, color: Rgba) {
-        self.raw(&format!(
-            "{} {} {} rg\n",
-            rgb_number(color.r),
-            rgb_number(color.g),
-            rgb_number(color.b)
-        ));
+        let operator = match color.color_source() {
+            Some(ColorSource::Gray(value)) => format!("{} g\n", number(f64::from(value))),
+            Some(ColorSource::Rgb(values)) => format!(
+                "{} {} {} rg\n",
+                number(f64::from(values[0])),
+                number(f64::from(values[1])),
+                number(f64::from(values[2]))
+            ),
+            Some(ColorSource::Cmyk(values)) => format!(
+                "{} {} {} {} k\n",
+                number(f64::from(values[0])),
+                number(f64::from(values[1])),
+                number(f64::from(values[2])),
+                number(f64::from(values[3]))
+            ),
+            None => format!(
+                "{} {} {} rg\n",
+                rgb_number(color.r),
+                rgb_number(color.g),
+                rgb_number(color.b)
+            ),
+        };
+        self.raw(&operator);
     }
 
     fn set_stroke_color(&mut self, color: Rgba) {
-        self.raw(&format!(
-            "{} {} {} RG\n",
-            rgb_number(color.r),
-            rgb_number(color.g),
-            rgb_number(color.b)
-        ));
+        let operator = match color.color_source() {
+            Some(ColorSource::Gray(value)) => format!("{} G\n", number(f64::from(value))),
+            Some(ColorSource::Rgb(values)) => format!(
+                "{} {} {} RG\n",
+                number(f64::from(values[0])),
+                number(f64::from(values[1])),
+                number(f64::from(values[2]))
+            ),
+            Some(ColorSource::Cmyk(values)) => format!(
+                "{} {} {} {} K\n",
+                number(f64::from(values[0])),
+                number(f64::from(values[1])),
+                number(f64::from(values[2])),
+                number(f64::from(values[3]))
+            ),
+            None => format!(
+                "{} {} {} RG\n",
+                rgb_number(color.r),
+                rgb_number(color.g),
+                rgb_number(color.b)
+            ),
+        };
+        self.raw(&operator);
     }
 
     fn set_stroke_style(&mut self, style: &StrokeStyle) {

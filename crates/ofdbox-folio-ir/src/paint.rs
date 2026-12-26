@@ -1,8 +1,11 @@
 //! Colors, paint, and stroke styles.
 //!
-//! All colors are normalized to 8-bit sRGB before entering Fixed IR; color spaces
-//! such as CMYK and ICC are converted by the format adapter and recorded as
-//! diagnostics. Stroke widths are expressed in millimeters.
+//! All colors carry an 8-bit sRGB preview before entering Fixed IR; color
+//! spaces such as CMYK and ICC are converted by the format adapter and may
+//! retain an optional device-color source for writeback. Stroke widths are
+//! expressed in millimeters.
+
+use std::hash::{Hash, Hasher};
 
 use crate::geometry::{Matrix, Point};
 
@@ -39,8 +42,19 @@ impl Shadow {
     }
 }
 
-/// An 8-bit sRGB color.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A solid paint's original device color, retained for writeback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColorSource {
+    /// Device gray component.
+    Gray(f32),
+    /// Device RGB components.
+    Rgb([f32; 3]),
+    /// Device CMYK components.
+    Cmyk([f32; 4]),
+}
+
+/// An 8-bit sRGB color with an optional original device-color source.
+#[derive(Clone, Copy, Debug)]
 pub struct Rgba {
     /// Red component.
     pub r: u8,
@@ -50,6 +64,25 @@ pub struct Rgba {
     pub b: u8,
     /// Alpha component.
     pub a: u8,
+    /// Original device color retained for format writeback, if known.
+    pub source: Option<ColorSource>,
+}
+
+impl PartialEq for Rgba {
+    fn eq(&self, other: &Self) -> bool {
+        self.r == other.r && self.g == other.g && self.b == other.b && self.a == other.a
+    }
+}
+
+impl Eq for Rgba {}
+
+impl Hash for Rgba {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.r.hash(state);
+        self.g.hash(state);
+        self.b.hash(state);
+        self.a.hash(state);
+    }
 }
 
 impl Rgba {
@@ -62,7 +95,13 @@ impl Rgba {
 
     /// Create a color.
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Self { r, g, b, a }
+        Self {
+            r,
+            g,
+            b,
+            a,
+            source: None,
+        }
     }
 
     /// Create an opaque color.
@@ -73,6 +112,23 @@ impl Rgba {
     /// Create a color from 8-bit components.
     pub const fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self::new(r, g, b, a)
+    }
+
+    /// Attach the original device color used for writeback.
+    pub const fn with_source(mut self, source: ColorSource) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Remove the original device color.
+    pub const fn without_source(mut self) -> Self {
+        self.source = None;
+        self
+    }
+
+    /// Return the original device color, if known.
+    pub const fn color_source(self) -> Option<ColorSource> {
+        self.source
     }
 
     /// Return `[r, g, b, a]`.
@@ -307,8 +363,19 @@ impl Default for Paint {
 
 #[cfg(test)]
 mod tests {
-    use super::{GradientExtend, LineCap, Paint, Rgba, Shadow, StrokeStyle};
+    use super::{ColorSource, GradientExtend, LineCap, Paint, Rgba, Shadow, StrokeStyle};
     use crate::geometry::Matrix;
+
+    #[test]
+    fn rgba_source_is_ignored_for_preview_equality() {
+        let color = Rgba::from_rgb(10, 20, 30).with_source(ColorSource::Cmyk([0.1, 0.2, 0.3, 0.4]));
+        assert_eq!(color, Rgba::from_rgb(10, 20, 30));
+        assert_eq!(
+            color.color_source(),
+            Some(ColorSource::Cmyk([0.1, 0.2, 0.3, 0.4]))
+        );
+        assert_eq!(color.without_source().color_source(), None);
+    }
 
     #[test]
     fn defaults_use_black_solid_stroke() {

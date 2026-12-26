@@ -18,14 +18,14 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
-    AssetId, AttachmentId, BlendMode, Clip, Cluster, DateTime, Diagnostic, DiagnosticCode,
-    DocumentInfo, DocumentSource, DssCertificateInfo, Element, FillRule, FontAsset, FontProvider,
-    FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
-    ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill,
-    MeshPoint, Metadata, NativeFill, OptionalContentElement, Page as FixedPage, PageError,
-    PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation, Scene,
-    Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat, StrokePaint, StrokeStyle,
-    TextElement, TilingElement,
+    AssetId, AttachmentId, BlendMode, Clip, Cluster, ColorSource, DateTime, Diagnostic,
+    DiagnosticCode, DocumentInfo, DocumentSource, DssCertificateInfo, Element, FillRule, FontAsset,
+    FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset,
+    ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix,
+    MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentElement, Page as FixedPage,
+    PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation,
+    Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat, StrokePaint,
+    StrokeStyle, TextElement, TilingElement,
 };
 
 use ttf_parser::Face;
@@ -2686,7 +2686,11 @@ fn profiled_space(state: &State, space: &ColorSpace) -> ColorSpace {
 }
 
 fn device_color(state: &State, space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
-    rgba_for_space(&profiled_space(state, space), values)
+    let color = rgba_for_space(&profiled_space(state, space), values)?;
+    Some(match source_color_for_space(space, values) {
+        Some(source) => color.with_source(source),
+        None => color,
+    })
 }
 
 fn profiled_image_space(state: &State, space: ImageColorSpace) -> ImageColorSpace {
@@ -2716,6 +2720,33 @@ fn profiled_image_space(state: &State, space: ImageColorSpace) -> ImageColorSpac
 }
 
 /// Converts operands of `sc`/`scn` through the current colour space.
+fn color_with_alpha(color: Rgba, alpha: f32) -> Rgba {
+    let source = color.color_source();
+    let color = Rgba::new(color.r, color.g, color.b, alpha_value(alpha));
+    match source {
+        Some(source) => color.with_source(source),
+        None => color,
+    }
+}
+
+fn source_color_for_space(space: &ColorSpace, values: &[f64]) -> Option<ColorSource> {
+    match space {
+        ColorSpace::Gray if !values.is_empty() => Some(ColorSource::Gray(values[0] as f32)),
+        ColorSpace::Rgb if values.len() >= 3 => Some(ColorSource::Rgb([
+            values[0] as f32,
+            values[1] as f32,
+            values[2] as f32,
+        ])),
+        ColorSpace::Cmyk if values.len() >= 4 => Some(ColorSource::Cmyk([
+            values[0] as f32,
+            values[1] as f32,
+            values[2] as f32,
+            values[3] as f32,
+        ])),
+        _ => None,
+    }
+}
+
 fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>], state: &State) -> Option<Rgba> {
     let values: Vec<f64> = operands
         .iter()
@@ -2725,7 +2756,11 @@ fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>], state: &State) -
         // A pattern name is not a colour.
         return None;
     }
-    rgba_for_space(&profiled_space(state, space), &values)
+    let color = rgba_for_space(&profiled_space(state, space), &values)?;
+    Some(match source_color_for_space(space, &values) {
+        Some(source) => color.with_source(source),
+        None => color,
+    })
 }
 
 fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
@@ -6600,21 +6635,10 @@ fn show_text(
     let clip_path =
         (mode >= 4).then(|| glyph_outline_path(face, &glyphs, state.font_size, transform));
     let run = Arc::new(GlyphRun::new(text, glyphs, clusters));
-    let fill = matches!(mode, 0 | 2 | 4 | 6).then(|| {
-        Paint::Color(Rgba::new(
-            state.fill.r,
-            state.fill.g,
-            state.fill.b,
-            alpha_value(state.fill_alpha),
-        ))
-    });
+    let fill = matches!(mode, 0 | 2 | 4 | 6)
+        .then(|| Paint::Color(color_with_alpha(state.fill, state.fill_alpha)));
     let stroke = matches!(mode, 1 | 2 | 5 | 6).then(|| StrokePaint {
-        paint: Paint::Color(Rgba::new(
-            state.stroke.r,
-            state.stroke.g,
-            state.stroke.b,
-            alpha_value(state.stroke_alpha),
-        )),
+        paint: Paint::Color(color_with_alpha(state.stroke, state.stroke_alpha)),
         style: stroke_style(state),
     });
     let element = TextElement {
@@ -8566,12 +8590,7 @@ fn flush_path(
                 }),
             );
         } else {
-            let fill_color = Rgba::new(
-                state.fill.r,
-                state.fill.g,
-                state.fill.b,
-                alpha_value(state.fill_alpha),
-            );
+            let fill_color = color_with_alpha(state.fill, state.fill_alpha);
             push_path(
                 scene,
                 state,
@@ -8636,12 +8655,7 @@ fn flush_path(
                 }),
             );
         } else {
-            let stroke_color = Rgba::new(
-                state.stroke.r,
-                state.stroke.g,
-                state.stroke.b,
-                alpha_value(state.stroke_alpha),
-            );
+            let stroke_color = color_with_alpha(state.stroke, state.stroke_alpha);
             push_path(
                 scene,
                 state,
@@ -9048,7 +9062,10 @@ fn execute(
                         if !values.is_empty()
                             && let Some(color) = rgba_for_space(base, &values)
                         {
-                            state.fill = color;
+                            state.fill = match source_color_for_space(base, &values) {
+                                Some(source) => color.with_source(source),
+                                None => color,
+                            };
                         }
                     }
                     if let Some(group) = tiling_pattern(
@@ -9119,7 +9136,10 @@ fn execute(
                         if !values.is_empty()
                             && let Some(color) = rgba_for_space(base, &values)
                         {
-                            state.stroke = color;
+                            state.stroke = match source_color_for_space(base, &values) {
+                                Some(source) => color.with_source(source),
+                                None => color,
+                            };
                         }
                     }
                     if let Some(group) = tiling_pattern(
