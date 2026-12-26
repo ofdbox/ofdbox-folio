@@ -39,9 +39,10 @@ Tiles whose scene contains blurred shadows can reserve context around each
 logical tile:
 
 ```rust
-let mut tile = backend.create_capture_with_margin(1024, 1024, 48, 144.0)?;
+let margin = backend.shadow_margin_px(&page.content, 144.0);
+let mut tile = backend.create_capture_with_margin(1024, 1024, margin, 144.0)?;
 let pixels = backend.capture_page_region(&mut tile, &page, (0.0, 0.0))?;
-// `pixels` is 1024x1024; the backing target and readback are 1120x1120.
+// `pixels` is 1024x1024; the backing target and readback are padded by `margin`.
 ```
 
 ## Coverage
@@ -75,7 +76,7 @@ at zoom-aware tolerance. The scene planner builds source-ordered GPU operations
 and composites explicit offscreen layers in one submit; no render command falls
 back to the CPU renderer.
 
-`WgpuTarget::from_texture()` wraps a caller-owned `Rgba8Unorm` texture (storage + render attachment usage) so rendering can complete without `read_rgba()`; `texture()` and `view()` expose the backing target; `copy_to_texture()` performs the GPU-side copy into a display texture; `with_transparent_background()` / `with_background()` control the clear color used before wgpu rendering. Embedded renderers should share the host device with `WgpuContext::from_device_queue` + `WgpuBackend::from_shared` instead of creating a second GPU device. `WgpuContext::new()` deliberately disables backend validation/debug layers; wgpu 27 can otherwise enable the D3D12 debug layer in debug builds and reset the GPU in processes that already own a display device. `WgpuBackend::diagnostics()` returns deduplicated warnings (for example image decode failures and unknown future paint/blend variants) and `take_diagnostics()` drains them; `WgpuCapabilities` keeps its existing fields and adds helper methods such as `supports_soft_masks()`, `supports_knockout_groups()`, `supports_tiling_patterns()`, `supports_drop_shadows()` and `supports_isolated_groups()`.
+`WgpuTarget::from_texture()` wraps a caller-owned `Rgba8Unorm` texture (storage + render attachment usage) so rendering can complete without `read_rgba()`; `texture()` and `view()` expose the backing target; `copy_to_texture()` performs the GPU-side copy into a display texture; `with_transparent_background()` / `with_background()` control the clear color used before wgpu rendering. Embedded renderers should share the host device with `WgpuContext::from_device_queue` + `WgpuBackend::from_shared` instead of creating a second GPU device. `WgpuContext::new()` deliberately disables backend validation/debug layers; wgpu 27 can otherwise enable the D3D12 debug layer in debug builds and reset the GPU in processes that already own a display device. `WgpuBackend::diagnostics()` returns deduplicated warnings (for example image decode failures, image commands without a drawable size and unknown future paint/blend variants) and `take_diagnostics()` drains them; direct `render_plan_region`/capture-plan renders inspect the prepared plan once per `PreparedScene` as well. `WgpuCapabilities` keeps its existing fields and adds helper methods such as `supports_soft_masks()`, `supports_knockout_groups()`, `supports_tiling_patterns()`, `supports_drop_shadows()` and `supports_isolated_groups()`.
 
 The backend's scene planner emits source-ordered GPU operations for paths, text,
 images, layers, masks, tiling cells, knockout groups, clipped clip stacks and
@@ -170,9 +171,9 @@ the API contract, benchmark procedure, and host measurements.
   transparency groups do not isolate inherited backdrops), and Gaussian shadow
   blur is tile-local and cannot sample neighboring tiles at target boundaries
   unless captures reserve context with `create_capture_with_margin`.
-  GPU image-decode failures and unknown future paint/blend variants are
-  reported through `WgpuBackend::diagnostics()`/`take_diagnostics()`; zero-size
-  image commands are still skipped silently, and `supports_isolated_groups()`
+  GPU image-decode failures, image commands without a drawable size and unknown
+  future paint/blend variants are reported through
+  `WgpuBackend::diagnostics()`/`take_diagnostics()`; `supports_isolated_groups()`
   remains `false`. Captures without a margin still clip blur at their target
   boundary.
 - GPU tests that need an adapter, or the Windows Arial font for text tests,

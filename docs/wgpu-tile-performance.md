@@ -6,7 +6,7 @@
 
 ## Implemented API (F1–F3)
 
-- `WgpuCapture`: reusable target (texture/view) + readback buffer for fixed `(width, height, dpi)`; created via `WgpuBackend::create_capture` or `WgpuCapture::new`. `WgpuBackend::create_capture_with_margin` / `WgpuCapture::new_with_margin` reserve a per-side render margin; origins remain logical tile coordinates, backing resources are padded, and `try_wait`/`wait` crop back to the logical output. Use a margin of at least `ceil(3*sigma) + ceil(abs(offset))` device pixels to keep blurred shadows continuous across tiles.
+- `WgpuCapture`: reusable target (texture/view) + readback buffer for fixed `(width, height, dpi)`; created via `WgpuBackend::create_capture` or `WgpuCapture::new`. `WgpuBackend::create_capture_with_margin` / `WgpuCapture::new_with_margin` reserve a per-side render margin; origins remain logical tile coordinates, backing resources are padded, and `try_wait`/`wait` crop back to the logical output. `RenderPlan::shadow_margin_px(dpi)` / `WgpuBackend::shadow_margin_px(scene, dpi)` compute the required shadow context from all command shadows (`ceil((max(|dx|, |dy|) + 3 * blur) * dpi / 25.4) + 1`). Use the result to keep blurred shadows continuous across tiles.
   - `start_capture_region`, `start_capture_page_region`, `start_capture_plan_region`: encode the scene render and texture-to-buffer copy into one command buffer and submit once.
   - `try_wait()` polls without blocking; `wait()` blocks and returns compacted dense RGBA8 (row padding removed); `capture_*` convenience methods combine start + wait.
   - One in-flight submission per capture; starting another is rejected. Background can be reset between captures (`set_background`); dimensions/DPI are fixed per capture. Multiple captures may be in flight concurrently (unit-tested), enabling overlap of GPU work for one tile with CPU work for another.
@@ -91,9 +91,10 @@ An independent audit rerun on the same host measured a **1.5x–5.7x** GPU-captu
 - `FrameResources` drops per-op buffers/bind groups after each capture instead of pooling them, so temporary memory scales with ops per tile x captures in flight; further pooling should be driven by device profile data.
 - `isolated` group behavior is ignored by both CPU and GPU backends: non-isolated PDF transparency groups with blend/opacity do not composite against inherited backdrops in isolation.
 - Group shadows use one shared silhouette across their children. Gaussian shadow blur is tile-local at target boundaries, where samples outside the tile contribute transparent weight and can show seams; `create_capture_with_margin` provides the padded context for seamless tiled captures and crops the logical tile on return.
-- GPU image-decode failures and unknown future `Paint`/`BlendMode` variants are
-  recorded through `WgpuBackend::diagnostics()`/`take_diagnostics()`; zero-size
-  image commands are still skipped without a diagnostic.
+- GPU image-decode failures, image commands without a drawable size and unknown
+  future `Paint`/`BlendMode` variants are recorded through
+  `WgpuBackend::diagnostics()`/`take_diagnostics()`; direct prepared-plan renders
+  inspect each plan once.
 - `WgpuCapabilities` keeps its existing public field set for reader
   compatibility; fields reflect the device limits required by all supported
   pipelines. Additive helper methods report soft masks, knockout groups, tiling

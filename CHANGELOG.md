@@ -21,6 +21,11 @@ All notable changes to this workspace are recorded here. The format follows
   return only the cropped logical tile. This keeps Gaussian shadows continuous
   across tile boundaries when the margin covers the blur radius and shadow
   offset.
+- **GPU rendering**: `RenderPlan::shadow_margin_px(dpi)` and
+  `WgpuBackend::shadow_margin_px(scene, dpi)` compute the conservative capture
+  margin for all command shadows. GPU diagnostics now report image commands
+  without a drawable size and inspect directly rendered `PreparedScene` plans
+  once per plan, including `render_plan_region` and plan captures.
 - **PDF optional content**: `/RBGroups` and `/ListMode` now round-trip through
   `FixedDocument::optional_content_properties` (default `/OCProperties /D`)
   and each alternate optional-content configuration. The hayro reader parses

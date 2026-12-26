@@ -1324,6 +1324,7 @@ pub(super) fn encode_prepared(
     target: &WgpuTarget,
     origin_px: (f64, f64),
 ) -> Result<EncodedFrame, RenderError> {
+    backend.record_prepared_diagnostics_once(prepared);
     let key = (
         Arc::as_ptr(prepared) as usize,
         target.dpi.to_bits(),
