@@ -12,7 +12,7 @@ use ofdbox_folio_ir::{
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, Page, PageInfo,
     Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
     Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode, TemplateId,
-    TemplateLayer, TemplateZOrder,
+    TemplateLayer, TemplateZOrder, TilingElement,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -2951,6 +2951,46 @@ fn writes_native_pattern_fill() {
             .count();
         assert!(red > 0, "native pattern fill should paint its red cell");
         assert_eq!(green, 0, "approximation children must not be painted");
+    }
+}
+
+#[test]
+fn writes_unclipped_tiling_pattern() {
+    let tiling = TilingElement {
+        children: vec![path_rect(0.0, 0.0, 10.0, 10.0, Rgba::from_rgb(255, 0, 0))],
+        transform: Matrix::translate(5.0, 5.0),
+        bbox: Some(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        bbox_clip: None,
+        cell_width: 20.0,
+        cell_height: 15.0,
+        tiling_type: 1,
+        isolated: false,
+        paint_bounds: Some(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        scene_size: Size::new(100.0, 100.0),
+    };
+    let mut scene = scene();
+    scene.root.children.push(Element::Group(Group {
+        children: vec![Element::Group(Group {
+            tiling: Some(Arc::new(tiling)),
+            ..Group::default()
+        })],
+        ..Group::default()
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/PatternType 1"), "{text}");
+    assert!(text.contains("/Pattern <<"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let (pixels, _, _) = render_pdf(pdf);
+        let red = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] < 80 && pixel[3] > 0)
+            .count();
+        assert!(red > 0, "unclipped tiling pattern should paint");
     }
 }
 

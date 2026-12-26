@@ -82,6 +82,9 @@ All notable changes to this workspace are recorded here. The format follows
   and the `DocumentSource::import_optional_content_metadata` convenience copy
   OCG group defaults, alternate configurations and properties from a source
   (for example a PDF reader) into a `FixedDocument`.
+- **PDF tiling patterns**: unclipped tiling groups now use their paint bounds or
+  scene size as the fill region and write back as native PatternType 1
+  resources instead of producing empty content.
 - **PDF mesh shadings**: mesh extraction now retains up to 1,048,576 triangles
   (raised from 65,536) as `NativeFill::Mesh` for PDF writeback, so larger
   lattice and patch meshes no longer fall back to sampled-only output. Direct
