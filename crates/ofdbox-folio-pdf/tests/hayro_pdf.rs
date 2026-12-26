@@ -1714,7 +1714,17 @@ fn honors_ocg_base_state_off_and_on_list() {
                 "Application" => Object::String(b"Test App".to_vec(), StringFormat::Literal),
                 "Version" => 2,
                 "Draft" => false,
-                "Mode" => "Design"
+                "Mode" => "Design",
+                "Tags" => Object::Array(vec![
+                    Object::String(b"tag".to_vec(), StringFormat::Literal),
+                    Object::Name(b"Design".to_vec()),
+                    Object::Integer(2),
+                    Object::Null
+                ]),
+                "Meta" => Object::Dictionary(dictionary! {
+                    "Author" => Object::String(b"Test".to_vec(), StringFormat::Literal),
+                    "Flags" => Object::Array(vec![Object::Boolean(true), Object::Name(b"View".to_vec())])
+                })
             },
             "Zoom" => dictionary! { "min" => 0.5, "max" => 4.0 },
             "Language" => dictionary! {
@@ -1835,8 +1845,33 @@ fn honors_ocg_base_state_off_and_on_list() {
                 ofdbox_folio_ir::OptionalContentUsageValue::Boolean(false),
             ),
             (
+                "Meta".to_owned(),
+                ofdbox_folio_ir::OptionalContentUsageValue::Dictionary(vec![
+                    (
+                        "Author".to_owned(),
+                        ofdbox_folio_ir::OptionalContentUsageValue::Text("Test".to_owned()),
+                    ),
+                    (
+                        "Flags".to_owned(),
+                        ofdbox_folio_ir::OptionalContentUsageValue::Array(vec![
+                            ofdbox_folio_ir::OptionalContentUsageValue::Boolean(true),
+                            ofdbox_folio_ir::OptionalContentUsageValue::Name("View".to_owned()),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
                 "Mode".to_owned(),
                 ofdbox_folio_ir::OptionalContentUsageValue::Name("Design".to_owned()),
+            ),
+            (
+                "Tags".to_owned(),
+                ofdbox_folio_ir::OptionalContentUsageValue::Array(vec![
+                    ofdbox_folio_ir::OptionalContentUsageValue::Text("tag".to_owned()),
+                    ofdbox_folio_ir::OptionalContentUsageValue::Name("Design".to_owned()),
+                    ofdbox_folio_ir::OptionalContentUsageValue::Number("2".to_owned()),
+                    ofdbox_folio_ir::OptionalContentUsageValue::Null,
+                ]),
             ),
             (
                 "Version".to_owned(),
