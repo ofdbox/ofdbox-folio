@@ -80,9 +80,10 @@ scaled nested annotations, and the existing top-level metadata/AP checks. Mesh c
 former 8192-triangle cap, triangle-ribbon and lattice triangulation, rounded background extension, alpha composition, and
 fallback for varying vertex alpha.
 
-There is no in-repo corpus fixture for a third-party OFD template, annotation-action fixture, a
-third-party signed OFD package, hidden OCG content, or a third-party soft-masked PDF. Those remain
-candidates for the next round of regression fixtures.
+Synthetic in-repo fixtures cover OFD template layers, OFD annotation actions, signed OFD metadata,
+hidden OCG content and alpha soft-masked PDFs. Third-party counterparts (an OFD template, an
+annotation-action OFD, a signed OFD package and a soft-masked PDF) remain candidates for the next
+corpus round.
 
 ## Verification
 
