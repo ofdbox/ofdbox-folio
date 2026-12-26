@@ -80,9 +80,9 @@ scaled nested annotations, and the existing top-level metadata/AP checks. Mesh c
 fallback for varying vertex alpha.
 
 Synthetic in-repo fixtures cover OFD template layers, OFD annotation actions, signed OFD metadata,
-hidden OCG content and alpha soft-masked PDFs. Third-party counterparts (an OFD template, an
-annotation-action OFD, a signed OFD package and a soft-masked PDF) remain candidates for the next
-corpus round.
+hidden OCG content and alpha soft-masked PDFs. Third-party fixtures add an OFD template package,
+an OFD package with real annotation actions, a signed OFD package and a two-page soft-masked PDF;
+the OFD template and signed fixtures also run read/write/read checks.
 
 ## Verification
 

@@ -92,6 +92,11 @@ All notable changes to this workspace are recorded here. The format follows
   The PDF writer creates `/AcroForm` field and widget objects from that metadata
   with `/NeedAppearances true`, skips native Widget annotations when form
   metadata is supplied, and does not generate appearance streams.
+- **Third-party fixtures**: added regression coverage for a third-party OFD
+  template package, a third-party OFD annotation-action package, a signed OFD
+  package with two signatures, and a two-page soft-masked PDF. Template and
+  signature fixtures round-trip through write/read; annotation actions and soft
+  masks are checked in loaded Fixed IR.
 - **PDF optional content**: `/CreatorInfo` extra entries now preserve nested
   arrays, dictionaries and null in addition to text, names, numbers and booleans;
   reader and writer recurse with a depth limit and deterministic dictionary key
