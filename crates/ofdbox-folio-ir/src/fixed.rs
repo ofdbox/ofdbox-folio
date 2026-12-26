@@ -19,7 +19,7 @@ use crate::paint::{BlendMode, FillRule, Paint, Rgba, Shadow, StrokePaint};
 use crate::path::Path;
 use crate::source::{
     AnnotationInfo, DocumentInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
-    OptionalContentProperties,
+    OptionalContentProperties, OutputIntentInfo,
 };
 use crate::text::{GlyphRun, TextLayer};
 
@@ -46,6 +46,8 @@ pub struct FixedDocument {
     pub optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
     /// Default optional content configuration properties.
     pub optional_content_properties: OptionalContentProperties,
+    /// PDF output intent metadata and destination ICC profiles.
+    pub output_intents: Vec<OutputIntentInfo>,
     /// Engine version and font fingerprints.
     pub engine: EngineInfo,
 }
@@ -63,6 +65,7 @@ impl Default for FixedDocument {
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
             optional_content_properties: OptionalContentProperties::default(),
+            output_intents: Vec::new(),
             engine: EngineInfo::default(),
         }
     }
@@ -78,6 +81,11 @@ impl FixedDocument {
         self.optional_content_groups = info.optional_content_groups.clone();
         self.optional_content_configurations = info.optional_content_configurations.clone();
         self.optional_content_properties = info.optional_content_properties.clone();
+    }
+
+    /// Copies PDF output intent metadata from document-level information.
+    pub fn import_output_intents(&mut self, info: &DocumentInfo) {
+        self.output_intents = info.output_intents.clone();
     }
 }
 

@@ -223,6 +223,7 @@ impl OfdDocument {
             optional_content_properties: ofdbox_folio_ir::OptionalContentProperties::default(),
             annotations,
             acroform: ofdbox_folio_ir::AcroFormInfo::default(),
+            output_intents: Vec::new(),
         };
         Ok(Self {
             reader,

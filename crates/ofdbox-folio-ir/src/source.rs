@@ -57,6 +57,25 @@ pub struct DocumentInfo {
     pub annotations: Vec<AnnotationInfo>,
     /// AcroForm document-level flags.
     pub acroform: AcroFormInfo,
+    /// PDF output intent dictionaries (`/OutputIntents`).
+    pub output_intents: Vec<OutputIntentInfo>,
+}
+
+/// Metadata for one PDF output intent dictionary.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutputIntentInfo {
+    /// Output intent subtype (`/S`), such as `GTS_PDFA1`.
+    pub subtype: Option<String>,
+    /// Output condition identifier (`/OutputConditionIdentifier`).
+    pub output_condition_identifier: Option<String>,
+    /// Human-readable output condition (`/OutputCondition`).
+    pub output_condition: Option<String>,
+    /// Registry name (`/RegistryName`).
+    pub registry_name: Option<String>,
+    /// Additional description (`/Info`).
+    pub info: Option<String>,
+    /// Decoded destination ICC profile (`/DestOutputProfile`), when present.
+    pub profile: Option<Vec<u8>>,
 }
 
 /// Document-level AcroForm metadata.
@@ -548,6 +567,11 @@ pub trait DocumentSource {
     fn import_optional_content_metadata(&self, document: &mut FixedDocument) {
         document.import_optional_content_metadata(self.info());
     }
+
+    /// Copies this source's PDF output intents into `document`.
+    fn import_output_intents(&self, document: &mut FixedDocument) {
+        document.import_output_intents(self.info());
+    }
 }
 
 /// A [`DocumentSource`] backed by an already laid-out [`FixedDocument`].
@@ -580,6 +604,7 @@ impl FixedDocumentSource {
             optional_content_properties: document.optional_content_properties.clone(),
             annotations: Vec::new(),
             acroform: AcroFormInfo::default(),
+            output_intents: document.output_intents.clone(),
         };
         Self { document, info }
     }
@@ -646,7 +671,8 @@ impl DocumentSource for FixedDocumentSource {
 mod tests {
     use super::{
         DocumentError, DocumentSource, FixedDocumentSource, Limits,
-        OptionalContentConfigurationInfo, OptionalContentGroupInfo, PageError, SourceFormat,
+        OptionalContentConfigurationInfo, OptionalContentGroupInfo, OutputIntentInfo, PageError,
+        SourceFormat,
     };
 
     #[test]
@@ -693,6 +719,28 @@ mod tests {
             target.optional_content_properties,
             source.info().optional_content_properties
         );
+    }
+
+    #[test]
+    fn fixed_source_imports_output_intents() {
+        let mut document = crate::fixed::FixedDocument::default();
+        document.output_intents.push(OutputIntentInfo {
+            subtype: Some("GTS_PDFA1".to_owned()),
+            output_condition_identifier: Some("FOGRA39".to_owned()),
+            profile: Some(vec![1, 2, 3, 4]),
+            ..OutputIntentInfo::default()
+        });
+        let source = FixedDocumentSource::new(document, SourceFormat::Pdf);
+        assert_eq!(source.info().output_intents.len(), 1);
+        assert_eq!(
+            source.info().output_intents[0]
+                .output_condition_identifier
+                .as_deref(),
+            Some("FOGRA39")
+        );
+        let mut target = crate::fixed::FixedDocument::default();
+        source.import_output_intents(&mut target);
+        assert_eq!(target.output_intents, source.info().output_intents);
     }
 
     #[test]

@@ -459,8 +459,9 @@ impl HayroPdfDocument {
             .collect();
         catalog.acroform.dss_certificate_details = dss_certificate_details;
         let output_intent = catalog
-            .output_intent_profile
-            .as_deref()
+            .output_intents
+            .first()
+            .and_then(|intent| intent.profile.as_deref())
             .and_then(icc_color_space_bytes)
             .map(Arc::new);
         let info = DocumentInfo {
@@ -476,6 +477,7 @@ impl HayroPdfDocument {
             optional_content_properties: catalog.optional_content_properties,
             annotations: catalog.annotations,
             acroform: catalog.acroform,
+            output_intents: catalog.output_intents,
         };
         let default_hidden_ocgs = Arc::new(catalog.hidden_ocgs);
         let ocg_config_hidden = catalog
