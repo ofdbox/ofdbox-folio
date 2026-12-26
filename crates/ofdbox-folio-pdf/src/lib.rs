@@ -106,6 +106,7 @@ impl PdfDocument {
             optional_content_properties: ofdbox_folio_ir::OptionalContentProperties::default(),
             annotations: Vec::new(),
             acroform: ofdbox_folio_ir::AcroFormInfo::default(),
+            output_intents: catalog::output_intents(&document),
         };
         Ok(Self {
             document,

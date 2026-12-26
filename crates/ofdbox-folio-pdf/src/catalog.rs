@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
-use ofdbox_folio_ir::{AttachmentId, AttachmentInfo, Destination, OutlineItem, Point};
+use ofdbox_folio_ir::{
+    AttachmentId, AttachmentInfo, Destination, OutlineItem, OutputIntentInfo, Point,
+};
 
 use crate::decode_pdf_string;
 use crate::frontend;
@@ -13,6 +15,53 @@ const MAX_DEPTH: usize = 32;
 
 /// How many millimeters one point equals.
 const PT_TO_MM: f64 = 25.4 / 72.0;
+
+/// Parses catalog `/OutputIntents` dictionaries.
+pub(crate) fn output_intents(document: &Document) -> Vec<OutputIntentInfo> {
+    let Some(catalog) = catalog(document) else {
+        return Vec::new();
+    };
+    let Some(intents) = catalog
+        .get(b"OutputIntents")
+        .ok()
+        .and_then(|object| resolve(document, object))
+        .and_then(|object| object.as_array().ok())
+    else {
+        return Vec::new();
+    };
+    intents
+        .iter()
+        .filter_map(|object| {
+            let intent = resolve(document, object)?.as_dict().ok()?;
+            let text = |key: &[u8]| {
+                intent
+                    .get(key)
+                    .ok()
+                    .and_then(|object| resolve(document, object))
+                    .and_then(|object| object.as_str().ok())
+                    .map(decode_pdf_string)
+            };
+            Some(OutputIntentInfo {
+                subtype: intent
+                    .get(b"S")
+                    .ok()
+                    .and_then(|object| resolve(document, object))
+                    .and_then(|object| object.as_name().ok())
+                    .map(decode_pdf_string),
+                output_condition_identifier: text(b"OutputConditionIdentifier"),
+                output_condition: text(b"OutputCondition"),
+                registry_name: text(b"RegistryName"),
+                info: text(b"Info"),
+                profile: intent
+                    .get(b"DestOutputProfile")
+                    .ok()
+                    .and_then(|object| resolve(document, object))
+                    .and_then(|object| object.as_stream().ok())
+                    .and_then(|stream| stream.decompressed_content().ok()),
+            })
+        })
+        .collect()
+}
 
 /// Parses the outline tree; entries whose destination page fails to resolve are skipped.
 pub(crate) fn outline(document: &Document, pages: &[ObjectId]) -> Vec<OutlineItem> {

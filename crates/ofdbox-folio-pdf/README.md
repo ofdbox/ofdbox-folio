@@ -125,7 +125,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   Document `/OutputIntents` destination ICC profiles are used to convert device
   colours in fill/stroke operators, raw/indexed/JPEG 2000 images and sampled,
   gradient and mesh shadings; without one, CMYK/spot colours use the simple
-  device model. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
+  device model. Output intent dictionaries and decoded destination ICC profiles are
+  exposed through `DocumentInfo.output_intents`, can be copied into `FixedDocument`,
+  and are written back as `/OutputIntents`; individual paint colour spaces still
+  normalize to sRGB. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with Type 0 sampled or Type 4 PostScript tint transforms and
   single-component DeviceN with Type 0/2/3/4 tint transforms are supported;
   separation tints resolve through their alternate space, while DeviceN `/Attributes`

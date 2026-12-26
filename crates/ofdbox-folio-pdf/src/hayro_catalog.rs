@@ -15,7 +15,7 @@ use ofdbox_folio_ir::{
     AttachmentInfo, DateTime, Destination, DssVriInfo, FieldMdpInfo, FormFieldInfo,
     FormFieldWidgetInfo, LinkTarget, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem,
-    Point, Rect, Rgba, SignatureInfo,
+    OutputIntentInfo, Point, Rect, Rgba, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -59,8 +59,8 @@ pub(crate) struct CatalogData {
     pub(crate) ocg_ids: HashMap<String, ObjectIdentifier>,
     /// Document language (`/Lang`).
     pub(crate) language: Option<String>,
-    /// First output intent destination ICC profile bytes.
-    pub(crate) output_intent_profile: Option<Vec<u8>>,
+    /// PDF output intents, in catalog order.
+    pub(crate) output_intents: Vec<OutputIntentInfo>,
     /// Decoded XMP metadata packet (`/Metadata`), when present.
     pub(crate) xmp_metadata: Option<Vec<u8>>,
     /// Field names keyed by object id, used to resolve `/CO`.
@@ -87,7 +87,7 @@ impl CatalogData {
             dss_ocsp_ders: Vec::new(),
             ocg_ids: HashMap::new(),
             language: None,
-            output_intent_profile: None,
+            output_intents: Vec::new(),
             xmp_metadata: None,
             field_names: HashMap::new(),
         }
@@ -280,6 +280,27 @@ fn ocg_usage(group: &Dict<'_>) -> OptionalContentUsageInfo {
     info
 }
 
+fn output_intent_info(intent: &Dict<'_>) -> Option<OutputIntentInfo> {
+    let text = |key: &[u8]| {
+        intent
+            .get::<Object<'_>>(key)
+            .and_then(|object| pdf_object_text(&object))
+    };
+    Some(OutputIntentInfo {
+        subtype: intent
+            .get::<Name<'_>>(b"S")
+            .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned()),
+        output_condition_identifier: text(b"OutputConditionIdentifier"),
+        output_condition: text(b"OutputCondition"),
+        registry_name: text(b"RegistryName"),
+        info: text(b"Info"),
+        profile: intent
+            .get::<Stream<'_>>(b"DestOutputProfile")
+            .and_then(|stream| stream.decoded_data().ok())
+            .map(|data| data.into_owned()),
+    })
+}
+
 pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     let Some(catalog) = root_catalog(pdf) else {
         return CatalogData::empty();
@@ -288,12 +309,15 @@ pub(crate) fn read(pdf: &Pdf) -> CatalogData {
     data.language = catalog
         .get::<Object<'_>>(b"Lang")
         .and_then(|object| pdf_object_text(&object));
-    data.output_intent_profile = catalog
+    data.output_intents = catalog
         .get::<Array<'_>>(b"OutputIntents")
-        .and_then(|intents| intents.iter::<Dict<'_>>().next())
-        .and_then(|intent| intent.get::<Stream<'_>>(b"DestOutputProfile"))
-        .and_then(|stream| stream.decoded_data().ok())
-        .map(|data| data.into_owned());
+        .map(|intents| {
+            intents
+                .iter::<Dict<'_>>()
+                .filter_map(|intent| output_intent_info(&intent))
+                .collect()
+        })
+        .unwrap_or_default();
     data.xmp_metadata = catalog
         .get::<Stream<'_>>(b"Metadata")
         .and_then(|stream| stream.decoded_data().ok())

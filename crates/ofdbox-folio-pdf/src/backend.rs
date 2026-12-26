@@ -17,9 +17,10 @@ use ofdbox_folio_ir::{
     ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, MeshFill,
     MeshPoint, NativeFill, OptionalContentConfigurationInfo, OptionalContentElement,
     OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo,
-    OptionalContentUsageValue, OutlineItem, Page, Paint, Path, PathElement, PathSegment,
-    PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba, Scene,
-    SoftMaskMode, StrokeStyle, TextElement, apply_image_effects, apply_image_mask, subset_truetype,
+    OptionalContentUsageValue, OutlineItem, OutputIntentInfo, Page, Paint, Path, PathElement,
+    PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba,
+    Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects, apply_image_mask,
+    subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -133,6 +134,7 @@ pub fn write_fixed(document: &FixedDocument, options: &PdfOptions) -> Result<Vec
         document.optional_content_configurations.clone(),
     );
     writer.set_optional_content_properties(document.optional_content_properties.clone());
+    writer.set_output_intents(document.output_intents.clone());
     writer.outlines = outline_tree(&document.outline);
     for attachment in &document.attachments {
         writer.add_attachment(attachment.clone());
@@ -143,7 +145,18 @@ pub fn write_fixed(document: &FixedDocument, options: &PdfOptions) -> Result<Vec
     writer.finish()
 }
 
-/// Converts the IR outline into a PDF bookmark tree.
+/// Returns the ICC component count declared by a profile header.
+fn icc_profile_components(profile: &[u8]) -> u8 {
+    if profile.get(16..20) == Some(&b"GRAY"[..]) {
+        1
+    } else if profile.get(16..20) == Some(&b"CMYK"[..]) {
+        4
+    } else {
+        3
+    }
+}
+
+/// Converts a Fixed IR outline into a PDF bookmark tree.
 fn outline_tree(items: &[OutlineItem]) -> Vec<PdfOutline> {
     items
         .iter()
@@ -273,6 +286,7 @@ pub struct Writer {
     optional_content_groups: Vec<OptionalContentGroupInfo>,
     optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
     optional_content_properties: OptionalContentProperties,
+    output_intents: Vec<OutputIntentInfo>,
     attachments: Vec<Attachment>,
 }
 
@@ -297,6 +311,7 @@ impl Writer {
             optional_content_groups: Vec::new(),
             optional_content_configurations: Vec::new(),
             optional_content_properties: OptionalContentProperties::default(),
+            output_intents: Vec::new(),
             attachments: Vec::new(),
         }
     }
@@ -342,6 +357,11 @@ impl Writer {
     /// `/ListMode` under `/OCProperties /D`).
     pub fn set_optional_content_properties(&mut self, properties: OptionalContentProperties) {
         self.optional_content_properties = properties;
+    }
+
+    /// Sets PDF output intents, including optional destination ICC profiles.
+    pub fn set_output_intents(&mut self, intents: Vec<OutputIntentInfo>) {
+        self.output_intents = intents;
     }
 
     /// Adds a bookmark; the page index is zero-based.
@@ -1229,6 +1249,41 @@ impl Writer {
             .filter(|language| !language.is_empty())
         {
             catalog.push_str(&format!(" /Lang {}", pdf_text_string(language)));
+        }
+        let mut output_intents = Vec::new();
+        for intent in &self.output_intents {
+            let mut body = String::from("/Type /OutputIntent");
+            if let Some(subtype) = intent
+                .subtype
+                .as_deref()
+                .map(str::trim)
+                .filter(|subtype| !subtype.is_empty())
+            {
+                body.push_str(&format!(" /S {}", pdf_name(subtype)));
+            }
+            let mut text = |key: &str, value: Option<&str>| {
+                if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                    body.push_str(&format!(" {key} {}", pdf_text_string(value)));
+                }
+            };
+            text(
+                "/OutputConditionIdentifier",
+                intent.output_condition_identifier.as_deref(),
+            );
+            text("/OutputCondition", intent.output_condition.as_deref());
+            text("/RegistryName", intent.registry_name.as_deref());
+            text("/Info", intent.info.as_deref());
+            drop(text);
+            if let Some(profile) = intent.profile.as_deref() {
+                let components = icc_profile_components(profile);
+                let dict = format!("/N {components} /Filter /FlateDecode");
+                let object = self.writer.stream(&dict, &deflate(profile)?);
+                body.push_str(&format!(" /DestOutputProfile {object} 0 R"));
+            }
+            output_intents.push(format!("<<{body} >>"));
+        }
+        if !output_intents.is_empty() {
+            catalog.push_str(&format!(" /OutputIntents [{}]", output_intents.join(" ")));
         }
         catalog.push_str(" >>");
         let catalog_id = self.writer.add(catalog.into_bytes());

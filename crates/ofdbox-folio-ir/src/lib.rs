@@ -62,7 +62,8 @@ pub use source::{
     DocumentInfo, DocumentSource, DssCertificateInfo, DssVriInfo, FieldMdpInfo,
     FixedDocumentSource, FormFieldInfo, FormFieldWidgetInfo, Limits,
     OptionalContentConfigurationInfo, OptionalContentGroupInfo, OptionalContentProperties,
-    OptionalContentUsageInfo, OptionalContentUsageValue, PageError, SignatureInfo, SourceFormat,
+    OptionalContentUsageInfo, OptionalContentUsageValue, OutputIntentInfo, PageError,
+    SignatureInfo, SourceFormat,
 };
 pub use text::{
     Cluster, Glyph, GlyphRun, SearchHit, SearchQuery, Selection, TextItem, TextLayer, TextLine,

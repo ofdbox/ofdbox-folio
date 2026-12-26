@@ -9,10 +9,10 @@ use ofdbox_folio_ir::{
     FixedDocument, GradientExtend, GradientStop, Group, ImageAsset, ImageEffect, ImageElement,
     ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata,
     NativeFill, OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, Page, PageInfo,
-    Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
-    Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode, TemplateId,
-    TemplateLayer, TemplateZOrder, TilingElement,
+    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue,
+    OutputIntentInfo, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point,
+    RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask,
+    SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder, TilingElement,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -2904,6 +2904,41 @@ fn fills_acroform_radio_button_groups_and_existing_states() {
         ofdbox_folio_pdf::fill_acroform(&bytes, &[("choice", "Missing")]),
         Err(ofdbox_folio_pdf::PdfError::Unsupported(_))
     ));
+}
+
+#[test]
+fn writes_output_intents() {
+    let mut profile = vec![0_u8; 16];
+    profile.extend_from_slice(b"CMYK");
+    profile.extend_from_slice(&[0_u8; 16]);
+    let mut document = fixed(scene());
+    document.output_intents.push(OutputIntentInfo {
+        subtype: Some("GTS_PDFA1".to_owned()),
+        output_condition_identifier: Some("FOGRA39".to_owned()),
+        output_condition: Some("Coated FOGRA39".to_owned()),
+        registry_name: Some("http://www.color.org".to_owned()),
+        info: Some("Test profile".to_owned()),
+        profile: Some(profile.clone()),
+    });
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/OutputIntents ["), "{text}");
+    assert!(text.contains("/S /GTS_PDFA1"), "{text}");
+    assert!(
+        text.contains("/OutputConditionIdentifier (FOGRA39)"),
+        "{text}"
+    );
+    assert!(text.contains("/N 4"), "{text}");
+    assert!(text.contains("/DestOutputProfile"), "{text}");
+    let reader = open_reader(pdf, None).expect("open");
+    let intents = &reader.info().output_intents;
+    assert_eq!(intents.len(), 1, "output intents: {intents:?}");
+    assert_eq!(intents[0].subtype.as_deref(), Some("GTS_PDFA1"));
+    assert_eq!(
+        intents[0].output_condition_identifier.as_deref(),
+        Some("FOGRA39")
+    );
+    assert_eq!(intents[0].profile.as_deref(), Some(profile.as_slice()));
 }
 
 #[test]

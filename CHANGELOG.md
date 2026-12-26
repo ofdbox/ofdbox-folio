@@ -82,6 +82,11 @@ All notable changes to this workspace are recorded here. The format follows
   and the `DocumentSource::import_optional_content_metadata` convenience copy
   OCG group defaults, alternate configurations and properties from a source
   (for example a PDF reader) into a `FixedDocument`.
+- **PDF output intents**: `DocumentInfo.output_intents` and
+  `FixedDocument.output_intents` preserve `/OutputIntents` dictionaries and
+  destination ICC profiles, with a `DocumentSource::import_output_intents`
+  helper; the PDF writer emits them again. Individual paint colour spaces still
+  normalize to sRGB.
 - **PDF tiling patterns**: unclipped tiling groups now use their paint bounds or
   scene size as the fill region and write back as native PatternType 1
   resources instead of producing empty content.
