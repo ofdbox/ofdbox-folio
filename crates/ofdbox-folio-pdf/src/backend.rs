@@ -16,10 +16,10 @@ use ofdbox_folio_ir::{
     GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
     LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OptionalContentProperties, OptionalContentUsageInfo, OutlineItem, Page, Paint, Path,
-    PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
-    Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
-    apply_image_mask, subset_truetype,
+    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem,
+    Page, Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point,
+    RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement,
+    apply_image_effects, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -3904,23 +3904,56 @@ fn pdf_name(value: &str) -> String {
 
 fn optional_content_usage_entry(usage: &OptionalContentUsageInfo) -> Option<String> {
     let mut body = String::new();
-    if let (Some(creator), Some(subtype)) = (
-        usage
-            .creator
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty()),
-        usage
-            .creator_subtype
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty()),
-    ) {
-        body.push_str(&format!(
-            " /CreatorInfo << /Creator {} /Subtype {} >>",
-            pdf_text_string(creator),
-            pdf_name(subtype)
-        ));
+    let creator = usage
+        .creator
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let creator_subtype = usage
+        .creator_subtype
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let creator_extra = usage
+        .creator_extra
+        .iter()
+        .filter(|(key, _)| key != "Creator" && key != "Subtype")
+        .collect::<Vec<_>>();
+    if creator.is_some() || creator_subtype.is_some() || !creator_extra.is_empty() {
+        body.push_str(" /CreatorInfo <<");
+        if let Some(creator) = creator {
+            body.push_str(&format!(" /Creator {}", pdf_text_string(creator)));
+        }
+        if let Some(subtype) = creator_subtype {
+            body.push_str(&format!(" /Subtype {}", pdf_name(subtype)));
+        }
+        for (key, value) in creator_extra {
+            let value = match value {
+                OptionalContentUsageValue::Text(text) => pdf_text_string(text),
+                OptionalContentUsageValue::Name(name) => pdf_name(name.trim()),
+                OptionalContentUsageValue::Number(text) => text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|number| number.is_finite())
+                    .map(number)
+                    .unwrap_or_else(|| pdf_text_string(text)),
+                OptionalContentUsageValue::Boolean(value) => {
+                    if *value { "true" } else { "false" }.to_owned()
+                }
+            };
+            body.push_str(&format!(" {} {value}", pdf_name(key.trim())));
+        }
+        body.push_str(" >>");
+    }
+    if usage.zoom_min.is_some() || usage.zoom_max.is_some() {
+        body.push_str(" /Zoom <<");
+        if let Some(minimum) = usage.zoom_min.filter(|value| value.is_finite()) {
+            body.push_str(&format!(" /min {}", number(minimum)));
+        }
+        if let Some(maximum) = usage.zoom_max.filter(|value| value.is_finite()) {
+            body.push_str(&format!(" /max {}", number(maximum)));
+        }
+        body.push_str(" >>");
     }
     if let Some(language) = usage
         .language

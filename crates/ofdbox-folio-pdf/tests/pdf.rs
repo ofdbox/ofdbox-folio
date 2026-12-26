@@ -9,9 +9,10 @@ use ofdbox_folio_ir::{
     Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea,
     LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OptionalContentProperties, OptionalContentUsageInfo, Page, PageInfo, Paint, Path, PathElement,
-    PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, ResourceStore, Rgba,
-    Rotation, Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder,
+    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, Page, PageInfo,
+    Paint, Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient, RadialShading,
+    Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode, TemplateId,
+    TemplateLayer, TemplateZOrder,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -561,6 +562,23 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
             usage: OptionalContentUsageInfo {
                 creator: Some("Writer".to_owned()),
                 creator_subtype: Some("Artwork".to_owned()),
+                creator_extra: vec![
+                    (
+                        "Application".to_owned(),
+                        OptionalContentUsageValue::Text("Writer".to_owned()),
+                    ),
+                    ("Draft".to_owned(), OptionalContentUsageValue::Boolean(true)),
+                    (
+                        "Mode".to_owned(),
+                        OptionalContentUsageValue::Name("Design".to_owned()),
+                    ),
+                    (
+                        "Version".to_owned(),
+                        OptionalContentUsageValue::Number("2".to_owned()),
+                    ),
+                ],
+                zoom_min: Some(0.5),
+                zoom_max: Some(4.0),
                 language: Some("en-US".to_owned()),
                 language_preferred: Some("ON".to_owned()),
                 export_state: Some("ON".to_owned()),
@@ -606,9 +624,14 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
     assert!(text.contains("/Intent [/View]"), "{text}");
     assert!(text.contains("/Usage <<"), "{text}");
     assert!(
-        text.contains("/CreatorInfo << /Creator (Writer) /Subtype /Artwork >>"),
+        text.contains("/CreatorInfo << /Creator (Writer) /Subtype /Artwork /"),
         "{text}"
     );
+    assert!(text.contains("/Application (Writer)"), "{text}");
+    assert!(text.contains("/Draft true"), "{text}");
+    assert!(text.contains("/Mode /Design"), "{text}");
+    assert!(text.contains("/Version 2"), "{text}");
+    assert!(text.contains("/Zoom << /min 0.5 /max 4 >>"), "{text}");
     assert!(
         text.contains("/Language << /Lang (en-US) /Preferred /ON >>"),
         "{text}"
@@ -661,6 +684,26 @@ fn writes_optional_content_metadata_and_hidden_custom_states() {
         let usage = &info.optional_content_groups[0].usage;
         assert_eq!(usage.creator.as_deref(), Some("Writer"));
         assert_eq!(usage.creator_subtype.as_deref(), Some("Artwork"));
+        assert_eq!(
+            usage.creator_extra,
+            vec![
+                (
+                    "Application".to_owned(),
+                    OptionalContentUsageValue::Text("Writer".to_owned()),
+                ),
+                ("Draft".to_owned(), OptionalContentUsageValue::Boolean(true),),
+                (
+                    "Mode".to_owned(),
+                    OptionalContentUsageValue::Name("Design".to_owned()),
+                ),
+                (
+                    "Version".to_owned(),
+                    OptionalContentUsageValue::Number("2".to_owned()),
+                ),
+            ]
+        );
+        assert_eq!(usage.zoom_min, Some(0.5));
+        assert_eq!(usage.zoom_max, Some(4.0));
         assert_eq!(usage.language.as_deref(), Some("en-US"));
         assert_eq!(usage.language_preferred.as_deref(), Some("ON"));
         assert_eq!(usage.export_state.as_deref(), Some("ON"));

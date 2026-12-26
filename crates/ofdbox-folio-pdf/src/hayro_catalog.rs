@@ -13,8 +13,8 @@ use hayro_syntax::object::{
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationInfo, AttachmentId, AttachmentInfo, DateTime, Destination, DssVriInfo,
     FieldMdpInfo, FormFieldInfo, FormFieldWidgetInfo, OptionalContentConfigurationInfo,
-    OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo, OutlineItem,
-    Point, Rect, Rgba, SignatureInfo,
+    OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo,
+    OptionalContentUsageValue, OutlineItem, Point, Rect, Rgba, SignatureInfo,
 };
 
 use crate::decode_pdf_string;
@@ -196,6 +196,20 @@ fn usage_text(dict: &Dict<'_>, key: &[u8]) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn usage_value(object: &Object<'_>) -> Option<OptionalContentUsageValue> {
+    match object {
+        Object::String(_) => pdf_object_text(object).map(OptionalContentUsageValue::Text),
+        Object::Name(name) => Some(OptionalContentUsageValue::Name(
+            String::from_utf8_lossy(name).into_owned(),
+        )),
+        Object::Number(number) => Some(OptionalContentUsageValue::Number(
+            number.as_f64().to_string(),
+        )),
+        Object::Boolean(value) => Some(OptionalContentUsageValue::Boolean(*value)),
+        _ => None,
+    }
+}
+
 fn ocg_usage(group: &Dict<'_>) -> OptionalContentUsageInfo {
     let Some(usage) = group.get::<Dict<'_>>(b"Usage") else {
         return OptionalContentUsageInfo::default();
@@ -204,6 +218,28 @@ fn ocg_usage(group: &Dict<'_>) -> OptionalContentUsageInfo {
     if let Some(creator) = usage.get::<Dict<'_>>(b"CreatorInfo") {
         info.creator = usage_text(&creator, b"Creator");
         info.creator_subtype = usage_text(&creator, b"Subtype");
+        for key in creator.keys() {
+            let key_text = String::from_utf8_lossy(key.as_ref()).into_owned();
+            if key_text == "Creator" || key_text == "Subtype" {
+                continue;
+            }
+            if let Some(value) = creator
+                .get::<Object<'_>>(key.as_ref())
+                .and_then(|object| usage_value(&object))
+            {
+                info.creator_extra.push((key_text, value));
+            }
+        }
+        info.creator_extra
+            .sort_by(|left, right| left.0.cmp(&right.0));
+    }
+    if let Some(zoom) = usage.get::<Dict<'_>>(b"Zoom") {
+        info.zoom_min = zoom
+            .get::<Object<'_>>(b"min")
+            .and_then(|object| number_of_object(&object));
+        info.zoom_max = zoom
+            .get::<Object<'_>>(b"max")
+            .and_then(|object| number_of_object(&object));
     }
     if let Some(language) = usage.get::<Dict<'_>>(b"Language") {
         info.language = usage_text(&language, b"Lang");

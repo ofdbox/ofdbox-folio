@@ -169,16 +169,36 @@ pub struct OptionalContentProperties {
     pub list_mode: Option<String>,
 }
 
+/// A scalar value preserved from an arbitrary creator-info entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionalContentUsageValue {
+    /// PDF text string.
+    Text(String),
+    /// PDF name.
+    Name(String),
+    /// PDF number formatted as text.
+    Number(String),
+    /// PDF boolean.
+    Boolean(bool),
+}
+
 /// One optional-content usage dictionary (`/Usage`).
 ///
 /// Each entry corresponds to the common entry of the same PDF name; fields are
 /// `None`/empty when the source omitted that usage entry.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OptionalContentUsageInfo {
     /// Application that created the group (`/CreatorInfo /Creator`).
     pub creator: Option<String>,
     /// Content kind in the creator dictionary (`/CreatorInfo /Subtype`).
     pub creator_subtype: Option<String>,
+    /// Additional scalar entries from `/CreatorInfo` that are not `Creator` or
+    /// `Subtype`, sorted by key.
+    pub creator_extra: Vec<(String, OptionalContentUsageValue)>,
+    /// Minimum recommended zoom at which the group is on (`/Zoom /min`).
+    pub zoom_min: Option<f64>,
+    /// Maximum recommended zoom at which the group is on (`/Zoom /max`).
+    pub zoom_max: Option<f64>,
     /// Preferred language tag (`/Language /Lang`).
     pub language: Option<String>,
     /// Language preference state (`/Language /Preferred`, `ON` or `OFF`).
@@ -201,7 +221,7 @@ pub struct OptionalContentUsageInfo {
 }
 
 /// Metadata for one optional content group.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OptionalContentGroupInfo {
     /// Display name (`/Name`).
     pub name: String,
