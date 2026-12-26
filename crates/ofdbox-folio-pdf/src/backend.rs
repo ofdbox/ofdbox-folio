@@ -4405,6 +4405,30 @@ fn annotation_action_value_string(value: &AnnotationActionValue) -> String {
                 "false".to_owned()
             }
         }
+        AnnotationActionValue::Null => "null".to_owned(),
+        AnnotationActionValue::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(annotation_action_value_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        AnnotationActionValue::Dictionary(values) => {
+            let mut body = String::new();
+            for (key, value) in values {
+                body.push_str(&format!(
+                    " {} {}",
+                    pdf_name(key.trim()),
+                    annotation_action_value_string(value)
+                ));
+            }
+            if body.is_empty() {
+                "<< >>".to_owned()
+            } else {
+                format!("<<{body} >>")
+            }
+        }
     }
 }
 
