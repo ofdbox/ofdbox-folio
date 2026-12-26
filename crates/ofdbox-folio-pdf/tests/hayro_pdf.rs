@@ -1685,8 +1685,13 @@ fn honors_ocg_base_state_off_and_on_list() {
         "Usage" => dictionary! {
             "CreatorInfo" => dictionary! {
                 "Creator" => Object::String(b"Test".to_vec(), StringFormat::Literal),
-                "Subtype" => "Artwork"
+                "Subtype" => "Artwork",
+                "Application" => Object::String(b"Test App".to_vec(), StringFormat::Literal),
+                "Version" => 2,
+                "Draft" => false,
+                "Mode" => "Design"
             },
+            "Zoom" => dictionary! { "min" => 0.5, "max" => 4.0 },
             "Language" => dictionary! {
                 "Lang" => Object::String(b"en-US".to_vec(), StringFormat::Literal),
                 "Preferred" => "ON"
@@ -1793,6 +1798,29 @@ fn honors_ocg_base_state_off_and_on_list() {
     let usage = &info.optional_content_groups[0].usage;
     assert_eq!(usage.creator.as_deref(), Some("Test"));
     assert_eq!(usage.creator_subtype.as_deref(), Some("Artwork"));
+    assert_eq!(
+        usage.creator_extra,
+        vec![
+            (
+                "Application".to_owned(),
+                ofdbox_folio_ir::OptionalContentUsageValue::Text("Test App".to_owned()),
+            ),
+            (
+                "Draft".to_owned(),
+                ofdbox_folio_ir::OptionalContentUsageValue::Boolean(false),
+            ),
+            (
+                "Mode".to_owned(),
+                ofdbox_folio_ir::OptionalContentUsageValue::Name("Design".to_owned()),
+            ),
+            (
+                "Version".to_owned(),
+                ofdbox_folio_ir::OptionalContentUsageValue::Number("2".to_owned()),
+            ),
+        ]
+    );
+    assert_eq!(usage.zoom_min, Some(0.5));
+    assert_eq!(usage.zoom_max, Some(4.0));
     assert_eq!(usage.language.as_deref(), Some("en-US"));
     assert_eq!(usage.language_preferred.as_deref(), Some("ON"));
     assert_eq!(usage.export_state.as_deref(), Some("ON"));

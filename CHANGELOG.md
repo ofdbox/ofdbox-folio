@@ -39,6 +39,10 @@ All notable changes to this workspace are recorded here. The format follows
   creator info, language preference, export state, print state and subtype,
   view state, user type/names and page-element subtype. The hayro reader parses
   the corresponding `/Usage` subdictionaries.
+- **PDF optional content**: `OptionalContentUsageInfo` now also preserves
+  `/Usage /Zoom` bounds and scalar extra entries from `/CreatorInfo` (text,
+  name, number and boolean values). The hayro reader parses them and the PDF
+  writer emits them with their original scalar types.
 - **OFD annotations**: `AnnotationInfo` carries the OFD `Parameters` list, so
   `DocumentInfo.annotations` exposes the same metadata that
   `Element::Annotation` already retained. The OFD frontend reuses this field
