@@ -1935,6 +1935,20 @@ fn honors_ocg_base_state_off_and_on_list() {
         vec![true, false]
     );
     assert!(!reader.set_optional_content_group_visibility("Missing", true));
+    let mut fixed = FixedDocument::default();
+    reader.import_optional_content_metadata(&mut fixed);
+    assert_eq!(
+        fixed.optional_content_groups,
+        reader.info().optional_content_groups
+    );
+    assert_eq!(
+        fixed.optional_content_configurations,
+        reader.info().optional_content_configurations
+    );
+    assert_eq!(
+        fixed.optional_content_properties,
+        reader.info().optional_content_properties
+    );
 }
 
 #[test]
