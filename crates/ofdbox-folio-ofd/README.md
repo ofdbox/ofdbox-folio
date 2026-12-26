@@ -26,7 +26,9 @@ The writer consumes Fixed IR and emits an OFD 1.0 package (`Version="1.0"`). It 
 
 ### Package Coverage
 
-Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, transparency, axial/radial gradients, font names and embedded font bytes. Page annotations round-trip as `Element::Annotation` entries with metadata, OFD `Parameters` and local appearance; the writer emits `Annots/Annotations.xml` and per-page annotation files. OFD signature index, description metadata and raw `SignedValue` bytes are exposed through `DocumentInfo.signatures` and `SignatureInfo::attributes`. `FixedDocument.signatures` can import them, and the writer re-emits `Signs/Signatures.xml`, per-signature descriptions and `SignedValue.dat` payloads; rewriting content, references and seal files means cryptographic signatures are not preserved as valid signatures.
+Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, group opacity through `CompositeObject`/`CompositeGraphicUnit` resources, axial/radial gradients, font names and embedded font bytes. Group blend modes and soft masks are not represented by OFD; group clipping is distributed to children, and group shadows are hard-edged silhouettes.
+
+Page annotations round-trip as `Element::Annotation` entries with metadata, OFD `Parameters` and local appearance; the writer emits `Annots/Annotations.xml` and per-page annotation files. OFD signature index, description metadata and raw `SignedValue` bytes are exposed through `DocumentInfo.signatures` and `SignatureInfo::attributes`; `FixedDocument.signatures` can import them, and the writer re-emits `Signs/Signatures.xml`, per-signature descriptions and `SignedValue.dat` payloads. Rewriting content, references and seal files means cryptographic signatures are not preserved as valid signatures.
 
 The object `Boundary` covers the whole page, with the actual position carried by the `CTM`; line position deltas come directly from glyph-local coordinates, avoiding the deviation introduced by font metrics.
 
@@ -40,7 +42,10 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
   Fixed IR group carries that native metadata; other pattern-like approximations remain vector
   fallbacks. Mesh fills with explicit triangle lists (for example preserved from PDF) are written
   from their approximation children because OFD Gouraud points do not preserve those triangles.
-- Group transparency is distributed to the alpha of child element colors, so independent layer semantics are not preserved.
+- Group opacity is represented by OFD `CompositeObject`/`CompositeGraphicUnit` resources so
+  overlapping children composite as a unit, but group blend modes, isolated/knockout semantics and
+  soft masks are not represented by OFD; group clipping is distributed to child objects, and
+  group shadows are hard-edged silhouettes without blur.
 - OFD annotations round-trip metadata, parameters and local appearance as `Element::Annotation`;
   `DocumentInfo.annotations` exposes the same metadata including parameters. URI/Goto
   actions on annotation appearance objects are retained as `AnnotationInfo.actions` and
