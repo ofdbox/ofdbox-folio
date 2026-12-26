@@ -26,7 +26,7 @@ The writer consumes Fixed IR and emits an OFD 1.0 package (`Version="1.0"`). It 
 
 ### Package Coverage
 
-Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, transparency, axial/radial gradients, font names and embedded font bytes. Page annotations round-trip as `Element::Annotation` entries with metadata, OFD `Parameters` and local appearance; the writer emits `Annots/Annotations.xml` and per-page annotation files. OFD signature index and description metadata are exposed through `DocumentInfo.signatures`; `SignatureInfo::attributes` carries provider, method, references, stamp annotations, seal location and signed-value details, and the raw `SignedValue` bytes are attached when readable.
+Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, transparency, axial/radial gradients, font names and embedded font bytes. Page annotations round-trip as `Element::Annotation` entries with metadata, OFD `Parameters` and local appearance; the writer emits `Annots/Annotations.xml` and per-page annotation files. OFD signature index, description metadata and raw `SignedValue` bytes are exposed through `DocumentInfo.signatures` and `SignatureInfo::attributes`. `FixedDocument.signatures` can import them, and the writer re-emits `Signs/Signatures.xml`, per-signature descriptions and `SignedValue.dat` payloads; rewriting content, references and seal files means cryptographic signatures are not preserved as valid signatures.
 
 The object `Boundary` covers the whole page, with the actual position carried by the `CTM`; line position deltas come directly from glyph-local coordinates, avoiding the deviation introduced by font metrics.
 
@@ -45,10 +45,10 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
   `DocumentInfo.annotations` exposes the same metadata including parameters. URI/Goto
   actions on annotation appearance objects are retained as `AnnotationInfo.actions` and
   written back to the first appearance object; an action-bearing annotation without an
-  appearance gets a zero-size carrier path, and other action kinds, forms and signature
-  writeback are not preserved. Signature metadata is read
-  from the package, but rewriting an OFD package invalidates its signatures, so the
-  writer does not emit signatures.
+  appearance gets a zero-size carrier path, and other action kinds and forms are not
+  preserved. Signature metadata and `SignedValue` payloads are re-emitted, but rewriting
+  an OFD package invalidates its signatures, and seal files are not copied; signature
+  validation and general signing are not implemented.
 
 ## See Also
 

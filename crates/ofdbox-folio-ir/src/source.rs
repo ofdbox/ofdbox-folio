@@ -577,6 +577,11 @@ pub trait DocumentSource {
     fn import_form_metadata(&self, document: &mut FixedDocument) {
         document.import_form_metadata(self.info());
     }
+
+    /// Copies this source's signature metadata into `document`.
+    fn import_signatures(&self, document: &mut FixedDocument) {
+        document.import_signatures(self.info());
+    }
 }
 
 /// A [`DocumentSource`] backed by an already laid-out [`FixedDocument`].
@@ -603,7 +608,7 @@ impl FixedDocumentSource {
                 .map(|attachment| attachment.info.clone())
                 .collect(),
             form_fields: document.form_fields.clone(),
-            signatures: Vec::new(),
+            signatures: document.signatures.clone(),
             optional_content_groups: document.optional_content_groups.clone(),
             optional_content_configurations: document.optional_content_configurations.clone(),
             optional_content_properties: document.optional_content_properties.clone(),

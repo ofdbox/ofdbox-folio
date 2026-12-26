@@ -92,6 +92,10 @@ All notable changes to this workspace are recorded here. The format follows
   The PDF writer creates `/AcroForm` field and widget objects from that metadata
   with `/NeedAppearances true`, skips native Widget annotations when form
   metadata is supplied, and does not generate appearance streams.
+- **OFD signature writeback**: `FixedDocument.signatures` imports OFD signature
+  metadata and `SignedValue` bytes; the OFD writer re-emits the signature index,
+  description XML and payloads. Rewriting invalidates cryptographic signatures and seal
+  files are not copied.
 - **Device color sources**: `Rgba` can retain an original DeviceGray, DeviceRGB
   or DeviceCMYK source. The PDF reader attaches it to solid path/text paints and
   the PDF writer emits `g`/`rg`/`k` operators again; per-paint ICC/spot and
@@ -231,8 +235,9 @@ All notable changes to this workspace are recorded here. The format follows
   are documented in the renderer README and `docs/wgpu-tile-performance.md`
   (isolated groups, per-child group shadows, tile-local shadow blur and skipped
   GPU diagnostics/tests without an adapter).
-- Annotation actions/forms and OFD signature writeback remain unsupported;
-  PDF optional-content `/RBGroups`, `ListMode` and usage-intent metadata are not
+- OFD forms and general signing remain unsupported; OFD signature metadata and
+  signed-value payloads are now re-emitted, although rewriting invalidates cryptographic
+  signatures; PDF optional-content `/RBGroups`, `ListMode` and usage-intent metadata are not
   yet round-tripped, and some unclipped/transformed pattern and mesh output
   still uses approximation children.
 

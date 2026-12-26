@@ -2,8 +2,8 @@
 
 use std::io::{Cursor, Write};
 
-use ofdbox_folio_ir::{DocumentSource, SignatureInfo};
-use ofdbox_folio_ofd::{OfdDocument, OfdReadOptions};
+use ofdbox_folio_ir::{DocumentSource, FixedDocument, SignatureInfo};
+use ofdbox_folio_ofd::{OfdDocument, OfdReadOptions, OfdWriteOptions, write_fixed};
 
 fn ofd_with_signature() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -172,5 +172,61 @@ fn reads_signature_metadata_into_document_info() {
     assert_eq!(
         attribute(signature, "ofd.stamp_annot.0.clip"),
         Some("1 2 3 4")
+    );
+}
+
+#[test]
+fn writes_signature_metadata_and_signed_values() {
+    let mut reader =
+        OfdDocument::open_bytes(ofd_with_signature(), OfdReadOptions::default()).expect("open");
+    let mut document = FixedDocument::default();
+    document.pages.push(reader.load_page(0).expect("load page"));
+    document.signatures = reader.info().signatures.clone();
+    let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+    let written = OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("reopen");
+    assert_eq!(written.info().signatures.len(), 1);
+    let signature = &written.info().signatures[0];
+    assert_eq!(signature.name.as_deref(), Some("42"));
+    assert_eq!(signature.contents, b"signature-bytes");
+    assert_eq!(signature.signed_at.as_deref(), Some("20260624163203"));
+    assert_eq!(attribute(signature, "ofd.type"), Some("Sign"));
+    assert_eq!(attribute(signature, "ofd.provider"), Some("TestProvider"));
+    assert_eq!(
+        attribute(signature, "ofd.provider.company"),
+        Some("Example")
+    );
+    assert_eq!(
+        attribute(signature, "ofd.signature_method"),
+        Some("1.2.840.113549.1.1.11")
+    );
+    assert_eq!(attribute(signature, "ofd.check_method"), Some("SHA1"));
+    assert_eq!(
+        attribute(signature, "ofd.signed_value"),
+        Some("/Doc_0/Signs/Sign_0/SignedValue.dat")
+    );
+    assert_eq!(
+        attribute(signature, "ofd.reference.0.file_ref"),
+        Some("/OFD.xml")
+    );
+    assert_eq!(
+        attribute(signature, "ofd.reference.0.check_value"),
+        Some("AAAA")
+    );
+    assert_eq!(attribute(signature, "ofd.stamp_annot.0.id"), Some("1"));
+    assert_eq!(
+        attribute(signature, "ofd.stamp_annot.0.page_ref"),
+        Some("1")
+    );
+    assert_eq!(
+        attribute(signature, "ofd.stamp_annot.0.boundary"),
+        Some("10 20 30 40")
+    );
+    assert_eq!(
+        attribute(signature, "ofd.stamp_annot.0.clip"),
+        Some("1 2 3 4")
+    );
+    assert_eq!(
+        attribute(signature, "ofd.seal_base_loc"),
+        Some("Seal_0/Seal.xml")
     );
 }

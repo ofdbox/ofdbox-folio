@@ -19,7 +19,7 @@
 //! Group shadows are baked as a hard-edged silhouette of the group's contents shifted by the
 //! shadow offset, since OFD has no blur; the silhouette keeps the group's clip and opacity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use ofdbox_core::model::annotation::{
@@ -30,7 +30,9 @@ use ofdbox_core::model::definition::{
     Action, ActionEvent, ActionKind, Actions, ColorArray, DeltaArray, Dest, DestType, Goto,
     GotoKind, PageArea, StArray, StBox, StId, StLoc, StPos, StRefId, Uri,
 };
-use ofdbox_core::model::document::{OutlineElem, Outlines, PageEntry, PageZOrder, TemplatePage};
+use ofdbox_core::model::document::{
+    Document, OutlineElem, Outlines, PageEntry, PageZOrder, TemplatePage,
+};
 use ofdbox_core::model::page::{
     AxialShd, Cap, CellContent, CgTransform, Clip, ClipArea, ClipContent, ClipPath, Clips, Color,
     ColorKind, GouraudPoint, GouraudShd, GraphicObject, GraphicUnit, ImageContent, ImageObject,
@@ -40,6 +42,10 @@ use ofdbox_core::model::page::{
     TemplateZOrder as OfdTemplateZOrder, TextCode, TextContent, TextObject,
 };
 use ofdbox_core::model::res::{Charset, Font, Fonts, MultiMedia, MultiMediaType, MultiMedias, Res};
+use ofdbox_core::model::signature::{
+    CheckMethod, Provider, Reference, References, Seal, Signature, SignedInfo, StampAnnot,
+};
+use ofdbox_core::model::signatures::{SignatureRef, SignatureType, Signatures};
 use ofdbox_core::model_xml;
 use ofdbox_core::store::{CreateOptions, ObjectContext, OfdFile, Storage, Stored};
 
@@ -47,8 +53,8 @@ use ofdbox_folio_ir::{
     AnnotationAction, AnnotationElement, DateTime, Destination, Element, FillRule, FixedDocument,
     FontAsset, Glyph, GradientExtend, Group, ImageAsset, ImageElement, ImageFormat, LineCap,
     LineJoin, LinkTarget, Matrix, NativeFill, OutlineItem, Page, Paint, Path, PathElement,
-    PathSegment, Point, Rect, Rgba, StrokeStyle, TemplateLayer, TemplateZOrder as IrTemplateZOrder,
-    TextElement, extract_truetype_face, subset_truetype,
+    PathSegment, Point, Rect, Rgba, SignatureInfo, StrokeStyle, TemplateLayer,
+    TemplateZOrder as IrTemplateZOrder, TextElement, extract_truetype_face, subset_truetype,
 };
 
 use crate::OfdError;
@@ -389,9 +395,179 @@ pub fn write_fixed(
     }
 
     doc.data.outlines = build_outlines(&document.outline, &page_ids);
+    let wrote_signatures = write_signatures(&doc, &document.signatures)?;
     doc.save()?;
+    if wrote_signatures {
+        let mut manifest = file.ofd()?;
+        if let Some(body) = manifest.data.doc_bodies.first_mut() {
+            body.signatures = Some(StLoc::new("/Doc_0/Signs/Signatures.xml"));
+        }
+        manifest.save()?;
+    }
 
     Ok(file.to_bytes()?)
+}
+
+/// Writes OFD signature metadata and signed value payloads from Fixed IR.
+fn write_signatures(
+    document: &Stored<Document>,
+    signatures: &[SignatureInfo],
+) -> Result<bool, OfdError> {
+    let signatures: Vec<&SignatureInfo> = signatures
+        .iter()
+        .filter(|signature| signature_attribute(signature, "ofd.entry").is_some())
+        .collect();
+    if signatures.is_empty() {
+        return Ok(false);
+    }
+    let index_location = document
+        .context()
+        .resolve(&StLoc::new("Signs/Signatures.xml"))?;
+    let index_context = ObjectContext::child(document.context(), index_location.clone())?;
+    let mut references = Vec::with_capacity(signatures.len());
+    for (index, signature) in signatures.iter().enumerate() {
+        let id = signature
+            .name
+            .clone()
+            .unwrap_or_else(|| (index + 1).to_string());
+        let base_loc = StLoc::new(format!("Sign_{index}/Signature.xml"));
+        references.push(SignatureRef {
+            id,
+            signature_type: signature_type(signature_attribute(signature, "ofd.type")),
+            base_loc: base_loc.clone(),
+        });
+        let signature_location = index_context.resolve(&base_loc)?;
+        let signature_context = ObjectContext::child(&index_context, signature_location.clone())?;
+        let value_location =
+            index_context.resolve(&StLoc::new(format!("Sign_{index}/SignedValue.dat")))?;
+        index_context.write_entry(&value_location, signature.contents.clone())?;
+        let signed_info = SignedInfo {
+            provider: Provider {
+                provider_name: signature_attribute(signature, "ofd.provider")
+                    .unwrap_or_default()
+                    .to_owned(),
+                version: signature_attribute(signature, "ofd.provider.version").map(str::to_owned),
+                company: signature_attribute(signature, "ofd.provider.company").map(str::to_owned),
+                protocol_version: signature_attribute(signature, "ofd.provider.protocol_version")
+                    .map(str::to_owned),
+                extend_data: signature_attribute(signature, "ofd.provider.extend_data")
+                    .map(str::to_owned),
+            },
+            signature_method: signature_attribute(signature, "ofd.signature_method")
+                .map(str::to_owned),
+            signature_date_time: signature.signed_at.clone(),
+            references: References {
+                references: signature_references(signature),
+                check_method: check_method(signature_attribute(signature, "ofd.check_method")),
+            },
+            stamp_annots: signature_stamps(signature),
+            seal: signature_attribute(signature, "ofd.seal_base_loc").map(|location| Seal {
+                base_loc: StLoc::new(location),
+            }),
+        };
+        let signature_model = Signature {
+            signed_info,
+            signed_value: StLoc::new(format!("/{}", value_location.as_str())),
+        };
+        Stored::new(signature_model, signature_context, signature_location).save()?;
+    }
+    let max_sign_id = references
+        .iter()
+        .filter_map(|reference| reference.id.parse::<u64>().ok())
+        .max()
+        .map(|id| id.to_string());
+    let index_model = Signatures {
+        max_sign_id,
+        signatures: references,
+    };
+    Stored::new(index_model, index_context, index_location).save()?;
+    Ok(true)
+}
+
+fn signature_attribute<'a>(signature: &'a SignatureInfo, name: &str) -> Option<&'a str> {
+    signature
+        .attributes
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn signature_type(value: Option<&str>) -> SignatureType {
+    match value {
+        Some("Sign") => SignatureType::Sign,
+        Some("Seal") | None => SignatureType::Seal,
+        Some(other) => SignatureType::Other(other.to_owned()),
+    }
+}
+
+fn check_method(value: Option<&str>) -> CheckMethod {
+    match value {
+        Some("MD5") | None => CheckMethod::Md5,
+        Some("SHA1") => CheckMethod::Sha1,
+        Some(other) => CheckMethod::Other(other.to_owned()),
+    }
+}
+
+fn signature_references(signature: &SignatureInfo) -> Vec<Reference> {
+    let mut entries: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    for (key, value) in &signature.attributes {
+        let Some(rest) = key.strip_prefix("ofd.reference.") else {
+            continue;
+        };
+        let Some((index, field)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(index) = index.parse::<usize>() else {
+            continue;
+        };
+        let entry = entries.entry(index).or_default();
+        match field {
+            "file_ref" => entry.0 = value.clone(),
+            "check_value" => entry.1 = value.clone(),
+            _ => {}
+        }
+    }
+    entries
+        .into_values()
+        .map(|(file_ref, check_value)| Reference {
+            file_ref: StLoc::new(file_ref),
+            check_value,
+        })
+        .collect()
+}
+
+fn signature_stamps(signature: &SignatureInfo) -> Vec<StampAnnot> {
+    let mut entries: BTreeMap<usize, (String, String, String, Option<String>)> = BTreeMap::new();
+    for (key, value) in &signature.attributes {
+        let Some(rest) = key.strip_prefix("ofd.stamp_annot.") else {
+            continue;
+        };
+        let Some((index, field)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(index) = index.parse::<usize>() else {
+            continue;
+        };
+        let entry = entries
+            .entry(index)
+            .or_insert_with(|| (String::new(), String::new(), String::new(), None));
+        match field {
+            "id" => entry.0 = value.clone(),
+            "page_ref" => entry.1 = value.clone(),
+            "boundary" => entry.2 = value.clone(),
+            "clip" => entry.3 = Some(value.clone()),
+            _ => {}
+        }
+    }
+    entries
+        .into_values()
+        .map(|(id, page_ref, boundary, clip)| StampAnnot {
+            id,
+            page_ref,
+            boundary: boundary.parse::<StBox>().unwrap_or_default(),
+            clip: clip.and_then(|clip| clip.parse::<StBox>().ok()),
+        })
+        .collect()
 }
 
 /// Identity used to deduplicate template layers while writing.
