@@ -12,14 +12,14 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationElement, AssetId, Attachment, BlendMode, DateTime, Element, FixedDocument, FontAsset,
-    GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
-    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
-    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem,
-    Page, Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point,
-    RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement,
-    apply_image_effects, apply_image_mask, subset_truetype,
+    AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, Attachment, BlendMode,
+    DateTime, Element, FixedDocument, FontAsset, GradientExtend, GradientStop, Group, ImageAsset,
+    ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, MeshFill,
+    MeshPoint, NativeFill, OptionalContentConfigurationInfo, OptionalContentElement,
+    OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo,
+    OptionalContentUsageValue, OutlineItem, Page, Paint, Path, PathElement, PathSegment,
+    PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba, Scene,
+    SoftMaskMode, StrokeStyle, TextElement, apply_image_effects, apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -4292,14 +4292,13 @@ fn write_annotation(
     let mut main_action = None;
     let mut additional_actions = String::new();
     for action in &annotation.element.info.actions {
-        let Some(target) = annotation_action_target(&action.target, page_ids) else {
+        let Some(dict) = annotation_action_dict(action, page_ids) else {
             continue;
         };
         let event = action.event.trim();
         if event.is_empty() {
             continue;
         }
-        let dict = format!("<< {target} >>");
         if event.eq_ignore_ascii_case("A") || event.eq_ignore_ascii_case("CLICK") {
             if main_action.is_none() {
                 main_action = Some(dict);
@@ -4341,15 +4340,61 @@ fn known_annotation_key(name: &str) -> bool {
     )
 }
 
-fn annotation_action_target(target: &LinkTarget, page_ids: &[u32]) -> Option<String> {
+fn annotation_action_dict(action: &AnnotationAction, page_ids: &[u32]) -> Option<String> {
+    let mut body = String::new();
+    let target = action.target.as_ref();
+    let mut target_key = None;
     match target {
-        LinkTarget::Uri(uri) => Some(format!("/S /URI /URI {}", pdf_uri_string(uri))),
-        LinkTarget::Page(index) => {
-            let page_id = page_ids.get(*index)?;
-            Some(format!("/S /GoTo /D [{page_id} 0 R /Fit]"))
+        Some(LinkTarget::Uri(uri)) => {
+            body.push_str(&format!("/S /URI /URI {}", pdf_uri_string(uri)));
+            target_key = Some("URI");
         }
-        LinkTarget::Anchor(_) => None,
-        _ => None,
+        Some(LinkTarget::Page(index)) => {
+            let page_id = page_ids.get(*index)?;
+            body.push_str(&format!("/S /GoTo /D [{page_id} 0 R /Fit]"));
+            target_key = Some("D");
+        }
+        Some(_) => {}
+        None => {}
+    }
+    if target_key.is_none() {
+        let kind = action.kind.trim();
+        if kind.is_empty() {
+            return None;
+        }
+        body.push_str(&format!("/S {}", pdf_name(kind)));
+    }
+    for (key, value) in &action.parameters {
+        let key = key.trim();
+        if key.is_empty() || key == "S" || target_key == Some(key) {
+            continue;
+        }
+        body.push_str(&format!(
+            " {} {}",
+            pdf_name(key),
+            annotation_action_value_string(value)
+        ));
+    }
+    Some(format!("<< {body} >>"))
+}
+
+fn annotation_action_value_string(value: &AnnotationActionValue) -> String {
+    match value {
+        AnnotationActionValue::Text(text) => pdf_text_string(text),
+        AnnotationActionValue::Name(name) => pdf_name(name.trim()),
+        AnnotationActionValue::Number(text) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(number)
+            .unwrap_or_else(|| pdf_text_string(text)),
+        AnnotationActionValue::Boolean(value) => {
+            if *value {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            }
+        }
     }
 }
 

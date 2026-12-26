@@ -185,17 +185,23 @@ pub(crate) fn map_action(
         ActionEvent::Other(event) if event.eq_ignore_ascii_case("click") => "A".to_owned(),
         ActionEvent::Other(event) => event.clone(),
     };
-    let target = match &action.kind {
+    let (kind, target) = match &action.kind {
         ActionKind::Goto(goto) => match &goto.kind {
-            GotoKind::Dest(destination) => {
-                LinkTarget::Page(page_index(destination.page_id.to_string().as_str())?)
-            }
+            GotoKind::Dest(destination) => (
+                "Goto",
+                LinkTarget::Page(page_index(destination.page_id.to_string().as_str())?),
+            ),
             GotoKind::Bookmark(_) => return None,
         },
-        ActionKind::Uri(uri) => LinkTarget::Uri(uri.uri.clone()),
+        ActionKind::Uri(uri) => ("Uri", LinkTarget::Uri(uri.uri.clone())),
         _ => return None,
     };
-    Some(AnnotationAction { event, target })
+    Some(AnnotationAction {
+        event,
+        kind: kind.to_owned(),
+        target: Some(target),
+        parameters: Vec::new(),
+    })
 }
 
 fn appearance_rect(annot: &Annot) -> Rect {

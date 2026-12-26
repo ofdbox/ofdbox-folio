@@ -109,11 +109,15 @@ fn reads_annotation_metadata_into_document_info() {
         vec![
             AnnotationAction {
                 event: "A".to_owned(),
-                target: LinkTarget::Uri("https://example.test".to_owned()),
+                kind: "Uri".to_owned(),
+                target: Some(LinkTarget::Uri("https://example.test".to_owned())),
+                parameters: Vec::new(),
             },
             AnnotationAction {
                 event: "DO".to_owned(),
-                target: LinkTarget::Page(0),
+                kind: "Goto".to_owned(),
+                target: Some(LinkTarget::Page(0)),
+                parameters: Vec::new(),
             },
         ]
     );

@@ -575,6 +575,9 @@ fn build_annotation(
         ));
     let mut objects =
         annotation_appearance_objects(state, &annotation.appearance, rect.width, rect.height, base);
+    if !annotation.info.actions.is_empty() && objects.is_empty() {
+        objects.push(action_carrier_object(state));
+    }
     if let Some(actions) = ofd_actions(&annotation.info.actions, page_ids)
         && let Some(unit) = first_graphic_unit_mut(&mut objects)
     {
@@ -611,6 +614,25 @@ fn build_annotation(
     }
 }
 
+fn action_carrier_object(state: &mut State) -> GraphicObject {
+    let id = state.alloc();
+    GraphicObject::Path(PathObject {
+        id: StId::new(id),
+        content: PathContent {
+            graphic: GraphicUnit {
+                boundary: StBox::new(0.0, 0.0, 0.0, 0.0),
+                ..GraphicUnit::default()
+            },
+            stroke_color: None,
+            fill_color: None,
+            abbreviated_data: String::new(),
+            stroke: false,
+            fill: false,
+            rule: PathRule::NonZero,
+        },
+    })
+}
+
 fn first_graphic_unit_mut(objects: &mut [GraphicObject]) -> Option<&mut GraphicUnit> {
     for object in objects {
         match object {
@@ -631,7 +653,10 @@ fn first_graphic_unit_mut(objects: &mut [GraphicObject]) -> Option<&mut GraphicU
 fn ofd_actions(actions: &[AnnotationAction], page_ids: &[u32]) -> Option<Actions> {
     let mut mapped = Vec::new();
     for action in actions {
-        let kind = match &action.target {
+        let Some(target) = action.target.as_ref() else {
+            continue;
+        };
+        let kind = match target {
             LinkTarget::Page(index) => {
                 let page_id = *page_ids.get(*index)?;
                 ActionKind::Goto(Goto {
@@ -2563,11 +2588,15 @@ mod tests {
                     actions: vec![
                         AnnotationAction {
                             event: "A".to_owned(),
-                            target: LinkTarget::Uri("https://example.test".to_owned()),
+                            kind: "Uri".to_owned(),
+                            target: Some(LinkTarget::Uri("https://example.test".to_owned())),
+                            parameters: Vec::new(),
                         },
                         AnnotationAction {
                             event: "DO".to_owned(),
-                            target: LinkTarget::Page(0),
+                            kind: "Goto".to_owned(),
+                            target: Some(LinkTarget::Page(0)),
+                            parameters: Vec::new(),
                         },
                     ],
                     ..AnnotationInfo::default()
@@ -2626,11 +2655,15 @@ mod tests {
             vec![
                 AnnotationAction {
                     event: "A".to_owned(),
-                    target: LinkTarget::Uri("https://example.test".to_owned()),
+                    kind: "Uri".to_owned(),
+                    target: Some(LinkTarget::Uri("https://example.test".to_owned())),
+                    parameters: Vec::new(),
                 },
                 AnnotationAction {
                     event: "DO".to_owned(),
-                    target: LinkTarget::Page(0),
+                    kind: "Goto".to_owned(),
+                    target: Some(LinkTarget::Page(0)),
+                    parameters: Vec::new(),
                 },
             ]
         );
@@ -2695,6 +2728,54 @@ mod tests {
             })
             .expect("annotation element");
         assert!(annotation.appearance.children.is_empty());
+    }
+
+    #[test]
+    fn writes_and_reads_action_only_annotation() {
+        let mut page = sample_page();
+        page.content
+            .root
+            .children
+            .push(Element::Annotation(AnnotationElement {
+                info: AnnotationInfo {
+                    name: Some("8".to_owned()),
+                    page: Some(0),
+                    subtype: "Link".to_owned(),
+                    rect: Rect::new(50.0, 60.0, 10.0, 5.0),
+                    actions: vec![AnnotationAction {
+                        event: "A".to_owned(),
+                        kind: "Uri".to_owned(),
+                        target: Some(LinkTarget::Uri("https://example.test".to_owned())),
+                        parameters: Vec::new(),
+                    }],
+                    ..AnnotationInfo::default()
+                },
+                appearance: Group::default(),
+                parameters: Vec::new(),
+            }));
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        let bytes = write_fixed(&document, &OfdWriteOptions::default()).expect("write");
+        let mut reader =
+            OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("open annotations");
+        assert_eq!(reader.info().annotations.len(), 1);
+        assert_eq!(reader.info().annotations[0].actions.len(), 1);
+        assert_eq!(
+            reader.info().annotations[0].actions[0].target,
+            Some(LinkTarget::Uri("https://example.test".to_owned()))
+        );
+        let page = reader.load_page(0).expect("load page");
+        let annotation = page
+            .content
+            .root
+            .children
+            .iter()
+            .find_map(|element| match element {
+                Element::Annotation(annotation) => Some(annotation),
+                _ => None,
+            })
+            .expect("annotation element");
+        assert_eq!(annotation.info.actions.len(), 1);
     }
 
     #[test]

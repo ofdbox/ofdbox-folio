@@ -44,7 +44,8 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
 - OFD annotations round-trip metadata, parameters and local appearance as `Element::Annotation`;
   `DocumentInfo.annotations` exposes the same metadata including parameters. URI/Goto
   actions on annotation appearance objects are retained as `AnnotationInfo.actions` and
-  written back to the first appearance object; other action kinds, forms and signature
+  written back to the first appearance object; an action-bearing annotation without an
+  appearance gets a zero-size carrier path, and other action kinds, forms and signature
   writeback are not preserved. Signature metadata is read
   from the package, but rewriting an OFD package invalidates its signatures, so the
   writer does not emit signatures.
