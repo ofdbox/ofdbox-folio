@@ -48,6 +48,9 @@ All notable changes to this workspace are recorded here. The format follows
   layered after fills. The stroke style is converted from document units into
   glyph units before rasterization, so synthetic bold encoded as a thin text
   stroke renders on this backend as well.
+- **tiny-skia rendering**: drop shadows now use a separable Gaussian blur
+  with the same radius and sampling step as the GPU compositor instead of the
+  previous 3x3 sampled spread.
 
 ### Fixed
 

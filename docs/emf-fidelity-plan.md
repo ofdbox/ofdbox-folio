@@ -319,9 +319,9 @@ Do not prioritize these ahead of P0 or P1:
   the table flags; unknown styles with header/banding flags now use the same
   theme-accent approximation instead of a plain grid, with other style
   definitions still approximated);
-- tiny-skia outer-shadow support (path, stroke, text and image shadows now
-  render in the tiny-skia backend; blur is approximated with a 3x3 weighted
-  spread rather than the CPU backend's Gaussian layer filter);
+- tiny-skia outer-shadow support (path, stroke, text and image shadows render in
+  the tiny-skia backend with a separable Gaussian blur matching the GPU radius
+  and sampling step);
 - GPU/CPU visual parity, now covered by GPU compositing and regression tests for
   shadows, blend modes, isolated layers, soft masks, knockout groups, tiling and
   nested clips;

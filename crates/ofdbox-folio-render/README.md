@@ -56,7 +56,9 @@ The CPU renderer is built on `vello_cpu` and consumes Fixed IR only; it is unawa
 The optional `tiny-skia` feature provides `TinySkiaRenderer`, an alternative
 software renderer built on `tiny-skia`. It supports solid and gradient path
 fills/strokes, glyph outlines, RGBA images with masks, clip paths and group
-opacity, and exposes the same page/tile rendering API as `CpuRenderer`.
+opacity, and exposes the same page/tile rendering API as `CpuRenderer`. Drop
+shadows use a separable Gaussian blur with the same radius and sampling step as
+the GPU compositor.
 
 Enable it with:
 

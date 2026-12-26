@@ -454,20 +454,17 @@ impl TinySkiaRenderer {
                         .and_then(|frame| frame.as_mut())
                         .expect("current frame");
                     if let Some(shadow) = shadow {
-                        for (dx, dy, factor) in shadow_samples(shadow) {
-                            let element = PathElement {
-                                path: Arc::clone(path),
-                                transform: Matrix::translate(
-                                    shadow.offset.0 + dx,
-                                    shadow.offset.1 + dy,
-                                )
+                        let element = PathElement {
+                            path: Arc::clone(path),
+                            transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                 .then((*transform).then(device)),
-                                fill: Some(Paint::Color(shadow_color(shadow.color, factor))),
-                                stroke: None,
-                                rule: *rule,
-                            };
-                            self.draw_path(frame, &element, Matrix::IDENTITY, None);
-                        }
+                            fill: Some(Paint::Color(shadow.color)),
+                            stroke: None,
+                            rule: *rule,
+                        };
+                        self.draw_blurred_shadow(frame, shadow, device, None, |renderer, layer| {
+                            renderer.draw_path(layer, &element, Matrix::IDENTITY, None);
+                        });
                     }
                     let element = PathElement {
                         path: Arc::clone(path),
@@ -490,23 +487,20 @@ impl TinySkiaRenderer {
                         .and_then(|frame| frame.as_mut())
                         .expect("current frame");
                     if let Some(shadow) = shadow {
-                        for (dx, dy, factor) in shadow_samples(shadow) {
-                            let element = PathElement {
-                                path: Arc::clone(path),
-                                transform: Matrix::translate(
-                                    shadow.offset.0 + dx,
-                                    shadow.offset.1 + dy,
-                                )
+                        let element = PathElement {
+                            path: Arc::clone(path),
+                            transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                 .then((*transform).then(device)),
-                                fill: None,
-                                stroke: Some(StrokePaint {
-                                    paint: Paint::Color(shadow_color(shadow.color, factor)),
-                                    style: stroke.style.clone(),
-                                }),
-                                rule: FillRule::NonZero,
-                            };
-                            self.draw_path(frame, &element, Matrix::IDENTITY, None);
-                        }
+                            fill: None,
+                            stroke: Some(StrokePaint {
+                                paint: Paint::Color(shadow.color),
+                                style: stroke.style.clone(),
+                            }),
+                            rule: FillRule::NonZero,
+                        };
+                        self.draw_blurred_shadow(frame, shadow, device, None, |renderer, layer| {
+                            renderer.draw_path(layer, &element, Matrix::IDENTITY, None);
+                        });
                     }
                     let element = PathElement {
                         path: Arc::clone(path),
@@ -531,6 +525,9 @@ impl TinySkiaRenderer {
                         transform: (*transform).then(device),
                         alpha: *alpha,
                     };
+                    let shadow_sigma = shadow
+                        .as_ref()
+                        .map_or(0.0, |shadow| shadow_blur_sigma(shadow, device));
                     self.draw_image(
                         frames
                             .last_mut()
@@ -540,6 +537,7 @@ impl TinySkiaRenderer {
                         Matrix::IDENTITY,
                         None,
                         shadow.as_ref(),
+                        shadow_sigma,
                     );
                 }
                 PreparedCommand::DrawText {
@@ -557,21 +555,18 @@ impl TinySkiaRenderer {
                         .and_then(|frame| frame.as_mut())
                         .expect("current frame");
                     if let Some(shadow) = shadow {
-                        for (dx, dy, factor) in shadow_samples(shadow) {
-                            let element = TextElement {
-                                font: Arc::clone(font),
-                                font_size: *font_size,
-                                transform: Matrix::translate(
-                                    shadow.offset.0 + dx,
-                                    shadow.offset.1 + dy,
-                                )
+                        let element = TextElement {
+                            font: Arc::clone(font),
+                            font_size: *font_size,
+                            transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                 .then((*transform).then(device)),
-                                run: Arc::clone(run),
-                                fill: Some(Paint::Color(shadow_color(shadow.color, factor))),
-                                stroke: None,
-                            };
-                            self.draw_text(frame, &element, Matrix::IDENTITY, None);
-                        }
+                            run: Arc::clone(run),
+                            fill: Some(Paint::Color(shadow.color)),
+                            stroke: None,
+                        };
+                        self.draw_blurred_shadow(frame, shadow, device, None, |renderer, layer| {
+                            renderer.draw_text(layer, &element, Matrix::IDENTITY, None);
+                        });
                     }
                     let element = TextElement {
                         font: Arc::clone(font),
@@ -602,29 +597,18 @@ impl TinySkiaRenderer {
         if shadow.color.a > 0 {
             let shadow_device = Matrix::translate(shadow.offset.0, shadow.offset.1).then(device);
             let content = self.render_commands_target(children, shadow_device, width, height)?;
-            let silhouette =
+            let mut silhouette =
                 shadow_target_pixmap(&content, shadow.color).ok_or(RenderError::InvalidPage)?;
+            blur_shadow_pixmap(&mut silhouette, shadow_blur_sigma(shadow, device));
             if let Some(frame) = frames.last_mut().and_then(|frame| frame.as_mut()) {
-                let samples = shadow_samples(&ShadowPaint {
-                    offset: (0.0, 0.0),
-                    ..*shadow
-                });
-                let origin = device.transform_point(Point::new(0.0, 0.0));
-                for (dx, dy, factor) in samples {
-                    let shifted = device.transform_point(Point::new(dx, dy));
-                    let transform = Matrix::translate(shifted.x - origin.x, shifted.y - origin.y);
-                    frame.draw_pixmap(
-                        0,
-                        0,
-                        silhouette.as_ref(),
-                        &PixmapPaint {
-                            opacity: factor,
-                            ..PixmapPaint::default()
-                        },
-                        to_skia_transform(transform),
-                        None,
-                    );
-                }
+                frame.draw_pixmap(
+                    0,
+                    0,
+                    silhouette.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
             }
         }
         self.draw_commands_into_frames(children, device, frames, layers, width, height, None)
@@ -907,6 +891,31 @@ impl TinySkiaRenderer {
         }
     }
 
+    fn draw_blurred_shadow<F>(
+        &mut self,
+        frame: &mut Pixmap,
+        shadow: &ShadowPaint,
+        device: Matrix,
+        mask: Option<&Mask>,
+        draw: F,
+    ) where
+        F: FnOnce(&mut Self, &mut Pixmap),
+    {
+        let Some(mut layer) = Pixmap::new(frame.width(), frame.height()) else {
+            return;
+        };
+        draw(self, &mut layer);
+        blur_shadow_pixmap(&mut layer, shadow_blur_sigma(shadow, device));
+        frame.draw_pixmap(
+            0,
+            0,
+            layer.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            mask,
+        );
+    }
+
     fn draw_image(
         &mut self,
         pixmap: &mut Pixmap,
@@ -914,6 +923,7 @@ impl TinySkiaRenderer {
         parent: Matrix,
         mask: Option<&Mask>,
         shadow: Option<&ShadowPaint>,
+        shadow_sigma: f64,
     ) {
         let tier = Self::image_tier(element, element.transform.then(parent));
         let Some(image) = self.image(&element.image, tier) else {
@@ -937,22 +947,32 @@ impl TinySkiaRenderer {
         .then(element.transform)
         .then(parent);
         if let Some(shadow) = shadow {
+            let Some(mut layer) = Pixmap::new(pixmap.width(), pixmap.height()) else {
+                return;
+            };
             let silhouette = shadow_silhouette(image.as_ref(), shadow.color);
-            for (dx, dy, factor) in shadow_samples(shadow) {
-                let shadow_transform =
-                    Matrix::translate(shadow.offset.0 + dx, shadow.offset.1 + dy).then(transform);
-                pixmap.draw_pixmap(
-                    0,
-                    0,
-                    silhouette.as_ref(),
-                    &PixmapPaint {
-                        opacity: (element.alpha * factor).clamp(0.0, 1.0),
-                        ..PixmapPaint::default()
-                    },
-                    to_skia_transform(shadow_transform),
-                    mask,
-                );
-            }
+            let shadow_transform =
+                Matrix::translate(shadow.offset.0, shadow.offset.1).then(transform);
+            layer.draw_pixmap(
+                0,
+                0,
+                silhouette.as_ref(),
+                &PixmapPaint {
+                    opacity: element.alpha.clamp(0.0, 1.0),
+                    ..PixmapPaint::default()
+                },
+                to_skia_transform(shadow_transform),
+                None,
+            );
+            blur_shadow_pixmap(&mut layer, shadow_sigma);
+            pixmap.draw_pixmap(
+                0,
+                0,
+                layer.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                mask,
+            );
         }
         pixmap.draw_pixmap(
             0,
@@ -1264,29 +1284,110 @@ impl ttf_parser::OutlineBuilder for GlyphBuilder {
     }
 }
 
-/// Draw samples for one shadow. An unblurred shadow is a single copy; a
-/// blurred shadow is approximated by a 3x3 alpha-weighted spread.
-fn shadow_samples(shadow: &ShadowPaint) -> Vec<(f64, f64, f32)> {
-    if shadow.blur <= 0.01 {
-        return vec![(0.0, 0.0, 1.0)];
+/// Converts a shadow blur from page millimetres into device pixels.
+fn shadow_blur_sigma(shadow: &ShadowPaint, device: Matrix) -> f64 {
+    let scale = device.a.abs().max(device.d.abs());
+    if shadow.blur.is_finite() && shadow.blur > 0.0 && scale.is_finite() && scale > 0.0 {
+        shadow.blur * scale
+    } else {
+        0.0
     }
-    let step = shadow.blur * 0.75;
-    let mut samples = Vec::with_capacity(9);
-    for y in -1..=1 {
-        for x in -1..=1 {
-            samples.push((f64::from(x) * step, f64::from(y) * step, 1.0 / 9.0));
-        }
-    }
-    samples
 }
 
-fn shadow_color(color: Rgba, factor: f32) -> Rgba {
-    Rgba::new(
-        color.r,
-        color.g,
-        color.b,
-        (f32::from(color.a) * factor).round().clamp(0.0, 255.0) as u8,
-    )
+/// Separable Gaussian blur matching the GPU shadow blur parameters.
+///
+/// The kernel radius is `3 * sigma`, sampled in at most 129 taps with the same
+/// step rule as the compositor; samples outside the target contribute zero
+/// coverage.
+fn blur_shadow_pixmap(pixmap: &mut Pixmap, sigma: f64) {
+    if !(sigma.is_finite() && sigma > 0.0) {
+        return;
+    }
+    let sigma = sigma.max(0.0001);
+    let width = pixmap.width() as usize;
+    let height = pixmap.height() as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let radius = ((sigma * 3.0).ceil() as i64).clamp(1, 1_048_576);
+    let step = ((radius + 63) / 64).max(1);
+    let mut source = vec![[0.0_f32; 4]; width * height];
+    for (pixel, source_pixel) in pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(source.iter_mut())
+    {
+        *source_pixel = [
+            f32::from(pixel[0]),
+            f32::from(pixel[1]),
+            f32::from(pixel[2]),
+            f32::from(pixel[3]),
+        ];
+    }
+    let mut horizontal = vec![[0.0_f32; 4]; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0_f64; 4];
+            let mut total = 0.0_f64;
+            let mut offset = -radius;
+            while offset <= radius {
+                let sample = offset as f64;
+                let weight = (-0.5 * sample * sample / (sigma * sigma)).exp();
+                total += weight;
+                let sample_x = x as i64 + offset;
+                if sample_x >= 0 && (sample_x as usize) < width {
+                    let source_pixel = source[y * width + sample_x as usize];
+                    for channel in 0..4 {
+                        sum[channel] += f64::from(source_pixel[channel]) * weight;
+                    }
+                }
+                offset += step;
+            }
+            let inverse = 1.0 / total.max(0.000001);
+            let target = &mut horizontal[y * width + x];
+            for channel in 0..4 {
+                target[channel] = (sum[channel] * inverse) as f32;
+            }
+        }
+    }
+    let mut output = source;
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0_f64; 4];
+            let mut total = 0.0_f64;
+            let mut offset = -radius;
+            while offset <= radius {
+                let sample = offset as f64;
+                let weight = (-0.5 * sample * sample / (sigma * sigma)).exp();
+                total += weight;
+                let sample_y = y as i64 + offset;
+                if sample_y >= 0 && (sample_y as usize) < height {
+                    let source_pixel = horizontal[sample_y as usize * width + x];
+                    for channel in 0..4 {
+                        sum[channel] += f64::from(source_pixel[channel]) * weight;
+                    }
+                }
+                offset += step;
+            }
+            let inverse = 1.0 / total.max(0.000001);
+            for channel in 0..4 {
+                output[y * width + x][channel] = (sum[channel] * inverse) as f32;
+            }
+        }
+    }
+    for (pixel, source_pixel) in pixmap
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(output)
+    {
+        for channel in 0..4 {
+            pixel[channel] = source_pixel[channel].round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 /// The premultiplied shadow silhouette of an offscreen group render.
@@ -1416,6 +1517,32 @@ mod tests {
         assert!(
             overlap[0].abs_diff(single[0]) <= 4,
             "overlapping children must cast one silhouette, single={single:?} overlap={overlap:?}"
+        );
+    }
+
+    #[test]
+    fn blurred_group_shadow_extends_beyond_three_by_three_spread() {
+        let shadowed = Element::Group(Group {
+            shadow: Some(ofdbox_folio_ir::Shadow {
+                color: Rgba::new(0, 0, 0, 255),
+                offset: (0.0, 0.0),
+                blur: 1.0,
+            }),
+            children: vec![rect_element(5.0, 5.0, 10.0, 10.0)],
+            ..Group::default()
+        });
+        let scene = scene(vec![shadowed]);
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = TinySkiaRenderer::with_defaults();
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let x = ((16.0_f64 / 25.4 * 96.0) as usize).min(width - 1);
+        let y = ((10.0_f64 / 25.4 * 96.0) as usize).min(usize::from(target.height()) - 1);
+        let index = (y * width + x) * 4;
+        let shadowed_pixel = target.data()[index];
+        assert!(
+            shadowed_pixel < 250,
+            "real blur should reach one blur radius outside the edge, got {shadowed_pixel}"
         );
     }
 
