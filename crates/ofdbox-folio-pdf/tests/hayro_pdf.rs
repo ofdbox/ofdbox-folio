@@ -6,9 +6,9 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    BlendMode, DateTime, DiagnosticCode, DocumentSource, Element, FixedDocument, ImageElement,
-    LineCap, LineJoin, LinkTarget, Matrix, MeshFill, NativeFill, Paint, PathElement, Point, Rect,
-    Rgba, TextElement, TilingElement,
+    BlendMode, ColorSource, DateTime, DiagnosticCode, DocumentSource, Element, FixedDocument,
+    ImageElement, LineCap, LineJoin, LinkTarget, Matrix, MeshFill, NativeFill, Paint, PathElement,
+    Point, Rect, Rgba, TextElement, TilingElement,
 };
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
 use ofdbox_folio_pdf::{PdfError, PdfOptions, write_fixed};
@@ -5673,6 +5673,62 @@ fn expands_tiling_patterns_only_for_painted_region() {
         (bounds.width - 2.0 * PT_TO_MM).abs() < 1.0e-4
             && (bounds.height - 2.0 * PT_TO_MM).abs() < 1.0e-4,
         "pattern expansion should follow the painted bounds: {bounds:?}"
+    );
+}
+
+#[test]
+fn preserves_device_cmyk_color_sources() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"0.2 0.4 0.6 0.1 k 0 0 20 20 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("path");
+    assert_eq!(
+        path.fill.as_ref().map(|paint| match paint {
+            Paint::Color(color) => color.color_source(),
+            _ => None,
+        }),
+        Some(Some(ColorSource::Cmyk([
+            0.2_f32, 0.4_f32, 0.6_f32, 0.1_f32
+        ])))
+    );
+    let mut fixed = FixedDocument::default();
+    fixed.pages.push(page);
+    let written = write_fixed(&fixed, &PdfOptions::default()).expect("write");
+    let mut reopened = HayroPdfDocument::open_bytes(written).expect("reopen");
+    let page = reopened.load_page(0).expect("page");
+    let path = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .expect("written path");
+    assert_eq!(
+        path.fill.as_ref().map(|paint| match paint {
+            Paint::Color(color) => color.color_source(),
+            _ => None,
+        }),
+        Some(Some(ColorSource::Cmyk([
+            0.2_f32, 0.4_f32, 0.6_f32, 0.1_f32
+        ])))
     );
 }
 

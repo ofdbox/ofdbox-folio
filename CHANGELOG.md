@@ -92,6 +92,10 @@ All notable changes to this workspace are recorded here. The format follows
   The PDF writer creates `/AcroForm` field and widget objects from that metadata
   with `/NeedAppearances true`, skips native Widget annotations when form
   metadata is supplied, and does not generate appearance streams.
+- **Device color sources**: `Rgba` can retain an original DeviceGray, DeviceRGB
+  or DeviceCMYK source. The PDF reader attaches it to solid path/text paints and
+  the PDF writer emits `g`/`rg`/`k` operators again; per-paint ICC/spot and
+  gradient/mesh/annotation color spaces still normalize to sRGB.
 - **PDF output intents**: `DocumentInfo.output_intents` and
   `FixedDocument.output_intents` preserve `/OutputIntents` dictionaries and
   destination ICC profiles, with a `DocumentSource::import_output_intents`
