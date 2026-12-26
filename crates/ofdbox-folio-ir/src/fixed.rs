@@ -18,8 +18,8 @@ use crate::meta::{Metadata, Report};
 use crate::paint::{BlendMode, FillRule, Paint, Rgba, Shadow, StrokePaint};
 use crate::path::Path;
 use crate::source::{
-    AnnotationInfo, DocumentInfo, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
-    OptionalContentProperties, OutputIntentInfo,
+    AcroFormInfo, AnnotationInfo, DocumentInfo, FormFieldInfo, OptionalContentConfigurationInfo,
+    OptionalContentGroupInfo, OptionalContentProperties, OutputIntentInfo,
 };
 use crate::text::{GlyphRun, TextLayer};
 
@@ -48,6 +48,10 @@ pub struct FixedDocument {
     pub optional_content_properties: OptionalContentProperties,
     /// PDF output intent metadata and destination ICC profiles.
     pub output_intents: Vec<OutputIntentInfo>,
+    /// PDF AcroForm field metadata, including widget placement.
+    pub form_fields: Vec<FormFieldInfo>,
+    /// PDF AcroForm document-level flags.
+    pub acroform: AcroFormInfo,
     /// Engine version and font fingerprints.
     pub engine: EngineInfo,
 }
@@ -66,6 +70,8 @@ impl Default for FixedDocument {
             optional_content_configurations: Vec::new(),
             optional_content_properties: OptionalContentProperties::default(),
             output_intents: Vec::new(),
+            form_fields: Vec::new(),
+            acroform: AcroFormInfo::default(),
             engine: EngineInfo::default(),
         }
     }
@@ -86,6 +92,12 @@ impl FixedDocument {
     /// Copies PDF output intent metadata from document-level information.
     pub fn import_output_intents(&mut self, info: &DocumentInfo) {
         self.output_intents = info.output_intents.clone();
+    }
+
+    /// Copies PDF AcroForm field metadata from document-level information.
+    pub fn import_form_metadata(&mut self, info: &DocumentInfo) {
+        self.form_fields = info.form_fields.clone();
+        self.acroform = info.acroform.clone();
     }
 }
 

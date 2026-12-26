@@ -6,13 +6,14 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Attachment,
     AttachmentId, AttachmentInfo, BlendMode, Clip, DateTime, DocumentSource, Element, FillRule,
-    FixedDocument, GradientExtend, GradientStop, Group, ImageAsset, ImageEffect, ImageElement,
-    ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata,
-    NativeFill, OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue,
-    OutputIntentInfo, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point,
-    RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask,
-    SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder, TilingElement,
+    FixedDocument, FormFieldInfo, FormFieldWidgetInfo, GradientExtend, GradientStop, Group,
+    ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea, LinkTarget,
+    Matrix, MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentConfigurationInfo,
+    OptionalContentElement, OptionalContentGroupInfo, OptionalContentProperties,
+    OptionalContentUsageInfo, OptionalContentUsageValue, OutputIntentInfo, Page, PageInfo, Paint,
+    Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect,
+    ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer,
+    TemplateZOrder, TilingElement,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -2939,6 +2940,65 @@ fn writes_output_intents() {
         Some("FOGRA39")
     );
     assert_eq!(intents[0].profile.as_deref(), Some(profile.as_slice()));
+}
+
+#[test]
+fn writes_acroform_fields_from_metadata() {
+    let mut document = fixed(scene());
+    document.acroform.need_appearances = true;
+    document.form_fields.push(FormFieldInfo {
+        name: "name".to_owned(),
+        kind: Some("Tx".to_owned()),
+        value: Some("Alice".to_owned()),
+        flags: 4096,
+        tooltip: Some("Your name".to_owned()),
+        mapping_name: Some("display_name".to_owned()),
+        default_value: Some("Bob".to_owned()),
+        default_appearance: Some("/Helv 12 Tf 0 g".to_owned()),
+        quadding: Some(1),
+        max_length: Some(20),
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(10.0, 10.0, 50.0, 12.0),
+            rotation: 0,
+            background_color: Some(Rgba::from_rgb(255, 255, 0)),
+            border_color: Some(Rgba::from_rgb(0, 0, 0)),
+            caption: Some("Name".to_owned()),
+            flags: Some(4),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/AcroForm "), "{text}");
+    assert!(text.contains("/Fields ["), "{text}");
+    assert!(text.contains("/NeedAppearances true"), "{text}");
+    assert!(text.contains("/FT /Tx"), "{text}");
+    assert!(text.contains("/T (name)"), "{text}");
+    assert!(text.contains("/V (Alice)"), "{text}");
+    assert!(text.contains("/DV (Bob)"), "{text}");
+    assert!(text.contains("/TU (Your name)"), "{text}");
+    assert!(text.contains("/TM (display_name)"), "{text}");
+    assert!(text.contains("/DA (/Helv 12 Tf 0 g)"), "{text}");
+    assert!(text.contains("/Q 1"), "{text}");
+    assert!(text.contains("/MaxLen 20"), "{text}");
+    assert!(text.contains("/Kids ["), "{text}");
+    assert!(text.contains("/Subtype /Widget"), "{text}");
+    assert!(text.contains("/Parent "), "{text}");
+    assert!(text.contains("/MK <<"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let reader = open_reader(pdf, None).expect("open");
+        let fields = &reader.info().form_fields;
+        assert_eq!(fields.len(), 1, "fields: {fields:?}");
+        assert_eq!(fields[0].name, "name");
+        assert_eq!(fields[0].kind.as_deref(), Some("Tx"));
+        assert_eq!(fields[0].value.as_deref(), Some("Alice"));
+        assert_eq!(fields[0].widgets.len(), 1);
+        assert_eq!(fields[0].widgets[0].page, Some(0));
+    }
 }
 
 #[test]
