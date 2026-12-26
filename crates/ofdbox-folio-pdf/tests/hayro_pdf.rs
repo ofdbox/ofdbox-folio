@@ -2364,8 +2364,8 @@ fn samples_type5_lattice_mesh_shadings() {
 
 #[test]
 fn retains_large_lattice_mesh_shadings() {
-    let rows = 66usize;
-    let columns = 66usize;
+    let rows = 183usize;
+    let columns = 183usize;
     let mut data = Vec::with_capacity(rows * columns * 5);
     for row in 0..rows {
         for column in 0..columns {
@@ -2416,7 +2416,7 @@ fn retains_large_lattice_mesh_shadings() {
         .find_map(find_native_mesh)
         .expect("large lattice mesh should retain native triangles");
     let expected_triangles = 2 * (rows - 1) * (columns - 1);
-    assert!(expected_triangles > 8192);
+    assert!(expected_triangles > 65_536, "{expected_triangles}");
     assert_eq!(mesh.points.len(), expected_triangles * 3);
     assert_eq!(
         mesh.triangles.as_ref().map(Vec::len),

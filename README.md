@@ -122,7 +122,7 @@ Known limits:
   page-relative patterns with a recorded origin offset)
   also convert natively, and `NativeFill::Mesh` fills (including explicit triangle lists) are
   written as native Type 4 shadings, with varying vertex alpha encoded by a DeviceGray soft mask.
-  Direct PDF mesh shadings retain up to 65536 triangles (the shading extraction cap) as
+  Direct PDF mesh shadings retain up to 1,048,576 triangles (the shading extraction cap) as
   `NativeFill::Mesh` with sampled rendering children for native writeback; meshes above the cap
   and Type 1 function shadings remain sampled, while
   unclipped tiling groups and page-relative patterns without an origin offset remain approximate.
