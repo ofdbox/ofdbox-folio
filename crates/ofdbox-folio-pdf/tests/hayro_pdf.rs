@@ -6834,6 +6834,37 @@ fn renders_committed_soft_mask_fixture() {
 }
 
 #[test]
+fn reads_third_party_soft_mask_fixture() {
+    fn count_masks(group: &ofdbox_folio_ir::Group) -> usize {
+        let own = usize::from(group.mask.is_some());
+        own + group
+            .children
+            .iter()
+            .map(|element| match element {
+                Element::Group(group) => count_masks(group),
+                Element::OptionalContent(optional) => optional
+                    .children
+                    .iter()
+                    .map(|element| match element {
+                        Element::Group(group) => count_masks(group),
+                        _ => 0,
+                    })
+                    .sum(),
+                _ => 0,
+            })
+            .sum::<usize>()
+    }
+    let bytes = include_bytes!("fixtures/third-party-soft-mask.pdf").to_vec();
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open third-party soft mask");
+    assert_eq!(reader.info().page_count, 2);
+    let mut masks = 0;
+    for index in 0..reader.info().page_count {
+        masks += count_masks(&reader.load_page(index).expect("load page").content.root);
+    }
+    assert!(masks > 0, "third-party fixture should retain soft masks");
+}
+
+#[test]
 fn applies_alpha_soft_masks_to_painted_content() {
     let inside = render_soft_mask_pixel("Alpha", b"0 0 30 60 re f", 15, 15);
     assert!(
