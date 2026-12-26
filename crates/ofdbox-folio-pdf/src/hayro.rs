@@ -3877,6 +3877,7 @@ fn shading_type1_dict(
     shading: &Dict<'_>,
     next_asset_id: &Cell<u64>,
     output_intent: Option<&ColorSpace>,
+    keep_native_mesh: bool,
 ) -> Option<RasterShading> {
     let kind = shading
         .get::<Object<'_>>(b"ShadingType")
@@ -3909,10 +3910,7 @@ fn shading_type1_dict(
             let x = domain[0] + (f64::from(px) + 0.5) / f64::from(width) * (domain[1] - domain[0]);
             let y = domain[3] - (f64::from(py) + 0.5) / f64::from(height) * (domain[3] - domain[2]);
             let values = sample_function_2d(&function, x, y)?;
-            let color = space
-                .as_ref()
-                .and_then(|space| rgba_for_space(space, &values))
-                .or_else(|| rgba_from_components(&values))?;
+            let color = color_for_shading_values(&values, space.as_ref())?;
             rgba.extend_from_slice(&[color.r, color.g, color.b, 255]);
         }
     }
@@ -3923,6 +3921,9 @@ fn shading_type1_dict(
         ImageAsset::new(ImageFormat::Png, Arc::from(png), width, height).with_id(AssetId::new(id)),
     );
     let matrix = matrix_from_dict(shading, b"Matrix");
+    let mesh = keep_native_mesh
+        .then(|| shading_type1_mesh(&domain, matrix, &function, space.as_ref()))
+        .flatten();
     let local = Matrix::new(
         (domain[1] - domain[0]) / f64::from(width),
         0.0,
@@ -3935,7 +3936,58 @@ fn shading_type1_dict(
         image,
         rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
         transform: local.then(matrix),
-        mesh: None,
+        mesh,
+    })
+}
+
+fn color_for_shading_values(values: &[f64], space: Option<&ColorSpace>) -> Option<Rgba> {
+    space
+        .and_then(|space| rgba_for_space(space, values))
+        .or_else(|| rgba_from_components(values))
+}
+
+/// Triangularizes a type 1 function shading over its domain at the sampling grid.
+fn shading_type1_mesh(
+    domain: &[f64],
+    matrix: Matrix,
+    function: &Object<'_>,
+    space: Option<&ColorSpace>,
+) -> Option<MeshFill> {
+    const GRID: usize = 64;
+    if !(domain[1] > domain[0] && domain[3] > domain[2]) {
+        return None;
+    }
+    let mut points = Vec::with_capacity(GRID * GRID);
+    for row in 0..GRID {
+        let y = domain[3] - row as f64 / (GRID - 1) as f64 * (domain[3] - domain[2]);
+        for column in 0..GRID {
+            let x = domain[0] + column as f64 / (GRID - 1) as f64 * (domain[1] - domain[0]);
+            let values = sample_function_2d(function, x, y)?;
+            let color = color_for_shading_values(&values, space)?;
+            points.push(MeshPoint {
+                position: matrix.apply(Point::new(x, y)),
+                color: Rgba::new(color.r, color.g, color.b, 255),
+            });
+        }
+    }
+    let mut triangles = Vec::with_capacity((GRID - 1) * (GRID - 1) * 2);
+    for row in 0..GRID - 1 {
+        for column in 0..GRID - 1 {
+            let a = row * GRID + column;
+            let b = a + 1;
+            let c = a + GRID;
+            let d = c + 1;
+            triangles.push([a, b, c]);
+            triangles.push([b, d, c]);
+        }
+    }
+    Some(MeshFill {
+        points,
+        triangles: Some(triangles),
+        vertices_per_row: None,
+        back_color: None,
+        extend: false,
+        alpha: 1.0,
     })
 }
 
@@ -3971,7 +4023,7 @@ fn shading_raster_object(
             keep_native_mesh,
         );
     }
-    shading_type1_dict(dict, next_asset_id, output_intent)
+    shading_type1_dict(dict, next_asset_id, output_intent, keep_native_mesh)
 }
 
 #[derive(Clone, Copy)]

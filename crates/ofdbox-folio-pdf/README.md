@@ -32,7 +32,8 @@ character spacing, horizontal scaling and rise); images (including CCITT G3/G4, 
 lossless grayscale JPEG and JPEG 2000, calibrated/ICC matrix colour, color-key `/Mask` arrays
 and `/SMask`/`/Mask` (including soft-mask `/Decode` mapping));
 `sh` and PatternType 2 shadings: axial/radial gradients, type-1 function shadings
-sampled into a 64x64 image (Type 0 sampled or Type 4 calculator functions), and mesh
+sampled into a 64x64 image (Type 0 sampled or Type 4 calculator functions) and, for direct `/sh`
+fills, triangulated into a 64x64-vertex native mesh for writeback, and mesh
 shadings (types 4-7, including Coons and tensor patch meshes) sampled into a 128x128
 image, with meshes of up to 1,048,576 triangles (the shading extraction cap) also retained as explicit-triangle
 `NativeFill::Mesh` metadata for writeback (patch meshes are retained as their
@@ -88,7 +89,8 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   64x64 through two-input PostScript calculator and Type 0 sampled functions (1-32 bits
   per sample); mesh shadings (types 4-7) are sampled into a 128x128 image, and meshes of
   at most 1,048,576 triangles (the shading extraction cap) also retain an explicit-triangle `NativeFill::Mesh` for writeback.
-  Larger meshes, Type 1 function shadings and mesh shading patterns remain sampled-only.
+  Larger meshes, type-1 shading patterns and mesh shading patterns remain sampled-only; direct
+  Type 1 `/sh` function shadings also carry a 64x64-vertex native mesh triangulation for writeback.
   Patch meshes (types 6-7) are preserved as tessellated triangles and written back as Type 4
   shadings rather than patch shadings.
   Linear shadings honor `/Extend` start and end bounds; concentric radial shadings
