@@ -540,8 +540,8 @@ impl FixedDocumentSource {
                 .collect(),
             form_fields: Vec::new(),
             signatures: Vec::new(),
-            optional_content_groups: Vec::new(),
-            optional_content_configurations: Vec::new(),
+            optional_content_groups: document.optional_content_groups.clone(),
+            optional_content_configurations: document.optional_content_configurations.clone(),
             optional_content_properties: document.optional_content_properties.clone(),
             annotations: Vec::new(),
             acroform: AcroFormInfo::default(),
@@ -609,7 +609,42 @@ impl DocumentSource for FixedDocumentSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{DocumentError, Limits, PageError, SourceFormat};
+    use super::{
+        DocumentError, DocumentSource, FixedDocumentSource, Limits,
+        OptionalContentConfigurationInfo, OptionalContentGroupInfo, PageError, SourceFormat,
+    };
+
+    #[test]
+    fn fixed_source_exposes_optional_content_metadata() {
+        let mut document = crate::fixed::FixedDocument::default();
+        document
+            .optional_content_groups
+            .push(OptionalContentGroupInfo {
+                name: "Layer".to_owned(),
+                visible: false,
+                ..OptionalContentGroupInfo::default()
+            });
+        document
+            .optional_content_configurations
+            .push(OptionalContentConfigurationInfo {
+                name: Some("Default".to_owned()),
+                ..OptionalContentConfigurationInfo::default()
+            });
+        document.optional_content_properties.list_mode = Some("AllPages".to_owned());
+        let source = FixedDocumentSource::new(document, SourceFormat::Pdf);
+        assert_eq!(source.info().optional_content_groups.len(), 1);
+        assert_eq!(source.info().optional_content_groups[0].name, "Layer");
+        assert!(!source.info().optional_content_groups[0].visible);
+        assert_eq!(source.info().optional_content_configurations.len(), 1);
+        assert_eq!(
+            source
+                .info()
+                .optional_content_properties
+                .list_mode
+                .as_deref(),
+            Some("AllPages")
+        );
+    }
 
     #[test]
     fn limits_have_bounded_defaults() {
