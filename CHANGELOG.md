@@ -82,6 +82,9 @@ All notable changes to this workspace are recorded here. The format follows
   and the `DocumentSource::import_optional_content_metadata` convenience copy
   OCG group defaults, alternate configurations and properties from a source
   (for example a PDF reader) into a `FixedDocument`.
+- **Regression fixtures**: added static OFD fixtures for annotation actions,
+  template pages and signature metadata, plus PDF fixtures for hidden optional
+  content and alpha soft masks, with reader/render tests.
 - **Annotations**: `AnnotationAction` now records its action kind, an optional
   mapped URI/Goto target and scalar parameters. PDF `/A`/`/AA` action
   dictionaries such as JavaScript and Named actions preserve those parameters

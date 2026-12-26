@@ -83,6 +83,17 @@ fn attribute<'a>(signature: &'a SignatureInfo, name: &str) -> Option<&'a str> {
 }
 
 #[test]
+fn reads_committed_signed_fixture() {
+    let bytes = include_bytes!("fixtures/signed.ofd").to_vec();
+    let document = OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("open fixture");
+    assert_eq!(document.info().signatures.len(), 1);
+    let signature = &document.info().signatures[0];
+    assert_eq!(signature.name.as_deref(), Some("42"));
+    assert_eq!(signature.contents, b"signature-bytes");
+    assert_eq!(attribute(signature, "ofd.provider"), Some("TestProvider"));
+}
+
+#[test]
 fn reads_signature_metadata_into_document_info() {
     let document =
         OfdDocument::open_bytes(ofd_with_signature(), OfdReadOptions::default()).expect("open");

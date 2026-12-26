@@ -1615,6 +1615,31 @@ fn reads_uri_link_annotations() {
 }
 
 #[test]
+fn reads_committed_hidden_ocg_fixture() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hidden-ocg.pdf"
+    ))
+    .to_vec();
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open fixture");
+    let page = reader.load_page(0).expect("page");
+    let paths: usize = page.content.root.children.iter().map(count_paths).sum();
+    assert_eq!(paths, 1, "hidden OCG content must not be drawn");
+    let hidden = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(|element| match element {
+            Element::OptionalContent(optional) => Some(optional),
+            _ => None,
+        })
+        .expect("hidden optional content should be retained");
+    assert!(!hidden.visible);
+    assert_eq!(hidden.groups, vec!["Layer".to_owned()]);
+}
+
+#[test]
 fn hides_optional_content_groups_from_default_configuration() {
     let (mut document, pages_id, pages) = blank_document(1);
     let ocg_id = document.add_object(dictionary! {
@@ -6593,6 +6618,25 @@ fn render_soft_mask_pixel_from_bytes(bytes: Vec<u8>, x: usize, y: usize) -> [u8;
     let offset = ((height - 1 - y) * width + x) * 4;
     let data = target.data();
     [data[offset], data[offset + 1], data[offset + 2]]
+}
+
+#[test]
+fn renders_committed_soft_mask_fixture() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/soft-mask.pdf"
+    ))
+    .to_vec();
+    let inside = render_soft_mask_pixel_from_bytes(bytes.clone(), 15, 15);
+    assert!(
+        inside[0] > 200 && inside[1] < 80 && inside[2] < 80,
+        "paint inside the alpha mask should remain red: {inside:?}"
+    );
+    let outside = render_soft_mask_pixel_from_bytes(bytes, 45, 15);
+    assert!(
+        outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
+        "paint outside the alpha mask should be masked out: {outside:?}"
+    );
 }
 
 #[test]

@@ -84,6 +84,52 @@ fn ofd_with_annotation(annotation_page_id: &str) -> Vec<u8> {
 }
 
 #[test]
+fn reads_committed_annotation_action_fixture() {
+    let bytes = include_bytes!("fixtures/annotation-actions.ofd").to_vec();
+    let mut document =
+        OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("open fixture");
+    let info = document.info();
+    assert_eq!(info.annotations.len(), 2);
+    assert_eq!(
+        info.annotations[0].actions,
+        vec![
+            AnnotationAction {
+                event: "A".to_owned(),
+                kind: "Uri".to_owned(),
+                target: Some(LinkTarget::Uri("https://example.test".to_owned())),
+                parameters: Vec::new(),
+                next: Vec::new(),
+            },
+            AnnotationAction {
+                event: "DO".to_owned(),
+                kind: "Goto".to_owned(),
+                target: Some(LinkTarget::Page(0)),
+                parameters: Vec::new(),
+                next: Vec::new(),
+            },
+        ]
+    );
+    assert_eq!(
+        info.annotations[0].parameters,
+        vec![("Author".to_owned(), "root".to_owned())]
+    );
+    let page = document.load_page(0).expect("load page");
+    let annotations = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(|element| match element {
+            Element::Annotation(annotation) => Some(annotation),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(annotations.len(), 2);
+    assert_eq!(annotations[0].info.actions.len(), 2);
+    assert_eq!(annotations[1].info.actions.len(), 0);
+}
+
+#[test]
 fn reads_annotation_metadata_into_document_info() {
     let document =
         OfdDocument::open_bytes(ofd_with_annotation("1"), OfdReadOptions::default()).expect("open");

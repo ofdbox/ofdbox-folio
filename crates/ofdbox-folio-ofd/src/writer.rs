@@ -1866,6 +1866,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_committed_template_fixture() {
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/template.ofd"
+        ))
+        .to_vec();
+        let mut reader =
+            OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("open fixture");
+        let page = reader.load_page(0).expect("load page");
+        assert_eq!(page.templates.len(), 2);
+        assert_eq!(page.templates[0].name.as_deref(), Some("Background"));
+        assert_eq!(page.templates[0].z_order, TemplateZOrder::Background);
+        assert_eq!(page.templates[1].name.as_deref(), Some("Watermark"));
+        assert_eq!(page.templates[1].z_order, TemplateZOrder::Foreground);
+        assert!(!page.templates[0].scene.root.children.is_empty());
+        assert!(!page.templates[1].scene.root.children.is_empty());
+    }
+
+    #[test]
     fn writes_and_reads_template_layers() {
         let background = Arc::new(TemplateLayer {
             id: TemplateId::new(7),
