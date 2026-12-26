@@ -2130,6 +2130,15 @@ fn samples_type1_shadings_into_images() {
         .expect("type 1 shading image");
     assert_eq!(image.image.pixel_width, 64);
     assert_eq!(image.image.pixel_height, 64);
+    let mesh = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_native_mesh)
+        .expect("type 1 shading native mesh");
+    assert_eq!(mesh.points.len(), 64 * 64);
+    assert_eq!(mesh.triangles.as_ref().map(Vec::len), Some(2 * 63 * 63));
     let bounds = page
         .content
         .root
@@ -2141,6 +2150,12 @@ fn samples_type1_shadings_into_images() {
     assert!((bounds.y - 0.25).abs() < 0.001, "{bounds:?}");
     assert!((bounds.width - 0.5).abs() < 0.001, "{bounds:?}");
     assert!((bounds.height - 0.5).abs() < 0.001, "{bounds:?}");
+    let mut fixed = FixedDocument::default();
+    fixed.pages.push(page);
+    let written = write_fixed(&fixed, &PdfOptions::default()).expect("write");
+    let text = String::from_utf8_lossy(&written);
+    assert!(text.contains("/ShadingType 4"), "{text}");
+    assert!(text.contains("/Shading <<"), "{text}");
 }
 
 #[test]
