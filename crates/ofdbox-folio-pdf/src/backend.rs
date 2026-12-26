@@ -129,7 +129,7 @@ pub fn write_fixed(document: &FixedDocument, options: &PdfOptions) -> Result<Vec
         language: document.metadata.language.clone(),
     });
     writer.set_optional_content_metadata(
-        document.optional_content_groups.clone(),
+        infer_optional_content_groups(document, document.optional_content_groups.clone()),
         document.optional_content_configurations.clone(),
     );
     writer.set_optional_content_properties(document.optional_content_properties.clone());
@@ -2486,6 +2486,68 @@ fn collect_gradients_children(children: &[Element], gradients: &mut HashMap<Stri
             _ => {}
         }
     }
+}
+
+/// Adds default metadata for optional-content groups present in the document
+/// but missing from `groups`.
+///
+/// A group used by visible content defaults on; a group used only by hidden
+/// content defaults off. This makes toggling such a hidden group show its
+/// content instead of relying on an `/AllOff` membership dictionary.
+fn infer_optional_content_groups(
+    document: &FixedDocument,
+    mut groups: Vec<OptionalContentGroupInfo>,
+) -> Vec<OptionalContentGroupInfo> {
+    let mut memberships = BTreeSet::new();
+    let mut hidden_memberships = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for page in &document.pages {
+        collect_optional_content_group(
+            &page.content.root,
+            &mut memberships,
+            &mut hidden_memberships,
+            &mut names,
+        );
+        for template in &page.templates {
+            collect_optional_content_group(
+                &template.scene.root,
+                &mut memberships,
+                &mut hidden_memberships,
+                &mut names,
+            );
+        }
+    }
+    for template in &document.templates {
+        collect_optional_content_group(
+            &template.scene.root,
+            &mut memberships,
+            &mut hidden_memberships,
+            &mut names,
+        );
+    }
+    let visible_group_names: HashSet<&str> = memberships
+        .iter()
+        .flat_map(|groups| groups.iter().map(String::as_str))
+        .collect();
+    let hidden_group_names: HashSet<&str> = hidden_memberships
+        .iter()
+        .flat_map(|groups| groups.iter().map(String::as_str))
+        .collect();
+    let existing: HashSet<&str> = groups.iter().map(|group| group.name.as_str()).collect();
+    let mut inferred_names = visible_group_names
+        .union(&hidden_group_names)
+        .copied()
+        .filter(|name| !name.is_empty() && !existing.contains(name))
+        .collect::<Vec<_>>();
+    inferred_names.sort_unstable();
+    for name in inferred_names {
+        groups.push(OptionalContentGroupInfo {
+            name: name.to_owned(),
+            visible: visible_group_names.contains(name) || !hidden_group_names.contains(name),
+            ..OptionalContentGroupInfo::default()
+        });
+    }
+    groups
 }
 
 fn collect_optional_content_group(
