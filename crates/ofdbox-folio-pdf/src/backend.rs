@@ -12,15 +12,15 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, Attachment, BlendMode,
-    DateTime, Element, FixedDocument, FontAsset, GradientExtend, GradientStop, Group, ImageAsset,
-    ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, MeshFill,
-    MeshPoint, NativeFill, OptionalContentConfigurationInfo, OptionalContentElement,
-    OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo,
-    OptionalContentUsageValue, OutlineItem, OutputIntentInfo, Page, Paint, Path, PathElement,
-    PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba,
-    Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects, apply_image_mask,
-    subset_truetype,
+    AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, Attachment,
+    BlendMode, DateTime, Element, FixedDocument, FontAsset, FormFieldInfo, GradientExtend,
+    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea,
+    LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentConfigurationInfo,
+    OptionalContentElement, OptionalContentGroupInfo, OptionalContentProperties,
+    OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem, OutputIntentInfo, Page,
+    Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect, Point, RadialGradient,
+    RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
+    apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -135,6 +135,7 @@ pub fn write_fixed(document: &FixedDocument, options: &PdfOptions) -> Result<Vec
     );
     writer.set_optional_content_properties(document.optional_content_properties.clone());
     writer.set_output_intents(document.output_intents.clone());
+    writer.set_form_metadata(document.form_fields.clone(), document.acroform.clone());
     writer.outlines = outline_tree(&document.outline);
     for attachment in &document.attachments {
         writer.add_attachment(attachment.clone());
@@ -287,6 +288,8 @@ pub struct Writer {
     optional_content_configurations: Vec<OptionalContentConfigurationInfo>,
     optional_content_properties: OptionalContentProperties,
     output_intents: Vec<OutputIntentInfo>,
+    form_fields: Vec<FormFieldInfo>,
+    acroform: AcroFormInfo,
     attachments: Vec<Attachment>,
 }
 
@@ -312,6 +315,8 @@ impl Writer {
             optional_content_configurations: Vec::new(),
             optional_content_properties: OptionalContentProperties::default(),
             output_intents: Vec::new(),
+            form_fields: Vec::new(),
+            acroform: AcroFormInfo::default(),
             attachments: Vec::new(),
         }
     }
@@ -364,6 +369,12 @@ impl Writer {
         self.output_intents = intents;
     }
 
+    /// Sets AcroForm field and document metadata for form creation.
+    pub fn set_form_metadata(&mut self, fields: Vec<FormFieldInfo>, acroform: AcroFormInfo) {
+        self.form_fields = fields;
+        self.acroform = acroform;
+    }
+
     /// Adds a bookmark; the page index is zero-based.
     pub fn add_outline(&mut self, title: impl Into<String>, page: usize) {
         self.outlines.push(PdfOutline {
@@ -400,6 +411,15 @@ impl Writer {
         let mut native_annotations = Vec::new();
         for element in &scene.root.children {
             collect_native_annotations(element, Point::new(0.0, 0.0), &mut native_annotations);
+        }
+        if !self.form_fields.is_empty() {
+            native_annotations.retain(|(_, annotation, _)| {
+                !annotation
+                    .info
+                    .subtype
+                    .trim()
+                    .eq_ignore_ascii_case("Widget")
+            });
         }
         let native_annotation_keys = native_annotations
             .iter()
@@ -947,6 +967,211 @@ impl Writer {
         self.pages.len()
     }
 
+    /// Writes AcroForm field and widget objects, returning the AcroForm object id.
+    fn write_acroform(&mut self, page_ids: &[u32], page_annots: &mut [Vec<u32>]) -> Option<u32> {
+        if self.form_fields.is_empty() {
+            return None;
+        }
+        let mut field_ids = Vec::new();
+        let mut field_by_name = HashMap::new();
+        for field in &self.form_fields {
+            let field_id = self.writer.placeholder();
+            let mut widget_ids = Vec::new();
+            for widget in &field.widgets {
+                let Some(page_index) = widget.page else {
+                    continue;
+                };
+                let Some(page_id) = page_ids.get(page_index).copied() else {
+                    continue;
+                };
+                let Some(page_height) = self.pages.get(page_index).map(|page| page.height) else {
+                    continue;
+                };
+                let rect = widget.rect;
+                let x0 = rect.x * MM_TO_PT;
+                let x1 = (rect.x + rect.width) * MM_TO_PT;
+                let y0 = page_height - (rect.y + rect.height) * MM_TO_PT;
+                let y1 = page_height - rect.y * MM_TO_PT;
+                if ![x0, x1, y0, y1].iter().all(|value| value.is_finite()) {
+                    continue;
+                }
+                let (x0, x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+                let (y0, y1) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                let mut dict = format!(
+                    "<< /Type /Annot /Subtype /Widget /Rect [{} {} {} {}] /P {page_id} 0 R /Parent {field_id} 0 R",
+                    number(x0),
+                    number(y0),
+                    number(x1),
+                    number(y1)
+                );
+                if let Some(flags) = widget.flags {
+                    dict.push_str(&format!(" /F {flags}"));
+                }
+                if let Some(state) = widget
+                    .appearance_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|state| !state.is_empty())
+                {
+                    dict.push_str(&format!(" /AS {}", pdf_name(state)));
+                }
+                let mut mk = String::new();
+                if widget.rotation != 0 {
+                    mk.push_str(&format!(" /R {}", widget.rotation));
+                }
+                if let Some(color) = widget.background_color {
+                    mk.push_str(&format!(
+                        " /BG [{} {} {}]",
+                        rgb_number(color.r),
+                        rgb_number(color.g),
+                        rgb_number(color.b)
+                    ));
+                }
+                if let Some(color) = widget.border_color {
+                    mk.push_str(&format!(
+                        " /BC [{} {} {}]",
+                        rgb_number(color.r),
+                        rgb_number(color.g),
+                        rgb_number(color.b)
+                    ));
+                }
+                if let Some(caption) = widget
+                    .caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|caption| !caption.is_empty())
+                {
+                    mk.push_str(&format!(" /CA {}", pdf_text_string(caption)));
+                }
+                if let Some(icon) = widget
+                    .icon
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|icon| !icon.is_empty())
+                {
+                    mk.push_str(&format!(" /I {}", pdf_name(icon)));
+                }
+                if !mk.is_empty() {
+                    dict.push_str(&format!(" /MK <<{mk} >>"));
+                }
+                dict.push_str(" >>");
+                let widget_id = self.writer.placeholder();
+                self.writer.set(widget_id, dict.into_bytes());
+                widget_ids.push(widget_id);
+                if let Some(annots) = page_annots.get_mut(page_index) {
+                    annots.push(widget_id);
+                }
+            }
+
+            let mut body = String::from("<<");
+            if let Some(kind) = field
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+            {
+                body.push_str(&format!(" /FT {}", pdf_name(kind)));
+            }
+            if !field.name.trim().is_empty() {
+                body.push_str(&format!(" /T {}", pdf_text_string(field.name.trim())));
+            }
+            if field.flags != 0 {
+                body.push_str(&format!(" /Ff {}", field.flags));
+            }
+            for (key, value) in [
+                ("/TU", field.tooltip.as_deref()),
+                ("/TM", field.mapping_name.as_deref()),
+                ("/RV", field.rich_text.as_deref()),
+                ("/DS", field.default_style.as_deref()),
+                ("/DA", field.default_appearance.as_deref()),
+            ] {
+                if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                    body.push_str(&format!(" {key} {}", pdf_text_string(value)));
+                }
+            }
+            for (key, value) in [
+                ("/V", field.value.as_deref()),
+                ("/DV", field.default_value.as_deref()),
+            ] {
+                if let Some(value) = value {
+                    body.push_str(&format!(
+                        " {key} {}",
+                        pdf_form_value(field.kind.as_deref(), value)
+                    ));
+                }
+            }
+            if let Some(quadding) = field.quadding {
+                body.push_str(&format!(" /Q {quadding}"));
+            }
+            if let Some(max_length) = field.max_length {
+                body.push_str(&format!(" /MaxLen {max_length}"));
+            }
+            if !field.options.is_empty() {
+                let options = field
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, display)| {
+                        let export = field
+                            .option_exports
+                            .get(index)
+                            .map(String::as_str)
+                            .unwrap_or(display);
+                        if export == display {
+                            pdf_text_string(display)
+                        } else {
+                            format!("[{} {}]", pdf_text_string(export), pdf_text_string(display))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                body.push_str(&format!(" /Opt [{}]", options.join(" ")));
+            }
+            if !field.selected_indices.is_empty() {
+                let indices = field
+                    .selected_indices
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>();
+                body.push_str(&format!(" /I [{}]", indices.join(" ")));
+            }
+            if !widget_ids.is_empty() {
+                let kids = widget_ids
+                    .iter()
+                    .map(|id| format!("{id} 0 R"))
+                    .collect::<Vec<_>>();
+                body.push_str(&format!(" /Kids [{}]", kids.join(" ")));
+            }
+            body.push_str(" >>");
+            self.writer.set(field_id, body.into_bytes());
+            field_ids.push(field_id);
+            field_by_name.insert(field.name.trim().to_owned(), field_id);
+        }
+
+        let mut form = format!(
+            "<< /Fields [{}] /NeedAppearances true",
+            field_ids
+                .iter()
+                .map(|id| format!("{id} 0 R"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if self.acroform.signature_flags != 0 {
+            form.push_str(&format!(" /SigFlags {}", self.acroform.signature_flags));
+        }
+        let order = self
+            .acroform
+            .calculation_order
+            .iter()
+            .filter_map(|name| field_by_name.get(name.trim()))
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>();
+        if !order.is_empty() {
+            form.push_str(&format!(" /CO [{}]", order.join(" ")));
+        }
+        form.push_str(" >>");
+        Some(self.writer.add(form.into_bytes()))
+    }
+
     /// Finishes the PDF and returns its bytes.
     pub fn finish(mut self) -> Result<Vec<u8>, PdfError> {
         self.subset_fonts()?;
@@ -983,6 +1208,10 @@ impl Writer {
             }
             page_annots.push(annots);
         }
+
+        // Form widgets are created from AcroForm metadata and replace native Widget
+        // annotation elements collected from page content.
+        let acroform_id = self.write_acroform(&page_ids, &mut page_annots);
 
         let mut kids = String::new();
         for (index, page) in self.pages.iter().enumerate() {
@@ -1284,6 +1513,9 @@ impl Writer {
         }
         if !output_intents.is_empty() {
             catalog.push_str(&format!(" /OutputIntents [{}]", output_intents.join(" ")));
+        }
+        if let Some(acroform) = acroform_id {
+            catalog.push_str(&format!(" /AcroForm {acroform} 0 R"));
         }
         catalog.push_str(" >>");
         let catalog_id = self.writer.add(catalog.into_bytes());
@@ -4045,6 +4277,19 @@ fn pdf_name(value: &str) -> String {
         }
     }
     name
+}
+
+fn pdf_form_value(kind: Option<&str>, value: &str) -> String {
+    if kind.map(str::trim) == Some("Btn") {
+        let value = value.trim();
+        if value.is_empty() {
+            "null".to_owned()
+        } else {
+            pdf_name(value)
+        }
+    } else {
+        pdf_text_string(value)
+    }
 }
 
 fn optional_content_usage_entry(usage: &OptionalContentUsageInfo) -> Option<String> {

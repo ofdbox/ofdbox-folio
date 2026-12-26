@@ -572,6 +572,11 @@ pub trait DocumentSource {
     fn import_output_intents(&self, document: &mut FixedDocument) {
         document.import_output_intents(self.info());
     }
+
+    /// Copies this source's AcroForm field metadata into `document`.
+    fn import_form_metadata(&self, document: &mut FixedDocument) {
+        document.import_form_metadata(self.info());
+    }
 }
 
 /// A [`DocumentSource`] backed by an already laid-out [`FixedDocument`].
@@ -597,13 +602,13 @@ impl FixedDocumentSource {
                 .iter()
                 .map(|attachment| attachment.info.clone())
                 .collect(),
-            form_fields: Vec::new(),
+            form_fields: document.form_fields.clone(),
             signatures: Vec::new(),
             optional_content_groups: document.optional_content_groups.clone(),
             optional_content_configurations: document.optional_content_configurations.clone(),
             optional_content_properties: document.optional_content_properties.clone(),
             annotations: Vec::new(),
-            acroform: AcroFormInfo::default(),
+            acroform: document.acroform.clone(),
             output_intents: document.output_intents.clone(),
         };
         Self { document, info }
@@ -670,7 +675,7 @@ impl DocumentSource for FixedDocumentSource {
 #[cfg(test)]
 mod tests {
     use super::{
-        DocumentError, DocumentSource, FixedDocumentSource, Limits,
+        AcroFormInfo, DocumentError, DocumentSource, FixedDocumentSource, FormFieldInfo, Limits,
         OptionalContentConfigurationInfo, OptionalContentGroupInfo, OutputIntentInfo, PageError,
         SourceFormat,
     };
@@ -741,6 +746,29 @@ mod tests {
         let mut target = crate::fixed::FixedDocument::default();
         source.import_output_intents(&mut target);
         assert_eq!(target.output_intents, source.info().output_intents);
+    }
+
+    #[test]
+    fn fixed_source_imports_form_metadata() {
+        let mut document = crate::fixed::FixedDocument::default();
+        document.form_fields.push(FormFieldInfo {
+            name: "name".to_owned(),
+            kind: Some("Tx".to_owned()),
+            value: Some("Alice".to_owned()),
+            ..FormFieldInfo::default()
+        });
+        document.acroform = AcroFormInfo {
+            need_appearances: true,
+            ..AcroFormInfo::default()
+        };
+        let source = FixedDocumentSource::new(document, SourceFormat::Pdf);
+        assert_eq!(source.info().form_fields.len(), 1);
+        assert_eq!(source.info().form_fields[0].name, "name");
+        assert!(source.info().acroform.need_appearances);
+        let mut target = crate::fixed::FixedDocument::default();
+        source.import_form_metadata(&mut target);
+        assert_eq!(target.form_fields, source.info().form_fields);
+        assert_eq!(target.acroform, source.info().acroform);
     }
 
     #[test]
