@@ -4959,12 +4959,12 @@ fn shading_type1_pattern(
         image,
         rect,
         transform,
-        ..
+        mesh,
     } = shading_raster_object(
         &shading_object,
         next_asset_id,
         state.output_intent.as_deref(),
-        false,
+        true,
     )?;
     let pattern_matrix = matrix_from_dict(dict, b"Matrix");
     let transform = transform.then(pattern_matrix).then(state.ctm);
@@ -4972,7 +4972,7 @@ fn shading_type1_pattern(
         let shading_matrix = matrix_from_dict(shading_dict, b"Matrix");
         bbox_clip(bbox, shading_matrix.then(pattern_matrix).then(state.ctm))
     });
-    let group = Group {
+    let mut group = Group {
         children: vec![Element::Image(ImageElement {
             image,
             rect,
@@ -4982,6 +4982,14 @@ fn shading_type1_pattern(
         clip,
         ..Group::default()
     };
+    if let Some(mut mesh) = mesh {
+        let mesh_transform = pattern_matrix.then(state.ctm);
+        for point in &mut mesh.points {
+            point.position = mesh_transform.apply(point.position);
+        }
+        group.clip = group.clip.or_else(|| mesh_bounds_clip(&mesh));
+        group.native_fill = Some(Arc::new(NativeFill::Mesh(mesh)));
+    }
     Some(PatternPaint::Tiling(Arc::new(group)))
 }
 
