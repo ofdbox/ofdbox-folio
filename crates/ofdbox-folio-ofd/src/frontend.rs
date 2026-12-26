@@ -1855,8 +1855,20 @@ impl Builder<'_> {
             let Ok(page_annot) = index.context().load_page_annot(&entry.file_loc) else {
                 continue;
             };
+            let page_indices = self
+                .document
+                .data
+                .pages
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(index, page)| (page.id.as_str(), index))
+                .collect::<HashMap<_, _>>();
             for annot in &page_annot.annots {
-                let info = crate::annotations::annotation_info(self.page_index, annot);
+                let mut info = crate::annotations::annotation_info(self.page_index, annot);
+                info.actions = crate::annotations::annotation_actions(annot, |id| {
+                    page_indices.get(id).copied()
+                });
                 let mut children = Vec::new();
                 for object in &annot.appearance.page_block.objects {
                     self.render_object(object, &mut children);

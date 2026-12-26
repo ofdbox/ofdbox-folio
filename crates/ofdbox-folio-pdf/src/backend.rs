@@ -951,9 +951,13 @@ impl Writer {
                 }
             }
             for annotation in &page.annotations {
-                if let Some(object) =
-                    write_annotation(&mut self.writer, page, annotation, page_ids[index])
-                {
+                if let Some(object) = write_annotation(
+                    &mut self.writer,
+                    page,
+                    annotation,
+                    page_ids[index],
+                    &page_ids,
+                ) {
                     annots.push(object);
                 }
             }
@@ -4193,6 +4197,7 @@ fn write_annotation(
     page: &PdfPage,
     annotation: &PdfAnnotation,
     page_id: u32,
+    page_ids: &[u32],
 ) -> Option<u32> {
     let info = &annotation.element.info;
     let rect = info.rect;
@@ -4272,8 +4277,80 @@ fn write_annotation(
     if let Some(form) = annotation.appearance {
         body.push_str(&format!(" /AP << /N {form} 0 R >>"));
     }
+    let parameters = if annotation.element.parameters.is_empty() {
+        &annotation.element.info.parameters
+    } else {
+        &annotation.element.parameters
+    };
+    for (name, value) in parameters {
+        let name = name.trim();
+        if name.is_empty() || known_annotation_key(name) {
+            continue;
+        }
+        body.push_str(&format!(" {} {}", pdf_name(name), pdf_text_string(value)));
+    }
+    let mut main_action = None;
+    let mut additional_actions = String::new();
+    for action in &annotation.element.info.actions {
+        let Some(target) = annotation_action_target(&action.target, page_ids) else {
+            continue;
+        };
+        let event = action.event.trim();
+        if event.is_empty() {
+            continue;
+        }
+        let dict = format!("<< {target} >>");
+        if event.eq_ignore_ascii_case("A") || event.eq_ignore_ascii_case("CLICK") {
+            if main_action.is_none() {
+                main_action = Some(dict);
+            }
+        } else {
+            additional_actions.push_str(&format!(" {} {}", pdf_name(event), dict));
+        }
+    }
+    if let Some(action) = main_action {
+        body.push_str(&format!(" /A {action}"));
+    }
+    if !additional_actions.is_empty() {
+        body.push_str(&format!(" /AA <<{additional_actions} >>"));
+    }
     body.push_str(" >>");
     Some(writer.add(body.into_bytes()))
+}
+
+fn known_annotation_key(name: &str) -> bool {
+    matches!(
+        name,
+        "A" | "AA"
+            | "AP"
+            | "AS"
+            | "Border"
+            | "CA"
+            | "C"
+            | "Contents"
+            | "F"
+            | "M"
+            | "NM"
+            | "OC"
+            | "P"
+            | "Rect"
+            | "StructParent"
+            | "Subtype"
+            | "T"
+            | "Type"
+    )
+}
+
+fn annotation_action_target(target: &LinkTarget, page_ids: &[u32]) -> Option<String> {
+    match target {
+        LinkTarget::Uri(uri) => Some(format!("/S /URI /URI {}", pdf_uri_string(uri))),
+        LinkTarget::Page(index) => {
+            let page_id = page_ids.get(*index)?;
+            Some(format!("/S /GoTo /D [{page_id} 0 R /Fit]"))
+        }
+        LinkTarget::Anchor(_) => None,
+        _ => None,
+    }
 }
 
 fn write_link_annotation(

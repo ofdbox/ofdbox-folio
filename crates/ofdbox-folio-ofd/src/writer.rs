@@ -12,7 +12,7 @@
 //! Template layers keep their background/foreground order as OFD template pages and page
 //! references. Nested template references are flattened into the referenced template's scene,
 //! since the IR represents each template as one layer. Page annotations are written with their
-//! metadata, parameters and local appearance; annotation actions are not preserved.
+//! metadata, parameters, local appearance and URI/Goto annotation actions; other action kinds are not preserved.
 //!
 //! Currently covers paths, text, images, basic resources and gradients; group clipping and opacity
 //! are written out approximated in page coordinates, consistent with the old implementation.
@@ -28,7 +28,7 @@ use ofdbox_core::model::annotation::{
 use ofdbox_core::model::annotations::{Annotations, AnnotationsPage};
 use ofdbox_core::model::definition::{
     Action, ActionEvent, ActionKind, Actions, ColorArray, DeltaArray, Dest, DestType, Goto,
-    GotoKind, PageArea, StArray, StBox, StId, StLoc, StPos, StRefId,
+    GotoKind, PageArea, StArray, StBox, StId, StLoc, StPos, StRefId, Uri,
 };
 use ofdbox_core::model::document::{OutlineElem, Outlines, PageEntry, PageZOrder, TemplatePage};
 use ofdbox_core::model::page::{
@@ -44,11 +44,11 @@ use ofdbox_core::model_xml;
 use ofdbox_core::store::{CreateOptions, ObjectContext, OfdFile, Storage, Stored};
 
 use ofdbox_folio_ir::{
-    AnnotationElement, DateTime, Destination, Element, FillRule, FixedDocument, FontAsset, Glyph,
-    GradientExtend, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, Matrix,
-    NativeFill, OutlineItem, Page, Paint, Path, PathElement, PathSegment, Point, Rect, Rgba,
-    StrokeStyle, TemplateLayer, TemplateZOrder as IrTemplateZOrder, TextElement,
-    extract_truetype_face, subset_truetype,
+    AnnotationAction, AnnotationElement, DateTime, Destination, Element, FillRule, FixedDocument,
+    FontAsset, Glyph, GradientExtend, Group, ImageAsset, ImageElement, ImageFormat, LineCap,
+    LineJoin, LinkTarget, Matrix, NativeFill, OutlineItem, Page, Paint, Path, PathElement,
+    PathSegment, Point, Rect, Rgba, StrokeStyle, TemplateLayer, TemplateZOrder as IrTemplateZOrder,
+    TextElement, extract_truetype_face, subset_truetype,
 };
 
 use crate::OfdError;
@@ -181,6 +181,7 @@ pub fn write_fixed(
 
     // Annotation metadata and appearances are written beside pages; page content already ignores
     // annotation elements. Annotation IDs that fit the shared ID space are kept when possible.
+    let page_ids = built_pages.iter().map(|page| page.id).collect::<Vec<_>>();
     let mut used_annotation_ids = HashSet::new();
     let mut built_annotations = Vec::new();
     for (page_index, page) in document.pages.iter().enumerate() {
@@ -200,7 +201,9 @@ pub fn write_fixed(
                     id
                 }
             };
-            models.push(build_annotation(&mut state, annotation, parent, id));
+            models.push(build_annotation(
+                &mut state, annotation, parent, id, &page_ids,
+            ));
         }
         let model = PageAnnot { annots: models };
         let bytes = model_xml::to_bytes(&model).map_err(|error| {
@@ -221,7 +224,6 @@ pub fn write_fixed(
         .max()
         .unwrap_or(0);
     let max_unit_id = state.next_id.saturating_sub(1).max(max_annotation_id);
-    let page_ids = built_pages.iter().map(|page| page.id).collect::<Vec<_>>();
     let doc_id = options.doc_id.clone().unwrap_or_else(|| {
         content_id(
             &options.creator,
@@ -562,6 +564,7 @@ fn build_annotation(
     annotation: &AnnotationElement,
     parent: Matrix,
     id: u32,
+    page_ids: &[u32],
 ) -> Annot {
     let rect = parent.transform_rect(annotation.info.rect);
     let base = Matrix::translate(-rect.x, -rect.y)
@@ -570,8 +573,13 @@ fn build_annotation(
             annotation.info.rect.x,
             annotation.info.rect.y,
         ));
-    let objects =
+    let mut objects =
         annotation_appearance_objects(state, &annotation.appearance, rect.width, rect.height, base);
+    if let Some(actions) = ofd_actions(&annotation.info.actions, page_ids)
+        && let Some(unit) = first_graphic_unit_mut(&mut objects)
+    {
+        unit.actions = Some(actions);
+    }
     let parameters = (!annotation.parameters.is_empty()).then(|| Parameters {
         parameters: annotation
             .parameters
@@ -601,6 +609,63 @@ fn build_annotation(
             page_block: PageBlock { objects },
         },
     }
+}
+
+fn first_graphic_unit_mut(objects: &mut [GraphicObject]) -> Option<&mut GraphicUnit> {
+    for object in objects {
+        match object {
+            GraphicObject::Text(object) => return Some(&mut object.content.graphic),
+            GraphicObject::Path(object) => return Some(&mut object.content.graphic),
+            GraphicObject::Image(object) => return Some(&mut object.content.graphic),
+            GraphicObject::Composite(object) => return Some(&mut object.content.graphic),
+            GraphicObject::PageBlock(block) => {
+                if let Some(unit) = first_graphic_unit_mut(&mut block.block.objects) {
+                    return Some(unit);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ofd_actions(actions: &[AnnotationAction], page_ids: &[u32]) -> Option<Actions> {
+    let mut mapped = Vec::new();
+    for action in actions {
+        let kind = match &action.target {
+            LinkTarget::Page(index) => {
+                let page_id = *page_ids.get(*index)?;
+                ActionKind::Goto(Goto {
+                    kind: GotoKind::Dest(Dest {
+                        dest_type: DestType::Fit,
+                        page_id: StRefId::new(page_id),
+                        left: None,
+                        top: None,
+                        right: None,
+                        bottom: None,
+                        zoom: None,
+                    }),
+                })
+            }
+            LinkTarget::Uri(uri) if !uri.trim().is_empty() => ActionKind::Uri(Uri {
+                uri: uri.clone(),
+                base: None,
+                target: None,
+            }),
+            _ => continue,
+        };
+        let event = match action.event.trim().to_ascii_uppercase().as_str() {
+            "A" | "CLICK" => ActionEvent::Click,
+            "DO" => ActionEvent::Do,
+            "PO" => ActionEvent::Po,
+            other => ActionEvent::Other(other.to_owned()),
+        };
+        mapped.push(Action {
+            event,
+            region: None,
+            kind,
+        });
+    }
+    (!mapped.is_empty()).then_some(Actions { actions: mapped })
 }
 
 fn annotation_type(subtype: &str) -> AnnotationType {
@@ -1720,12 +1785,12 @@ mod tests {
     use ofdbox_core::model::res::Res;
     use ofdbox_core::model_xml;
     use ofdbox_folio_ir::{
-        AnnotationElement, AnnotationInfo, Clip, Cluster, DateTime, Destination, DocumentSource,
-        Element, FillRule, FixedDocument, FontAsset, Glyph, GlyphRun, GradientExtend, GradientStop,
-        Group, ImageAsset, ImageElement, ImageFormat, LinearGradient, Matrix, MeshFill, MeshPoint,
-        NativeFill, OptionalContentElement, OutlineItem, Page, PageInfo, Paint, Path, PathElement,
-        PatternFill, PatternReflect, Point, Rect, Rgba, Rotation, Scene, Shadow, Size, TemplateId,
-        TemplateLayer, TemplateZOrder, TextElement,
+        AnnotationAction, AnnotationElement, AnnotationInfo, Clip, Cluster, DateTime, Destination,
+        DocumentSource, Element, FillRule, FixedDocument, FontAsset, Glyph, GlyphRun,
+        GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LinearGradient,
+        LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentElement, OutlineItem,
+        Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, Rect, Rgba,
+        Rotation, Scene, Shadow, Size, TemplateId, TemplateLayer, TemplateZOrder, TextElement,
     };
     use std::io::{Cursor, Read};
     use std::sync::Arc;
@@ -2495,6 +2560,16 @@ mod tests {
                         second: 3,
                         utc_offset_minutes: 0,
                     }),
+                    actions: vec![
+                        AnnotationAction {
+                            event: "A".to_owned(),
+                            target: LinkTarget::Uri("https://example.test".to_owned()),
+                        },
+                        AnnotationAction {
+                            event: "DO".to_owned(),
+                            target: LinkTarget::Page(0),
+                        },
+                    ],
                     ..AnnotationInfo::default()
                 },
                 appearance,
@@ -2541,9 +2616,23 @@ mod tests {
                 utc_offset_minutes: 0,
             })
         );
+        assert!(
+            info.parameters
+                .iter()
+                .any(|(name, value)| name == "Author" && value == "root")
+        );
         assert_eq!(
-            info.parameters,
-            vec![("Author".to_owned(), "root".to_owned())]
+            info.actions,
+            vec![
+                AnnotationAction {
+                    event: "A".to_owned(),
+                    target: LinkTarget::Uri("https://example.test".to_owned()),
+                },
+                AnnotationAction {
+                    event: "DO".to_owned(),
+                    target: LinkTarget::Page(0),
+                },
+            ]
         );
 
         let page = reader.load_page(0).expect("load page");
@@ -2558,6 +2647,7 @@ mod tests {
             })
             .expect("annotation element");
         assert_eq!(annotation.info.name.as_deref(), Some("42"));
+        assert_eq!(annotation.info.actions.len(), 2);
         assert_eq!(
             annotation.parameters,
             vec![("Author".to_owned(), "root".to_owned())]

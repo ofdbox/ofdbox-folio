@@ -5,16 +5,18 @@
 //! attributes are packed into the existing annotation flag bits. The appearance boundary
 //! supplies the rectangle; when it is omitted, the union of the appearance object boundaries
 //! is used. OFD annotation `Parameters` are exposed through
-//! `AnnotationInfo::parameters`. An annotation index entry whose
+//! `AnnotationInfo::parameters`, and URI/Goto actions on appearance objects are exposed
+//! through `AnnotationInfo::actions` with page IDs resolved to page indices. An annotation index entry whose
 //! `PageID` matches no page falls back to a `Page_<n>` file-path segment so malformed writers do
 //! not hide otherwise valid annotations.
 
 use std::collections::HashMap;
 
 use ofdbox_core::model::annotation::Annot;
+use ofdbox_core::model::definition::{Action, ActionEvent, ActionKind, GotoKind};
 use ofdbox_core::model::document::{Document, PageEntry};
-use ofdbox_core::model::page::GraphicObject;
-use ofdbox_folio_ir::{AnnotationInfo, DateTime, Rect};
+use ofdbox_core::model::page::{GraphicObject, GraphicUnit};
+use ofdbox_folio_ir::{AnnotationAction, AnnotationInfo, DateTime, LinkTarget, Rect};
 
 use crate::package::Loaded;
 
@@ -54,7 +56,9 @@ pub(crate) fn read(document: &Loaded<Document>, pages: &[PageEntry]) -> Vec<Anno
             continue;
         };
         for annot in &page_annot.annots {
-            annotations.push(annotation_info(page_index, annot));
+            let mut info = annotation_info(page_index, annot);
+            info.actions = annotation_actions(annot, |id| page_indices.get(id).copied());
+            annotations.push(info);
         }
     }
     annotations
@@ -108,6 +112,7 @@ pub(crate) fn annotation_info(page: usize, annot: &Annot) -> AnnotationInfo {
         border_width: None,
         border_dash: Vec::new(),
         additional_actions: Vec::new(),
+        actions: Vec::new(),
         parameters: annot
             .parameters
             .as_ref()
@@ -120,6 +125,77 @@ pub(crate) fn annotation_info(page: usize, annot: &Annot) -> AnnotationInfo {
             })
             .unwrap_or_default(),
     }
+}
+
+pub(crate) fn annotation_actions(
+    annot: &Annot,
+    page_index: impl Fn(&str) -> Option<usize>,
+) -> Vec<AnnotationAction> {
+    let mut actions = Vec::new();
+    collect_actions(
+        &annot.appearance.page_block.objects,
+        &page_index,
+        &mut actions,
+    );
+    actions
+}
+
+fn collect_actions(
+    objects: &[GraphicObject],
+    page_index: &impl Fn(&str) -> Option<usize>,
+    output: &mut Vec<AnnotationAction>,
+) {
+    for object in objects {
+        if let GraphicObject::PageBlock(block) = object {
+            collect_actions(&block.block.objects, page_index, output);
+            continue;
+        }
+        let Some(unit) = object_common_unit(object) else {
+            continue;
+        };
+        let Some(actions) = &unit.actions else {
+            continue;
+        };
+        for action in &actions.actions {
+            if let Some(action) = map_action(action, page_index) {
+                output.push(action);
+            }
+        }
+    }
+}
+
+fn object_common_unit(object: &GraphicObject) -> Option<&GraphicUnit> {
+    match object {
+        GraphicObject::Text(object) => Some(&object.content.graphic),
+        GraphicObject::Path(object) => Some(&object.content.graphic),
+        GraphicObject::Image(object) => Some(&object.content.graphic),
+        GraphicObject::Composite(object) => Some(&object.content.graphic),
+        GraphicObject::PageBlock(_) => None,
+    }
+}
+
+pub(crate) fn map_action(
+    action: &Action,
+    page_index: &impl Fn(&str) -> Option<usize>,
+) -> Option<AnnotationAction> {
+    let event = match &action.event {
+        ActionEvent::Do => "DO".to_owned(),
+        ActionEvent::Po => "PO".to_owned(),
+        ActionEvent::Click => "A".to_owned(),
+        ActionEvent::Other(event) if event.eq_ignore_ascii_case("click") => "A".to_owned(),
+        ActionEvent::Other(event) => event.clone(),
+    };
+    let target = match &action.kind {
+        ActionKind::Goto(goto) => match &goto.kind {
+            GotoKind::Dest(destination) => {
+                LinkTarget::Page(page_index(destination.page_id.to_string().as_str())?)
+            }
+            GotoKind::Bookmark(_) => return None,
+        },
+        ActionKind::Uri(uri) => LinkTarget::Uri(uri.uri.clone()),
+        _ => return None,
+    };
+    Some(AnnotationAction { event, target })
 }
 
 fn appearance_rect(annot: &Annot) -> Rect {
