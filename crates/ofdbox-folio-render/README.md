@@ -168,16 +168,16 @@ the API contract, benchmark procedure, and host measurements.
   paths; layer clips are applied during GPU layer compositing.
 - Radial text gradients support the two-point conical form plus optional
   ellipse squash/rotation.
-- Full-scene GPU compositing has documented parity limitations: `isolated`
-  group backdrop behavior is unimplemented on CPU, tiny-skia and GPU—a layered
-  transparency group renders isolated, so non-isolated PDF groups whose child
-  blend modes depend on the inherited backdrop are approximated—and Gaussian
-  shadow blur is tile-local and cannot sample neighboring tiles at target
-  boundaries unless captures reserve context with `create_capture_with_margin`.
-  GPU image-decode failures, image commands without a drawable size and unknown
-  future paint/blend variants are reported through
+- Full-scene compositing has documented parity limitations: tiny-skia and GPU
+  implement non-isolated transparency-group backdrops, including knockout groups;
+  CPU inherits the backdrop for clip-only groups and top-level layered groups
+  through backdrop snapshots, while nested non-isolated layered groups on CPU
+  remain approximated—and Gaussian shadow blur is tile-local and cannot sample
+  neighboring tiles at target boundaries unless captures reserve context with
+  `create_capture_with_margin`. GPU image-decode failures, image commands without
+  a drawable size and unknown future paint/blend variants are reported through
   `WgpuBackend::diagnostics()`/`take_diagnostics()`; `supports_isolated_groups()`
-  remains `false`. Captures without a margin still clip blur at their target
+  returns `true`. Captures without a margin still clip blur at their target
   boundary.
 - GPU tests that need an adapter, or the Windows Arial font for text tests,
   skip when those resources are unavailable, so a CI runner without a GPU

@@ -89,7 +89,7 @@ An independent audit rerun on the same host measured a **1.5x–5.7x** GPU-captu
 - Per-capture memory is target + readback: 512 = 2 MiB, 1024 = 8 MiB, 2048 = 32 MiB, 4096 = 128 MiB; a capture margin pads both sides, so a 1024 tile with a 48px margin allocates 1120x1120 resources (about 9.6 MiB). Each capture permanently owns those buffers until dropped or cleared. Each in-flight frame additionally holds `slot_count` full-target slot textures plus scratch buffers; plans fail explicitly when `slot_count * width * height * 4` exceeds 256 MiB.
 - The shared path-layer texture pool holds at most 8 textures **and** 64 MiB total; `clear_caches` releases it. Default `WgpuOptions` also includes a ~64 MiB glyph atlas and 64 MiB image cache; mobile readers should override options and pool captures by bytes (the reader experiment uses ~8 MiB).
 - `FrameResources` drops per-op buffers/bind groups after each capture instead of pooling them, so temporary memory scales with ops per tile x captures in flight; further pooling should be driven by device profile data.
-- `isolated` group backdrop behavior is unimplemented on CPU, tiny-skia and GPU: layered transparency groups render isolated, so non-isolated PDF groups whose child blend modes depend on the inherited backdrop are approximated.
+- Non-isolated group backdrop behavior is implemented in tiny-skia and GPU, including knockout groups; CPU inherits the backdrop for clip-only groups and top-level layered groups via snapshots, while nested non-isolated layered groups on CPU remain approximated.
 - Group shadows use one shared silhouette across their children. Gaussian shadow blur is tile-local at target boundaries, where samples outside the tile contribute transparent weight and can show seams; `create_capture_with_margin` provides the padded context for seamless tiled captures and crops the logical tile on return.
 - GPU image-decode failures, image commands without a drawable size and unknown
   future `Paint`/`BlendMode` variants are recorded through
@@ -98,7 +98,7 @@ An independent audit rerun on the same host measured a **1.5x–5.7x** GPU-captu
 - `WgpuCapabilities` keeps its existing public field set for reader
   compatibility; fields reflect the device limits required by all supported
   pipelines. Additive helper methods report soft masks, knockout groups, tiling
-  patterns and drop shadows; `supports_isolated_groups()` remains `false`.
+  patterns and drop shadows; `supports_isolated_groups()` returns `true`.
 - GPU pipelines were exercised on a real Windows host adapter; Android/GLES devices remain unverified, and CI runners without an adapter skip the GPU tests.
 
 ## Verification performed

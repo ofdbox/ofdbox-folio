@@ -329,11 +329,24 @@ impl TinySkiaRenderer {
                         || *opacity < 1.0
                         || *blend != BlendMode::Normal
                         || *isolated;
-                    frames.push(if needs_layer {
+                    let backdrop = if needs_layer && !*isolated {
+                        frames
+                            .iter()
+                            .rev()
+                            .find_map(|frame| frame.as_ref())
+                            .map(|frame| frame.data().to_vec())
+                    } else {
+                        None
+                    };
+                    let mut frame = if needs_layer {
                         Some(Pixmap::new(width, height).ok_or(RenderError::InvalidPage)?)
                     } else {
                         None
-                    });
+                    };
+                    if let (Some(layer), Some(backdrop)) = (frame.as_mut(), backdrop) {
+                        layer.data_mut().copy_from_slice(&backdrop);
+                    }
+                    frames.push(frame);
                     layers.push((clip.clone(), soft_mask, *opacity, needs_layer, *blend));
                 }
                 PreparedCommand::ShadowGroup {
@@ -422,7 +435,7 @@ impl TinySkiaRenderer {
                     clip,
                     opacity,
                     blend,
-                    isolated: _,
+                    isolated,
                     mask,
                     children,
                 } => {
@@ -434,6 +447,7 @@ impl TinySkiaRenderer {
                         clip.as_ref(),
                         *opacity,
                         *blend,
+                        *isolated,
                         mask.as_ref(),
                         children,
                         device,
@@ -638,6 +652,7 @@ impl TinySkiaRenderer {
         clip: Option<&PreparedClip>,
         opacity: f32,
         blend: BlendMode,
+        isolated: bool,
         mask: Option<&RenderMask>,
         children: &[Vec<RenderCommand>],
         device: Matrix,
@@ -645,6 +660,18 @@ impl TinySkiaRenderer {
         height: u32,
     ) -> Result<(), RenderError> {
         let mut accumulated = vec![0.0_f32; width as usize * height as usize * 4];
+        if !isolated {
+            for (destination, source) in accumulated
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(parent.data().as_chunks::<4>().0)
+            {
+                for channel in 0..4 {
+                    destination[channel] = f32::from(source[channel]);
+                }
+            }
+        }
         for child in children {
             let layer = self.render_commands_target(child, device, width, height)?;
             let coverage_commands = coverage_commands(child);
@@ -1704,6 +1731,69 @@ mod tests {
         assert!(
             (90..=180).contains(&pixel[0]) && (90..=180).contains(&pixel[1]) && pixel[2] > 200,
             "knockout top element should replace prior red with half-blue over white: {pixel:?}"
+        );
+    }
+
+    #[test]
+    fn applies_non_isolated_group_backdrop_to_child_blends() {
+        let mut blue_path = Path::new();
+        blue_path.move_to(Point::new(0.0, 0.0));
+        blue_path.line_to(Point::new(20.0, 0.0));
+        blue_path.line_to(Point::new(20.0, 20.0));
+        blue_path.line_to(Point::new(0.0, 20.0));
+        blue_path.close();
+        let blue = Element::Path(PathElement {
+            path: Arc::new(blue_path),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::Color(Rgba::from_rgb(0, 0, 255))),
+            stroke: None,
+            rule: FillRule::NonZero,
+        });
+        let blend = Element::Group(Group {
+            blend: BlendMode::Multiply,
+            children: vec![rect_element(5.0, 5.0, 10.0, 10.0)],
+            ..Group::default()
+        });
+        let mut clip_path = Path::new();
+        clip_path.move_to(Point::new(0.0, 0.0));
+        clip_path.line_to(Point::new(20.0, 0.0));
+        clip_path.line_to(Point::new(20.0, 20.0));
+        clip_path.line_to(Point::new(0.0, 20.0));
+        clip_path.close();
+        let group = Element::Group(Group {
+            clip: Some(Arc::new(ofdbox_folio_ir::Clip {
+                path: Arc::new(clip_path),
+                rule: FillRule::NonZero,
+            })),
+            isolated: false,
+            children: vec![blend],
+            ..Group::default()
+        });
+        let scene = scene(vec![blue, group]);
+        let mut target = RasterTarget::from_size(scene.size, 96.0).expect("target");
+        let mut renderer = TinySkiaRenderer::with_defaults();
+        renderer.render_scene(&scene, &mut target).expect("render");
+        let width = usize::from(target.width());
+        let pixel = |x_mm: f64, y_mm: f64| {
+            let x = (x_mm / 25.4 * 96.0) as usize;
+            let y = (y_mm / 25.4 * 96.0) as usize;
+            let index = (y * width + x) * 4;
+            [
+                target.data()[index],
+                target.data()[index + 1],
+                target.data()[index + 2],
+                target.data()[index + 3],
+            ]
+        };
+        let multiplied = pixel(10.0, 10.0);
+        assert!(
+            multiplied[0] < 20 && multiplied[1] < 20 && multiplied[2] < 20,
+            "multiply should blend red against the inherited blue backdrop: {multiplied:?}"
+        );
+        let outside = pixel(2.0, 2.0);
+        assert!(
+            outside[2] > 200 && outside[0] < 40,
+            "backdrop outside the child should stay blue: {outside:?}"
         );
     }
 

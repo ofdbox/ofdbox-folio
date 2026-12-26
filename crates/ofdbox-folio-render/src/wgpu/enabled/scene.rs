@@ -742,7 +742,7 @@ impl PlanBuilder {
                     clip,
                     opacity,
                     blend,
-                    isolated: _,
+                    isolated,
                     mask,
                 } => {
                     let child_end = matching_pop(commands, index);
@@ -779,6 +779,17 @@ impl PlanBuilder {
                     }
                     let mask_slot = mask.as_ref().map(|mask| self.plan_mask(mask, device));
                     let layer = self.alloc_layer([0.0; 4]);
+                    if !*isolated {
+                        self.ops.push(PlanOp::Composite {
+                            dest: layer,
+                            src: dest,
+                            opacity: 1.0,
+                            blend: BlendMode::Normal,
+                            mask: None,
+                            clip_range_start: 0,
+                            clip_range_count: 0,
+                        });
+                    }
                     let mut child_pending = Vec::new();
                     self.plan_commands(children, device, &[], layer, &mut child_pending);
                     self.flush_pending(layer, &mut child_pending);
@@ -846,7 +857,7 @@ impl PlanBuilder {
                     clip,
                     opacity,
                     blend,
-                    isolated: _,
+                    isolated,
                     mask,
                     children,
                 } => {
@@ -861,6 +872,17 @@ impl PlanBuilder {
                     }
                     let mask_slot = mask.as_ref().map(|mask| self.plan_mask(mask, device));
                     let mut accum = self.alloc_layer([0.0; 4]);
+                    if !*isolated {
+                        self.ops.push(PlanOp::Composite {
+                            dest: accum,
+                            src: dest,
+                            opacity: 1.0,
+                            blend: BlendMode::Normal,
+                            mask: None,
+                            clip_range_start: 0,
+                            clip_range_count: 0,
+                        });
+                    }
                     let mut next = self.alloc_slot();
                     for child in children {
                         let child_layer = self.alloc_layer([0.0; 4]);
