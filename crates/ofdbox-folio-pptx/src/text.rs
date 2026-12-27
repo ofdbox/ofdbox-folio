@@ -214,8 +214,8 @@ impl RunOverlay {
         if let Some(value) = self.strike {
             style.strike = value;
         }
-        if let Some(color) = self.color {
-            style.color = color;
+        if let Some(ref color) = self.color {
+            style.color = color.clone();
         }
         if let Some(value) = self.superscript {
             style.superscript = value;
@@ -226,8 +226,8 @@ impl RunOverlay {
         if let Some(spacing) = self.letter_spacing {
             style.letter_spacing = spacing;
         }
-        if let Some(outline) = self.outline {
-            style.outline = Some(outline);
+        if let Some(ref outline) = self.outline {
+            style.outline = Some(outline.clone());
         }
     }
 
@@ -257,7 +257,7 @@ impl RunOverlay {
             self.strike = other.strike;
         }
         if other.color.is_some() {
-            self.color = other.color;
+            self.color = other.color.clone();
         }
         if other.superscript.is_some() {
             self.superscript = other.superscript;
@@ -269,7 +269,7 @@ impl RunOverlay {
             self.letter_spacing = other.letter_spacing;
         }
         if other.outline.is_some() {
-            self.outline = other.outline;
+            self.outline = other.outline.clone();
         }
     }
 }
@@ -300,7 +300,7 @@ impl LevelStyle {
             merged.bullet = over.bullet.clone();
         }
         if over.shadow.is_some() {
-            merged.shadow = over.shadow;
+            merged.shadow = over.shadow.clone();
         }
         merged
     }
@@ -711,7 +711,7 @@ impl BulletStyle {
             self.typeface = other.typeface.clone();
         }
         if other.color.is_some() {
-            self.color = other.color;
+            self.color = other.color.clone();
         }
         if other.size_percent.is_some() {
             self.size_percent = other.size_percent;
@@ -1151,7 +1151,7 @@ fn parse_paragraph(
                     )? {
                         runs.push(inline);
                     }
-                    record_text_shadow(ctx, run_shadow.or(draft.shadow));
+                    record_text_shadow(ctx, run_shadow.or(draft.shadow.clone()));
                 }
                 "br" => {
                     // The line break carries its own run properties; without
@@ -1208,7 +1208,7 @@ fn parse_paragraph(
                     )? {
                         runs.push(inline);
                     }
-                    record_text_shadow(ctx, run_shadow.or(draft.shadow));
+                    record_text_shadow(ctx, run_shadow.or(draft.shadow.clone()));
                     ctx.cached_fields += 1;
                 }
                 _ => skip_element(reader, &element)?,
@@ -1325,8 +1325,8 @@ fn apply_bullet_style(bullet: &BulletStyle, style: &mut TextStyle) {
         // text fallbacks would only turn the code point into a box.
         style.family = FontFamily::new(typeface.clone());
     }
-    if let Some(color) = bullet.color {
-        style.color = color;
+    if let Some(ref color) = bullet.color {
+        style.color = color.clone();
     }
     if let Some(points) = bullet.size_points {
         style.size = Twips::from_pt(points);
@@ -1358,7 +1358,7 @@ fn resolve_paragraph(draft: &mut ParaDraft, ctx: &ParseCtx, template: Option<&Te
     let mut bullet_style = level.bullet_style.clone();
     bullet_style.overlay_from(&draft.own_bullet_style);
     draft.bullet_style = bullet_style;
-    draft.shadow = draft.own_shadow.or(level.shadow);
+    draft.shadow = draft.own_shadow.clone().or(level.shadow.clone());
 }
 
 /// Keep the first shadow a body's runs declare and count the ones that differ.
@@ -2152,7 +2152,7 @@ mod tests {
         let Inline::Text(run) = &paragraph.runs[0] else {
             panic!("expected a run");
         };
-        let outline = run.style.outline.expect("outline");
+        let outline = run.style.outline.as_ref().expect("outline");
         assert!(
             (outline.width - 0.352_777_8).abs() < 1e-4,
             "{}",

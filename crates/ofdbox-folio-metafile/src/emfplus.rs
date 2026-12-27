@@ -1345,8 +1345,10 @@ impl EmfPlus {
 
     fn brush(&self, value: u32) -> Option<Rgba> {
         match self.objects.get(&(value as u8)) {
-            Some(Object::Brush(Some(BrushStyle::Solid(color)))) => Some(*color),
-            Some(Object::Brush(Some(BrushStyle::Hatch { foreground, .. }))) => Some(*foreground),
+            Some(Object::Brush(Some(BrushStyle::Solid(color)))) => Some(color.clone()),
+            Some(Object::Brush(Some(BrushStyle::Hatch { foreground, .. }))) => {
+                Some(foreground.clone())
+            }
             _ => None,
         }
     }
@@ -1500,7 +1502,7 @@ impl EmfPlus {
                 style,
                 foreground,
                 background,
-            }))) => Some((*style, *foreground, *background)),
+            }))) => Some((*style, foreground.clone(), background.clone())),
             _ => None,
         }
     }
@@ -1515,7 +1517,7 @@ impl EmfPlus {
         Some((
             pen.custom_start_cap.clone(),
             pen.custom_end_cap.clone(),
-            pen.color,
+            pen.color.clone(),
             pen.width,
         ))
     }
@@ -1526,7 +1528,7 @@ impl EmfPlus {
                 path,
                 start_cap.as_ref(),
                 end_cap.as_ref(),
-                color,
+                color.clone(),
                 width,
                 canvas,
             );
@@ -1671,7 +1673,13 @@ impl EmfPlus {
                 if let Some(fill) = &cap.fill {
                     let cap_path = build(fill);
                     if !cap_path.is_empty() {
-                        canvas.path(cap_path, transform, Some(color), None, FillRule::NonZero);
+                        canvas.path(
+                            cap_path,
+                            transform,
+                            Some(color.clone()),
+                            None,
+                            FillRule::NonZero,
+                        );
                     }
                 }
                 if let Some(outline) = &cap.outline {
@@ -1682,7 +1690,7 @@ impl EmfPlus {
                             transform,
                             None,
                             Some(StrokePaint {
-                                paint: Paint::Color(color),
+                                paint: Paint::Color(color.clone()),
                                 style: StrokeStyle {
                                     width: pen_width.max(0.02),
                                     ..StrokeStyle::default()
@@ -1727,7 +1735,7 @@ impl EmfPlus {
             _ => LineJoin::Round,
         };
         Some(StrokePaint {
-            paint: Paint::Color(pen.color),
+            paint: Paint::Color(pen.color.clone()),
             style: StrokeStyle {
                 width,
                 cap,
@@ -2141,8 +2149,8 @@ impl EmfPlus {
                     offset = next;
                     self.fill_path_style(
                         rect_path(rect),
-                        brush,
-                        hatch,
+                        brush.clone(),
+                        hatch.clone(),
                         texture,
                         FillRule::NonZero,
                         canvas,
@@ -2455,8 +2463,8 @@ impl EmfPlus {
                             }
                             self.fill_path_style(
                                 page.clone(),
-                                brush,
-                                hatch,
+                                brush.clone(),
+                                hatch.clone(),
                                 texture,
                                 FillRule::NonZero,
                                 canvas,
@@ -2647,7 +2655,7 @@ impl EmfPlus {
                 text,
                 face: font.face.clone(),
                 em,
-                color,
+                color: color.clone(),
                 bold: font.style & 1 != 0,
                 italic: font.style & 2 != 0,
                 underline: font.style & 4 != 0,

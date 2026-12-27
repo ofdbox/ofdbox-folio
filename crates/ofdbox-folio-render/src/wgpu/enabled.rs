@@ -2186,7 +2186,7 @@ fn path_paint(
 ) -> PathPaint {
     match paint {
         Paint::Color(color) => {
-            let color = scaled_color(*color, opacity);
+            let color = scaled_color(color.clone(), opacity);
             PathPaint {
                 paint: 0,
                 color,
@@ -2195,8 +2195,14 @@ fn path_paint(
             }
         }
         Paint::LinearGradient(linear) => {
-            let start_color = linear.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
-            let end_color = linear.stops.last().map_or(start_color, |stop| stop.color);
+            let start_color = linear
+                .stops
+                .first()
+                .map_or(Rgba::BLACK, |stop| stop.color.clone());
+            let end_color = linear
+                .stops
+                .last()
+                .map_or(start_color.clone(), |stop| stop.color.clone());
             let (stop_start, stop_count) =
                 pack_gradient_stops(&linear.stops, opacity, gradient_stops);
             PathPaint {
@@ -2227,8 +2233,14 @@ fn radial_path_paint(
 ) -> PathPaint {
     let (start, end, matrix) = radial_transform_data(radial, transform, scale, origin_px);
     let (stop_start, stop_count) = pack_gradient_stops(&radial.stops, opacity, gradient_stops);
-    let first = radial.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
-    let last = radial.stops.last().map_or(first, |stop| stop.color);
+    let first = radial
+        .stops
+        .first()
+        .map_or(Rgba::BLACK, |stop| stop.color.clone());
+    let last = radial
+        .stops
+        .last()
+        .map_or(first.clone(), |stop| stop.color.clone());
     PathPaint {
         paint: 2,
         color: scaled_color(first, opacity),
@@ -2250,7 +2262,7 @@ fn pack_gradient_stops(
 ) -> (u32, u32) {
     let stop_start = u32::try_from(gradient_stops.len()).unwrap_or(u32::MAX);
     for stop in stops {
-        let color = scaled_color(stop.color, opacity);
+        let color = scaled_color(stop.color.clone(), opacity);
         gradient_stops.push([stop.offset as f32, color[0], color[1], color[2]]);
         gradient_stops.push([color[3], 0.0, 0.0, 0.0]);
     }
@@ -2405,7 +2417,7 @@ fn text_paint(
 ) -> Option<TextPaint> {
     match paint {
         Paint::Color(color) => {
-            let color = scaled_color(*color, opacity);
+            let color = scaled_color(color.clone(), opacity);
             Some(TextPaint {
                 color,
                 end_color: color,
@@ -2413,8 +2425,14 @@ fn text_paint(
             })
         }
         Paint::LinearGradient(linear) => {
-            let start_color = linear.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
-            let end_color = linear.stops.last().map_or(start_color, |stop| stop.color);
+            let start_color = linear
+                .stops
+                .first()
+                .map_or(Rgba::BLACK, |stop| stop.color.clone());
+            let end_color = linear
+                .stops
+                .last()
+                .map_or(start_color.clone(), |stop| stop.color.clone());
             let (stop_start, stop_count) =
                 pack_gradient_stops(&linear.stops, opacity, gradient_stops);
             Some(TextPaint {
@@ -2432,8 +2450,14 @@ fn text_paint(
             let (start, end, matrix) = radial_transform_data(radial, transform, scale, origin_px);
             let (stop_start, stop_count) =
                 pack_gradient_stops(&radial.stops, opacity, gradient_stops);
-            let first = radial.stops.first().map_or(Rgba::BLACK, |stop| stop.color);
-            let last = radial.stops.last().map_or(first, |stop| stop.color);
+            let first = radial
+                .stops
+                .first()
+                .map_or(Rgba::BLACK, |stop| stop.color.clone());
+            let last = radial
+                .stops
+                .last()
+                .map_or(first.clone(), |stop| stop.color.clone());
             Some(TextPaint {
                 color: scaled_color(first, opacity),
                 end_color: scaled_color(last, opacity),

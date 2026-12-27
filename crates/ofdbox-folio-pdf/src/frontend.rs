@@ -1357,7 +1357,7 @@ impl Builder<'_> {
             .unwrap_or(false);
         let (format, bytes) = if image_mask {
             let color = match &state.fill {
-                Paint::Color(rgba) => *rgba,
+                Paint::Color(rgba) => rgba.clone(),
                 _ => Rgba::BLACK,
             };
             match self.image_mask_png(stream, &payload, last, width as u32, height as u32, color) {
@@ -2053,7 +2053,7 @@ fn rgba_from_components(values: &[f64]) -> Option<Rgba> {
 fn paint_with_alpha(paint: &Paint, alpha: f32) -> Option<Paint> {
     match paint {
         Paint::Color(color) => {
-            let mut color = *color;
+            let mut color = color.clone();
             color.a = (f32::from(color.a) * alpha.clamp(0.0, 1.0)).round() as u8;
             Some(Paint::Color(color))
         }

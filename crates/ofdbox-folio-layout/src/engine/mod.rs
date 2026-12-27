@@ -482,6 +482,7 @@ impl StyleKey {
             subscript: style.subscript,
             outline: style
                 .outline
+                .as_ref()
                 .map(|outline| (outline.width.to_bits(), outline.color.to_rgba8())),
         }
     }
@@ -946,7 +947,7 @@ fn apply_text_direct(base: &mut TextStyle, over: &TextStyle) {
         base.strike = over.strike;
     }
     if over.color != direct.color {
-        base.color = over.color;
+        base.color = over.color.clone();
     }
     if over.superscript != direct.superscript {
         base.superscript = over.superscript;
@@ -958,7 +959,7 @@ fn apply_text_direct(base: &mut TextStyle, over: &TextStyle) {
         base.letter_spacing = over.letter_spacing;
     }
     if over.outline != direct.outline {
-        base.outline = over.outline;
+        base.outline = over.outline.clone();
     }
 }
 

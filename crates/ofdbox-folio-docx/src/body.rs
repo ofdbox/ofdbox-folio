@@ -850,27 +850,27 @@ impl<'a> Builder<'a> {
         {
             let first_row = conditional
                 .get("firstRow")
-                .and_then(|value| value.shading)
+                .and_then(|value| value.shading.clone())
                 .filter(|_| resolved.first_row.unwrap_or(true));
             let band1 = conditional
                 .get("band1Horz")
-                .and_then(|value| value.shading)
+                .and_then(|value| value.shading.clone())
                 .filter(|_| resolved.band_rows.unwrap_or(true));
             let band2 = conditional
                 .get("band2Horz")
-                .and_then(|value| value.shading)
+                .and_then(|value| value.shading.clone())
                 .filter(|_| resolved.band_rows.unwrap_or(true));
             for (row_index, row) in rows.iter_mut().enumerate() {
                 let color = if row_index == 0 {
-                    first_row
+                    first_row.clone()
                 } else if row_index % 2 == 1 {
-                    band1
+                    band1.clone()
                 } else {
-                    band2
+                    band2.clone()
                 };
                 if let Some(color) = color {
                     for cell in &mut row.cells {
-                        cell.shading.get_or_insert(color);
+                        cell.shading.get_or_insert_with(|| color.clone());
                     }
                 }
             }

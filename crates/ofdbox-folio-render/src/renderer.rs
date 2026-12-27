@@ -325,12 +325,13 @@ impl CpuRenderer {
     }
 
     fn new_with_budget(options: RenderOptions, budget: Option<CacheBudget>) -> Self {
+        let max_image_cache_bytes = options.max_image_cache_bytes;
         Self {
             options,
             resources: Resources::new(),
             fonts: HashMap::new(),
             glyph_counts: HashMap::new(),
-            pixmaps: SharedByteCache::new(options.max_image_cache_bytes, budget),
+            pixmaps: SharedByteCache::new(max_image_cache_bytes, budget),
             report: Report::new(),
             prepared: None,
             device_plans: crate::prepared::DevicePlanCache::default(),
@@ -811,7 +812,7 @@ impl CpuRenderer {
                             path: Arc::clone(path),
                             transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                 .then(full),
-                            fill: Some(Paint::Color(shadow.color)),
+                            fill: Some(Paint::Color(shadow.color.clone())),
                             stroke: None,
                             rule: *rule,
                         };
@@ -843,7 +844,7 @@ impl CpuRenderer {
                                 .then(full),
                             fill: None,
                             stroke: Some(StrokePaint {
-                                paint: Paint::Color(shadow.color),
+                                paint: Paint::Color(shadow.color.clone()),
                                 style: stroke.style.clone(),
                             }),
                             rule: FillRule::NonZero,
@@ -880,7 +881,8 @@ impl CpuRenderer {
                         match self.pixmap(&element, max_dim) {
                             Ok(pixmap) => {
                                 push_shadow_layer(context, shadow, device);
-                                let silhouette = Arc::new(shadow_pixmap(&pixmap, shadow.color));
+                                let silhouette =
+                                    Arc::new(shadow_pixmap(&pixmap, shadow.color.clone()));
                                 let shadowed = ImageElement {
                                     transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                         .then(full),
@@ -918,7 +920,7 @@ impl CpuRenderer {
                             transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                 .then(full),
                             run: Arc::clone(run),
-                            fill: Some(Paint::Color(shadow.color)),
+                            fill: Some(Paint::Color(shadow.color.clone())),
                             stroke: None,
                         };
                         self.draw_text(context, &element, Matrix::IDENTITY, (width, height))?;
@@ -954,7 +956,7 @@ impl CpuRenderer {
         if shadow.color.a > 0 {
             let shadow_device = Matrix::translate(shadow.offset.0, shadow.offset.1).then(device);
             let content = self.render_commands_target(children, shadow_device, width, height)?;
-            let silhouette = Arc::new(shadow_target_silhouette(&content, shadow.color));
+            let silhouette = Arc::new(shadow_target_silhouette(&content, shadow.color.clone()));
             push_shadow_layer(context, shadow, device);
             context.set_transform(Affine::IDENTITY);
             context.set_paint_transform(Affine::IDENTITY);
@@ -994,7 +996,7 @@ impl CpuRenderer {
     ) -> Result<(), RenderError> {
         let mut context = RenderContext::new(target.width, target.height);
         context.set_transform(Affine::IDENTITY);
-        context.set_paint(color(self.options.background));
+        context.set_paint(color(self.options.background.clone()));
         context.fill_rect(&KurboRect::new(
             0.0,
             0.0,
@@ -1050,7 +1052,7 @@ impl CpuRenderer {
     ) -> Result<RasterTarget, RenderError> {
         let prepared = PreparedScene::from_commands(commands.to_vec());
         let mut target = RasterTarget::from_pixels(u32::from(width), u32::from(height), 25.4)?;
-        let background = self.options.background;
+        let background = self.options.background.clone();
         self.options.background = Rgba::TRANSPARENT;
         let result = self.render_prepared_with(&prepared, &mut target, device, None);
         self.options.background = background;
@@ -1158,11 +1160,11 @@ impl CpuRenderer {
         let prepared = PreparedScene::from_commands(mask.commands.clone());
         let mut target = RasterTarget::from_pixels(u32::from(width), u32::from(height), 25.4)?;
         let backdrop = (mask.mode == SoftMaskMode::Luminosity)
-            .then_some(mask.backdrop)
+            .then(|| mask.backdrop.clone())
             .flatten()
             .map(|color| Rgba::from_rgb(color.r, color.g, color.b));
-        let background = self.options.background;
-        self.options.background = backdrop.unwrap_or(Rgba::TRANSPARENT);
+        let background = self.options.background.clone();
+        self.options.background = backdrop.clone().unwrap_or(Rgba::TRANSPARENT);
         let result = self.render_prepared_with(&prepared, &mut target, device, None);
         self.options.background = background;
         result?;
@@ -1590,7 +1592,7 @@ pub(crate) fn kurbo_stroke_scaled(style: &StrokeStyle, scale: f64) -> Stroke {
 
 fn brush(paint: &Paint) -> PaintType {
     match paint {
-        Paint::Color(value) => Brush::Solid(color(*value)),
+        Paint::Color(value) => Brush::Solid(color(value.clone())),
         Paint::LinearGradient(gradient) => {
             let mut value = Gradient::new_linear(
                 Point::new(gradient.start.x, gradient.start.y),
@@ -1996,10 +1998,10 @@ fn gradient_color_at(stops: &[GradientStop], phase: f64) -> Rgba {
         return Rgba::new(0, 0, 0, 0);
     };
     if phase <= first.offset {
-        return first.color;
+        return first.color.clone();
     }
     for pair in stops.windows(2) {
-        let (left, right) = (pair[0], pair[1]);
+        let (left, right) = (&pair[0], &pair[1]);
         if phase <= right.offset {
             let span = right.offset - left.offset;
             let mix = if span.abs() <= f64::EPSILON {
@@ -2020,7 +2022,10 @@ fn gradient_color_at(stops: &[GradientStop], phase: f64) -> Rgba {
             );
         }
     }
-    stops.last().map_or(first.color, |stop| stop.color)
+    stops
+        .last()
+        .map(|stop| stop.color.clone())
+        .unwrap_or_else(|| first.color.clone())
 }
 
 /// Circle-to-ellipse transform: rotate by the major-axis angle and compress the minor axis by `sqrt(1 - e²)`.
@@ -2042,7 +2047,7 @@ fn stops(stops: &[GradientStop]) -> vello_cpu::peniko::ColorStops {
     for stop in stops {
         value.push(ColorStop {
             offset: stop.offset as f32,
-            color: DynamicColor::from_alpha_color(color(stop.color)),
+            color: DynamicColor::from_alpha_color(color(stop.color.clone())),
         });
     }
     value
@@ -3227,7 +3232,7 @@ mod tests {
             max_image_cache_bytes: 1 << 20,
             ..RenderOptions::default()
         };
-        let mut cpu = CpuRenderer::with_shared_budget(options, budget.clone());
+        let mut cpu = CpuRenderer::with_shared_budget(options.clone(), budget.clone());
         let mut skia = TinySkiaRenderer::with_shared_budget(options, budget.clone());
 
         cpu.render_scene(&scene_with_shared_image(Arc::clone(&first)), &mut target)

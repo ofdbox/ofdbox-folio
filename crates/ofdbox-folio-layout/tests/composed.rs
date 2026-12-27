@@ -693,8 +693,8 @@ fn a_shape_shadow_wraps_the_shape_and_its_text() {
     let mut shape = ComposedShape::new(Geometry::Rect(Rect::new(0.0, 0.0, 50.0, 20.0)))
         .with_fill(Paint::Color(Rgba::from_rgb(255, 0, 0)));
     shape.transform = Matrix::translate(10.0, 10.0);
-    shape.shadow = Some(shape_shadow);
-    shape.text_shadow = Some(text_shadow);
+    shape.shadow = Some(shape_shadow.clone());
+    shape.text_shadow = Some(text_shadow.clone());
     shape.text = Some(FlowBox::new(
         Size::new(50.0, 20.0),
         vec![Block::Paragraph(paragraph("Shape text"))],

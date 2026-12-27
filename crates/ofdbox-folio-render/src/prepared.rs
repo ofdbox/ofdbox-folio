@@ -18,7 +18,7 @@ use ofdbox_folio_ir::{
 };
 
 /// A drop shadow to draw beneath a command's content, in page space.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ShadowPaint {
     /// Shadow colour, alpha included.
     pub color: Rgba,
@@ -1095,7 +1095,7 @@ fn walk_group(group: &Group, parent: Matrix, commands: &mut Vec<RenderCommand>) 
             .abs()
             .sqrt();
         let paint = ShadowPaint {
-            color: shadow.color,
+            color: shadow.color.clone(),
             offset: (
                 transform.a * shadow.offset.0 + transform.c * shadow.offset.1,
                 transform.b * shadow.offset.0 + transform.d * shadow.offset.1,
@@ -1160,7 +1160,7 @@ fn walk_group_body(group: &Group, transform: Matrix, commands: &mut Vec<RenderCo
         RenderMask {
             commands: mask_commands,
             mode: mask.mode,
-            backdrop: mask.backdrop,
+            backdrop: mask.backdrop.clone(),
             transfer: mask.transfer.clone(),
         }
     });

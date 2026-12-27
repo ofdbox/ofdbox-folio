@@ -109,7 +109,7 @@ pub(crate) struct Theme {
 impl Theme {
     /// The colour of a slot.
     pub fn color(&self, slot: ThemeSlot) -> Option<Rgba> {
-        self.colors[slot.index()]
+        self.colors[slot.index()].clone()
     }
 
     /// The fill a style-matrix index names, as the XML of its element.
@@ -498,7 +498,7 @@ pub(crate) fn apply_color_transform(color: Rgba, name: &str, value: i64) -> Rgba
             ((f64::from(color.a) + amount * 255.0).round() as u8).clamp(0, 255),
         ),
         "lumMod" | "lumOff" | "hueMod" | "hueOff" => {
-            let (mut hue, saturation, mut luminance) = rgb_to_hsl(color);
+            let (mut hue, saturation, mut luminance) = rgb_to_hsl(color.clone());
             match name {
                 "lumMod" => luminance *= amount.max(0.0),
                 "lumOff" => luminance += amount,
@@ -510,7 +510,7 @@ pub(crate) fn apply_color_transform(color: Rgba, name: &str, value: i64) -> Rgba
         }
         "satMod" => scale_saturation(color, amount.max(0.0)),
         "satOff" => {
-            let (_, saturation, _) = rgb_to_hsl(color);
+            let (_, saturation, _) = rgb_to_hsl(color.clone());
             let target = (saturation + amount).clamp(0.0, 1.0);
             let factor = if saturation > 0.0 {
                 target / saturation
@@ -740,14 +740,14 @@ mod tests {
     #[test]
     fn luminance_and_tint_transforms_work() {
         let color = Rgba::from_rgb(0x44, 0x72, 0xC4);
-        let darker = apply_color_transform(color, "lumMod", 75_000);
+        let darker = apply_color_transform(color.clone(), "lumMod", 75_000);
         assert!(u16::from(darker.r) < u16::from(color.r));
-        let lighter = apply_color_transform(color, "tint", 40_000);
+        let lighter = apply_color_transform(color.clone(), "tint", 40_000);
         assert!(u16::from(lighter.r) > u16::from(color.r));
-        let alpha = apply_color_transform(color, "alpha", 50_000);
+        let alpha = apply_color_transform(color.clone(), "alpha", 50_000);
         assert_eq!(alpha.a, 128);
         assert_eq!(
-            apply_color_transform(color, "inv", 100_000).r,
+            apply_color_transform(color.clone(), "inv", 100_000).r,
             255 - color.r
         );
     }
@@ -812,7 +812,7 @@ mod tests {
             Rgba::WHITE,
             Rgba::from_rgb(0x12, 0x34, 0x56),
         ] {
-            let (hue, saturation, luminance) = rgb_to_hsl(color);
+            let (hue, saturation, luminance) = rgb_to_hsl(color.clone());
             let back = hsl_to_rgb(hue, saturation, luminance, color.a);
             assert_eq!(back, color, "{color:?}");
         }

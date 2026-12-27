@@ -3868,7 +3868,7 @@ fn writes_explicit_triangle_mesh_fill() {
         let colors = mesh
             .points
             .iter()
-            .map(|point| point.color)
+            .map(|point| point.color.clone())
             .collect::<Vec<_>>();
         assert_eq!(
             colors,

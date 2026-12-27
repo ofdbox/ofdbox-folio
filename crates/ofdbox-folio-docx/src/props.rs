@@ -305,7 +305,7 @@ impl RawRunProps {
         if let Some(strike) = self.strike {
             style.strike = strike;
         }
-        if let Some(color) = self.color {
+        if let Some(color) = self.color.clone() {
             style.color = color;
         }
         style.superscript = self.vert == Some(VertAlign::Superscript);
@@ -477,13 +477,13 @@ impl RawTableProps {
             self.style_id = over.style_id.clone();
         }
         if over.outer.is_some() {
-            self.outer = over.outer;
+            self.outer = over.outer.clone();
         }
         if over.horizontal.is_some() {
-            self.horizontal = over.horizontal;
+            self.horizontal = over.horizontal.clone();
         }
         if over.vertical.is_some() {
-            self.vertical = over.vertical;
+            self.vertical = over.vertical.clone();
         }
         if over.cell_margins.is_some() {
             self.cell_margins = over.cell_margins;
@@ -520,9 +520,9 @@ impl RawTableProps {
     /// Build the IR border set.
     pub fn borders(&self) -> TableBorders {
         TableBorders {
-            outer: self.outer,
-            horizontal: self.horizontal,
-            vertical: self.vertical,
+            outer: self.outer.clone(),
+            horizontal: self.horizontal.clone(),
+            vertical: self.vertical.clone(),
         }
     }
 }

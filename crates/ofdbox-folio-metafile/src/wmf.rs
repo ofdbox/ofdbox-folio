@@ -258,7 +258,7 @@ impl Wmf<'_> {
             text,
             face: font.face.clone(),
             em,
-            color: self.dc.text_color,
+            color: self.dc.text_color.clone(),
             bold: font.weight > 500,
             italic: font.italic,
             underline: font.underline,
@@ -278,7 +278,11 @@ impl Wmf<'_> {
             return;
         }
         let transform = self.transform();
-        let fill_color = if fill { self.dc.brush.fill } else { None };
+        let fill_color = if fill {
+            self.dc.brush.fill.clone()
+        } else {
+            None
+        };
         let stroke_paint = if stroke {
             stroke_of(&self.dc.pen, self.scale(), 10.0)
         } else {

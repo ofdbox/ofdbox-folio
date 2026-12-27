@@ -57,12 +57,13 @@ impl TinySkiaRenderer {
     }
 
     fn new_with_budget(options: RenderOptions, budget: Option<CacheBudget>) -> Self {
+        let max_image_cache_bytes = options.max_image_cache_bytes;
         Self {
             options,
             report: Report::default(),
             glyphs: HashMap::new(),
             faces: HashMap::new(),
-            images: SharedByteCache::new(options.max_image_cache_bytes, budget),
+            images: SharedByteCache::new(max_image_cache_bytes, budget),
             prepared: None,
             device_plans: crate::prepared::DevicePlanCache::default(),
         }
@@ -251,7 +252,7 @@ impl TinySkiaRenderer {
                 .last_mut()
                 .and_then(|frame| frame.as_mut())
                 .expect("base frame"),
-            self.options.background,
+            self.options.background.clone(),
         );
         let mut layers: Vec<TinyLayerState> = Vec::new();
         self.draw_commands_into_frames(
@@ -472,7 +473,7 @@ impl TinySkiaRenderer {
                             path: Arc::clone(path),
                             transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                 .then((*transform).then(device)),
-                            fill: Some(Paint::Color(shadow.color)),
+                            fill: Some(Paint::Color(shadow.color.clone())),
                             stroke: None,
                             rule: *rule,
                         };
@@ -507,7 +508,7 @@ impl TinySkiaRenderer {
                                 .then((*transform).then(device)),
                             fill: None,
                             stroke: Some(StrokePaint {
-                                paint: Paint::Color(shadow.color),
+                                paint: Paint::Color(shadow.color.clone()),
                                 style: stroke.style.clone(),
                             }),
                             rule: FillRule::NonZero,
@@ -575,7 +576,7 @@ impl TinySkiaRenderer {
                             transform: Matrix::translate(shadow.offset.0, shadow.offset.1)
                                 .then((*transform).then(device)),
                             run: Arc::clone(run),
-                            fill: Some(Paint::Color(shadow.color)),
+                            fill: Some(Paint::Color(shadow.color.clone())),
                             stroke: None,
                         };
                         self.draw_blurred_shadow(frame, shadow, device, None, |renderer, layer| {
@@ -611,8 +612,8 @@ impl TinySkiaRenderer {
         if shadow.color.a > 0 {
             let shadow_device = Matrix::translate(shadow.offset.0, shadow.offset.1).then(device);
             let content = self.render_commands_target(children, shadow_device, width, height)?;
-            let mut silhouette =
-                shadow_target_pixmap(&content, shadow.color).ok_or(RenderError::InvalidPage)?;
+            let mut silhouette = shadow_target_pixmap(&content, shadow.color.clone())
+                .ok_or(RenderError::InvalidPage)?;
             blur_shadow_pixmap(&mut silhouette, shadow_blur_sigma(shadow, device));
             if let Some(frame) = frames.last_mut().and_then(|frame| frame.as_mut()) {
                 frame.draw_pixmap(
@@ -637,7 +638,7 @@ impl TinySkiaRenderer {
     ) -> Result<RasterTarget, RenderError> {
         let prepared = PreparedScene::from_commands(commands.to_vec());
         let mut target = RasterTarget::from_pixels(width, height, 25.4)?;
-        let background = self.options.background;
+        let background = self.options.background.clone();
         self.options.background = Rgba::TRANSPARENT;
         let result = self.render_prepared_with(&prepared, &mut target, device, None);
         self.options.background = background;
@@ -762,11 +763,11 @@ impl TinySkiaRenderer {
         let prepared = PreparedScene::from_commands(mask.commands.clone());
         let mut target = RasterTarget::from_pixels(width, height, 25.4)?;
         let backdrop = (mask.mode == SoftMaskMode::Luminosity)
-            .then_some(mask.backdrop)
+            .then(|| mask.backdrop.clone())
             .flatten()
             .map(|color| Rgba::from_rgb(color.r, color.g, color.b));
-        let background = self.options.background;
-        self.options.background = backdrop.unwrap_or(Rgba::TRANSPARENT);
+        let background = self.options.background.clone();
+        self.options.background = backdrop.clone().unwrap_or(Rgba::TRANSPARENT);
         let result = self.render_prepared_with(&prepared, &mut target, device, None);
         self.options.background = background;
         result?;
@@ -977,7 +978,7 @@ impl TinySkiaRenderer {
             let Some(mut layer) = Pixmap::new(pixmap.width(), pixmap.height()) else {
                 return;
             };
-            let silhouette = shadow_silhouette(image.as_ref(), shadow.color);
+            let silhouette = shadow_silhouette(image.as_ref(), shadow.color.clone());
             let shadow_transform =
                 Matrix::translate(shadow.offset.0, shadow.offset.1).then(transform);
             layer.draw_pixmap(
@@ -1112,7 +1113,7 @@ impl TinySkiaRenderer {
 
     fn skia_paint(&self, paint: &Paint) -> SkPaint<'_> {
         let shader = match paint {
-            Paint::Color(color) => Shader::SolidColor(to_skia_color(*color)),
+            Paint::Color(color) => Shader::SolidColor(to_skia_color(color.clone())),
             Paint::LinearGradient(gradient) => {
                 let stops = to_skia_stops(&gradient.stops);
                 LinearGradient::new(
@@ -1171,7 +1172,7 @@ fn to_skia_stops(stops: &[ofdbox_folio_ir::GradientStop]) -> Vec<tiny_skia::Grad
         .map(|stop| {
             tiny_skia::GradientStop::new(
                 stop.offset.clamp(0.0, 1.0) as f32,
-                to_skia_color(stop.color),
+                to_skia_color(stop.color.clone()),
             )
         })
         .collect()

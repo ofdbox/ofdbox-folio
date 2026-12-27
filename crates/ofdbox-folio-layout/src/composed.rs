@@ -270,7 +270,7 @@ impl Builder<'_, '_> {
             stroke: shape.stroke.clone(),
             rule: shape.rule,
         });
-        let element = match shape.shadow {
+        let element = match &shape.shadow {
             Some(shadow) => shadowed(vec![element], shadow.in_space(parent)),
             None => element,
         };
@@ -283,7 +283,7 @@ impl Builder<'_, '_> {
         if let Some(text) = &shape.text {
             let start = self.elements.len();
             self.flow(text, transform)?;
-            if let Some(shadow) = shape.text_shadow {
+            if let Some(shadow) = &shape.text_shadow {
                 let children = self.elements.split_off(start);
                 if !children.is_empty() {
                     self.elements
@@ -310,7 +310,7 @@ impl Builder<'_, '_> {
             transform,
             alpha: image.alpha.clamp(0.0, 1.0),
         });
-        let element = match image.shadow {
+        let element = match &image.shadow {
             Some(shadow) => shadowed(vec![element], shadow.in_space(parent)),
             None => element,
         };

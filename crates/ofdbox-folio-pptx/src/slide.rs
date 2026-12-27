@@ -433,8 +433,10 @@ fn parse_shape(
                     if matched.is_none()
                         && let Some(style) = &style
                     {
-                        let overlay =
-                            crate::text::font_reference_style(style.family.clone(), style.color);
+                        let overlay = crate::text::font_reference_style(
+                            style.family.clone(),
+                            style.color.clone(),
+                        );
                         merged = Some(match merged {
                             Some(base) => base.merged_with(&overlay),
                             None => overlay,
@@ -1722,7 +1724,7 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
     // A text box can be smaller than its insets, and a decorative shape can have
     // no area at all; the IR rejects a flow box with no room for text, so those
     // bodies are dropped here instead of failing the whole page.
-    let text_shadow = text.as_ref().and_then(|body| body.text_shadow);
+    let text_shadow = text.as_ref().and_then(|body| body.text_shadow.clone());
     let flow = text
         .filter(|_| extent.width > 0.0 && extent.height > 0.0)
         .map(|body| body.into_flow_box(extent));
@@ -1849,7 +1851,7 @@ fn apply_shape_effects(
     }
     if let Some(radius) = effects.soft_edge {
         let color = match fill {
-            Some(Paint::Color(color)) => *color,
+            Some(Paint::Color(color)) => color.clone(),
             _ => Rgba::new(0, 0, 0, 180),
         };
         for step in 1..=4 {
@@ -1874,7 +1876,7 @@ fn apply_shape_effects(
         behind.push(make_shape(
             None,
             Some(StrokePaint {
-                paint: Paint::Color(glow.color),
+                paint: Paint::Color(glow.color.clone()),
                 style: StrokeStyle {
                     width: glow.radius * 2.0,
                     join: ofdbox_folio_ir::LineJoin::Round,
@@ -1914,7 +1916,7 @@ fn apply_shape_effects(
                 children: vec![ComposedItem::Shape(Box::new(ComposedShape {
                     geometry: Geometry::Rect(rect),
                     transform: Matrix::IDENTITY,
-                    fill: Some(Paint::Color(inner.color)),
+                    fill: Some(Paint::Color(inner.color.clone())),
                     stroke: None,
                     rule: FillRule::NonZero,
                     text: None,

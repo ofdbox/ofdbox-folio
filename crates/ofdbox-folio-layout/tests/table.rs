@@ -64,8 +64,8 @@ fn table(rows: Vec<Row>, header_rows: u32) -> Table {
     table.header_rows = header_rows;
     let border = Border::default();
     table.borders = TableBorders {
-        outer: Some(border),
-        horizontal: Some(border),
+        outer: Some(border.clone()),
+        horizontal: Some(border.clone()),
         vertical: Some(border),
     };
     table.cell_padding = Margins {
@@ -725,7 +725,7 @@ fn cell_shading_draws_a_filled_rectangle() {
     let mut flow = FlowDocument::new(Metadata::default());
     let color = Rgba::from_rgb(220, 40, 40);
     let mut table = table(vec![Row::new(vec![cell("X")])], 0);
-    table.rows[0].cells[0].shading = Some(color);
+    table.rows[0].cells[0].shading = Some(color.clone());
     flow.push(Block::Table(table));
 
     let fixed = layout(&flow, &mut fonts).expect("layout");
@@ -735,7 +735,10 @@ fn cell_shading_draws_a_filled_rectangle() {
         .children
         .iter()
         .any(|element| match element {
-            Element::Path(path) => path.stroke.is_none() && path.fill == Some(Paint::Color(color)),
+            Element::Path(path) => {
+                path.stroke.is_none()
+                    && matches!(&path.fill, Some(Paint::Color(fill)) if fill == &color)
+            }
             _ => false,
         });
     assert!(shaded, "expected a filled cell background rectangle");

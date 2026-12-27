@@ -691,7 +691,7 @@ impl<'a> Writer<'a> {
             };
             out.push_str(&format!("<w:vAlign w:val=\"{value}\"/>"));
         }
-        if let Some(color) = cell.shading {
+        if let Some(color) = cell.shading.clone() {
             out.push_str(&format!(
                 "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{:02X}{:02X}{:02X}\"/>",
                 color.r, color.g, color.b
@@ -1285,12 +1285,12 @@ fn table_borders_xml(borders: &TableBorders) -> String {
             border.color.r, border.color.g, border.color.b
         ));
     };
-    push("top", borders.outer);
-    push("left", borders.outer);
-    push("bottom", borders.outer);
-    push("right", borders.outer);
-    push("insideH", borders.horizontal);
-    push("insideV", borders.vertical);
+    push("top", borders.outer.clone());
+    push("left", borders.outer.clone());
+    push("bottom", borders.outer.clone());
+    push("right", borders.outer.clone());
+    push("insideH", borders.horizontal.clone());
+    push("insideV", borders.vertical.clone());
     if !inner.is_empty() {
         xml.push_str(&format!("<w:tblBorders>{inner}</w:tblBorders>"));
     }
@@ -1329,10 +1329,10 @@ fn cell_borders_xml(borders: &CellBorders) -> String {
             border.color.r, border.color.g, border.color.b
         ));
     };
-    push("top", borders.top);
-    push("left", borders.left);
-    push("bottom", borders.bottom);
-    push("right", borders.right);
+    push("top", borders.top.clone());
+    push("left", borders.left.clone());
+    push("bottom", borders.bottom.clone());
+    push("right", borders.right.clone());
     if inner.is_empty() {
         String::new()
     } else {

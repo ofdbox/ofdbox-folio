@@ -115,9 +115,14 @@ All notable changes to this workspace are recorded here. The format follows
   files are not copied.
 - **Paint color sources**: device gray/RGB/CMYK sources now round-trip for PDF
   gradient stops (including repeating radial Type 4 channel functions), mesh
-  vertices and annotation colors. Reader/writer choose matching component counts
-  for shading functions, mesh streams and annotation `/C` arrays; ICC/spot and
-  image color spaces still normalize to sRGB.
+  vertices and annotation colors. Solid path and text paints also retain
+  ICCBased profiles and Separation/DeviceN colour spaces with sampled tint
+  transforms and write them back as page colour-space resources; reader/writer
+  choose matching component counts for shading functions, mesh streams and
+  annotation `/C` arrays. ICC/spot colours in gradients, meshes, annotations
+  and image color spaces still normalize to sRGB. `Rgba`, `ColorSource`,
+  `Shadow`, `GradientStop` and related IR values are now `Clone` rather than
+  `Copy` so colour-space definitions can travel with paints.
 - **Device color sources**: `Rgba` can retain an original DeviceGray, DeviceRGB
   or DeviceCMYK source. The PDF reader attaches it to solid path/text paints and
   the PDF writer emits `g`/`rg`/`k` operators again; ICC/spot and image color
