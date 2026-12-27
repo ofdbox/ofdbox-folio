@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **OFD soft shadows**: group shadows in the OFD writer now approximate blur
+  with a 3x3 translucent silhouette kernel instead of a single hard-edged
+  silhouette; the kernel is derived from the blur radius after the group
+  transform.
 - **Annotation residuals**: PDF annotation parameters now retain scalar and
   non-scalar values (arrays and dictionaries included) through writeback.
   Annotations nested under unclipped affine (translation, scaling, rotation,
