@@ -499,7 +499,7 @@ impl<'a> Engine<'a> {
                 align: cell.vertical_align,
                 left: x,
                 width,
-                shading: cell.shading,
+                shading: cell.shading.clone(),
             });
             placed_any |= outcome.placed_any;
             max_bottom = max_bottom.max(outcome.bottom + padding_bottom);
@@ -543,7 +543,7 @@ impl<'a> Engine<'a> {
         // Cell backgrounds go behind the cell content; insert from the end so
         // earlier scene indices remain valid.
         for metric in align_metrics.iter().rev() {
-            if let Some(color) = metric.shading {
+            if let Some(color) = metric.shading.clone() {
                 self.insert_cell_shading(
                     metric.scene.start,
                     metric.left,
@@ -707,29 +707,55 @@ impl<'a> Engine<'a> {
             let is_first_column = column == 0;
             let is_last_column = column + span >= columns;
             let horizontal = if is_first_row || is_last_row {
-                table.borders.outer.or(table.borders.horizontal)
+                table
+                    .borders
+                    .outer
+                    .as_ref()
+                    .or(table.borders.horizontal.as_ref())
+                    .cloned()
             } else {
-                table.borders.horizontal.or(table.borders.outer)
+                table
+                    .borders
+                    .horizontal
+                    .as_ref()
+                    .or(table.borders.outer.as_ref())
+                    .cloned()
             };
             let vertical = if is_first_column || is_last_column {
-                table.borders.outer.or(table.borders.vertical)
+                table
+                    .borders
+                    .outer
+                    .as_ref()
+                    .or(table.borders.vertical.as_ref())
+                    .cloned()
             } else {
-                table.borders.vertical.or(table.borders.outer)
+                table
+                    .borders
+                    .vertical
+                    .as_ref()
+                    .or(table.borders.outer.as_ref())
+                    .cloned()
             };
-            if let Some(border) = cell.borders.top.or(horizontal) {
+            if let Some(border) = cell.borders.top.as_ref().or(horizontal.as_ref()).cloned() {
                 // The top of a vertically merged continuation cell is covered by
                 // the cell above, so no line is drawn there.
                 if cell.v_merge != ofdbox_folio_ir::VMerge::Continue {
                     self.line(Point::new(x, top), Point::new(x + width, top), border);
                 }
             }
-            if let Some(border) = cell.borders.bottom.or(horizontal) {
+            if let Some(border) = cell
+                .borders
+                .bottom
+                .as_ref()
+                .or(horizontal.as_ref())
+                .cloned()
+            {
                 self.line(Point::new(x, bottom), Point::new(x + width, bottom), border);
             }
-            if let Some(border) = cell.borders.left.or(vertical) {
+            if let Some(border) = cell.borders.left.as_ref().or(vertical.as_ref()).cloned() {
                 self.line(Point::new(x, top), Point::new(x, bottom), border);
             }
-            if let Some(border) = cell.borders.right.or(vertical) {
+            if let Some(border) = cell.borders.right.as_ref().or(vertical.as_ref()).cloned() {
                 self.line(
                     Point::new(x + width, top),
                     Point::new(x + width, bottom),
@@ -1943,7 +1969,7 @@ impl<'a> Engine<'a> {
             let color = self
                 .styles
                 .get(pieces[index].style)
-                .map(|style| style.color)
+                .map(|style| style.color.clone())
                 .unwrap_or(Rgba::BLACK);
             self.draw_leader(leader, x, start, baseline, color);
         }
@@ -2125,9 +2151,9 @@ impl<'a> Engine<'a> {
         // A run outline strokes the glyphs in the outline colour. Without one,
         // a bold run of a family without a bold face is thickened by stroking
         // the glyphs in the text colour.
-        let stroke = if let Some(outline) = style.outline {
+        let stroke = if let Some(outline) = &style.outline {
             Some(StrokePaint {
-                paint: Paint::Color(outline.color),
+                paint: Paint::Color(outline.color.clone()),
                 style: StrokeStyle {
                     width: outline.width.max(0.01),
                     cap: LineCap::Round,
@@ -2137,7 +2163,7 @@ impl<'a> Engine<'a> {
             })
         } else {
             (style.bold && !font_is_bold(&font)).then(|| StrokePaint {
-                paint: Paint::Color(style.color),
+                paint: Paint::Color(style.color.clone()),
                 style: StrokeStyle {
                     width: (size * 0.03).max(0.01),
                     cap: LineCap::Round,
@@ -2151,7 +2177,7 @@ impl<'a> Engine<'a> {
             font_size: size,
             transform,
             run: Arc::clone(&run),
-            fill: Some(Paint::Color(style.color)),
+            fill: Some(Paint::Color(style.color.clone())),
             stroke,
         };
         self.page.scene.children.push(Element::Text(element));
@@ -2165,7 +2191,7 @@ impl<'a> Engine<'a> {
                     run_right,
                     baseline + size * 0.09,
                     thickness,
-                    style.color,
+                    style.color.clone(),
                 ));
             }
             if style.strike {
@@ -2174,7 +2200,7 @@ impl<'a> Engine<'a> {
                     run_right,
                     baseline - size * 0.3,
                     thickness,
-                    style.color,
+                    style.color.clone(),
                 ));
             }
         }

@@ -13,14 +13,15 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, Attachment,
-    BlendMode, ColorSource, DateTime, Element, FixedDocument, FontAsset, FormFieldInfo,
-    FormFieldWidgetInfo, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
-    ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
-    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
-    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem,
-    OutputIntentInfo, Page, Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect,
-    Point, RadialGradient, RadialShading, Rect, Rgba, Scene, SoftMaskMode, StrokeStyle,
-    TextElement, apply_image_effects, apply_image_mask, subset_truetype,
+    BlendMode, ColorSource, ColorSourceSpace, DateTime, Element, FixedDocument, FontAsset,
+    FormFieldInfo, FormFieldWidgetInfo, GradientExtend, GradientStop, Group, ImageAsset,
+    ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, MeshFill,
+    MeshPoint, NativeFill, OptionalContentConfigurationInfo, OptionalContentElement,
+    OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo,
+    OptionalContentUsageValue, OutlineItem, OutputIntentInfo, Page, Paint, Path, PathElement,
+    PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba,
+    SampledTint, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
+    apply_image_mask, subset_truetype,
 };
 
 use crate::error::PdfError;
@@ -671,6 +672,20 @@ impl Writer {
             }
             mesh_index += 1;
         }
+        let mut collected_color_spaces = HashSet::new();
+        collect_color_sources(&scene.root, &mut collected_color_spaces);
+        let mut ordered_color_spaces = collected_color_spaces.into_iter().collect::<Vec<_>>();
+        ordered_color_spaces.sort_by_key(|space| format!("{space:?}"));
+        let mut color_spaces = HashMap::new();
+        let mut color_space_resources = String::new();
+        for (index, space) in ordered_color_spaces.into_iter().enumerate() {
+            let Some(body) = self.pdf_color_space_body(&space) else {
+                continue;
+            };
+            let name = format!("CS{index}");
+            color_space_resources.push_str(&format!("/{name} {body} "));
+            color_spaces.insert(space, name);
+        }
         let content_resources = ContentResources {
             images: &images,
             gradients: &gradients,
@@ -683,6 +698,7 @@ impl Writer {
             patterns: &patterns,
             mesh_shadings: &mesh_shadings,
             mesh_masks: &mesh_masks,
+            color_spaces: &color_spaces,
             native_annotations: &native_annotation_keys,
         };
         let mut built_forms = Vec::with_capacity(form_groups.len());
@@ -746,7 +762,7 @@ impl Writer {
             };
             let mut smask = format!("/S /{mode} /G {object} 0 R");
             if mask.mode == SoftMaskMode::Luminosity
-                && let Some(backdrop) = mask.backdrop
+                && let Some(backdrop) = mask.backdrop.clone()
             {
                 smask.push_str(&format!(
                     " /BC [{} {} {}]",
@@ -904,6 +920,12 @@ impl Writer {
         if !pattern_resources.is_empty() {
             resources.push(format!("/Pattern << {} >>", pattern_resources.trim_end()));
         }
+        if !color_space_resources.is_empty() {
+            resources.push(format!(
+                "/ColorSpace << {} >>",
+                color_space_resources.trim_end()
+            ));
+        }
         let resources = resources.join(" ");
 
         let mut page_annotations = Vec::with_capacity(native_annotations.len());
@@ -1042,7 +1064,7 @@ impl Writer {
                 if widget.rotation != 0 {
                     mk.push_str(&format!(" /R {}", widget.rotation));
                 }
-                if let Some(color) = widget.background_color {
+                if let Some(color) = widget.background_color.clone() {
                     mk.push_str(&format!(
                         " /BG [{} {} {}]",
                         rgb_number(color.r),
@@ -1050,7 +1072,7 @@ impl Writer {
                         rgb_number(color.b)
                     ));
                 }
-                if let Some(color) = widget.border_color {
+                if let Some(color) = widget.border_color.clone() {
                     mk.push_str(&format!(
                         " /BC [{} {} {}]",
                         rgb_number(color.r),
@@ -1875,7 +1897,7 @@ impl Writer {
                 "gradient has no color stops".to_owned(),
             ));
         }
-        let kind = PdfColorKind::common(stops.iter().map(|stop| stop.color));
+        let kind = PdfColorKind::common(stops.iter().map(|stop| stop.color.clone()));
         let mut domain = String::new();
         let mut extend = format!("[{extend_start} {extend_end}]");
         let mut parameter_range = None;
@@ -1916,8 +1938,8 @@ impl Writer {
             for pair in stops.windows(2) {
                 let body = format!(
                     "<< /FunctionType 2 /Domain [0 1] /C0 [{}] /C1 [{}] /N 1 >>",
-                    kind.values(pair[0].color),
-                    kind.values(pair[1].color)
+                    kind.values(pair[0].color.clone()),
+                    kind.values(pair[1].color.clone())
                 );
                 functions.push(self.writer.add(body.into_bytes()));
             }
@@ -2083,6 +2105,87 @@ impl Writer {
             width: image.pixel_width.max(1),
             height: image.pixel_height.max(1),
         })
+    }
+
+    fn pdf_tint_function(&mut self, tint: &SampledTint) -> Option<u32> {
+        let inputs = tint.grid.len();
+        let outputs = usize::from(tint.outputs);
+        if inputs == 0 || outputs == 0 {
+            return None;
+        }
+        let expected = tint
+            .grid
+            .iter()
+            .try_fold(1usize, |total, &size| total.checked_mul(usize::from(size)))?
+            .checked_mul(outputs)?;
+        if expected != tint.samples.len() {
+            return None;
+        }
+        let domain = std::iter::repeat_n("0 1", inputs)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let range = std::iter::repeat_n("0 1", outputs)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let size = tint
+            .grid
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut data = Vec::with_capacity(tint.samples.len() * 2);
+        for sample in &tint.samples {
+            data.extend_from_slice(&sample.to_be_bytes());
+        }
+        let dict = format!(
+            "/FunctionType 0 /Domain [{domain}] /Range [{range}] /Size [{size}] /BitsPerSample 16 /Filter /FlateDecode"
+        );
+        Some(self.writer.stream(&dict, &deflate(&data).ok()?))
+    }
+
+    fn pdf_color_space_body(&mut self, space: &ColorSourceSpace) -> Option<String> {
+        match space {
+            ColorSourceSpace::Gray => Some("/DeviceGray".to_owned()),
+            ColorSourceSpace::Rgb => Some("/DeviceRGB".to_owned()),
+            ColorSourceSpace::Cmyk => Some("/DeviceCMYK".to_owned()),
+            ColorSourceSpace::Icc {
+                profile,
+                components,
+            } => {
+                if !(1..=4).contains(components) || profile.is_empty() {
+                    return None;
+                }
+                let dict = format!("/N {components} /Filter /FlateDecode");
+                let profile = self.writer.stream(&dict, &deflate(profile).ok()?);
+                Some(format!("[/ICCBased {profile} 0 R]"))
+            }
+            ColorSourceSpace::Separation {
+                name,
+                alternate,
+                tint,
+            } => {
+                let alternate = self.pdf_color_space_body(alternate)?;
+                let function = self.pdf_tint_function(tint)?;
+                Some(format!(
+                    "[/Separation {} {alternate} {function} 0 R]",
+                    pdf_name(name)
+                ))
+            }
+            ColorSourceSpace::DeviceN {
+                names,
+                alternate,
+                tint,
+            } => {
+                let alternate = self.pdf_color_space_body(alternate)?;
+                let function = self.pdf_tint_function(tint)?;
+                let names = names
+                    .iter()
+                    .map(|name| pdf_name(name))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(format!("[/DeviceN [{names}] {alternate} {function} 0 R]"))
+            }
+        }
     }
 }
 
@@ -2715,7 +2818,7 @@ fn collect_alphas_group(group: &Group, inherited: f32, force_form: bool, alphas:
             insert_alpha(alphas, mesh_opacity);
         }
         if mesh.extend
-            && let Some(back) = mesh.back_color
+            && let Some(back) = mesh.back_color.clone()
         {
             insert_alpha(alphas, mesh_opacity * f32::from(back.a) / 255.0);
         }
@@ -2775,6 +2878,58 @@ fn collect_alphas_children(children: &[Element], opacity: f32, alphas: &mut Hash
             }
             Element::OptionalContent(optional) => {
                 collect_alphas_children(&optional.children, opacity, alphas);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_color_source_paint(paint: &Paint, spaces: &mut HashSet<ColorSourceSpace>) {
+    if let Paint::Color(color) = paint
+        && let Some(ColorSource::ColorSpace { space, .. }) = color.color_source_ref()
+    {
+        spaces.insert(space.clone());
+    }
+}
+
+fn collect_color_sources(group: &Group, spaces: &mut HashSet<ColorSourceSpace>) {
+    collect_color_sources_children(&group.children, spaces);
+    if let Some(tiling) = &group.tiling {
+        collect_color_sources_children(&tiling.children, spaces);
+    }
+    if let Some(pattern) = native_pattern(group) {
+        collect_color_sources_children(&pattern.children, spaces);
+    }
+    if let Some(mask) = &group.mask {
+        collect_color_sources(&mask.group, spaces);
+    }
+}
+
+fn collect_color_sources_children(children: &[Element], spaces: &mut HashSet<ColorSourceSpace>) {
+    for element in children {
+        match element {
+            Element::Group(group) => collect_color_sources(group, spaces),
+            Element::Path(path) => {
+                if let Some(fill) = &path.fill {
+                    collect_color_source_paint(fill, spaces);
+                }
+                if let Some(stroke) = &path.stroke {
+                    collect_color_source_paint(&stroke.paint, spaces);
+                }
+            }
+            Element::Text(text) => {
+                if let Some(fill) = &text.fill {
+                    collect_color_source_paint(fill, spaces);
+                }
+                if let Some(stroke) = &text.stroke {
+                    collect_color_source_paint(&stroke.paint, spaces);
+                }
+            }
+            Element::Annotation(annotation) if annotation.info.is_visible_for_rendering() => {
+                collect_color_sources(&annotation.appearance, spaces);
+            }
+            Element::OptionalContent(optional) => {
+                collect_color_sources_children(&optional.children, spaces);
             }
             _ => {}
         }
@@ -3097,7 +3252,7 @@ fn collect_mask_group<'a>(
             owner_transform: group.transform,
             mask_group: &mask.group,
             mode: mask.mode,
-            backdrop: mask.backdrop,
+            backdrop: mask.backdrop.clone(),
             transfer: mask.transfer.clone(),
             name: String::new(),
         });
@@ -3496,14 +3651,14 @@ fn push_mesh_vertex(data: &mut Vec<u8>, point: &MeshPoint, bounds: Rect) {
 
 fn build_mesh_shading(mesh: &MeshFill) -> Option<(String, Vec<u8>)> {
     let (triangles, bounds) = mesh_shading_geometry(mesh)?;
-    let kind = PdfColorKind::common(mesh.points.iter().map(|point| point.color));
+    let kind = PdfColorKind::common(mesh.points.iter().map(|point| point.color.clone()));
     let mut data = Vec::new();
     for triangle in &triangles {
         for index in triangle {
             let point = mesh.points.get(*index)?;
             push_mesh_vertex(&mut data, point, bounds);
             for channel in 0..kind.len() {
-                let value = (kind.component(point.color, channel) * 255.0)
+                let value = (kind.component(&point.color, channel) * 255.0)
                     .round()
                     .clamp(0.0, 255.0) as u8;
                 data.push(value);
@@ -3656,6 +3811,7 @@ struct ContentResources<'a> {
     patterns: &'a HashMap<usize, String>,
     mesh_shadings: &'a HashMap<usize, String>,
     mesh_masks: &'a HashMap<usize, String>,
+    color_spaces: &'a HashMap<ColorSourceSpace, String>,
     native_annotations: &'a HashSet<usize>,
 }
 
@@ -3734,7 +3890,7 @@ impl<'a> ContentBuilder<'a> {
         };
         let opacity = inherited * group.opacity.clamp(0.0, 1.0) * mesh.alpha.clamp(0.0, 1.0);
         if mesh.extend
-            && let Some(back) = mesh.back_color
+            && let Some(back) = mesh.back_color.clone()
         {
             self.raw("q\n");
             self.apply_alpha(opacity * f32::from(back.a) / 255.0);
@@ -3918,12 +4074,8 @@ impl<'a> ContentBuilder<'a> {
             && resource.embedded
             && let Some(color) = element.fill.as_ref().and_then(solid_paint)
         {
-            self.embedded_text(
-                element,
-                resource,
-                color,
-                opacity * f32::from(color.a) / 255.0,
-            );
+            let alpha = opacity * f32::from(color.a) / 255.0;
+            self.embedded_text(element, resource, color, alpha);
             return;
         }
         self.outline_text(element, opacity);
@@ -4077,6 +4229,19 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn set_fill_color(&mut self, color: Rgba) {
+        if let Some(ColorSource::ColorSpace { values, space }) = color.color_source_ref()
+            && let Some(name) = self.resources.color_spaces.get(space)
+        {
+            let values = values
+                .iter()
+                .take(space.components())
+                .map(|value| number(f64::from(*value)))
+                .collect::<Vec<_>>();
+            if !values.is_empty() {
+                self.raw(&format!("/{name} cs\n{} scn\n", values.join(" ")));
+                return;
+            }
+        }
         let operator = match color.color_source() {
             Some(ColorSource::Gray(value)) => format!("{} g\n", number(f64::from(value))),
             Some(ColorSource::Rgb(values)) => format!(
@@ -4092,7 +4257,7 @@ impl<'a> ContentBuilder<'a> {
                 number(f64::from(values[2])),
                 number(f64::from(values[3]))
             ),
-            None => format!(
+            Some(ColorSource::ColorSpace { .. }) | None => format!(
                 "{} {} {} rg\n",
                 rgb_number(color.r),
                 rgb_number(color.g),
@@ -4103,6 +4268,19 @@ impl<'a> ContentBuilder<'a> {
     }
 
     fn set_stroke_color(&mut self, color: Rgba) {
+        if let Some(ColorSource::ColorSpace { values, space }) = color.color_source_ref()
+            && let Some(name) = self.resources.color_spaces.get(space)
+        {
+            let values = values
+                .iter()
+                .take(space.components())
+                .map(|value| number(f64::from(*value)))
+                .collect::<Vec<_>>();
+            if !values.is_empty() {
+                self.raw(&format!("/{name} CS\n{} SCN\n", values.join(" ")));
+                return;
+            }
+        }
         let operator = match color.color_source() {
             Some(ColorSource::Gray(value)) => format!("{} G\n", number(f64::from(value))),
             Some(ColorSource::Rgb(values)) => format!(
@@ -4118,7 +4296,7 @@ impl<'a> ContentBuilder<'a> {
                 number(f64::from(values[2])),
                 number(f64::from(values[3]))
             ),
-            None => format!(
+            Some(ColorSource::ColorSpace { .. }) | None => format!(
                 "{} {} {} RG\n",
                 rgb_number(color.r),
                 rgb_number(color.g),
@@ -4303,7 +4481,7 @@ fn can_embed_font(font: &FontAsset) -> bool {
 
 fn solid_paint(paint: &Paint) -> Option<Rgba> {
     match paint {
-        Paint::Color(color) => Some(*color),
+        Paint::Color(color) => Some(color.clone()),
         _ => None,
     }
 }
@@ -4401,7 +4579,7 @@ fn form_appearance_stream(
 
 fn form_appearance_frame(widget: &FormFieldWidgetInfo, width: f64, height: f64) -> String {
     let mut content = String::new();
-    if let Some(color) = widget.background_color {
+    if let Some(color) = widget.background_color.clone() {
         content.push_str(&format!(
             "q {} {} {} rg 0 0 {} {} re f Q\n",
             rgb_number(color.r),
@@ -4411,7 +4589,7 @@ fn form_appearance_frame(widget: &FormFieldWidgetInfo, width: f64, height: f64) 
             number(height)
         ));
     }
-    if let Some(color) = widget.border_color {
+    if let Some(color) = widget.border_color.clone() {
         let inset = 0.5_f64.min(width / 4.0).min(height / 4.0);
         let inner_width = (width - 2.0 * inset).max(0.0);
         let inner_height = (height - 2.0 * inset).max(0.0);
@@ -4951,7 +5129,7 @@ fn write_annotation(
     {
         body.push_str(&format!(" /AS {}", pdf_name(state)));
     }
-    if let Some(color) = info.color {
+    if let Some(color) = info.color.clone() {
         body.push_str(" /C [");
         match color.color_source() {
             Some(ColorSource::Gray(value)) => {
@@ -4974,7 +5152,7 @@ fn write_annotation(
                     number(f64::from(values[3]))
                 ));
             }
-            None => {
+            Some(ColorSource::ColorSpace { .. }) | None => {
                 body.push_str(&format!(
                     "{} {} {}",
                     rgb_number(color.r),
@@ -5487,17 +5665,17 @@ fn append_radial_channel_code(
         code.push_str("pop 0");
         return;
     };
-    let value = |color: Rgba| -> f64 { kind.component(color, channel_index) };
+    let value = |color: &Rgba| -> f64 { kind.component(color, channel_index) };
     code.push_str(&format!(
         "dup {} le {{ pop {} }} {{ ",
         number(first.offset),
-        number(value(first.color))
+        number(value(&first.color))
     ));
     for pair in stops.windows(2) {
-        let left = pair[0];
-        let right = pair[1];
-        let left_value = value(left.color);
-        let right_value = value(right.color);
+        let left = &pair[0];
+        let right = &pair[1];
+        let left_value = value(&left.color);
+        let right_value = value(&right.color);
         let span = right.offset - left.offset;
         code.push_str(&format!("dup {} le {{ ", number(right.offset)));
         if span.abs() <= f64::EPSILON {
@@ -5513,7 +5691,7 @@ fn append_radial_channel_code(
         }
     }
     let last = stops.last().expect("stops is not empty");
-    code.push_str(&format!("pop {}", number(value(last.color))));
+    code.push_str(&format!("pop {}", number(value(&last.color))));
     for _ in 0..stops.len() - 1 {
         code.push_str(" } ifelse");
     }
@@ -5628,13 +5806,13 @@ impl PdfColorKind {
             .join(" ")
     }
 
-    fn component(self, color: Rgba, channel: usize) -> f64 {
+    fn component(self, color: &Rgba, channel: usize) -> f64 {
         match self {
-            Self::Gray => match color.color_source() {
-                Some(ColorSource::Gray(value)) => f64::from(value),
+            Self::Gray => match color.color_source_ref() {
+                Some(ColorSource::Gray(value)) => f64::from(*value),
                 _ => f64::from(color.r) / 255.0,
             },
-            Self::Rgb => match color.color_source() {
+            Self::Rgb => match color.color_source_ref() {
                 Some(ColorSource::Rgb(values)) => f64::from(values[channel.min(2)]),
                 _ => {
                     let channel = match channel {
@@ -5645,7 +5823,7 @@ impl PdfColorKind {
                     f64::from(channel) / 255.0
                 }
             },
-            Self::Cmyk => match color.color_source() {
+            Self::Cmyk => match color.color_source_ref() {
                 Some(ColorSource::Cmyk(values)) => f64::from(values[channel.min(3)]),
                 _ => 0.0,
             },
@@ -5654,7 +5832,7 @@ impl PdfColorKind {
 
     fn values(self, color: Rgba) -> String {
         (0..self.len())
-            .map(|channel| number(self.component(color, channel)))
+            .map(|channel| number(self.component(&color, channel)))
             .collect::<Vec<_>>()
             .join(" ")
     }

@@ -18,14 +18,14 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
-    AssetId, AttachmentId, BlendMode, Clip, Cluster, ColorSource, DateTime, Diagnostic,
-    DiagnosticCode, DocumentInfo, DocumentSource, DssCertificateInfo, Element, FillRule, FontAsset,
-    FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset,
-    ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix,
-    MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentElement, Page as FixedPage,
-    PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect, Rgba, Rotation,
-    Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat, StrokePaint,
-    StrokeStyle, TextElement, TilingElement,
+    AssetId, AttachmentId, BlendMode, Clip, Cluster, ColorSource, ColorSourceSpace, DateTime,
+    Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource, DssCertificateInfo, Element,
+    FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop,
+    Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea,
+    LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentElement,
+    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect,
+    Rgba, Rotation, SampledTint, Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode,
+    SourceFormat, StrokePaint, StrokeStyle, TextElement, TilingElement,
 };
 
 use ttf_parser::Face;
@@ -1753,6 +1753,8 @@ struct State {
     /// plus the tint transform of a Separation space).
     fill_space: ColorSpace,
     stroke_space: ColorSpace,
+    fill_source_space: Option<ColorSourceSpace>,
+    stroke_source_space: Option<ColorSourceSpace>,
 }
 
 /// Tone reproduction curve for a calibrated or ICC colour space.
@@ -1949,6 +1951,8 @@ impl Default for State {
             output_intent: None,
             fill_space: ColorSpace::default(),
             stroke_space: ColorSpace::default(),
+            fill_source_space: None,
+            stroke_source_space: None,
         }
     }
 }
@@ -2747,7 +2751,200 @@ fn source_color_for_space(space: &ColorSpace, values: &[f64]) -> Option<ColorSou
     }
 }
 
-fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>], state: &State) -> Option<Rgba> {
+fn source_function_at(object: &Object<'_>, inputs: &[f64]) -> Option<Vec<f64>> {
+    match object {
+        Object::Dict(_) if inputs.len() == 1 => sample_function_at(object, inputs[0]),
+        Object::Stream(stream) => {
+            let kind = stream
+                .dict()
+                .get::<Object<'_>>(b"FunctionType")
+                .and_then(|object| number_of(&object))?;
+            if (kind - 0.0).abs() < f64::EPSILON {
+                sample_sampled_function(stream, inputs)
+            } else if (kind - 4.0).abs() < f64::EPSILON {
+                let body = stream.decoded_data().ok()?;
+                let start = body.iter().position(|byte| *byte == b'{')?;
+                let end = body
+                    .iter()
+                    .rposition(|byte| *byte == b'}')
+                    .unwrap_or(body.len());
+                evaluate_postscript(&body[start + 1..end], inputs)
+            } else if inputs.len() == 1 {
+                sample_function_at(object, inputs[0])
+            } else {
+                None
+            }
+        }
+        _ if inputs.len() == 1 => sample_function_at(object, inputs[0]),
+        _ => None,
+    }
+}
+
+fn sample_tint_transform(
+    function: &Object<'_>,
+    grid: &[u16],
+    outputs: usize,
+) -> Option<SampledTint> {
+    if outputs == 0 || outputs > 4 {
+        return None;
+    }
+    let total = grid
+        .iter()
+        .try_fold(1usize, |total, &size| total.checked_mul(usize::from(size)))?;
+    if total == 0 || total > 4096 {
+        return None;
+    }
+    let mut samples = Vec::with_capacity(total * outputs);
+    for flat in 0..total {
+        let mut remaining = flat;
+        let mut inputs = Vec::with_capacity(grid.len());
+        for &size in grid {
+            let size = usize::from(size);
+            let index = remaining % size;
+            remaining /= size;
+            inputs.push(if size > 1 {
+                index as f64 / (size - 1) as f64
+            } else {
+                0.0
+            });
+        }
+        let values = source_function_at(function, &inputs)?;
+        if values.len() < outputs {
+            return None;
+        }
+        for value in values.into_iter().take(outputs) {
+            samples.push((value.clamp(0.0, 1.0) * 65535.0).round() as u16);
+        }
+    }
+    Some(SampledTint {
+        grid: grid.to_vec(),
+        outputs: outputs as u16,
+        samples,
+    })
+}
+
+fn color_source_space_from_object(object: &Object<'_>, depth: usize) -> Option<ColorSourceSpace> {
+    if depth > 8 {
+        return None;
+    }
+    match object {
+        Object::Name(name) => match name.as_ref() {
+            b"DeviceGray" | b"G" => Some(ColorSourceSpace::Gray),
+            b"DeviceRGB" | b"RGB" => Some(ColorSourceSpace::Rgb),
+            b"DeviceCMYK" | b"CMYK" => Some(ColorSourceSpace::Cmyk),
+            _ => None,
+        },
+        Object::Stream(stream) => {
+            let components = stream
+                .dict()
+                .get::<Object<'_>>(b"N")
+                .and_then(|object| number_of(&object))?;
+            if !(1.0..=4.0).contains(&components) {
+                return None;
+            }
+            let profile = stream.decoded_data().ok()?.into_owned();
+            if profile.is_empty() {
+                return None;
+            }
+            Some(ColorSourceSpace::Icc {
+                profile,
+                components: components as u8,
+            })
+        }
+        Object::Array(array) => {
+            let first = array.iter::<Name<'_>>().next()?;
+            match first.as_ref() {
+                b"ICCBased" => {
+                    let profile = array.iter::<Object<'_>>().nth(1)?;
+                    color_source_space_from_object(&profile, depth + 1)
+                }
+                b"Separation" => {
+                    let name = match array.iter::<Object<'_>>().nth(1)? {
+                        Object::Name(name) => String::from_utf8_lossy(name.as_ref()).into_owned(),
+                        _ => return None,
+                    };
+                    let alternate = array.iter::<Object<'_>>().nth(2)?;
+                    let alternate = color_source_space_from_object(&alternate, depth + 1)?;
+                    let outputs = alternate.components();
+                    let function = array.iter::<Object<'_>>().nth(3)?;
+                    let tint = sample_tint_transform(&function, &[33], outputs)?;
+                    Some(ColorSourceSpace::Separation {
+                        name,
+                        alternate: Box::new(alternate),
+                        tint,
+                    })
+                }
+                b"DeviceN" => {
+                    let names = match array.iter::<Object<'_>>().nth(1)? {
+                        Object::Array(names) => names
+                            .iter::<Name<'_>>()
+                            .map(|name| String::from_utf8_lossy(name.as_ref()).into_owned())
+                            .collect::<Vec<_>>(),
+                        _ => return None,
+                    };
+                    if names.is_empty() || names.len() > 8 {
+                        return None;
+                    }
+                    let alternate = array.iter::<Object<'_>>().nth(2)?;
+                    let alternate = color_source_space_from_object(&alternate, depth + 1)?;
+                    let outputs = alternate.components();
+                    let grid_size = if names.len() == 1 {
+                        33.0
+                    } else {
+                        (4096.0_f64.powf(1.0 / names.len() as f64))
+                            .floor()
+                            .clamp(2.0, 16.0)
+                    } as u16;
+                    let grid = vec![grid_size; names.len()];
+                    let function = array.iter::<Object<'_>>().nth(3)?;
+                    let tint = sample_tint_transform(&function, &grid, outputs)?;
+                    Some(ColorSourceSpace::DeviceN {
+                        names,
+                        alternate: Box::new(alternate),
+                        tint,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn color_source_for_values(
+    space: &ColorSpace,
+    source_space: Option<&ColorSourceSpace>,
+    values: &[f64],
+) -> Option<ColorSource> {
+    match source_space {
+        Some(ColorSourceSpace::Gray) if !values.is_empty() => {
+            Some(ColorSource::Gray(values[0] as f32))
+        }
+        Some(ColorSourceSpace::Rgb) if values.len() >= 3 => Some(ColorSource::Rgb([
+            values[0] as f32,
+            values[1] as f32,
+            values[2] as f32,
+        ])),
+        Some(ColorSourceSpace::Cmyk) if values.len() >= 4 => Some(ColorSource::Cmyk([
+            values[0] as f32,
+            values[1] as f32,
+            values[2] as f32,
+            values[3] as f32,
+        ])),
+        Some(source_space) if !values.is_empty() => Some(ColorSource::ColorSpace {
+            values: values.iter().map(|value| *value as f32).collect(),
+            space: source_space.clone(),
+        }),
+        _ => source_color_for_space(space, values),
+    }
+}
+
+fn color_in_space(
+    space: &ColorSpace,
+    source_space: Option<&ColorSourceSpace>,
+    operands: &[&Object<'_>],
+    state: &State,
+) -> Option<Rgba> {
     let values: Vec<f64> = operands
         .iter()
         .filter_map(|object| number_of(object))
@@ -2757,10 +2954,12 @@ fn color_in_space(space: &ColorSpace, operands: &[&Object<'_>], state: &State) -
         return None;
     }
     let color = rgba_for_space(&profiled_space(state, space), &values)?;
-    Some(match source_color_for_space(space, &values) {
-        Some(source) => color.with_source(source),
-        None => color,
-    })
+    Some(
+        match color_source_for_values(space, source_space, &values) {
+            Some(source) => color.with_source(source),
+            None => color,
+        },
+    )
 }
 
 fn rgba_for_space(space: &ColorSpace, values: &[f64]) -> Option<Rgba> {
@@ -4063,7 +4262,7 @@ fn shading_raster_object(
     shading_type1_dict(dict, next_asset_id, output_intent, keep_native_mesh)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MeshVertex {
     point: Point,
     color: Rgba,
@@ -4250,7 +4449,7 @@ fn shading_mesh_stream(
                     break;
                 };
                 let triangle = [first, second, third];
-                triangles.push(triangle);
+                triangles.push(triangle.clone());
                 previous = Some(triangle);
             } else if flag == 1 || flag == 2 {
                 let Some(previous_triangle) = previous else {
@@ -4269,11 +4468,19 @@ fn shading_mesh_stream(
                     break;
                 };
                 let triangle = if flag == 1 {
-                    [previous_triangle[1], previous_triangle[2], vertex]
+                    [
+                        previous_triangle[1].clone(),
+                        previous_triangle[2].clone(),
+                        vertex,
+                    ]
                 } else {
-                    [previous_triangle[0], previous_triangle[2], vertex]
+                    [
+                        previous_triangle[0].clone(),
+                        previous_triangle[2].clone(),
+                        vertex,
+                    ]
                 };
-                triangles.push(triangle);
+                triangles.push(triangle.clone());
                 previous = Some(triangle);
             } else {
                 break;
@@ -4307,11 +4514,11 @@ fn shading_mesh_stream(
         if rows >= 2 {
             for row in 0..rows - 1 {
                 for column in 0..vertices_per_row - 1 {
-                    let a = vertices[row * vertices_per_row + column];
-                    let b = vertices[row * vertices_per_row + column + 1];
-                    let c = vertices[(row + 1) * vertices_per_row + column];
-                    let d = vertices[(row + 1) * vertices_per_row + column + 1];
-                    triangles.push([a, b, c]);
+                    let a = vertices[row * vertices_per_row + column].clone();
+                    let b = vertices[row * vertices_per_row + column + 1].clone();
+                    let c = vertices[(row + 1) * vertices_per_row + column].clone();
+                    let d = vertices[(row + 1) * vertices_per_row + column + 1].clone();
+                    triangles.push([a, b.clone(), c.clone()]);
                     triangles.push([b, d, c]);
                 }
             }
@@ -4320,7 +4527,7 @@ fn shading_mesh_stream(
     mesh_image(triangles, dict, next_asset_id, keep_native_mesh)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MeshPatch {
     points: [[Point; 4]; 4],
     colors: [[Rgba; 2]; 2],
@@ -4330,7 +4537,7 @@ impl MeshPatch {
     fn zero() -> Self {
         Self {
             points: [[Point::default(); 4]; 4],
-            colors: [[Rgba::BLACK; 2]; 2],
+            colors: std::array::from_fn(|_| std::array::from_fn(|_| Rgba::BLACK.clone())),
         }
     }
 
@@ -4478,10 +4685,10 @@ fn patch_from_points(
                 patch.points[3][0] = points[9];
                 patch.points[2][0] = points[10];
                 patch.points[1][0] = points[11];
-                patch.colors[0][0] = colors[0];
-                patch.colors[0][1] = colors[1];
-                patch.colors[1][1] = colors[2];
-                patch.colors[1][0] = colors[3];
+                patch.colors[0][0] = colors[0].clone();
+                patch.colors[0][1] = colors[1].clone();
+                patch.colors[1][1] = colors[2].clone();
+                patch.colors[1][0] = colors[3].clone();
                 patch.fill_coons_interior();
             }
             1..=3 if points.len() >= 8 && colors.len() >= 2 => {
@@ -4491,8 +4698,8 @@ fn patch_from_points(
                         for row in 0..4 {
                             patch.points[row][0] = previous.points[row][3];
                         }
-                        patch.colors[0][0] = previous.colors[0][1];
-                        patch.colors[1][0] = previous.colors[1][1];
+                        patch.colors[0][0] = previous.colors[0][1].clone();
+                        patch.colors[1][0] = previous.colors[1][1].clone();
                         patch.points[0][1] = points[0];
                         patch.points[0][2] = points[1];
                         patch.points[0][3] = points[2];
@@ -4501,15 +4708,15 @@ fn patch_from_points(
                         patch.points[3][3] = points[5];
                         patch.points[3][2] = points[6];
                         patch.points[3][1] = points[7];
-                        patch.colors[0][1] = colors[0];
-                        patch.colors[1][1] = colors[1];
+                        patch.colors[0][1] = colors[0].clone();
+                        patch.colors[1][1] = colors[1].clone();
                     }
                     2 => {
                         for column in 0..4 {
                             patch.points[0][column] = previous.points[3][column];
                         }
-                        patch.colors[0][0] = previous.colors[1][0];
-                        patch.colors[0][1] = previous.colors[1][1];
+                        patch.colors[0][0] = previous.colors[1][0].clone();
+                        patch.colors[0][1] = previous.colors[1][1].clone();
                         patch.points[1][3] = points[0];
                         patch.points[2][3] = points[1];
                         patch.points[3][3] = points[2];
@@ -4518,15 +4725,15 @@ fn patch_from_points(
                         patch.points[3][0] = points[5];
                         patch.points[2][0] = points[6];
                         patch.points[1][0] = points[7];
-                        patch.colors[1][1] = colors[0];
-                        patch.colors[1][0] = colors[1];
+                        patch.colors[1][1] = colors[0].clone();
+                        patch.colors[1][0] = colors[1].clone();
                     }
                     _ => {
                         for row in 0..4 {
                             patch.points[row][3] = previous.points[row][0];
                         }
-                        patch.colors[0][1] = previous.colors[0][0];
-                        patch.colors[1][1] = previous.colors[1][0];
+                        patch.colors[0][1] = previous.colors[0][0].clone();
+                        patch.colors[1][1] = previous.colors[1][0].clone();
                         patch.points[3][2] = points[0];
                         patch.points[3][1] = points[1];
                         patch.points[3][0] = points[2];
@@ -4535,8 +4742,8 @@ fn patch_from_points(
                         patch.points[0][0] = points[5];
                         patch.points[0][1] = points[6];
                         patch.points[0][2] = points[7];
-                        patch.colors[0][0] = colors[0];
-                        patch.colors[1][0] = colors[1];
+                        patch.colors[0][0] = colors[0].clone();
+                        patch.colors[1][0] = colors[1].clone();
                     }
                 }
                 patch.fill_coons_interior();
@@ -4562,10 +4769,10 @@ fn patch_from_points(
                 patch.points[1][2] = points[13];
                 patch.points[2][2] = points[14];
                 patch.points[2][1] = points[15];
-                patch.colors[0][0] = colors[0];
-                patch.colors[0][1] = colors[1];
-                patch.colors[1][1] = colors[2];
-                patch.colors[1][0] = colors[3];
+                patch.colors[0][0] = colors[0].clone();
+                patch.colors[0][1] = colors[1].clone();
+                patch.colors[1][1] = colors[2].clone();
+                patch.colors[1][0] = colors[3].clone();
             }
             1..=3 if points.len() >= 12 && colors.len() >= 2 => {
                 let previous = previous?;
@@ -4574,8 +4781,8 @@ fn patch_from_points(
                         for row in 0..4 {
                             patch.points[row][0] = previous.points[row][3];
                         }
-                        patch.colors[0][0] = previous.colors[0][1];
-                        patch.colors[1][0] = previous.colors[1][1];
+                        patch.colors[0][0] = previous.colors[0][1].clone();
+                        patch.colors[1][0] = previous.colors[1][1].clone();
                         patch.points[0][1] = points[0];
                         patch.points[0][2] = points[1];
                         patch.points[0][3] = points[2];
@@ -4588,15 +4795,15 @@ fn patch_from_points(
                         patch.points[1][2] = points[9];
                         patch.points[2][2] = points[10];
                         patch.points[2][1] = points[11];
-                        patch.colors[0][1] = colors[0];
-                        patch.colors[1][1] = colors[1];
+                        patch.colors[0][1] = colors[0].clone();
+                        patch.colors[1][1] = colors[1].clone();
                     }
                     2 => {
                         for column in 0..4 {
                             patch.points[0][column] = previous.points[3][column];
                         }
-                        patch.colors[0][0] = previous.colors[1][0];
-                        patch.colors[0][1] = previous.colors[1][1];
+                        patch.colors[0][0] = previous.colors[1][0].clone();
+                        patch.colors[0][1] = previous.colors[1][1].clone();
                         patch.points[1][3] = points[0];
                         patch.points[2][3] = points[1];
                         patch.points[3][3] = points[2];
@@ -4609,15 +4816,15 @@ fn patch_from_points(
                         patch.points[1][2] = points[9];
                         patch.points[2][2] = points[10];
                         patch.points[2][1] = points[11];
-                        patch.colors[1][1] = colors[0];
-                        patch.colors[1][0] = colors[1];
+                        patch.colors[1][1] = colors[0].clone();
+                        patch.colors[1][0] = colors[1].clone();
                     }
                     _ => {
                         for row in 0..4 {
                             patch.points[row][3] = previous.points[row][0];
                         }
-                        patch.colors[0][1] = previous.colors[0][0];
-                        patch.colors[1][1] = previous.colors[1][0];
+                        patch.colors[0][1] = previous.colors[0][0].clone();
+                        patch.colors[1][1] = previous.colors[1][0].clone();
                         patch.points[3][2] = points[0];
                         patch.points[3][1] = points[1];
                         patch.points[3][0] = points[2];
@@ -4630,8 +4837,8 @@ fn patch_from_points(
                         patch.points[1][2] = points[9];
                         patch.points[2][2] = points[10];
                         patch.points[2][1] = points[11];
-                        patch.colors[0][0] = colors[0];
-                        patch.colors[1][0] = colors[1];
+                        patch.colors[0][0] = colors[0].clone();
+                        patch.colors[1][0] = colors[1].clone();
                     }
                 }
             }
@@ -4669,15 +4876,15 @@ fn patch_surface_point(patch: &MeshPatch, u: f64, v: f64) -> Point {
 fn patch_surface_color(patch: &MeshPatch, u: f64, v: f64) -> Rgba {
     let weights = [(1.0 - u) * (1.0 - v), (1.0 - u) * v, u * (1.0 - v), u * v];
     let colors = [
-        patch.colors[0][0],
-        patch.colors[0][1],
-        patch.colors[1][0],
-        patch.colors[1][1],
+        patch.colors[0][0].clone(),
+        patch.colors[0][1].clone(),
+        patch.colors[1][0].clone(),
+        patch.colors[1][1].clone(),
     ];
-    let channel = |selector: fn(Rgba) -> u8| {
+    let channel = |selector: fn(&Rgba) -> u8| {
         let value = weights
             .iter()
-            .zip(colors)
+            .zip(colors.iter())
             .map(|(weight, color)| weight * f64::from(selector(color)))
             .sum::<f64>();
         value.round().clamp(0.0, 255.0) as u8
@@ -4706,7 +4913,7 @@ fn tessellate_patch(patch: &MeshPatch, triangles: &mut Vec<[MeshVertex; 3]>) {
             let b = vertex(u0, v1);
             let c = vertex(u1, v0);
             let d = vertex(u1, v1);
-            triangles.push([a, b, c]);
+            triangles.push([a, b.clone(), c.clone()]);
             triangles.push([b, d, c]);
         }
     }
@@ -4882,10 +5089,10 @@ fn mesh_image(
                 if wa < -1.0e-6 || wb < -1.0e-6 || wc < -1.0e-6 {
                     continue;
                 }
-                let interpolate = |channel: fn(Rgba) -> u8| {
-                    let value = wa * f64::from(channel(a.color))
-                        + wb * f64::from(channel(b.color))
-                        + wc * f64::from(channel(c.color));
+                let interpolate = |channel: fn(&Rgba) -> u8| {
+                    let value = wa * f64::from(channel(&a.color))
+                        + wb * f64::from(channel(&b.color))
+                        + wc * f64::from(channel(&c.color));
                     value.round().clamp(0.0, 255.0) as u8
                 };
                 let start = ((py * image_width + px) * 4) as usize;
@@ -5373,8 +5580,8 @@ fn tiling_pattern(
     let mut inner_state = State {
         ctm: Matrix::IDENTITY,
         page_root: state.page_root,
-        fill: state.fill,
-        stroke: state.stroke,
+        fill: state.fill.clone(),
+        stroke: state.stroke.clone(),
         hidden_ocgs: Arc::clone(&state.hidden_ocgs),
         output_intent: state.output_intent.clone(),
         ..State::default()
@@ -6676,9 +6883,9 @@ fn show_text(
         (mode >= 4).then(|| glyph_outline_path(face, &glyphs, state.font_size, transform));
     let run = Arc::new(GlyphRun::new(text, glyphs, clusters));
     let fill = matches!(mode, 0 | 2 | 4 | 6)
-        .then(|| Paint::Color(color_with_alpha(state.fill, state.fill_alpha)));
+        .then(|| Paint::Color(color_with_alpha(state.fill.clone(), state.fill_alpha)));
     let stroke = matches!(mode, 1 | 2 | 5 | 6).then(|| StrokePaint {
-        paint: Paint::Color(color_with_alpha(state.stroke, state.stroke_alpha)),
+        paint: Paint::Color(color_with_alpha(state.stroke.clone(), state.stroke_alpha)),
         style: stroke_style(state),
     });
     let element = TextElement {
@@ -8630,7 +8837,7 @@ fn flush_path(
                 }),
             );
         } else {
-            let fill_color = color_with_alpha(state.fill, state.fill_alpha);
+            let fill_color = color_with_alpha(state.fill.clone(), state.fill_alpha);
             push_path(
                 scene,
                 state,
@@ -8695,7 +8902,7 @@ fn flush_path(
                 }),
             );
         } else {
-            let stroke_color = color_with_alpha(state.stroke, state.stroke_alpha);
+            let stroke_color = color_with_alpha(state.stroke.clone(), state.stroke_alpha);
             push_path(
                 scene,
                 state,
@@ -9143,7 +9350,12 @@ fn execute(
                     }
                 }
                 if !pattern_selected
-                    && let Some(color) = color_in_space(&state.fill_space, &operands, state)
+                    && let Some(color) = color_in_space(
+                        &state.fill_space,
+                        state.fill_source_space.as_ref(),
+                        &operands,
+                        state,
+                    )
                 {
                     state.fill = color;
                     state.fill_pattern = None;
@@ -9217,7 +9429,12 @@ fn execute(
                     }
                 }
                 if !pattern_selected
-                    && let Some(color) = color_in_space(&state.stroke_space, &operands, state)
+                    && let Some(color) = color_in_space(
+                        &state.stroke_space,
+                        state.stroke_source_space.as_ref(),
+                        &operands,
+                        state,
+                    )
                 {
                     state.stroke = color;
                     state.stroke_pattern = None;
@@ -9227,6 +9444,10 @@ fn execute(
                 if let Some(Object::Name(name)) = operands.first().copied() {
                     let space = color_space(&resources.color_spaces, name.as_ref());
                     state.fill_space = profiled_space(state, &space);
+                    state.fill_source_space = resources
+                        .color_spaces
+                        .get::<Object<'_>>(name.as_ref())
+                        .and_then(|object| color_source_space_from_object(&object, 0));
                     state.fill_pattern = None;
                 }
             }
@@ -9234,6 +9455,10 @@ fn execute(
                 if let Some(Object::Name(name)) = operands.first().copied() {
                     let space = color_space(&resources.color_spaces, name.as_ref());
                     state.stroke_space = profiled_space(state, &space);
+                    state.stroke_source_space = resources
+                        .color_spaces
+                        .get::<Object<'_>>(name.as_ref())
+                        .and_then(|object| color_source_space_from_object(&object, 0));
                     state.stroke_pattern = None;
                 }
             }

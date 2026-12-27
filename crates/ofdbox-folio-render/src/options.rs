@@ -3,7 +3,7 @@
 use ofdbox_folio_ir::Rgba;
 
 /// Bitmap rendering options.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RenderOptions {
     /// Page background color.
     pub background: Rgba,

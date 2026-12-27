@@ -589,7 +589,7 @@ mod conditional_tests {
         let conditional = styles.table_conditional("Grid").expect("conditional");
         let shading = conditional
             .get("firstRow")
-            .and_then(|value| value.shading)
+            .and_then(|value| value.shading.clone())
             .expect("first row shading");
         assert_eq!((shading.r, shading.g, shading.b), (255, 0, 0));
     }

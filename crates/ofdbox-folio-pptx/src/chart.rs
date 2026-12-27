@@ -201,7 +201,7 @@ fn colour_node(node: &Element, ctx: &ParseCtx) -> Option<Rgba> {
         "schemeClr" => {
             let name = node.attr("val")?;
             if name == "phClr" {
-                ctx.placeholder_colour?
+                ctx.placeholder_colour.clone()?
             } else {
                 crate::shape::scheme_color(ctx, name)?
             }
@@ -266,7 +266,7 @@ impl TextProperties {
             self.size = other.size;
         }
         if other.colour.is_some() {
-            self.colour = other.colour;
+            self.colour = other.colour.clone();
         }
         if other.bold {
             self.bold = true;
@@ -886,7 +886,7 @@ impl AxisSpec {
             return None;
         }
         match &self.line {
-            Some(line) => *line,
+            Some(line) => line.clone(),
             None => Some((Rgba::BLACK, points_to_mm(0.75))),
         }
     }
@@ -1646,7 +1646,7 @@ impl TextBase {
     fn style(&self, props: &TextProperties) -> RunStyle {
         RunStyle {
             size: props.size.map(points_to_mm).unwrap_or(self.size),
-            colour: props.colour.unwrap_or(self.colour),
+            colour: props.colour.clone().unwrap_or(self.colour.clone()),
             bold: props.bold,
             italic: props.italic,
             family: props.family.clone().unwrap_or_else(|| self.family.clone()),
@@ -1692,7 +1692,7 @@ fn text_style(style: &RunStyle) -> TextStyle {
         size: Twips::from_mm(style.size),
         bold: style.bold,
         italic: style.italic,
-        color: style.colour,
+        color: style.colour.clone(),
         ..TextStyle::default()
     }
 }
@@ -2070,7 +2070,7 @@ fn scatter_x_scale(plot: &PlotSpec) -> Scale {
 /// Look up an accent colour: the colour map's slot first, then the default.
 fn accent(ctx: &ParseCtx, index: usize) -> Rgba {
     crate::shape::scheme_color(ctx, &format!("accent{}", index % 6 + 1))
-        .unwrap_or(DEFAULT_ACCENTS[index % 6])
+        .unwrap_or(DEFAULT_ACCENTS[index % 6].clone())
 }
 // --------------------------------------------------------------------------
 // Layout and drawing
@@ -2307,7 +2307,7 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
     let height = extent.height.max(1.0);
     let base = TextBase {
         size: points_to_mm(chart.text.size.unwrap_or(10.0)),
-        colour: chart.text.colour.unwrap_or(Rgba::BLACK),
+        colour: chart.text.colour.clone().unwrap_or(Rgba::BLACK),
         family: chart
             .text
             .family
@@ -2651,17 +2651,21 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
     let mut items: Vec<ComposedItem> = Vec::new();
 
     // Chart area and plot area backgrounds.
-    if let Some(fill) = chart.area_fill {
+    if let Some(ref fill) = chart.area_fill {
         items.push(rectangle(
             Rect::new(0.0, 0.0, width, height),
-            Some(fill),
-            chart.area_line,
+            Some(fill.clone()),
+            chart.area_line.clone(),
         ));
     }
-    if let Some(fill) = plot.plot_fill {
-        items.push(rectangle(plot_rect, Some(fill), plot.plot_line));
-    } else if let Some(stroke) = plot.plot_line {
-        items.push(stroked_rect_outline(plot_rect, stroke));
+    if let Some(ref fill) = plot.plot_fill {
+        items.push(rectangle(
+            plot_rect,
+            Some(fill.clone()),
+            plot.plot_line.clone(),
+        ));
+    } else if let Some(ref stroke) = plot.plot_line {
+        items.push(stroked_rect_outline(plot_rect, stroke.clone()));
     }
 
     // Title.
@@ -2750,7 +2754,7 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
                 legend_entry(
                     &mut items,
                     name,
-                    *colour,
+                    colour.clone(),
                     entry_x,
                     top,
                     style,
@@ -2769,7 +2773,7 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
                         legend_entry(
                             &mut items,
                             name,
-                            *colour,
+                            colour.clone(),
                             cursor.x,
                             cursor.y,
                             style,
@@ -2789,7 +2793,7 @@ fn render(chart: &Chart, extent: Size, ctx: &ParseCtx) -> Vec<ComposedItem> {
                         legend_entry(
                             &mut items,
                             name,
-                            *colour,
+                            colour.clone(),
                             cursor.x,
                             cursor.y,
                             style,
@@ -2975,8 +2979,8 @@ fn legend_entries(chart: &Chart, ctx: &ParseCtx) -> Vec<(String, Rgba)> {
                 let colour = first
                     .point_fills
                     .get(index)
-                    .and_then(|colour| *colour)
-                    .or(first.fill)
+                    .and_then(|colour| colour.clone())
+                    .or(first.fill.clone())
                     .unwrap_or_else(|| accent(ctx, index));
                 (name.clone(), colour)
             })
@@ -2997,10 +3001,11 @@ fn legend_entries(chart: &Chart, ctx: &ParseCtx) -> Vec<(String, Rgba)> {
                 | PlotKind::Radar { .. }
                 | PlotKind::Surface => series
                     .line
+                    .clone()
                     .map(|(colour, _)| colour)
-                    .or(series.fill)
+                    .or(series.fill.clone())
                     .unwrap_or_else(|| accent(ctx, index)),
-                _ => series.fill.unwrap_or_else(|| accent(ctx, index)),
+                _ => series.fill.clone().unwrap_or_else(|| accent(ctx, index)),
             };
             (series.name.clone(), colour)
         })
@@ -3160,7 +3165,10 @@ fn draw_bars(
     let mut positive_cursors = vec![0.0_f64; count];
     let mut negative_cursors = vec![0.0_f64; count];
     for (series_index, series) in plot.series.iter().enumerate() {
-        let colour = series.fill.unwrap_or_else(|| accent(ctx, series_index));
+        let colour = series
+            .fill
+            .clone()
+            .unwrap_or_else(|| accent(ctx, series_index));
         let labels = series.labels.clone().or_else(|| plot.labels.clone());
         for category in 0..count {
             let Some(fraction) = categories.position(category) else {
@@ -3172,12 +3180,12 @@ fn draw_bars(
             let colour = series
                 .point_fills
                 .get(category)
-                .and_then(|colour| *colour)
+                .and_then(|colour| colour.clone())
                 .unwrap_or_else(|| {
                     if plot.vary_colours {
                         accent(ctx, category)
                     } else {
-                        colour
+                        colour.clone()
                     }
                 });
             let percent_value = if matches!(grouping, Grouping::PercentStacked) {
@@ -3325,10 +3333,17 @@ fn draw_lines(
     for (series_index, series) in plot.series.iter().enumerate() {
         let colour = series
             .line
+            .clone()
             .map(|(colour, _)| colour)
-            .unwrap_or_else(|| series.fill.unwrap_or_else(|| accent(ctx, series_index)));
+            .unwrap_or_else(|| {
+                series
+                    .fill
+                    .clone()
+                    .unwrap_or_else(|| accent(ctx, series_index))
+            });
         let width = series
             .line
+            .clone()
             .map(|(_, width)| width)
             .unwrap_or_else(|| points_to_mm(2.25));
         let labels = series.labels.clone().or_else(|| plot.labels.clone());
@@ -3402,11 +3417,11 @@ fn draw_lines(
         }
         let path = builder.into_path();
         if !path.is_empty() {
-            items.push(stroked_path(path, (colour, width)));
+            items.push(stroked_path(path, (colour.clone(), width)));
         }
         if let Some(marker) = &series.marker {
             for point in marker_points {
-                push_marker(items, point, marker, colour);
+                push_marker(items, point, marker, colour.clone());
             }
         }
     }
@@ -3449,8 +3464,14 @@ fn draw_areas(
         }
     }
     for (series_index, series) in plot.series.iter().enumerate() {
-        let colour = series.fill.unwrap_or_else(|| accent(ctx, series_index));
-        let line = series.line.unwrap_or((colour, points_to_mm(1.0)));
+        let colour = series
+            .fill
+            .clone()
+            .unwrap_or_else(|| accent(ctx, series_index));
+        let line = series
+            .line
+            .clone()
+            .unwrap_or((colour.clone(), points_to_mm(1.0)));
         let labels = series.labels.clone().or_else(|| plot.labels.clone());
         let mut run: Vec<(f64, f64, f64, usize, f64, f64)> = Vec::new();
         let flush = |items: &mut Vec<ComposedItem>,
@@ -3470,7 +3491,7 @@ fn draw_areas(
                 area.line_to(Point::new(rect.x + point.0 * rect.width, y_of(point.1)));
             }
             area.close();
-            items.push(filled_path(area.into_path(), colour));
+            items.push(filled_path(area.into_path(), colour.clone()));
             let mut top = PathBuilder::new();
             for (index, point) in run.iter().enumerate() {
                 let p = Point::new(rect.x + point.0 * rect.width, y_of(point.2));
@@ -3482,7 +3503,7 @@ fn draw_areas(
             }
             let top = top.into_path();
             if !top.is_empty() {
-                items.push(stroked_path(top, line));
+                items.push(stroked_path(top, line.clone()));
             }
             if let Some(labels) = labels
                 && labels.shown()
@@ -3642,7 +3663,10 @@ fn draw_bubble(
     let base_radius = min_dimension * 0.035;
     let max_radius = min_dimension * 0.16;
     for (series_index, series) in plot.series.iter().enumerate() {
-        let colour = series.fill.unwrap_or_else(|| accent(ctx, series_index));
+        let colour = series
+            .fill
+            .clone()
+            .unwrap_or_else(|| accent(ctx, series_index));
         let labels = series.labels.clone().or_else(|| plot.labels.clone());
         for (index, y) in series.values.iter().enumerate() {
             let (Some(y), Some(Some(x))) = (y, series.x_values.get(index)) else {
@@ -3666,9 +3690,9 @@ fn draw_bubble(
             let colour = series
                 .point_fills
                 .get(index)
-                .and_then(|colour| *colour)
-                .unwrap_or(colour);
-            items.push(filled_path(circle_path(point, radius), colour));
+                .and_then(|colour| colour.clone())
+                .unwrap_or(colour.clone());
+            items.push(filled_path(circle_path(point, radius), colour.clone()));
             if let Some(marker) = &series.marker {
                 push_marker(items, point, marker, colour);
             }
@@ -3730,10 +3754,11 @@ fn draw_radar(
     let grid_colour = plot
         .value_axis
         .grid_colour
+        .clone()
         .unwrap_or_else(|| Rgba::new(160, 160, 160, 255));
     let grid_stroke = (grid_colour, points_to_mm(0.5));
     for fraction in [0.25, 0.5, 0.75, 1.0] {
-        items.push(stroked_path(ring(fraction), grid_stroke));
+        items.push(stroked_path(ring(fraction), grid_stroke.clone()));
     }
     for index in 0..count {
         let angle = angle_of(index);
@@ -3745,7 +3770,7 @@ fn draw_radar(
                     centre.y + radius * angle.sin(),
                 ),
             ),
-            grid_stroke,
+            grid_stroke.clone(),
         ));
     }
     let category_style = base.style(&plot.category_axis.props);
@@ -3770,10 +3795,18 @@ fn draw_radar(
     }
     let span = (scale.max - scale.min).max(f64::MIN_POSITIVE);
     for (series_index, series) in plot.series.iter().enumerate() {
-        let colour = series.fill.unwrap_or_else(|| accent(ctx, series_index));
-        let line_colour = series.line.map(|(colour, _)| colour).unwrap_or(colour);
+        let colour = series
+            .fill
+            .clone()
+            .unwrap_or_else(|| accent(ctx, series_index));
+        let line_colour = series
+            .line
+            .clone()
+            .map(|(colour, _)| colour)
+            .unwrap_or(colour.clone());
         let line_width = series
             .line
+            .clone()
             .map(|(_, width)| width)
             .unwrap_or_else(|| points_to_mm(2.0));
         let labels = series.labels.clone().or_else(|| plot.labels.clone());
@@ -3819,7 +3852,7 @@ fn draw_radar(
         }
         if let Some(marker) = &series.marker {
             for (_, point) in &points {
-                push_marker(items, *point, marker, colour);
+                push_marker(items, *point, marker, colour.clone());
             }
         }
         if let Some(labels) = &labels
@@ -3951,8 +3984,8 @@ fn draw_pie_series(
             let colour = series
                 .point_fills
                 .get(index)
-                .and_then(|colour| *colour)
-                .or(series.fill)
+                .and_then(|colour| colour.clone())
+                .or(series.fill.clone())
                 .unwrap_or_else(|| accent(ctx, index));
             items.push(filled_path(slice_path(centre, radius, start, end), colour));
             if let Some(labels) = &labels
@@ -4032,9 +4065,12 @@ fn push_marker(items: &mut Vec<ComposedItem>, point: Point, marker: &MarkerSpec,
     let Some(path) = marker_path(point, marker.size, marker.symbol) else {
         return;
     };
-    items.push(filled_path(path.clone(), marker.fill.unwrap_or(fallback)));
-    if let Some((colour, width)) = marker.line {
-        items.push(stroked_path(path, (colour, width)));
+    items.push(filled_path(
+        path.clone(),
+        marker.fill.clone().unwrap_or(fallback),
+    ));
+    if let Some((ref colour, width)) = marker.line {
+        items.push(stroked_path(path, (colour.clone(), width)));
     }
 }
 
@@ -4167,10 +4203,17 @@ fn draw_scatter(
     for (series_index, series) in plot.series.iter().enumerate() {
         let colour = series
             .line
+            .clone()
             .map(|(colour, _)| colour)
-            .unwrap_or_else(|| series.fill.unwrap_or_else(|| accent(ctx, series_index)));
+            .unwrap_or_else(|| {
+                series
+                    .fill
+                    .clone()
+                    .unwrap_or_else(|| accent(ctx, series_index))
+            });
         let width = series
             .line
+            .clone()
             .map(|(_, width)| width)
             .unwrap_or_else(|| points_to_mm(2.25));
         let labels = series.labels.clone().or_else(|| plot.labels.clone());
@@ -4199,12 +4242,12 @@ fn draw_scatter(
         if draw_connecting_lines {
             let path = builder.into_path();
             if !path.is_empty() {
-                items.push(stroked_path(path, (colour, width)));
+                items.push(stroked_path(path, (colour.clone(), width)));
             }
         }
         if let Some(marker) = &series.marker {
             for (index, point) in &index_points {
-                push_marker(items, *point, marker, colour);
+                push_marker(items, *point, marker, colour.clone());
                 if let Some(labels) = &labels
                     && labels.shown()
                     && let Some(Some(value)) = series.values.get(*index)
@@ -4266,8 +4309,8 @@ fn draw_pie(
             let colour = first
                 .point_fills
                 .get(index)
-                .and_then(|colour| *colour)
-                .or(first.fill)
+                .and_then(|colour| colour.clone())
+                .or(first.fill.clone())
                 .unwrap_or_else(|| accent(ctx, index));
             items.push(filled_path(slice_path(centre, radius, start, end), colour));
             if let Some(labels) = &labels
@@ -4310,7 +4353,7 @@ fn draw_axes(
     horizontal: bool,
 ) {
     let rect = layout.plot;
-    let grid_colour = plot.value_axis.grid_colour.unwrap_or(Rgba::BLACK);
+    let grid_colour = plot.value_axis.grid_colour.clone().unwrap_or(Rgba::BLACK);
     let grid_stroke = (grid_colour, points_to_mm(0.75));
     if plot.value_axis.gridlines {
         for tick in &scale.ticks {
@@ -4325,7 +4368,7 @@ fn draw_axes(
                         Point::new(position, rect.y),
                         Point::new(position, rect.bottom()),
                     ),
-                    grid_stroke,
+                    grid_stroke.clone(),
                 )
             } else {
                 stroked_path(
@@ -4333,40 +4376,48 @@ fn draw_axes(
                         Point::new(rect.x, position),
                         Point::new(rect.right(), position),
                     ),
-                    grid_stroke,
+                    grid_stroke.clone(),
                 )
             };
             items.push(item);
         }
     }
     if plot.kind.is_numeric_x() && plot.category_axis.gridlines {
-        let colour = plot.category_axis.grid_colour.unwrap_or(Rgba::BLACK);
+        let colour = plot
+            .category_axis
+            .grid_colour
+            .clone()
+            .unwrap_or(Rgba::BLACK);
         let stroke = (colour, points_to_mm(0.75));
         for fraction in &ticks.positions {
             let x = rect.x + fraction * rect.width;
             items.push(stroked_path(
                 line_path(Point::new(x, rect.y), Point::new(x, rect.bottom())),
-                stroke,
+                stroke.clone(),
             ));
         }
     }
     if !plot.kind.is_numeric_x() && plot.category_axis.gridlines {
         // Category and date axes draw their gridlines across the plot at the
         // major tick positions.
-        let colour = plot.category_axis.grid_colour.unwrap_or(Rgba::BLACK);
+        let colour = plot
+            .category_axis
+            .grid_colour
+            .clone()
+            .unwrap_or(Rgba::BLACK);
         let stroke = (colour, points_to_mm(0.75));
         for fraction in &ticks.positions {
             let item = if horizontal {
                 let y = rect.bottom() - fraction * rect.height;
                 stroked_path(
                     line_path(Point::new(rect.x, y), Point::new(rect.right(), y)),
-                    stroke,
+                    stroke.clone(),
                 )
             } else {
                 let x = rect.x + fraction * rect.width;
                 stroked_path(
                     line_path(Point::new(x, rect.y), Point::new(x, rect.bottom())),
-                    stroke,
+                    stroke.clone(),
                 )
             };
             items.push(item);

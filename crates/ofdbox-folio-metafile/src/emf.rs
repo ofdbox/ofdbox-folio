@@ -271,7 +271,11 @@ impl Emf<'_> {
             return;
         }
         let transform = self.transform();
-        let fill_color = if fill { self.dc.brush.fill } else { None };
+        let fill_color = if fill {
+            self.dc.brush.fill.clone()
+        } else {
+            None
+        };
         let stroke_paint = if stroke {
             // Cosmetic pens (without PS_GEOMETRIC) keep their fixed pen-width
             // unit; only geometric pens follow the logical transform scale.
@@ -941,7 +945,7 @@ impl Emf<'_> {
             self.canvas.path(
                 rect_path(bounds),
                 mapping,
-                Some(self.dc.bk_color),
+                Some(self.dc.bk_color.clone()),
                 None,
                 FillRule::NonZero,
             );
@@ -989,7 +993,7 @@ impl Emf<'_> {
                             text: character.to_string(),
                             face: self.dc.font.face.clone(),
                             em,
-                            color: self.dc.text_color,
+                            color: self.dc.text_color.clone(),
                             bold: self.dc.font.weight >= 600,
                             italic: self.dc.font.italic,
                             underline: self.dc.font.underline,
@@ -1018,7 +1022,7 @@ impl Emf<'_> {
             text,
             face: self.dc.font.face.clone(),
             em,
-            color: self.dc.text_color,
+            color: self.dc.text_color.clone(),
             bold: self.dc.font.weight >= 600,
             italic: self.dc.font.italic,
             underline: self.dc.font.underline,
@@ -1309,7 +1313,7 @@ impl Emf<'_> {
             self.canvas.path(
                 rect_path(bounds),
                 mapping,
-                Some(self.dc.bk_color),
+                Some(self.dc.bk_color.clone()),
                 None,
                 FillRule::NonZero,
             );
@@ -1329,7 +1333,7 @@ impl Emf<'_> {
             text,
             face: self.dc.font.face.clone(),
             em,
-            color: self.dc.text_color,
+            color: self.dc.text_color.clone(),
             bold: self.dc.font.weight >= 600,
             italic: self.dc.font.italic,
             underline: self.dc.font.underline,

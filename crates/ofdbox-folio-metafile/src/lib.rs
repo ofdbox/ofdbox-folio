@@ -328,7 +328,7 @@ pub(crate) fn stroke_of(pen: &Pen, scale: f64, miter_limit: f64) -> Option<Strok
     };
     let dash = multipliers.iter().map(|value| value * width).collect();
     Some(StrokePaint {
-        paint: Paint::Color(pen.color),
+        paint: Paint::Color(pen.color.clone()),
         style: StrokeStyle {
             width,
             cap,
@@ -649,7 +649,7 @@ impl<'a> Canvas<'a> {
             italic: line.italic,
             underline: line.underline,
             strike: line.strike,
-            color: line.color,
+            color: line.color.clone(),
             ..TextStyle::default()
         };
         let paragraph = Paragraph {
@@ -745,7 +745,7 @@ impl<'a> Canvas<'a> {
             italic: line.italic,
             underline: line.underline,
             strike: line.strike,
-            color: line.color,
+            color: line.color.clone(),
             letter_spacing: Twips::from_mm(line.letter_spacing * scale),
             ..TextStyle::default()
         };

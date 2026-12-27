@@ -417,8 +417,8 @@ fn apply_plain_grid(table: &mut Table) {
         style: BorderStyle::Solid,
     };
     table.borders = TableBorders {
-        outer: Some(line),
-        horizontal: Some(line),
+        outer: Some(line.clone()),
+        horizontal: Some(line.clone()),
         vertical: Some(line),
     };
 }
@@ -430,26 +430,26 @@ fn apply_medium_style_2(table: &mut Table, accent: Rgba, flags: TableFlags) {
     let white = Rgba::new(255, 255, 255, 255);
     let rule = Border {
         width: Twips::from_pt(1.0),
-        color: white,
+        color: white.clone(),
         style: BorderStyle::Solid,
     };
     table.borders = TableBorders {
-        outer: Some(rule),
-        horizontal: Some(rule),
+        outer: Some(rule.clone()),
+        horizontal: Some(rule.clone()),
         vertical: Some(rule),
     };
     // The band fills are tints of the accent colour in linear light.
-    let band_one = apply_color_transform(accent, "tint", 40_000);
-    let band_two = apply_color_transform(accent, "tint", 20_000);
+    let band_one = apply_color_transform(accent.clone(), "tint", 40_000);
+    let band_two = apply_color_transform(accent.clone(), "tint", 20_000);
     let header_rows = usize::try_from(table.header_rows).unwrap_or(0);
     for (row_index, row) in table.rows.iter_mut().enumerate() {
         let header = row_index < header_rows;
         let band = if flags.band_row && !header {
             let position = row_index - header_rows;
             Some(if position % 2 == 0 {
-                band_one
+                band_one.clone()
             } else {
-                band_two
+                band_two.clone()
             })
         } else {
             None
@@ -457,13 +457,13 @@ fn apply_medium_style_2(table: &mut Table, accent: Rgba, flags: TableFlags) {
         for cell in row.cells.iter_mut() {
             if header {
                 if cell.shading.is_none() {
-                    cell.shading = Some(accent);
+                    cell.shading = Some(accent.clone());
                 }
                 for block in &mut cell.blocks {
                     if let Block::Paragraph(paragraph) = block {
                         for run in &mut paragraph.runs {
                             if let Inline::Text(run) = run {
-                                run.style.color = white;
+                                run.style.color = white.clone();
                                 run.style.bold = true;
                             }
                         }
@@ -472,13 +472,13 @@ fn apply_medium_style_2(table: &mut Table, accent: Rgba, flags: TableFlags) {
                 // The header row is separated from the body by a thicker rule.
                 cell.borders.bottom = Some(Border {
                     width: Twips::from_pt(2.25),
-                    color: white,
+                    color: white.clone(),
                     style: BorderStyle::Solid,
                 });
-            } else if let Some(band) = band
+            } else if let Some(ref band) = band
                 && cell.shading.is_none()
             {
-                cell.shading = Some(band);
+                cell.shading = Some(band.clone());
             }
         }
     }

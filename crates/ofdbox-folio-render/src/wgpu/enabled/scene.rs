@@ -649,7 +649,7 @@ impl PlanBuilder {
                 dest: temp,
                 sigma: 0.0,
                 horizontal: true,
-                colorize: Some(shadow.color),
+                colorize: Some(shadow.color.clone()),
             });
             self.composite_shadow_layer(dest, clips, temp);
             self.release_slot(temp);
@@ -663,7 +663,7 @@ impl PlanBuilder {
                 dest: temp,
                 sigma: sigma as f32,
                 horizontal: true,
-                colorize: colorize.then_some(shadow.color),
+                colorize: colorize.then(|| shadow.color.clone()),
             });
             self.ops.push(PlanOp::Blur {
                 src: temp,
@@ -692,7 +692,7 @@ impl PlanBuilder {
     }
 
     fn plan_mask(&mut self, mask: &RenderMask, device: Matrix) -> usize {
-        let clear = match (mask.mode, mask.backdrop) {
+        let clear = match (mask.mode, mask.backdrop.as_ref()) {
             (SoftMaskMode::Luminosity, Some(color)) => {
                 let color = Rgba::from_rgb(color.r, color.g, color.b);
                 let value = color_float(color);
@@ -943,7 +943,7 @@ impl PlanBuilder {
                         self.flush_pending(dest, pending);
                         let layer = self.alloc_layer([0.0; 4]);
                         let mut shadow_pending = Vec::new();
-                        let shadow_paint = Paint::Color(shadow.color);
+                        let shadow_paint = Paint::Color(shadow.color.clone());
                         self.push_fill_leaf(
                             &mut shadow_pending,
                             &[],
@@ -975,7 +975,7 @@ impl PlanBuilder {
                         let layer = self.alloc_layer([0.0; 4]);
                         let mut shadow_pending = Vec::new();
                         let shadow_stroke = StrokePaint {
-                            paint: Paint::Color(shadow.color),
+                            paint: Paint::Color(shadow.color.clone()),
                             style: stroke.style.clone(),
                         };
                         self.push_stroke_leaf(
@@ -1016,7 +1016,7 @@ impl PlanBuilder {
                             *rect,
                             Matrix::translate(shadow.offset.0, shadow.offset.1).then(*transform),
                             *alpha,
-                            Some(shadow.color),
+                            Some(shadow.color.clone()),
                         );
                         self.flush_pending(layer, &mut shadow_pending);
                         self.finish_shadow(dest, clips, device, shadow, layer, false);
@@ -1052,7 +1052,7 @@ impl PlanBuilder {
                             *font_size,
                             Matrix::translate(shadow.offset.0, shadow.offset.1).then(*transform),
                             Arc::clone(run),
-                            Some(Paint::Color(shadow.color)),
+                            Some(Paint::Color(shadow.color.clone())),
                             None,
                         );
                         self.flush_pending(layer, &mut shadow_pending);
@@ -2020,7 +2020,10 @@ pub(super) fn encode_prepared(
                 ] {
                     params.extend_from_slice(&value.to_ne_bytes());
                 }
-                let color = colorize.map(color_float).unwrap_or([0.0; 4]);
+                let color = colorize
+                    .as_ref()
+                    .map(|color| color_float(color.clone()))
+                    .unwrap_or([0.0; 4]);
                 for value in color {
                     params.extend_from_slice(&value.to_ne_bytes());
                 }

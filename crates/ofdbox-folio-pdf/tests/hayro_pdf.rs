@@ -6,9 +6,9 @@ use std::io::Write as _;
 
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
-    BlendMode, ColorSource, DateTime, DiagnosticCode, DocumentSource, Element, FixedDocument,
-    ImageElement, LineCap, LineJoin, LinkTarget, Matrix, MeshFill, NativeFill, Paint, PathElement,
-    Point, Rect, Rgba, TextElement, TilingElement,
+    BlendMode, ColorSource, ColorSourceSpace, DateTime, DiagnosticCode, DocumentSource, Element,
+    FixedDocument, ImageElement, LineCap, LineJoin, LinkTarget, Matrix, MeshFill, NativeFill,
+    Paint, PathElement, Point, Rect, Rgba, TextElement, TilingElement,
 };
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
 use ofdbox_folio_pdf::{PdfError, PdfOptions, write_fixed};
@@ -903,7 +903,7 @@ fn renders_acroform_field_value_without_appearance_stream() {
         .expect("fallback text");
     assert_eq!(text.run.text, "H");
     assert!(
-        matches!(text.fill, Some(Paint::Color(color)) if color.r > 200 && color.g < 50 && color.b < 50),
+        matches!(&text.fill, Some(Paint::Color(color)) if color.r > 200 && color.g < 50 && color.b < 50),
         "fallback fill: {:?}",
         text.fill
     );
@@ -1251,7 +1251,7 @@ fn reads_annotation_device_color_sources() {
             .iter()
             .find(|annotation| annotation.name.as_deref() == Some(name))
             .expect("annotation");
-        let color = annotation.color.expect("annotation color");
+        let color = annotation.color.clone().expect("annotation color");
         assert_eq!(color.color_source(), Some(source));
     }
 }
@@ -1300,8 +1300,8 @@ fn evaluates_stitching_shading_functions() {
         })
         .expect("gradient");
     assert_eq!(gradient.stops.len(), 33);
-    let first = gradient.stops.first().expect("first").color;
-    let last = gradient.stops.last().expect("last").color;
+    let first = gradient.stops.first().expect("first").color.clone();
+    let last = gradient.stops.last().expect("last").color.clone();
     assert_eq!((first.r, first.g, first.b), (255, 0, 0));
     assert_eq!((last.r, last.g, last.b), (0, 255, 0));
 }
@@ -3527,7 +3527,7 @@ fn converts_sampled_devicen_colors() {
         .children
         .iter()
         .filter_map(find_path)
-        .filter_map(|path| match path.fill {
+        .filter_map(|path| match &path.fill {
             Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
             _ => None,
         })
@@ -3616,7 +3616,7 @@ fn converts_calibrated_gray_and_rgb_colors() {
         .children
         .iter()
         .filter_map(find_path)
-        .filter_map(|path| match path.fill {
+        .filter_map(|path| match &path.fill {
             Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
             _ => None,
         })
@@ -3671,7 +3671,7 @@ fn converts_icc_matrix_profile_colors() {
         .children
         .iter()
         .find_map(find_path)
-        .and_then(|path| match path.fill {
+        .and_then(|path| match &path.fill {
             Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
             _ => None,
         })
@@ -3680,6 +3680,189 @@ fn converts_icc_matrix_profile_colors() {
         color.0 >= 245 && color.1 >= 245 && color.2 >= 245,
         "{color:?}"
     );
+}
+
+#[test]
+fn preserves_icc_separation_and_devicen_paint_sources() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let expected_profile = build_icc_matrix_profile();
+    let profile_id = document.add_object(Stream::new(
+        dictionary! { "N" => 3 },
+        expected_profile.clone(),
+    ));
+    let device_n_function = document.add_object(Stream::new(
+        dictionary! {
+            "FunctionType" => 4,
+            "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+            "Range" => vec![
+                0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()
+            ]
+        },
+        b"{ pop pop 1 0 0 }".to_vec(),
+    ));
+    let content_id = document.add_object(Stream::new(
+        dictionary! {},
+        b"/Icc cs 0.9 0.8 0.7 scn 0 0 5 5 re f /Spot cs 0.5 scn 5 0 5 5 re f /Dev cs 0.2 0.8 scn 10 0 5 5 re f".to_vec(),
+    ));
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Contents", content_id);
+    page.set(
+        "Resources",
+        dictionary! {
+            "ColorSpace" => dictionary! {
+                "Icc" => Object::Array(vec![
+                    Object::Name(b"ICCBased".to_vec()),
+                    Object::Reference(profile_id)
+                ]),
+                "Spot" => Object::Array(vec![
+                    Object::Name(b"Separation".to_vec()),
+                    Object::Name(b"Spot".to_vec()),
+                    Object::Name(b"DeviceCMYK".to_vec()),
+                    Object::Dictionary(dictionary! {
+                        "FunctionType" => 2,
+                        "C0" => vec![0.into(), 0.into(), 0.into(), 0.into()],
+                        "C1" => vec![0.into(), 0.into(), 0.into(), 1.into()],
+                        "N" => 1
+                    })
+                ]),
+                "Dev" => Object::Array(vec![
+                    Object::Name(b"DeviceN".to_vec()),
+                    Object::Array(vec![
+                        Object::Name(b"RedInk".to_vec()),
+                        Object::Name(b"BlueInk".to_vec())
+                    ]),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    Object::Reference(device_n_function)
+                ])
+            }
+        },
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let page = reader.load_page(0).expect("page");
+    let sources = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(find_path)
+        .filter_map(|path| match &path.fill {
+            Some(Paint::Color(color)) => color.color_source(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), 3, "paint sources: {sources:?}");
+    match &sources[0] {
+        ColorSource::ColorSpace {
+            values,
+            space:
+                ColorSourceSpace::Icc {
+                    profile,
+                    components,
+                },
+        } => {
+            assert_eq!(*components, 3);
+            assert_eq!(profile, &expected_profile);
+            assert_eq!(values.len(), 3);
+            assert!((f64::from(values[0]) - 0.9).abs() < 1.0e-6);
+            assert!((f64::from(values[1]) - 0.8).abs() < 1.0e-6);
+            assert!((f64::from(values[2]) - 0.7).abs() < 1.0e-6);
+        }
+        other => panic!("unexpected ICC source: {other:?}"),
+    }
+    match &sources[1] {
+        ColorSource::ColorSpace {
+            values,
+            space:
+                ColorSourceSpace::Separation {
+                    name,
+                    alternate,
+                    tint,
+                },
+        } => {
+            assert_eq!(name, "Spot");
+            assert_eq!(**alternate, ColorSourceSpace::Cmyk);
+            assert_eq!(tint.grid, vec![33]);
+            assert_eq!(tint.outputs, 4);
+            assert_eq!(tint.samples.len(), 33 * 4);
+            assert_eq!(tint.samples[0], 0);
+            assert_eq!(tint.samples[33 * 4 - 1], 65535);
+            assert_eq!(values.len(), 1);
+            assert!((f64::from(values[0]) - 0.5).abs() < 1.0e-6);
+        }
+        other => panic!("unexpected Separation source: {other:?}"),
+    }
+    match &sources[2] {
+        ColorSource::ColorSpace {
+            values,
+            space:
+                ColorSourceSpace::DeviceN {
+                    names,
+                    alternate,
+                    tint,
+                },
+        } => {
+            assert_eq!(names, &["RedInk".to_owned(), "BlueInk".to_owned()]);
+            assert_eq!(**alternate, ColorSourceSpace::Rgb);
+            assert_eq!(tint.grid.len(), 2);
+            assert_eq!(tint.outputs, 3);
+            assert_eq!(tint.samples.len(), 256 * 3);
+            assert_eq!(&tint.samples[..3], &[65535, 0, 0]);
+            assert_eq!(values.len(), 2);
+            assert!((f64::from(values[0]) - 0.2).abs() < 1.0e-6);
+            assert!((f64::from(values[1]) - 0.8).abs() < 1.0e-6);
+        }
+        other => panic!("unexpected DeviceN source: {other:?}"),
+    }
+    let mut fixed = FixedDocument::default();
+    fixed.pages.push(page);
+    let written = write_fixed(&fixed, &PdfOptions::default()).expect("write");
+    let text = String::from_utf8_lossy(&written);
+    assert!(text.contains("/ColorSpace <<"), "{text}");
+    assert!(text.contains("/ICCBased"), "{text}");
+    assert!(text.contains("/Separation /Spot"), "{text}");
+    assert!(text.contains("/DeviceN [/RedInk /BlueInk]"), "{text}");
+    assert!(text.contains("/FunctionType 0"), "{text}");
+    let mut reopened = HayroPdfDocument::open_bytes(written).expect("reopen");
+    let page = reopened.load_page(0).expect("reopened page");
+    let sources = page
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(find_path)
+        .filter_map(|path| match &path.fill {
+            Some(Paint::Color(color)) => color.color_source(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sources.len(), 3, "round-tripped sources: {sources:?}");
+    assert!(sources.iter().any(|source| matches!(
+        source,
+        ColorSource::ColorSpace {
+            space: ColorSourceSpace::Icc { .. },
+            ..
+        }
+    )));
+    assert!(sources.iter().any(|source| matches!(
+        source,
+        ColorSource::ColorSpace {
+            space: ColorSourceSpace::Separation { .. },
+            ..
+        }
+    )));
+    assert!(sources.iter().any(|source| matches!(
+        source,
+        ColorSource::ColorSpace {
+            space: ColorSourceSpace::DeviceN { .. },
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -3820,7 +4003,7 @@ fn converts_icc_lut_profile_colors() {
         .children
         .iter()
         .filter_map(find_path)
-        .filter_map(|path| match path.fill {
+        .filter_map(|path| match &path.fill {
             Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
             _ => None,
         })
@@ -3933,7 +4116,7 @@ fn converts_icc_lut_atob_profile_colors() {
         .children
         .iter()
         .filter_map(find_path)
-        .filter_map(|path| match path.fill {
+        .filter_map(|path| match &path.fill {
             Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
             _ => None,
         })
@@ -4030,7 +4213,7 @@ fn converts_icc_curve_only_ab_profile_colors() {
         .children
         .iter()
         .filter_map(find_path)
-        .filter_map(|path| match path.fill {
+        .filter_map(|path| match &path.fill {
             Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
             _ => None,
         })
@@ -4147,7 +4330,7 @@ fn evaluates_extended_postscript_calculator_operators() {
         .children
         .iter()
         .find_map(find_path)
-        .and_then(|path| match path.fill {
+        .and_then(|path| match &path.fill {
             Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
             _ => None,
         })
@@ -4199,7 +4382,7 @@ fn evaluates_postscript_conditionals() {
         .children
         .iter()
         .find_map(find_path)
-        .and_then(|path| match path.fill {
+        .and_then(|path| match &path.fill {
             Some(Paint::Color(color)) => Some((color.r, color.g, color.b)),
             _ => None,
         })

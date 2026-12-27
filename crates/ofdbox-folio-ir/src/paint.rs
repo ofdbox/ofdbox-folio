@@ -1,9 +1,9 @@
 //! Colors, paint, and stroke styles.
 //!
 //! All colors carry an 8-bit sRGB preview before entering Fixed IR; color
-//! spaces such as CMYK and ICC are converted by the format adapter and may
-//! retain an optional device-color source for writeback. Stroke widths are
-//! expressed in millimeters.
+//! spaces such as CMYK, ICC and spot colors are converted by the format adapter
+//! and may retain an optional source for writeback. Stroke widths are expressed
+//! in millimeters.
 
 use std::hash::{Hash, Hasher};
 
@@ -13,7 +13,7 @@ use crate::geometry::{Matrix, Point};
 ///
 /// The offset and blur are in the element's parent space, in millimetres; the
 /// colour's alpha is the shadow's opacity.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Shadow {
     /// Shadow colour, alpha included.
     pub color: Rgba,
@@ -37,13 +37,74 @@ impl Shadow {
                 transform.b * dx + transform.d * dy,
             ),
             blur: self.blur * scale,
-            ..*self
+            color: self.color.clone(),
         }
     }
 }
 
-/// A solid paint's original device color, retained for writeback.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A sampled tint transform for a Separation or DeviceN colour space.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SampledTint {
+    /// Sample counts for each input dimension.
+    pub grid: Vec<u16>,
+    /// Number of alternate-space output components.
+    pub outputs: u16,
+    /// Row-major samples normalized to the `0..=65535` range.
+    pub samples: Vec<u16>,
+}
+
+/// A non-device colour space definition retained for PDF writeback.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ColorSourceSpace {
+    /// DeviceGray.
+    Gray,
+    /// DeviceRGB.
+    Rgb,
+    /// DeviceCMYK.
+    Cmyk,
+    /// ICCBased colour space with its embedded profile.
+    Icc {
+        /// ICC profile bytes.
+        profile: Vec<u8>,
+        /// Number of colour components declared by the profile.
+        components: u8,
+    },
+    /// Separation (spot) colour space.
+    Separation {
+        /// Spot colourant name.
+        name: String,
+        /// Alternate colour space receiving the tint transform output.
+        alternate: Box<ColorSourceSpace>,
+        /// Sampled tint transform from one input to alternate components.
+        tint: SampledTint,
+    },
+    /// Multi-component DeviceN colour space.
+    DeviceN {
+        /// Colorant names in component order.
+        names: Vec<String>,
+        /// Alternate colour space receiving the tint transform output.
+        alternate: Box<ColorSourceSpace>,
+        /// Sampled tint transform from the colorant components to alternate components.
+        tint: SampledTint,
+    },
+}
+
+impl ColorSourceSpace {
+    /// Number of input components expected by this colour space.
+    pub fn components(&self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::Rgb => 3,
+            Self::Cmyk => 4,
+            Self::Icc { components, .. } => usize::from(*components),
+            Self::Separation { .. } => 1,
+            Self::DeviceN { names, .. } => names.len(),
+        }
+    }
+}
+
+/// A solid paint's original colour source, retained for writeback.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ColorSource {
     /// Device gray component.
     Gray(f32),
@@ -51,10 +112,17 @@ pub enum ColorSource {
     Rgb([f32; 3]),
     /// Device CMYK components.
     Cmyk([f32; 4]),
+    /// Original ICC, Separation or DeviceN colour space and its component values.
+    ColorSpace {
+        /// Component values in the colour space.
+        values: Vec<f32>,
+        /// Colour space definition.
+        space: ColorSourceSpace,
+    },
 }
 
-/// An 8-bit sRGB color with an optional original device-color source.
-#[derive(Clone, Copy, Debug)]
+/// An 8-bit sRGB color with an optional original colour source.
+#[derive(Clone, Debug)]
 pub struct Rgba {
     /// Red component.
     pub r: u8,
@@ -64,8 +132,8 @@ pub struct Rgba {
     pub b: u8,
     /// Alpha component.
     pub a: u8,
-    /// Original device color retained for format writeback, if known.
-    pub source: Option<ColorSource>,
+    /// Original colour source retained for format writeback, if known.
+    pub source: Option<Box<ColorSource>>,
 }
 
 impl PartialEq for Rgba {
@@ -114,30 +182,35 @@ impl Rgba {
         Self::new(r, g, b, a)
     }
 
-    /// Attach the original device color used for writeback.
-    pub const fn with_source(mut self, source: ColorSource) -> Self {
-        self.source = Some(source);
+    /// Attach the original colour source used for writeback.
+    pub fn with_source(mut self, source: ColorSource) -> Self {
+        self.source = Some(Box::new(source));
         self
     }
 
-    /// Remove the original device color.
-    pub const fn without_source(mut self) -> Self {
+    /// Remove the original colour source.
+    pub fn without_source(mut self) -> Self {
         self.source = None;
         self
     }
 
-    /// Return the original device color, if known.
-    pub const fn color_source(self) -> Option<ColorSource> {
-        self.source
+    /// Return the original colour source, if known.
+    pub fn color_source(&self) -> Option<ColorSource> {
+        self.source.as_deref().cloned()
+    }
+
+    /// Borrow the original colour source, if known.
+    pub fn color_source_ref(&self) -> Option<&ColorSource> {
+        self.source.as_deref()
     }
 
     /// Return `[r, g, b, a]`.
-    pub const fn to_array(self) -> [u8; 4] {
+    pub const fn to_array(&self) -> [u8; 4] {
         [self.r, self.g, self.b, self.a]
     }
 
     /// Return the 8-bit non-premultiplied components.
-    pub const fn to_rgba8(self) -> [u8; 4] {
+    pub const fn to_rgba8(&self) -> [u8; 4] {
         self.to_array()
     }
 }
@@ -222,7 +295,7 @@ pub struct StrokePaint {
 }
 
 /// A color gradient stop.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GradientStop {
     /// Position, ranging from 0.0 to 1.0.
     pub offset: f64,

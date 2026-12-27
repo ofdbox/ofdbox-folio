@@ -1061,7 +1061,7 @@ impl PageWriter<'_> {
                 transform.a * shadow.offset.0 + transform.c * shadow.offset.1,
                 transform.b * shadow.offset.0 + transform.d * shadow.offset.1,
             );
-            self.silhouette = Some(shadow.color);
+            self.silhouette = Some(shadow.color.clone());
             self.children(group, transform);
             self.silhouette = None;
             self.shadow_shift = previous_shift;
@@ -1108,9 +1108,11 @@ impl PageWriter<'_> {
                     // back to the approximation children instead of dropping content.
                     return None;
                 }
-                let color = |point: &ofdbox_folio_ir::MeshPoint| solid_color(point.color, 1.0);
+                let color =
+                    |point: &ofdbox_folio_ir::MeshPoint| solid_color(point.color.clone(), 1.0);
                 let back_color = mesh
                     .back_color
+                    .clone()
                     .map(|value| Box::new(solid_color(value, 1.0)));
                 let alpha = color_alpha(255, opacity * mesh.alpha);
                 Some(if let Some(vertices_per_row) = mesh.vertices_per_row {
@@ -1318,7 +1320,7 @@ impl PageWriter<'_> {
         let mut common = self.common(transform);
         let mut stroke_color = None;
         let mut fill_color = None;
-        if let Some(shadow) = self.silhouette {
+        if let Some(shadow) = self.silhouette.clone() {
             let paint = Paint::Color(shadow);
             if element.fill.is_some() {
                 fill_color = Some(color_value(&paint, self.opacity));
@@ -1381,7 +1383,7 @@ impl PageWriter<'_> {
         let mut fill_color = None;
         let mut draw_fill = element.fill.is_some();
         let mut draw_stroke = element.stroke.is_some();
-        if let Some(shadow) = self.silhouette {
+        if let Some(shadow) = self.silhouette.clone() {
             // A shadow of text fills every glyph with the shadow colour.
             let paint = Paint::Color(shadow);
             fill_color = Some(color_value(&paint, self.opacity));
@@ -1470,7 +1472,7 @@ impl PageWriter<'_> {
             width,
             height,
         ));
-        if let Some(shadow) = self.silhouette {
+        if let Some(shadow) = self.silhouette.clone() {
             // The shadow of a picture is the silhouette of its rectangle.
             let id = self.state.alloc();
             let mut path = Path::new();
@@ -1764,14 +1766,15 @@ fn path_data(path: &Path) -> String {
 /// Maps an IR paint to an OFD color; solid colors and axial/radial gradients both land in `Color`.
 fn color_value(paint: &Paint, opacity: f32) -> Color {
     match paint {
-        Paint::Color(color) => solid_color(*color, opacity),
+        Paint::Color(color) => solid_color(color.clone(), opacity),
         Paint::LinearGradient(gradient) => {
             if gradient.stops.len() < 2 {
                 return solid_color(
                     gradient
                         .stops
                         .first()
-                        .map_or(Rgba::BLACK, |stop| stop.color),
+                        .map(|stop| stop.color.clone())
+                        .unwrap_or(Rgba::BLACK),
                     opacity,
                 );
             }
@@ -1799,7 +1802,8 @@ fn color_value(paint: &Paint, opacity: f32) -> Color {
                     gradient
                         .stops
                         .first()
-                        .map_or(Rgba::BLACK, |stop| stop.color),
+                        .map(|stop| stop.color.clone())
+                        .unwrap_or(Rgba::BLACK),
                     opacity,
                 );
             }
@@ -1851,7 +1855,7 @@ fn shd_segments(stops: &[ofdbox_folio_ir::GradientStop], opacity: f32) -> Vec<Sh
         .iter()
         .map(|stop| ShdSegment {
             position: Some(stop.offset.clamp(0.0, 1.0)),
-            color: solid_color(stop.color, opacity),
+            color: solid_color(stop.color.clone(), opacity),
         })
         .collect()
 }

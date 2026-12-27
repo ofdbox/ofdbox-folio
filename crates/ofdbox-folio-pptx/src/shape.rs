@@ -604,14 +604,16 @@ impl FillSpec {
     /// Resolve into a paint over a box of the given extent.
     pub fn build(&self, extent: Size) -> Paint {
         match self {
-            Self::Solid(color) => Paint::Color(*color),
+            Self::Solid(color) => Paint::Color(color.clone()),
             Self::Gradient {
                 stops,
                 angle,
                 radial,
             } => {
                 if stops.len() < 2 {
-                    return Paint::Color(stops.first().map_or(Rgba::BLACK, |stop| stop.color));
+                    return Paint::Color(
+                        stops.first().map_or(Rgba::BLACK, |stop| stop.color.clone()),
+                    );
                 }
                 if let Some((focus_x, focus_y)) = *radial {
                     return radial_gradient(stops, extent, focus_x, focus_y);
@@ -646,7 +648,7 @@ fn radial_gradient(stops: &[GradientStop], extent: Size, focus_x: f64, focus_y: 
         .map(|(x, y)| ((x - centre.x).powi(2) + (y - centre.y).powi(2)).sqrt())
         .fold(0.0_f64, f64::max);
     if reach <= 0.0 || stops.is_empty() {
-        return Paint::Color(stops.first().map_or(Rgba::BLACK, |stop| stop.color));
+        return Paint::Color(stops.first().map_or(Rgba::BLACK, |stop| stop.color.clone()));
     }
     const STEPS: usize = 32;
     let mut sampled = Vec::with_capacity(STEPS + 1);
@@ -678,7 +680,7 @@ fn stop_color(stops: &[GradientStop], offset: f64) -> Rgba {
         return Rgba::BLACK;
     };
     if offset <= first.offset {
-        return first.color;
+        return first.color.clone();
     }
     for pair in stops.windows(2) {
         let (from, to) = (&pair[0], &pair[1]);
@@ -699,7 +701,7 @@ fn stop_color(stops: &[GradientStop], offset: f64) -> Rgba {
             );
         }
     }
-    stops[stops.len() - 1].color
+    stops[stops.len() - 1].color.clone()
 }
 
 /// The line a gradient of the given angle runs along inside a box.
@@ -880,15 +882,12 @@ fn handle_property(
         }
         "effectLst" => {
             let effects = parse_shape_effects(reader, ctx, has_children)?;
+            let has_shadow = effects.shadow.is_some();
             properties.shadow = effects.shadow;
             properties.effects.glow = effects.glow;
             properties.effects.inner_shadow = effects.inner_shadow;
             properties.effects.reflection = effects.reflection;
-            properties.effects.soft_edge = if effects.shadow.is_some() {
-                None
-            } else {
-                effects.soft_edge
-            };
+            properties.effects.soft_edge = if has_shadow { None } else { effects.soft_edge };
         }
         _ => {
             if has_children {
@@ -1395,7 +1394,7 @@ pub(crate) fn parse_duotone_effect(
     Ok(colors
         .first()
         .zip(colors.get(1))
-        .map(|(dark, light)| (*dark, *light)))
+        .map(|(dark, light)| (dark.clone(), light.clone())))
 }
 
 /// A `p:bgRef`: the index names a fill in the theme's format scheme, and the
@@ -1443,7 +1442,7 @@ fn parse_background_ref(
         );
         return Ok(None);
     };
-    let previous = ctx.placeholder_colour;
+    let previous = ctx.placeholder_colour.clone();
     ctx.placeholder_colour = colour;
     let mut fragment = XmlReader::from_str(raw.as_str());
     let parsed = match fragment.read_event().map_err(xml_error)? {
@@ -2353,11 +2352,11 @@ fn parse_color(
                             if let Some(value) =
                                 attr_u64(&child, "val").and_then(|value| i64::try_from(value).ok())
                             {
-                                *color = apply_color_transform(*color, &name, value);
+                                *color = apply_color_transform(color.clone(), &name, value);
                             }
                         }
                         "inv" | "gray" => {
-                            *color = apply_color_transform(*color, &name, 100_000);
+                            *color = apply_color_transform(color.clone(), &name, 100_000);
                         }
                         _ => {}
                     }
@@ -2387,7 +2386,7 @@ fn color_from_attributes(
             if name == "phClr" {
                 // A theme fill style leaves its main colour open; the `p:bgRef`
                 // that references it supplies the value.
-                return ctx.placeholder_colour;
+                return ctx.placeholder_colour.clone();
             }
             // `schemeClr` may name a colour-map slot (`tx1`) or a theme slot
             // directly (`dk1`); only the former goes through the colour map.

@@ -1164,7 +1164,8 @@ fn a_smartart_diagram_is_drawn_from_its_stored_drawing() {
     assert!(
         matches!(
             shape.fill,
-            Some(ofdbox_folio_ir::Paint::Color(color)) if color == ofdbox_folio_ir::Rgba::from_rgb(0, 255, 0)
+            Some(ofdbox_folio_ir::Paint::Color(ref color))
+                if *color == ofdbox_folio_ir::Rgba::from_rgb(0, 255, 0)
         ),
         "{:?}",
         shape.fill

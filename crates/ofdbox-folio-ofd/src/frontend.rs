@@ -1328,11 +1328,11 @@ impl Builder<'_> {
                 for row in 0..rows - 1 {
                     for column in 0..per_row - 1 {
                         let index = row * per_row + column;
-                        let a = points[index];
-                        let b = points[index + 1];
-                        let c = points[index + per_row];
-                        let d = points[index + per_row + 1];
-                        triangles.push([a, b, d]);
+                        let a = points[index].clone();
+                        let b = points[index + 1].clone();
+                        let c = points[index + per_row].clone();
+                        let d = points[index + per_row + 1].clone();
+                        triangles.push([a.clone(), b.clone(), d.clone()]);
                         triangles.push([a, d, c]);
                     }
                 }
@@ -1347,7 +1347,11 @@ impl Builder<'_> {
                     return None;
                 }
                 for index in 1..points.len() - 1 {
-                    triangles.push([points[0], points[index], points[index + 1]]);
+                    triangles.push([
+                        points[0].clone(),
+                        points[index].clone(),
+                        points[index + 1].clone(),
+                    ]);
                 }
             }
         }
@@ -1371,7 +1375,7 @@ impl Builder<'_> {
         }
         let mut output = Vec::new();
         for triangle in &triangles {
-            subdivide_mesh(*triangle, depth, &mut output);
+            subdivide_mesh(triangle.clone(), depth, &mut output);
         }
 
         let mut fill = Group::new(Matrix::IDENTITY);
@@ -1384,16 +1388,16 @@ impl Builder<'_> {
                 .iter()
                 .map(|point| ofdbox_folio_ir::MeshPoint {
                     position: point.position,
-                    color: point.color,
+                    color: point.color.clone(),
                 })
                 .collect(),
             triangles: None,
             vertices_per_row,
-            back_color,
+            back_color: back_color.clone(),
             extend,
             alpha: 1.0,
         })));
-        if extend && let Some(back) = back_color {
+        if extend && let Some(back) = back_color.clone() {
             fill.children.push(Element::Path(PathElement {
                 path: Arc::new(path.clone()),
                 fill: Some(Paint::Color(back)),
@@ -3293,13 +3297,13 @@ fn distance(a: Point, b: Point) -> f64 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct MeshPoint {
     position: Point,
     color: Rgba,
 }
 
-fn mesh_midpoint(a: MeshPoint, b: MeshPoint) -> MeshPoint {
+fn mesh_midpoint(a: &MeshPoint, b: &MeshPoint) -> MeshPoint {
     let mix = |a: u8, b: u8| ((u16::from(a) + u16::from(b)) / 2) as u8;
     MeshPoint {
         position: Point::new(
@@ -3321,12 +3325,12 @@ fn subdivide_mesh(triangle: [MeshPoint; 3], depth: u8, output: &mut Vec<[MeshPoi
         return;
     }
     let [a, b, c] = triangle;
-    let ab = mesh_midpoint(a, b);
-    let bc = mesh_midpoint(b, c);
-    let ca = mesh_midpoint(c, a);
-    subdivide_mesh([a, ab, ca], depth - 1, output);
-    subdivide_mesh([ab, b, bc], depth - 1, output);
-    subdivide_mesh([ca, bc, c], depth - 1, output);
+    let ab = mesh_midpoint(&a, &b);
+    let bc = mesh_midpoint(&b, &c);
+    let ca = mesh_midpoint(&c, &a);
+    subdivide_mesh([a.clone(), ab.clone(), ca.clone()], depth - 1, output);
+    subdivide_mesh([ab.clone(), b.clone(), bc.clone()], depth - 1, output);
+    subdivide_mesh([ca.clone(), bc.clone(), c.clone()], depth - 1, output);
     subdivide_mesh([ab, bc, ca], depth - 1, output);
 }
 

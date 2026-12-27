@@ -467,7 +467,7 @@ impl TextRun {
 }
 
 /// An outline drawn around text glyphs.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextOutline {
     /// Line width, millimetres.
     pub width: f64,
@@ -864,7 +864,7 @@ pub enum VerticalAlign {
 }
 
 /// Per-cell border overrides; `None` falls back to the table border.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CellBorders {
     /// Top border.
     pub top: Option<Border>,
@@ -950,7 +950,7 @@ pub enum BorderStyle {
 }
 
 /// A single border.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Border {
     /// Line width.
     pub width: Twips,
@@ -971,7 +971,7 @@ impl Default for Border {
 }
 
 /// A set of table borders.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableBorders {
     /// Outer border.
     pub outer: Option<Border>,
