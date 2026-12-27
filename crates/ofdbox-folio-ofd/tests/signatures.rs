@@ -66,6 +66,7 @@ fn ofd_with_signature() -> Vec<u8> {
 </ofd:Signature>"#,
         ),
         ("Doc_0/Signs/Sign_0/SignedValue.dat", "signature-bytes"),
+        ("Doc_0/Signs/Sign_0/Seal_0/Seal.xml", "seal-bytes"),
     ];
     for (name, content) in entries {
         zip.start_file(name, options).expect("zip entry");
@@ -116,6 +117,7 @@ fn reads_signature_metadata_into_document_info() {
     );
     assert_eq!(signature.contents, b"signature-bytes");
     assert_eq!(signature.contents_bytes, 15);
+    assert_eq!(signature.seal.as_deref(), Some(b"seal-bytes".as_slice()));
     assert_eq!(attribute(signature, "ofd.type"), Some("Sign"));
     assert_eq!(
         attribute(signature, "ofd.base_loc"),
@@ -188,6 +190,7 @@ fn writes_signature_metadata_and_signed_values() {
     let signature = &written.info().signatures[0];
     assert_eq!(signature.name.as_deref(), Some("42"));
     assert_eq!(signature.contents, b"signature-bytes");
+    assert_eq!(signature.seal.as_deref(), Some(b"seal-bytes".as_slice()));
     assert_eq!(signature.signed_at.as_deref(), Some("20260624163203"));
     assert_eq!(attribute(signature, "ofd.type"), Some("Sign"));
     assert_eq!(attribute(signature, "ofd.provider"), Some("TestProvider"));
@@ -225,8 +228,5 @@ fn writes_signature_metadata_and_signed_values() {
         attribute(signature, "ofd.stamp_annot.0.clip"),
         Some("1 2 3 4")
     );
-    assert_eq!(
-        attribute(signature, "ofd.seal_base_loc"),
-        Some("Seal_0/Seal.xml")
-    );
+    assert_eq!(attribute(signature, "ofd.seal_base_loc"), Some("Seal.esl"));
 }

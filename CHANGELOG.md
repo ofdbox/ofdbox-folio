@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **OFD seal-file copy**: `SignatureInfo::seal` retains referenced OFD seal file
+  bytes, and the writer re-emits them as `Sign_{n}/Seal.esl` while updating the
+  signature's `Seal/BaseLoc`; seal files without readable bytes keep the
+  previous metadata-only writeback.
 - **OFD group-effect policy**: `OfdWriteOptions` now exposes
   `unsupported_group_policy`. The default keeps the OFD approximations for
   blend, soft-mask, isolation and knockout groups; `UnsupportedGroupPolicy::Rasterize { dpi }`

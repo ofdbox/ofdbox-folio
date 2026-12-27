@@ -492,6 +492,18 @@ fn write_signatures(
         let value_location =
             index_context.resolve(&StLoc::new(format!("Sign_{index}/SignedValue.dat")))?;
         index_context.write_entry(&value_location, signature.contents.clone())?;
+        let seal = if let Some(seal) = &signature.seal {
+            let seal_location =
+                index_context.resolve(&StLoc::new(format!("Sign_{index}/Seal.esl")))?;
+            index_context.write_entry(&seal_location, seal.clone())?;
+            Some(Seal {
+                base_loc: StLoc::new("Seal.esl"),
+            })
+        } else {
+            signature_attribute(signature, "ofd.seal_base_loc").map(|location| Seal {
+                base_loc: StLoc::new(location),
+            })
+        };
         let signed_info = SignedInfo {
             provider: Provider {
                 provider_name: signature_attribute(signature, "ofd.provider")
@@ -512,9 +524,7 @@ fn write_signatures(
                 check_method: check_method(signature_attribute(signature, "ofd.check_method")),
             },
             stamp_annots: signature_stamps(signature),
-            seal: signature_attribute(signature, "ofd.seal_base_loc").map(|location| Seal {
-                base_loc: StLoc::new(location),
-            }),
+            seal,
         };
         let signature_model = Signature {
             signed_info,
