@@ -15,7 +15,7 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AssetId, Block, Clip, ColumnWidth, ComposedGroup, ComposedImage, ComposedItem, ComposedShape,
     Diagnostic, DiagnosticCode, FillRule, FlowBox, Geometry, Inline, Insets, Margins, Matrix,
-    Paint, Paragraph, Path, PathBuilder, PathSegment, Point, Rect, Rgba, Size, StrokePaint,
+    Paint, Paragraph, Path, PathBuilder, PathSegment, Point, Rect, Rgba, Shadow, Size, StrokePaint,
     StrokeStyle, Table, TableWidth, Twips,
 };
 
@@ -1838,15 +1838,50 @@ fn apply_shape_effects(
             0.0,
             2.0 * extent.height + reflection.distance,
         ));
+        let reflected_transform = reflect.then(transform);
+        let bounds =
+            reflected_transform.transform_rect(Rect::new(0.0, 0.0, extent.width, extent.height));
+        let base_opacity = reflection.opacity as f32;
+        let mut bands = Vec::new();
+        if bounds.is_finite() && bounds.height > 1.0e-6 {
+            const BANDS: usize = 4;
+            for band in 0..BANDS {
+                let top = band as f64 / BANDS as f64;
+                let bottom = (band + 1) as f64 / BANDS as f64;
+                let band_rect = Rect::new(
+                    bounds.x,
+                    bounds.y + bounds.height * top,
+                    bounds.width,
+                    bounds.height * (bottom - top),
+                );
+                let fade = 1.0 - 0.8 * ((band as f64 + 0.5) / BANDS as f64);
+                bands.push(ComposedItem::Group(ComposedGroup {
+                    transform: Matrix::IDENTITY,
+                    clip: Some(Arc::new(Clip {
+                        path: Arc::new(band_rect.to_path()),
+                        rule: FillRule::NonZero,
+                    })),
+                    opacity: base_opacity * fade as f32,
+                    children: vec![make_shape(
+                        fill.cloned(),
+                        stroke.cloned(),
+                        reflected_transform,
+                    )],
+                }));
+            }
+        }
+        if bands.is_empty() {
+            bands.push(make_shape(
+                fill.cloned(),
+                stroke.cloned(),
+                reflected_transform,
+            ));
+        }
         behind.push(ComposedItem::Group(ComposedGroup {
             transform: Matrix::IDENTITY,
             clip: None,
-            opacity: reflection.opacity as f32,
-            children: vec![make_shape(
-                fill.cloned(),
-                stroke.cloned(),
-                reflect.then(transform),
-            )],
+            opacity: 1.0,
+            children: bands,
         }));
     }
     if let Some(radius) = effects.soft_edge {
@@ -1873,19 +1908,32 @@ fn apply_shape_effects(
         }
     }
     if let Some(glow) = &effects.glow {
-        behind.push(make_shape(
-            None,
-            Some(StrokePaint {
-                paint: Paint::Color(glow.color.clone()),
-                style: StrokeStyle {
-                    width: glow.radius * 2.0,
-                    join: ofdbox_folio_ir::LineJoin::Round,
-                    cap: ofdbox_folio_ir::LineCap::Round,
-                    ..StrokeStyle::default()
-                },
-            }),
-            transform,
-        ));
+        if fill.is_some() {
+            let mut glow_shape =
+                make_shape(Some(Paint::Color(glow.color.clone())), None, transform);
+            if let ComposedItem::Shape(shape) = &mut glow_shape {
+                shape.shadow = Some(Shadow {
+                    color: glow.color.clone(),
+                    offset: (0.0, 0.0),
+                    blur: glow.radius * 0.5,
+                });
+            }
+            behind.push(glow_shape);
+        } else {
+            behind.push(make_shape(
+                None,
+                Some(StrokePaint {
+                    paint: Paint::Color(glow.color.clone()),
+                    style: StrokeStyle {
+                        width: glow.radius * 2.0,
+                        join: ofdbox_folio_ir::LineJoin::Round,
+                        cap: ofdbox_folio_ir::LineCap::Round,
+                        ..StrokeStyle::default()
+                    },
+                }),
+                transform,
+            ));
+        }
     }
     let mut layers = behind;
     layers.push(base);
@@ -1942,7 +1990,8 @@ fn apply_shape_effects(
 mod tests {
     use super::{Crop, composed_picture, composed_shape};
     use crate::shape::{
-        GeometryKind, Glow, LineEnd, LineEndKind, Reflection, ShapeEffects, ShapeProperties, Xfrm,
+        FillSpec, GeometryKind, Glow, LineEnd, LineEndKind, Reflection, ShapeEffects,
+        ShapeProperties, Xfrm,
     };
     use ofdbox_folio_ir::{
         AssetId, ComposedItem, Geometry, Matrix, Paint, Point, Rgba, Shadow, Size, StrokePaint,
@@ -1981,6 +2030,7 @@ mod tests {
     fn decoration_effects_add_approximation_layers() {
         let properties = ShapeProperties {
             xfrm: xfrm(),
+            fill: Some(FillSpec::Solid(Rgba::new(0, 255, 0, 255))),
             effects: ShapeEffects {
                 glow: Some(Glow {
                     color: Rgba::new(255, 0, 0, 120),
@@ -2004,6 +2054,20 @@ mod tests {
         };
         // Reflection, four soft-edge rings, glow, base shape and inner shadow.
         assert_eq!(group.children.len(), 8);
+        let ComposedItem::Group(reflection) = &group.children[0] else {
+            panic!("expected the reflection bands");
+        };
+        assert_eq!(reflection.children.len(), 4);
+        assert!(reflection.children.iter().all(|band| matches!(
+            band,
+            ComposedItem::Group(group) if group.clip.is_some()
+        )));
+        let ComposedItem::Shape(glow) = &group.children[5] else {
+            panic!("expected the blurred glow layer");
+        };
+        let shadow = glow.shadow.as_ref().expect("glow shadow");
+        assert_eq!(shadow.offset, (0.0, 0.0));
+        assert!((shadow.blur - 1.0).abs() < 1.0e-6);
         let ComposedItem::Group(inner) = group.children.last().expect("inner shadow layer") else {
             panic!("expected the inner-shadow clip group");
         };
