@@ -849,6 +849,7 @@ fn signature_info(signature: &Dict<'_>, field_name: &str) -> SignatureInfo {
         byte_range,
         contents_bytes,
         contents,
+        seal: None,
         digest_matches: None,
         signer_common_name: None,
         signer_issuer_common_name: None,

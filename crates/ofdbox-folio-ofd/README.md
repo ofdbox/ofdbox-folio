@@ -28,7 +28,7 @@ The writer consumes Fixed IR and emits an OFD 1.0 package (`Version="1.0"`). It 
 
 Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, group opacity through `CompositeObject`/`CompositeGraphicUnit` resources, axial/radial gradients, font names and embedded font bytes. Group blend modes and soft masks are not represented by OFD; group clipping is distributed to children, and group shadows are silhouettes with a 3x3 translucent-layer approximation for blur. By default unsupported blend/mask/isolation/knockout state is approximated; `OfdWriteOptions::unsupported_group_policy = UnsupportedGroupPolicy::Rasterize { dpi }` instead rasterizes pages containing those effects through the CPU renderer and writes one full-page image, skipping pages with annotations so their metadata remains representable.
 
-Page annotations round-trip as `Element::Annotation` entries with metadata, OFD `Parameters` and local appearance; the writer emits `Annots/Annotations.xml` and per-page annotation files. OFD signature index, description metadata and raw `SignedValue` bytes are exposed through `DocumentInfo.signatures` and `SignatureInfo::attributes`; `FixedDocument.signatures` can import them, and the writer re-emits `Signs/Signatures.xml`, per-signature descriptions and `SignedValue.dat` payloads. Rewriting content, references and seal files means cryptographic signatures are not preserved as valid signatures.
+Page annotations round-trip as `Element::Annotation` entries with metadata, OFD `Parameters` and local appearance; the writer emits `Annots/Annotations.xml` and per-page annotation files. OFD signature index, description metadata, raw `SignedValue` bytes and referenced seal files are exposed through `DocumentInfo.signatures` and `SignatureInfo::attributes`; `FixedDocument.signatures` can import them, and the writer re-emits `Signs/Signatures.xml`, per-signature descriptions, `SignedValue.dat` payloads and `Seal.esl` seal copies. Rewriting content and references means cryptographic signatures are not preserved as valid signatures.
 
 The object `Boundary` covers the whole page, with the actual position carried by the `CTM`; line position deltas come directly from glyph-local coordinates, avoiding the deviation introduced by font metrics.
 
@@ -51,9 +51,9 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
   actions on annotation appearance objects are retained as `AnnotationInfo.actions` and
   written back to the first appearance object; an action-bearing annotation without an
   appearance gets a zero-size carrier path, and other action kinds and forms are not
-  preserved. Signature metadata and `SignedValue` payloads are re-emitted, but rewriting
-  an OFD package invalidates its signatures, and seal files are not copied; signature
-  validation and general signing are not implemented.
+  preserved. Signature metadata, `SignedValue` payloads and `Seal` files are re-emitted,
+  but rewriting an OFD package invalidates its signatures; signature validation and
+  general signing are not implemented.
 
 ## See Also
 

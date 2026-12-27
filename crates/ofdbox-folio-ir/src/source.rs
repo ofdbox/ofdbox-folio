@@ -405,6 +405,8 @@ pub struct SignatureInfo {
     pub contents_bytes: usize,
     /// Raw signature contents from `/Contents`.
     pub contents: Vec<u8>,
+    /// Raw OFD seal file bytes referenced by `SignedInfo/Seal`, when readable.
+    pub seal: Option<Vec<u8>>,
     /// Whether the CMS detached `messageDigest` matches the `/ByteRange` bytes.
     /// `None` means the signature uses an unsupported or malformed CMS encoding.
     pub digest_matches: Option<bool>,

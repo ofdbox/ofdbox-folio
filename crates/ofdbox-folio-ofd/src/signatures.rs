@@ -49,6 +49,10 @@ fn signature_info(reference: &SignatureRef, description: &Loaded<Signature>) -> 
         .context()
         .read_entry(signed_value)
         .unwrap_or_default();
+    let seal = signed_info
+        .seal
+        .as_ref()
+        .and_then(|seal| description.context().read_entry(&seal.base_loc).ok());
 
     let mut attributes = Vec::new();
     push_attribute(
@@ -163,6 +167,7 @@ fn signature_info(reference: &SignatureRef, description: &Loaded<Signature>) -> 
         signed_at_datetime,
         contents_bytes: contents.len(),
         contents,
+        seal,
         attributes,
         ..SignatureInfo::default()
     }
