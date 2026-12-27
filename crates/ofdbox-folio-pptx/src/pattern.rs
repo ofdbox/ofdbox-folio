@@ -508,6 +508,7 @@ fn mark(geometry: Geometry, fill: Option<Paint>, stroke: Option<StrokePaint>) ->
         link: None,
         shadow: None,
         text_shadow: None,
+        text_reflection: None,
     }))
 }
 

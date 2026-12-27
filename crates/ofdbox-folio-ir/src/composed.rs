@@ -201,6 +201,17 @@ pub struct ComposedShape {
     /// PowerPoint lets a shadow sit on the runs of a text body; the composed IR
     /// keeps one shadow per body because a flow box has no per-run effect slot.
     pub text_shadow: Option<Shadow>,
+    /// Reflection below the shape's text.
+    pub text_reflection: Option<TextReflection>,
+}
+
+/// A text reflection approximated as mirrored fade bands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextReflection {
+    /// Opacity of the nearest reflected band, in `0..=1`.
+    pub opacity: f64,
+    /// Gap between the text's bottom and the reflected copy, in millimetres.
+    pub distance: f64,
 }
 
 impl ComposedShape {
@@ -216,6 +227,7 @@ impl ComposedShape {
             link: None,
             shadow: None,
             text_shadow: None,
+            text_reflection: None,
         }
     }
 

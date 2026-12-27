@@ -32,6 +32,10 @@ All notable changes to this workspace are recorded here. The format follows
   delivered after layout as before.
   `Document::open_docx_with_page_callback` exposes this for DOCX so callers can
   render the first page before the rest of the layout finishes.
+- **PPTX text reflection**: text-body `a:reflection` entries are retained on
+  `ComposedShape::text_reflection` and drawn as four mirrored fade bands below
+  the laid-out text; the original text layer is not duplicated. Text inner
+  shadows and soft edges remain undrawn.
 - **PPTX inner-shadow blur**: inner shadows now keep an offset even-odd crescent
   and add four clipped inner-edge stroke layers so non-zero blur radii soften
   the shadow; zero-offset shadows with blur are now visible. Offset crescents

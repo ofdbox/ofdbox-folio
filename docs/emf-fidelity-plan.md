@@ -305,16 +305,18 @@ or when the remaining implementation is small and well isolated.
 Do not prioritize these ahead of P0 or P1:
 
 - inner shadows, glows, reflections and soft edges (now approximated as extra
-  composed layers: clipped inner-shadow overlay, soft-edge stroke rings, glow
-  stroke and flipped reflection; blur falloff and gradients remain
-  approximations; a zero-offset inner shadow is left undrawn because the
-  clipped overlay darkened the sample fill, and soft edges are suppressed when
-  the same shape also has an outer shadow because the combined ring
-  approximation regressed the diagram sample);
-- pattern fills and some text effects (pattern fills are approximated by an
-  alpha/density blend of their foreground and background colours; text glow is
-  approximated by a zero-offset outer shadow while other text effects remain
-  diagnostics);
+  composed layers: an offset inner-shadow crescent plus clipped inner-edge
+  stroke layers for blur, soft-edge stroke rings, glow stroke/shadow and
+  flipped reflection; blur falloff and gradients remain approximations; a
+  zero-offset inner shadow without blur is left undrawn because the clipped
+  overlay darkened the sample fill, and soft edges are suppressed when the same
+  shape also has an outer shadow because the combined ring approximation
+  regressed the diagram sample);
+- pattern fills and remaining text effects (known pattern presets are expanded
+  into clipped tiled vector geometry with simplified density/confetti motifs
+  and a blended-solid fallback; text glow is approximated by a zero-offset
+  outer shadow and text reflection by mirrored fade bands while text inner
+  shadows and soft edges remain diagnostics);
 - table-style decoration (the built-in Medium Style 2 Accent 1 is applied from
   the table flags; unknown styles with header/banding flags now use the same
   theme-accent approximation instead of a plain grid, with other style

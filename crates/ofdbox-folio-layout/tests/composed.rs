@@ -10,7 +10,7 @@ use ofdbox_folio_ir::{
     ComposedImage, ComposedItem, ComposedPage, ComposedShape, ComposedTable, DiagnosticCode,
     Element, FlowBox, FontError, FontProvider, FontRequest, Geometry, ImageAsset, ImageFormat,
     Inline, Insets, Matrix, Metadata, Paint, ParaStyle, Paragraph, Rect, Rgba, Rotation, Row, Size,
-    Table, TextRun, TextStyle, Twips, VerticalAlign, WordArt,
+    Table, TextReflection, TextRun, TextStyle, Twips, VerticalAlign, WordArt,
 };
 use ofdbox_folio_layout::{LayoutError, layout_composed};
 
@@ -718,6 +718,37 @@ fn a_shape_shadow_wraps_the_shape_and_its_text() {
     };
     assert_eq!(shape_group.shadow, Some(shape_shadow));
     assert!(matches!(shape_group.children[0], Element::Path(_)));
+}
+
+#[test]
+fn a_text_reflection_adds_mirrored_fade_bands_before_the_text() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut page = slide(Size::new(100.0, 100.0));
+    let mut shape = ComposedShape::new(Geometry::Rect(Rect::new(0.0, 0.0, 50.0, 20.0)));
+    shape.transform = Matrix::translate(10.0, 10.0);
+    shape.text_reflection = Some(TextReflection {
+        opacity: 0.4,
+        distance: 1.0,
+    });
+    shape.text = Some(FlowBox::new(
+        Size::new(50.0, 20.0),
+        vec![Block::Paragraph(paragraph("Reflected text"))],
+    ));
+    page.items.push(ComposedItem::Shape(Box::new(shape)));
+    let fixed = layout_composed(&deck(page), &mut fonts).expect("layout");
+    let children = &fixed.pages[0].content.root.children;
+    assert_eq!(children.len(), 3, "shape, reflection and text");
+    let Element::Group(reflection) = &children[1] else {
+        panic!("expected a reflection group, got {:?}", children[1]);
+    };
+    assert_eq!(reflection.children.len(), 4);
+    assert!(reflection.children.iter().all(|band| matches!(
+        band,
+        Element::Group(group) if group.clip.is_some() && group.opacity < 0.4
+    )));
+    assert!(matches!(children[2], Element::Text(_)));
 }
 
 #[test]

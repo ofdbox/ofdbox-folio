@@ -30,7 +30,8 @@ pub use asset::{
 };
 pub use composed::{
     Autofit, BoxWrap, ComposedDocument, ComposedError, ComposedGroup, ComposedImage, ComposedItem,
-    ComposedPage, ComposedShape, ComposedTable, FlowBox, Geometry, Insets, WordArt, WritingMode,
+    ComposedPage, ComposedShape, ComposedTable, FlowBox, Geometry, Insets, TextReflection, WordArt,
+    WritingMode,
 };
 pub use fixed::{
     AnnotationElement, Clip, Destination, Element, EngineInfo, FixedDocument, FontFingerprint,

@@ -103,6 +103,12 @@ pub(crate) struct ParseCtx {
     pub body_text_shadow: Option<Shadow>,
     /// Number of text runs whose shadow differs from the body's.
     pub conflicting_text_shadows: usize,
+    /// Reflection declared by the last `a:rPr` or `a:defRPr` parsed.
+    pub text_reflection: Option<Reflection>,
+    /// Reflection the text body being parsed carries.
+    pub body_text_reflection: Option<Reflection>,
+    /// Number of text runs whose reflection differs from the body's.
+    pub conflicting_text_reflections: usize,
     /// Number of effect entries that are not drawn yet.
     pub unsupported_effects: usize,
     /// The presentation's own default text style (`p:defaultTextStyle`), laid
@@ -787,7 +793,7 @@ pub(crate) struct Glow {
 }
 
 /// An `a:reflection` entry.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Reflection {
     /// Opacity of the reflected copy.
     pub opacity: f64,
@@ -1138,6 +1144,9 @@ pub(crate) fn parse_effect_list(
                         });
                     }
                 }
+                "reflection" => {
+                    ctx.text_reflection = parse_reflection(reader, ctx, &child, true)?;
+                }
                 _ => {
                     ctx.unsupported_effects += 1;
                     skip_element(reader, &child)?;
@@ -1155,6 +1164,9 @@ pub(crate) fn parse_effect_list(
                             blur: glow.radius,
                         });
                     }
+                }
+                "reflection" => {
+                    ctx.text_reflection = parse_reflection(reader, ctx, &child, false)?;
                 }
                 _ => ctx.unsupported_effects += 1,
             },
