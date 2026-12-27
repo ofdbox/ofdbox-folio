@@ -39,7 +39,7 @@ use ofdbox_folio_ir::{
 use crate::package::{Ctx, Loaded, PackageReader};
 
 pub use frontend::{OfdReadOptions, UnsupportedPolicy};
-pub use writer::{OfdWriteOptions, write_fixed};
+pub use writer::{OfdWriteOptions, UnsupportedGroupPolicy, write_fixed};
 
 /// Lenient parsing mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

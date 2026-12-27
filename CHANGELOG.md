@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **OFD group-effect policy**: `OfdWriteOptions` now exposes
+  `unsupported_group_policy`. The default keeps the OFD approximations for
+  blend, soft-mask, isolation and knockout groups; `UnsupportedGroupPolicy::Rasterize { dpi }`
+  renders affected pages through the CPU renderer and writes one full-page image.
+  Pages with annotations remain on the approximation path so metadata survives.
 - **PDF pattern and image residuals**: page-relative `NativeFill::Pattern` fills
   without an `origin_offset` now use the native tiling-pattern path (anchored at
   the current user-space origin via the pattern matrix) instead of approximation

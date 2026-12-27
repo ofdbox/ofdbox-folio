@@ -120,6 +120,9 @@ Known limits:
 - The wgpu backend exposes reusable `WgpuCapture` targets and `WgpuReadback` buffers for tile loops: one submission encodes rendering plus readback, callers can poll with `try_wait()` or block with `wait()`, `shadow_margin_px()` computes the required shadow context, and `create_capture_with_margin` reserves it around each logical tile before cropping the result back. Targets, readbacks and captures are limited to 4096 pixels per side and 16,777,216 pixels with explicit errors (a hard cap below some device limits); oversized pages render as tiles. The shared path-layer pool is also capped at 64 MiB, and GPU tests skip when no adapter is available.
 - OFD group opacity is written as OFD `CompositeObject`/`CompositeGraphicUnit` resources, while
   OFD pattern and mesh fills are preserved by the reader and written natively by the OFD writer;
+  `OfdWriteOptions` can opt into `UnsupportedGroupPolicy::Rasterize { dpi }`, which rasterizes
+  pages with blend modes, soft masks, isolation or knockout through the CPU renderer (pages with
+  annotations stay approximated so metadata survives);
   PDF tiling patterns are read into `TilingElement` and clipped fills are written back as native
   PatternType 1 patterns, clipped `NativeFill::Pattern` fills (including reflected cells and
   page-relative patterns with or without a recorded origin offset)
