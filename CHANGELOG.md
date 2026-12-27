@@ -32,6 +32,10 @@ All notable changes to this workspace are recorded here. The format follows
   delivered after layout as before.
   `Document::open_docx_with_page_callback` exposes this for DOCX so callers can
   render the first page before the rest of the layout finishes.
+- **PPTX inner-shadow blur**: inner shadows now keep an offset even-odd crescent
+  and add four clipped inner-edge stroke layers so non-zero blur radii soften
+  the shadow; zero-offset shadows with blur are now visible. Offset crescents
+  and soft-edge rings remain approximations.
 - **PPTX preset pattern fills**: known DrawingML `a:pattFill` presets now
   expand into clipped tiled vector geometry (percentage dots, horizontal and
   vertical lines, grids, checks, diagonals, diamonds, bricks, confetti and

@@ -2009,6 +2009,47 @@ fn apply_shape_effects(
     layers.push(base);
     if let Some(inner) = &effects.inner_shadow {
         let outer = geometry.to_path().transformed(transform);
+        if inner.blur > 0.0 && outer.bounds().is_some() {
+            const STEPS: usize = 4;
+            let alpha = (f64::from(inner.color.a) * 1.5 / (STEPS as f64 + 1.0))
+                .round()
+                .clamp(1.0, 255.0) as u8;
+            let mut strokes = Vec::with_capacity(STEPS);
+            for step in 1..=STEPS {
+                let width = inner.blur * 2.0 * step as f64 / STEPS as f64;
+                strokes.push(ComposedItem::Shape(Box::new(ComposedShape {
+                    geometry: Geometry::Path(Arc::new(outer.clone())),
+                    transform: Matrix::IDENTITY,
+                    fill: None,
+                    stroke: Some(StrokePaint {
+                        paint: Paint::Color(Rgba::new(
+                            inner.color.r,
+                            inner.color.g,
+                            inner.color.b,
+                            alpha,
+                        )),
+                        style: StrokeStyle {
+                            width,
+                            ..StrokeStyle::default()
+                        },
+                    }),
+                    rule: FillRule::NonZero,
+                    text: None,
+                    link: None,
+                    shadow: None,
+                    text_shadow: None,
+                })));
+            }
+            layers.push(ComposedItem::Group(ComposedGroup {
+                transform: Matrix::IDENTITY,
+                clip: Some(Arc::new(Clip {
+                    path: Arc::new(outer.clone()),
+                    rule: FillRule::NonZero,
+                })),
+                opacity: 1.0,
+                children: strokes,
+            }));
+        }
         if inner.offset.0.hypot(inner.offset.1) > 1e-6
             && let Some(bounds) = outer.bounds()
         {
@@ -2078,7 +2119,27 @@ mod tests {
     }
 
     #[test]
-    fn zero_offset_inner_shadow_does_not_darken_the_fill() {
+    fn zero_offset_inner_shadow_without_blur_does_not_darken_the_fill() {
+        let properties = ShapeProperties {
+            xfrm: xfrm(),
+            effects: ShapeEffects {
+                inner_shadow: Some(Shadow {
+                    color: Rgba::new(0, 0, 0, 180),
+                    offset: (0.0, 0.0),
+                    blur: 0.0,
+                }),
+                ..ShapeEffects::default()
+            },
+            ..ShapeProperties::default()
+        };
+        assert!(matches!(
+            composed_shape(properties, None),
+            ComposedItem::Shape(_)
+        ));
+    }
+
+    #[test]
+    fn inner_shadow_blur_adds_clipped_stroke_layers() {
         let properties = ShapeProperties {
             xfrm: xfrm(),
             effects: ShapeEffects {
@@ -2091,10 +2152,19 @@ mod tests {
             },
             ..ShapeProperties::default()
         };
-        assert!(matches!(
-            composed_shape(properties, None),
-            ComposedItem::Shape(_)
-        ));
+        let ComposedItem::Group(group) = composed_shape(properties, None) else {
+            panic!("expected inner-shadow blur layers");
+        };
+        assert_eq!(group.children.len(), 2);
+        let ComposedItem::Group(inner) = group.children.last().expect("inner shadow") else {
+            panic!("expected clipped blur strokes");
+        };
+        assert!(inner.clip.is_some());
+        assert_eq!(inner.children.len(), 4);
+        assert!(inner.children.iter().all(|item| matches!(
+            item,
+            ComposedItem::Shape(shape) if shape.fill.is_none() && shape.stroke.is_some()
+        )));
     }
 
     #[test]
