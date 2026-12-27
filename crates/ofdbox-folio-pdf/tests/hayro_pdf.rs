@@ -1199,6 +1199,64 @@ fn reads_gradient_patterns_and_shading_matrix() {
 }
 
 #[test]
+fn reads_annotation_device_color_sources() {
+    let (mut document, pages_id, pages) = blank_document(1);
+    let mut annotations = Vec::new();
+    for (name, color, source) in [
+        ("gray", vec![Object::Real(0.25)], ColorSource::Gray(0.25)),
+        (
+            "rgb",
+            vec![Object::Real(0.2), Object::Real(0.4), Object::Real(0.6)],
+            ColorSource::Rgb([0.2, 0.4, 0.6]),
+        ),
+        (
+            "cmyk",
+            vec![
+                Object::Real(0.2),
+                Object::Real(0.4),
+                Object::Real(0.6),
+                Object::Real(0.1),
+            ],
+            ColorSource::Cmyk([0.2, 0.4, 0.6, 0.1]),
+        ),
+    ] {
+        let id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Square",
+            "Rect" => vec![10.into(), 10.into(), 100.into(), 50.into()],
+            "NM" => Object::String(name.as_bytes().to_vec(), StringFormat::Literal),
+            "C" => color,
+        });
+        annotations.push((name, id, source));
+    }
+    let page = document
+        .objects
+        .get_mut(&pages[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set(
+        "Annots",
+        annotations
+            .iter()
+            .map(|(_, id, _)| Object::Reference(*id))
+            .collect::<Vec<_>>(),
+    );
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let info = reader.info();
+    for (name, _, source) in annotations {
+        let annotation = info
+            .annotations
+            .iter()
+            .find(|annotation| annotation.name.as_deref() == Some(name))
+            .expect("annotation");
+        let color = annotation.color.expect("annotation color");
+        assert_eq!(color.color_source(), Some(source));
+    }
+}
+
+#[test]
 fn evaluates_stitching_shading_functions() {
     let resources = dictionary! {
         "Shading" => dictionary! {
@@ -1246,6 +1304,48 @@ fn evaluates_stitching_shading_functions() {
     let last = gradient.stops.last().expect("last").color;
     assert_eq!((first.r, first.g, first.b), (255, 0, 0));
     assert_eq!((last.r, last.g, last.b), (0, 255, 0));
+}
+
+#[test]
+fn reads_shading_device_color_sources() {
+    let resources = dictionary! {
+        "Shading" => dictionary! {
+            "Sh1" => dictionary! {
+                "ShadingType" => 2,
+                "ColorSpace" => "DeviceCMYK",
+                "Coords" => vec![0.into(), 0.into(), 10.into(), 0.into()],
+                "Function" => dictionary! {
+                    "FunctionType" => 2,
+                    "C0" => vec![0.2.into(), 0.4.into(), 0.6.into(), 0.1.into()],
+                    "C1" => vec![0.into(), 0.into(), 0.into(), 1.into()],
+                    "N" => 1
+                }
+            }
+        }
+    };
+    let mut reader =
+        HayroPdfDocument::open_bytes(single_page_with_content("q /Sh1 sh Q", Some(resources)))
+            .expect("open");
+    let page = reader.load_page(0).expect("page");
+    let gradient = page
+        .content
+        .root
+        .children
+        .iter()
+        .find_map(find_path)
+        .and_then(|path| match &path.fill {
+            Some(Paint::LinearGradient(gradient)) => Some(gradient),
+            _ => None,
+        })
+        .expect("gradient");
+    assert_eq!(
+        gradient.stops.first().expect("first").color.color_source(),
+        Some(ColorSource::Cmyk([0.2, 0.4, 0.6, 0.1]))
+    );
+    assert_eq!(
+        gradient.stops.last().expect("last").color.color_source(),
+        Some(ColorSource::Cmyk([0.0, 0.0, 0.0, 1.0]))
+    );
 }
 
 #[test]

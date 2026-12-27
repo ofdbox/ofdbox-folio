@@ -4082,12 +4082,14 @@ impl MeshBitReader<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_mesh_vertex(
     reader: &mut MeshBitReader<'_>,
     bits_coordinate: usize,
     bits_component: usize,
     components: usize,
     decode: &[f64],
+    raw_space: Option<&ColorSpace>,
     space: Option<&ColorSpace>,
     function: Option<&Object<'_>>,
 ) -> Option<MeshVertex> {
@@ -4104,21 +4106,27 @@ fn read_mesh_vertex(
         let upper = decode.get(5 + 2 * index).copied().unwrap_or(1.0);
         values.push(lower + raw * (upper - lower));
     }
-    let color = if let Some(function) = function {
+    let (color, source_values) = if let Some(function) = function {
         let mapped = sample_function_at(function, values.first().copied().unwrap_or(0.0))?;
-        match space {
+        let color = match space {
             Some(space) => {
                 rgba_for_space(space, &mapped).or_else(|| rgba_from_components(&mapped))?
             }
             None => rgba_from_components(&mapped)?,
-        }
+        };
+        (color, mapped)
     } else {
-        match space {
+        let color = match space {
             Some(space) => {
                 rgba_for_space(space, &values).or_else(|| rgba_from_components(&values))?
             }
             None => rgba_from_components(&values)?,
-        }
+        };
+        (color, values)
+    };
+    let color = match raw_space.and_then(|space| source_color_for_space(space, &source_values)) {
+        Some(source) => color.with_source(source),
+        None => color,
     };
     Some(MeshVertex {
         point: Point::new(x, y),
@@ -4156,10 +4164,12 @@ fn shading_mesh_stream(
         return None;
     }
     let function = dict.get::<Object<'_>>(b"Function");
-    let space = dict
+    let raw_space = dict
         .get::<Object<'_>>(b"ColorSpace")
-        .map(|object| color_space_from_object(&object))
-        .map(|space| profiled_color_space(output_intent, &space));
+        .map(|object| color_space_from_object(&object));
+    let space = raw_space
+        .as_ref()
+        .map(|space| profiled_color_space(output_intent, space));
     let components = if function.is_some() {
         1
     } else {
@@ -4203,6 +4213,7 @@ fn shading_mesh_stream(
                     bits_component,
                     components,
                     &decode,
+                    raw_space.as_ref(),
                     space.as_ref(),
                     function.as_ref(),
                 ) else {
@@ -4217,6 +4228,7 @@ fn shading_mesh_stream(
                     bits_component,
                     components,
                     &decode,
+                    raw_space.as_ref(),
                     space.as_ref(),
                     function.as_ref(),
                 ) else {
@@ -4231,6 +4243,7 @@ fn shading_mesh_stream(
                     bits_component,
                     components,
                     &decode,
+                    raw_space.as_ref(),
                     space.as_ref(),
                     function.as_ref(),
                 ) else {
@@ -4249,6 +4262,7 @@ fn shading_mesh_stream(
                     bits_component,
                     components,
                     &decode,
+                    raw_space.as_ref(),
                     space.as_ref(),
                     function.as_ref(),
                 ) else {
@@ -4281,6 +4295,7 @@ fn shading_mesh_stream(
                 bits_component,
                 components,
                 &decode,
+                raw_space.as_ref(),
                 space.as_ref(),
                 function.as_ref(),
             ) else {
@@ -4386,6 +4401,7 @@ fn read_mesh_color(
     bits_component: usize,
     components: usize,
     decode: &[f64],
+    raw_space: Option<&ColorSpace>,
     space: Option<&ColorSpace>,
     function: Option<&Object<'_>>,
 ) -> Option<Rgba> {
@@ -4397,18 +4413,30 @@ fn read_mesh_color(
         let upper = decode.get(5 + 2 * index).copied().unwrap_or(1.0);
         values.push(lower + raw * (upper - lower));
     }
-    if let Some(function) = function {
+    let (color, source_values) = if let Some(function) = function {
         let mapped = sample_function_at(function, values.first().copied().unwrap_or(0.0))?;
-        match space {
-            Some(space) => rgba_for_space(space, &mapped).or_else(|| rgba_from_components(&mapped)),
-            None => rgba_from_components(&mapped),
-        }
+        let color = match space {
+            Some(space) => {
+                rgba_for_space(space, &mapped).or_else(|| rgba_from_components(&mapped))?
+            }
+            None => rgba_from_components(&mapped)?,
+        };
+        (color, mapped)
     } else {
-        match space {
-            Some(space) => rgba_for_space(space, &values).or_else(|| rgba_from_components(&values)),
-            None => rgba_from_components(&values),
-        }
-    }
+        let color = match space {
+            Some(space) => {
+                rgba_for_space(space, &values).or_else(|| rgba_from_components(&values))?
+            }
+            None => rgba_from_components(&values)?,
+        };
+        (color, values)
+    };
+    Some(
+        match raw_space.and_then(|space| source_color_for_space(space, &source_values)) {
+            Some(source) => color.with_source(source),
+            None => color,
+        },
+    )
 }
 
 fn read_patch_points(
@@ -4714,10 +4742,12 @@ fn shading_patch_mesh_stream(
         return None;
     }
     let function = dict.get::<Object<'_>>(b"Function");
-    let space = dict
+    let raw_space = dict
         .get::<Object<'_>>(b"ColorSpace")
-        .map(|object| color_space_from_object(&object))
-        .map(|space| profiled_color_space(output_intent, &space));
+        .map(|object| color_space_from_object(&object));
+    let space = raw_space
+        .as_ref()
+        .map(|space| profiled_color_space(output_intent, space));
     let components = if function.is_some() {
         1
     } else {
@@ -4769,6 +4799,7 @@ fn shading_patch_mesh_stream(
                 bits_component,
                 components,
                 &decode,
+                raw_space.as_ref(),
                 space.as_ref(),
                 function.as_ref(),
             ) else {
@@ -5220,16 +5251,25 @@ fn shading_stops(
     const SAMPLES: usize = 32;
     let mut stops = Vec::with_capacity(SAMPLES + 1);
     let function = shading.get::<Object<'_>>(b"Function")?;
-    let space = shading
+    let raw_space = shading
         .get::<Object<'_>>(b"ColorSpace")
-        .map(|object| color_space_from_object(&object))
-        .map(|space| profiled_color_space(output_intent, &space));
+        .map(|object| color_space_from_object(&object));
+    let space = raw_space
+        .as_ref()
+        .map(|space| profiled_color_space(output_intent, space));
     for index in 0..=SAMPLES {
         let position = index as f64 / SAMPLES as f64;
         let values = sample_function_at(&function, position)?;
         let color = match &space {
             Some(space) => rgba_for_space(space, &values)?,
             None => rgba_from_components(&values)?,
+        };
+        let color = match raw_space
+            .as_ref()
+            .and_then(|space| source_color_for_space(space, &values))
+        {
+            Some(source) => color.with_source(source),
+            None => color,
         };
         stops.push(GradientStop {
             offset: position,

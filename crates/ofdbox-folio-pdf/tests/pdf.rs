@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Attachment,
-    AttachmentId, AttachmentInfo, BlendMode, Clip, DateTime, DocumentSource, Element, FillRule,
-    FixedDocument, FormFieldInfo, FormFieldWidgetInfo, GradientExtend, GradientStop, Group,
-    ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea, LinkTarget,
-    Matrix, MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentConfigurationInfo,
-    OptionalContentElement, OptionalContentGroupInfo, OptionalContentProperties,
-    OptionalContentUsageInfo, OptionalContentUsageValue, OutputIntentInfo, Page, PageInfo, Paint,
-    Path, PathElement, PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect,
-    ResourceStore, Rgba, Rotation, Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer,
-    TemplateZOrder, TilingElement,
+    AttachmentId, AttachmentInfo, BlendMode, Clip, ColorSource, DateTime, DocumentSource, Element,
+    FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo, GradientExtend, GradientStop,
+    Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea,
+    LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
+    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
+    OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue,
+    OutputIntentInfo, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point,
+    RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask,
+    SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder, TilingElement,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -1849,6 +1849,97 @@ fn writes_linear_shading() {
 }
 
 #[test]
+fn writes_device_source_colors_in_annotations_gradients_and_meshes() {
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Annotation(AnnotationElement {
+            info: AnnotationInfo {
+                page: Some(0),
+                subtype: "Square".to_owned(),
+                rect: Rect::new(10.0, 10.0, 20.0, 10.0),
+                color: Some(
+                    Rgba::from_rgb(183, 137, 91)
+                        .with_source(ColorSource::Cmyk([0.2, 0.4, 0.6, 0.1])),
+                ),
+                flags: 4,
+                ..AnnotationInfo::default()
+            },
+            appearance: Group::default(),
+            parameters: Vec::new(),
+        }));
+    let mut path = Path::new();
+    path.move_to(Point::new(10.0, 10.0));
+    path.line_to(Point::new(90.0, 10.0));
+    path.line_to(Point::new(90.0, 90.0));
+    path.close();
+    scene.root.children.push(Element::Path(PathElement {
+        path: Arc::new(path),
+        transform: Matrix::IDENTITY,
+        fill: Some(Paint::LinearGradient(LinearGradient {
+            start: Point::new(10.0, 50.0),
+            end: Point::new(90.0, 50.0),
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Rgba::from_rgb(183, 137, 91)
+                        .with_source(ColorSource::Cmyk([0.2, 0.4, 0.6, 0.1])),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Rgba::from_rgb(0, 0, 0)
+                        .with_source(ColorSource::Cmyk([0.0, 0.0, 0.0, 1.0])),
+                },
+            ],
+            extend: GradientExtend::Pad,
+            extend_start: true,
+            extend_end: true,
+        })),
+        stroke: None,
+        rule: FillRule::NonZero,
+    }));
+    let mesh = test_mesh(
+        vec![
+            mesh_point(
+                0.0,
+                0.0,
+                Rgba::from_rgb(183, 137, 91).with_source(ColorSource::Cmyk([0.2, 0.4, 0.6, 0.1])),
+            ),
+            mesh_point(
+                100.0,
+                0.0,
+                Rgba::from_rgb(0, 0, 0).with_source(ColorSource::Cmyk([0.0, 0.0, 0.0, 1.0])),
+            ),
+            mesh_point(
+                0.0,
+                100.0,
+                Rgba::from_rgb(255, 0, 0).with_source(ColorSource::Cmyk([0.0, 1.0, 1.0, 0.0])),
+            ),
+        ],
+        None,
+        None,
+        false,
+    );
+    scene
+        .root
+        .children
+        .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 0, 255)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/C [0.2 0.4 0.6 0.1]"), "{text}");
+    assert!(
+        text.contains("/ColorSpace /DeviceCMYK /Coords"),
+        "gradient shading should use DeviceCMYK: {text}"
+    );
+    assert!(
+        text.contains("/ColorSpace /DeviceCMYK /BitsPerCoordinate 32"),
+        "mesh shading should use DeviceCMYK: {text}"
+    );
+    assert!(text.contains("/C0 [0.2 0.4 0.6 0.1]"), "{text}");
+}
+
+#[test]
 fn writes_group_opacity() {
     let mut scene = scene();
     let mut inner = Group::new(Matrix::IDENTITY);
@@ -2303,6 +2394,58 @@ fn writes_repeating_radial_shading_with_parameterization() {
     assert!(text.contains("/Extend [false false]"));
     assert!(text.contains("4.3333 mul dup floor sub"));
     assert!(text.contains("1 0 0 0.866"));
+}
+
+#[test]
+fn writes_repeating_radial_cmyk_shading() {
+    let mut scene = scene();
+    let mut path = Path::new();
+    path.move_to(Point::new(0.0, 0.0));
+    path.line_to(Point::new(66.0, 0.0));
+    path.line_to(Point::new(66.0, 58.0));
+    path.line_to(Point::new(0.0, 58.0));
+    path.close();
+    scene.root.children.push(Element::Path(PathElement {
+        path: Arc::new(path),
+        transform: Matrix::IDENTITY,
+        fill: Some(Paint::RadialGradient(RadialGradient {
+            start_center: Point::new(20.0, 29.0),
+            start_radius: 8.0,
+            end_center: Point::new(33.0, 29.0),
+            end_radius: 12.0,
+            stops: vec![
+                GradientStop {
+                    offset: 0.0,
+                    color: Rgba::from_rgb(183, 137, 91)
+                        .with_source(ColorSource::Cmyk([0.2, 0.4, 0.6, 0.1])),
+                },
+                GradientStop {
+                    offset: 1.0,
+                    color: Rgba::from_rgb(0, 0, 0)
+                        .with_source(ColorSource::Cmyk([0.0, 0.0, 0.0, 1.0])),
+                },
+            ],
+            extend: GradientExtend::Repeat,
+            extend_start: false,
+            extend_end: true,
+            eccentricity: 0.0,
+            angle: 0.0,
+            shading: Some(RadialShading {
+                parameter_start: 0.0,
+                parameter_end: 4.0,
+                color_frequency: 2.0,
+            }),
+        })),
+        stroke: None,
+        rule: FillRule::NonZero,
+    }));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ShadingType 3"), "{text}");
+    assert!(text.contains("/ColorSpace /DeviceCMYK"), "{text}");
+    assert!(text.contains("/FunctionType 4"), "{text}");
+    assert!(text.contains("0.2"), "{text}");
+    assert!(text.contains("0.6"), "{text}");
 }
 
 #[cfg(feature = "lopdf-pdf")]

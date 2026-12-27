@@ -127,10 +127,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   gradient and mesh shadings; without one, CMYK/spot colours use the simple
   device model. Output intent dictionaries and decoded destination ICC profiles are
   exposed through `DocumentInfo.output_intents`, can be copied into `FixedDocument`,
-  and are written back as `/OutputIntents`; device gray/RGB/CMYK solid paint colors
-  retain their source and write back with `g`/`rg`/`k` operators, while per-paint
-  ICC/spot color spaces and gradient/mesh/annotation color spaces still normalize to
-  sRGB. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
+  and are written back as `/OutputIntents`; device gray/RGB/CMYK paint colors retain
+  their source and write back for solid paints, gradient stops, mesh vertices and
+  annotation colors, while per-paint ICC/spot color spaces and image color spaces still
+  normalize to sRGB. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with Type 0 sampled or Type 4 PostScript tint transforms and
   single-component DeviceN with Type 0/2/3/4 tint transforms are supported;
   separation tints resolve through their alternate space, while DeviceN `/Attributes`
