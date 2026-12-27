@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Attachment,
-    AttachmentId, AttachmentInfo, BlendMode, CcittImage, Clip, ColorSource, ColorSourceSpace,
-    DateTime, DocumentSource, Element, FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo,
-    GradientExtend, GradientStop, Group, ImageAsset, ImageEffect, ImageElement, ImageFormat,
-    LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
-    OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
+    AttachmentId, AttachmentInfo, BlendMode, CcittImage, Clip, ColorSource, DateTime,
+    DocumentSource, Element, FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo,
+    GradientExtend, GradientStop, Group, ImageAsset, ImageColorSpace, ImageEffect, ImageElement,
+    ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata,
+    NativeFill, OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue,
     OutputIntentInfo, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point,
     RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask,
@@ -1576,7 +1576,7 @@ fn embeds_jpeg_with_icc_color_space() {
     let profile = vec![0_u8, 1, 2, 3, 4, 5, 6, 7];
     let image = plain_image(
         ImageAsset::new(ImageFormat::Jpeg, Arc::from(jpeg), 8, 8).with_color_space(
-            ColorSourceSpace::Icc {
+            ImageColorSpace::Icc {
                 profile: profile.clone(),
                 components: 3,
             },
@@ -1599,7 +1599,7 @@ fn embeds_jpeg_with_icc_color_space() {
         let element = Element::Group(page.content.root);
         let image = find_image(&element).expect("image");
         match image.image.color_space.as_ref().expect("colour space") {
-            ColorSourceSpace::Icc {
+            ImageColorSpace::Icc {
                 profile: retained,
                 components,
             } => {

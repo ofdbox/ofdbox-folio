@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{ColorSourceSpace, Rgba};
+use crate::{ImageColorSpace, Rgba};
 
 /// Live encoded asset payload statistics, useful for memory diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -357,6 +357,19 @@ pub struct CcittImage {
     pub damaged_rows_before_error: u32,
 }
 
+/// Decoded image samples and source colour-space metadata for raw writeback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawImage {
+    /// Decoded sample bytes in the source colour space and bit packing.
+    pub samples: Arc<[u8]>,
+    /// Colour space that interprets `samples`.
+    pub color_space: ImageColorSpace,
+    /// Bits per sample component.
+    pub bits_per_component: u8,
+    /// Optional image `/Decode` array.
+    pub decode: Option<Vec<f64>>,
+}
+
 /// An image resource.
 #[derive(Debug, PartialEq)]
 pub struct ImageAsset {
@@ -377,8 +390,10 @@ pub struct ImageAsset {
     pub effects: Vec<ImageEffect>,
     /// Original CCITT fax data, when this image was decoded from CCITT.
     pub ccitt: Option<CcittImage>,
-    /// Original PDF colour space retained for pass-through writeback.
-    pub color_space: Option<ColorSourceSpace>,
+    /// Original image colour space retained for pass-through writeback.
+    pub color_space: Option<ImageColorSpace>,
+    /// Decoded samples retained for raw writeback when no mask or effects apply.
+    pub raw: Option<RawImage>,
 }
 
 impl ImageAsset {
@@ -401,6 +416,7 @@ impl ImageAsset {
             effects: Vec::new(),
             ccitt: None,
             color_space: None,
+            raw: None,
         }
     }
 
@@ -429,8 +445,14 @@ impl ImageAsset {
     }
 
     /// Retain the original colour space of a pass-through image.
-    pub fn with_color_space(mut self, color_space: ColorSourceSpace) -> Self {
+    pub fn with_color_space(mut self, color_space: ImageColorSpace) -> Self {
         self.color_space = Some(color_space);
+        self
+    }
+
+    /// Retain decoded source samples for raw writeback.
+    pub fn with_raw_image(mut self, raw: RawImage) -> Self {
+        self.raw = Some(raw);
         self
     }
 

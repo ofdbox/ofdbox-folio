@@ -15,12 +15,12 @@ use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, Attachment,
     BlendMode, CcittImage, ColorSource, ColorSourceSpace, DateTime, Element, FixedDocument,
     FontAsset, FormFieldInfo, FormFieldWidgetInfo, GradientExtend, GradientStop, Group, ImageAsset,
-    ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, MeshFill,
-    MeshPoint, NativeFill, OptionalContentConfigurationInfo, OptionalContentElement,
+    ImageColorSpace, ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix,
+    MeshFill, MeshPoint, NativeFill, OptionalContentConfigurationInfo, OptionalContentElement,
     OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo,
     OptionalContentUsageValue, OutlineItem, OutputIntentInfo, Page, Paint, Path, PathElement,
-    PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba,
-    SampledTint, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
+    PathSegment, PatternFill, PatternReflect, Point, RadialGradient, RadialShading, RawImage, Rect,
+    Rgba, SampledTint, Scene, SoftMaskMode, StrokeStyle, TextElement, apply_image_effects,
     apply_image_mask, subset_truetype,
 };
 
@@ -2026,6 +2026,13 @@ impl Writer {
         {
             return self.embed_ccitt(ccitt, name);
         }
+        if image.mask.is_none()
+            && image.effects.is_empty()
+            && let Some(raw) = &image.raw
+            && let Some(colorspace) = self.pdf_image_color_space_body(&raw.color_space)
+        {
+            return self.embed_raw_image(image, raw, colorspace, name);
+        }
         // A JPEG with a mask cannot take the DCTDecode passthrough or the mask would be lost; decode it and write an SMask instead. CMYK JPEGs are also decoded here because not every PDF consumer applies Adobe's inverted CMYK convention consistently.
         if format == ImageFormat::Jpeg
             && image.mask.is_none()
@@ -2099,22 +2106,51 @@ impl Writer {
         })
     }
 
+    fn embed_raw_image(
+        &mut self,
+        image: &ImageAsset,
+        raw: &RawImage,
+        colorspace: String,
+        name: String,
+    ) -> Result<ImageResource, PdfError> {
+        let width = image.pixel_width.max(1);
+        let height = image.pixel_height.max(1);
+        let mut dict = format!(
+            "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace {colorspace} /BitsPerComponent {} /Filter /FlateDecode",
+            raw.bits_per_component.clamp(1, 16)
+        );
+        if let Some(decode) = raw.decode.as_ref().filter(|decode| !decode.is_empty()) {
+            let values = decode
+                .iter()
+                .map(|value| number(*value))
+                .collect::<Vec<_>>()
+                .join(" ");
+            dict.push_str(&format!(" /Decode [{values}]"));
+        }
+        let object = self.writer.stream(&dict, &deflate(&raw.samples)?);
+        Ok(ImageResource {
+            name,
+            object,
+            width,
+            height,
+        })
+    }
+
     /// JPEG is embedded directly with DCTDecode, without re-encoding.
     fn embed_jpeg(&mut self, image: &ImageAsset, name: String) -> Result<ImageResource, PdfError> {
         let components = jpeg_components(&image.encoded).unwrap_or(3);
-        let colorspace = match image.color_space.as_ref() {
-            Some(
-                space @ (ColorSourceSpace::Icc { .. }
-                | ColorSourceSpace::Separation { .. }
-                | ColorSourceSpace::DeviceN { .. }),
-            ) => self.pdf_color_space_body(space),
-            _ => None,
-        }
-        .unwrap_or_else(|| match components {
-            1 => "/DeviceGray".to_owned(),
-            4 => "/DeviceCMYK".to_owned(),
-            _ => "/DeviceRGB".to_owned(),
-        });
+        let colorspace = match image
+            .color_space
+            .as_ref()
+            .and_then(|space| self.pdf_image_color_space_body(space))
+        {
+            Some(colorspace) => colorspace,
+            None => match components {
+                1 => "/DeviceGray".to_owned(),
+                4 => "/DeviceCMYK".to_owned(),
+                _ => "/DeviceRGB".to_owned(),
+            },
+        };
         let object = self.writer.stream(
             &format!(
                 "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /DCTDecode",
@@ -2139,10 +2175,17 @@ impl Writer {
         name: String,
     ) -> Result<ImageResource, PdfError> {
         let components = jpeg2000_components(&image.encoded).unwrap_or(3);
-        let colorspace = match components {
-            1 => "/DeviceGray",
-            4 => "/DeviceCMYK",
-            _ => "/DeviceRGB",
+        let colorspace = match image
+            .color_space
+            .as_ref()
+            .and_then(|space| self.pdf_image_color_space_body(space))
+        {
+            Some(colorspace) => colorspace,
+            None => match components {
+                1 => "/DeviceGray".to_owned(),
+                4 => "/DeviceCMYK".to_owned(),
+                _ => "/DeviceRGB".to_owned(),
+            },
         };
         let object = self.writer.stream(
             &format!(
@@ -2194,6 +2237,130 @@ impl Writer {
             "/FunctionType 0 /Domain [{domain}] /Range [{range}] /Size [{size}] /BitsPerSample 16 /Filter /FlateDecode"
         );
         Some(self.writer.stream(&dict, &deflate(&data).ok()?))
+    }
+
+    fn pdf_image_color_space_body(&mut self, space: &ImageColorSpace) -> Option<String> {
+        match space {
+            ImageColorSpace::Gray => Some("/DeviceGray".to_owned()),
+            ImageColorSpace::Rgb => Some("/DeviceRGB".to_owned()),
+            ImageColorSpace::Cmyk => Some("/DeviceCMYK".to_owned()),
+            ImageColorSpace::Icc {
+                profile,
+                components,
+            } => {
+                if !(1..=4).contains(components) || profile.is_empty() {
+                    return None;
+                }
+                let dict = format!("/N {components} /Filter /FlateDecode");
+                let profile = self.writer.stream(&dict, &deflate(profile).ok()?);
+                Some(format!("[/ICCBased {profile} 0 R]"))
+            }
+            ImageColorSpace::Indexed {
+                base,
+                hival,
+                lookup,
+            } => {
+                let base = self.pdf_image_color_space_body(base)?;
+                Some(format!(
+                    "[/Indexed {base} {hival} <{}>]",
+                    hex_string(lookup)
+                ))
+            }
+            ImageColorSpace::Separation {
+                name,
+                alternate,
+                tint,
+            } => {
+                let alternate = self.pdf_image_color_space_body(alternate)?;
+                let function = self.pdf_tint_function(tint)?;
+                Some(format!(
+                    "[/Separation {} {alternate} {function} 0 R]",
+                    pdf_name(name)
+                ))
+            }
+            ImageColorSpace::DeviceN {
+                names,
+                alternate,
+                tint,
+            } => {
+                let alternate = self.pdf_image_color_space_body(alternate)?;
+                let function = self.pdf_tint_function(tint)?;
+                let names = names
+                    .iter()
+                    .map(|name| pdf_name(name))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(format!("[/DeviceN [{names}] {alternate} {function} 0 R]"))
+            }
+            ImageColorSpace::Lab { white_point, range } => Some(format!(
+                "[/Lab << /WhitePoint [{} {} {}] /Range [{} {} {} {}] >>]",
+                number(white_point[0]),
+                number(white_point[1]),
+                number(white_point[2]),
+                number(range[0]),
+                number(range[1]),
+                number(range[2]),
+                number(range[3])
+            )),
+            ImageColorSpace::CalGray {
+                white_point,
+                black_point,
+                gamma,
+            } => {
+                let black = black_point
+                    .map(|point| {
+                        format!(
+                            " /BlackPoint [{} {} {}]",
+                            number(point[0]),
+                            number(point[1]),
+                            number(point[2])
+                        )
+                    })
+                    .unwrap_or_default();
+                Some(format!(
+                    "[/CalGray << /WhitePoint [{} {} {}]{black} /Gamma {} >>]",
+                    number(white_point[0]),
+                    number(white_point[1]),
+                    number(white_point[2]),
+                    number(*gamma)
+                ))
+            }
+            ImageColorSpace::CalRgb {
+                white_point,
+                black_point,
+                gamma,
+                matrix,
+            } => {
+                let black = black_point
+                    .map(|point| {
+                        format!(
+                            " /BlackPoint [{} {} {}]",
+                            number(point[0]),
+                            number(point[1]),
+                            number(point[2])
+                        )
+                    })
+                    .unwrap_or_default();
+                Some(format!(
+                    "[/CalRGB << /WhitePoint [{} {} {}]{black} /Gamma [{} {} {}] /Matrix [{} {} {} {} {} {} {} {} {}] >>]",
+                    number(white_point[0]),
+                    number(white_point[1]),
+                    number(white_point[2]),
+                    number(gamma[0]),
+                    number(gamma[1]),
+                    number(gamma[2]),
+                    number(matrix[0]),
+                    number(matrix[1]),
+                    number(matrix[2]),
+                    number(matrix[3]),
+                    number(matrix[4]),
+                    number(matrix[5]),
+                    number(matrix[6]),
+                    number(matrix[7]),
+                    number(matrix[8])
+                ))
+            }
+        }
     }
 
     fn pdf_color_space_body(&mut self, space: &ColorSourceSpace) -> Option<String> {
@@ -5767,6 +5934,14 @@ fn radial_ellipse_transform_for_paint(paint: &Paint) -> Option<Matrix> {
         .max(1.0e-4)
         .sqrt();
     Some(Matrix::scale(1.0, ratio).then(Matrix::rotate(gradient.angle.to_radians())))
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02X}"));
+    }
+    text
 }
 
 fn number(value: f64) -> String {

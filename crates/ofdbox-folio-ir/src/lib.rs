@@ -25,8 +25,8 @@ pub mod units;
 
 pub use asset::{
     AnchorId, AssetId, AttachmentId, CcittImage, FontAsset, ImageAsset, ImageEffect, ImageFormat,
-    ResourceStore, TemplateId, apply_image_effects, apply_image_mask, detect_image_format,
-    image_dimensions,
+    RawImage, ResourceStore, TemplateId, apply_image_effects, apply_image_mask,
+    detect_image_format, image_dimensions,
 };
 pub use composed::{
     Autofit, BoxWrap, ComposedDocument, ComposedError, ComposedGroup, ComposedImage, ComposedItem,
@@ -53,9 +53,9 @@ pub use meta::{
     AttachmentInfo, DateTime, Diagnostic, DiagnosticCode, Location, Metadata, Report, Severity,
 };
 pub use paint::{
-    BlendMode, ColorSource, ColorSourceSpace, FillRule, GradientExtend, GradientStop, LineCap,
-    LineJoin, LinearGradient, Paint, RadialGradient, RadialShading, Rgba, SampledTint, Shadow,
-    StrokePaint, StrokeStyle,
+    BlendMode, ColorSource, ColorSourceSpace, FillRule, GradientExtend, GradientStop,
+    ImageColorSpace, LineCap, LineJoin, LinearGradient, Paint, RadialGradient, RadialShading, Rgba,
+    SampledTint, Shadow, StrokePaint, StrokeStyle,
 };
 pub use path::{Path, PathBuilder, PathSegment};
 pub use source::{

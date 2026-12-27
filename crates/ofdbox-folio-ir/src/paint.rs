@@ -6,6 +6,7 @@
 //! in millimeters.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use crate::geometry::{Matrix, Point};
 
@@ -99,6 +100,130 @@ impl ColorSourceSpace {
             Self::Icc { components, .. } => usize::from(*components),
             Self::Separation { .. } => 1,
             Self::DeviceN { names, .. } => names.len(),
+        }
+    }
+}
+
+/// A PDF image colour space retained for raw image writeback.
+///
+/// Unlike [`ColorSourceSpace`], this preserves image-specific colour spaces such as
+/// Indexed palettes, CIE Lab and calibrated spaces. The sample bytes written by the
+/// PDF writer remain in this space, so no colour conversion is implied.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageColorSpace {
+    /// DeviceGray.
+    Gray,
+    /// DeviceRGB.
+    Rgb,
+    /// DeviceCMYK.
+    Cmyk,
+    /// ICCBased colour space with its embedded profile.
+    Icc {
+        /// ICC profile bytes.
+        profile: Vec<u8>,
+        /// Number of colour components declared by the profile.
+        components: u8,
+    },
+    /// Indexed colour space into a base space.
+    Indexed {
+        /// Base colour space receiving palette entries.
+        base: Box<ImageColorSpace>,
+        /// Highest valid palette index.
+        hival: u32,
+        /// Palette bytes in the base space, three or more bytes per entry.
+        lookup: Arc<[u8]>,
+    },
+    /// Separation (spot) colour space with a sampled tint transform.
+    Separation {
+        /// Spot colourant name.
+        name: String,
+        /// Alternate colour space receiving the tint transform output.
+        alternate: Box<ImageColorSpace>,
+        /// Sampled tint transform from one input to alternate components.
+        tint: SampledTint,
+    },
+    /// Multi-component DeviceN colour space with a sampled tint transform.
+    DeviceN {
+        /// Colorant names in component order.
+        names: Vec<String>,
+        /// Alternate colour space receiving the tint transform output.
+        alternate: Box<ImageColorSpace>,
+        /// Sampled tint transform from colorant components to alternate components.
+        tint: SampledTint,
+    },
+    /// CIE L*a*b* colour space.
+    Lab {
+        /// XYZ white point.
+        white_point: [f64; 3],
+        /// Component ranges: a minimum/maximum, then b minimum/maximum.
+        range: [f64; 4],
+    },
+    /// Calibrated grayscale colour space.
+    CalGray {
+        /// XYZ white point.
+        white_point: [f64; 3],
+        /// Optional XYZ black point.
+        black_point: Option<[f64; 3]>,
+        /// Decoding gamma.
+        gamma: f64,
+    },
+    /// Calibrated RGB colour space.
+    CalRgb {
+        /// XYZ white point.
+        white_point: [f64; 3],
+        /// Optional XYZ black point.
+        black_point: Option<[f64; 3]>,
+        /// Per-component decoding gamma values.
+        gamma: [f64; 3],
+        /// RGB-to-XYZ matrix.
+        matrix: [f64; 9],
+    },
+}
+
+impl ImageColorSpace {
+    /// Number of sample components expected by this colour space.
+    pub fn components(&self) -> usize {
+        match self {
+            Self::Gray | Self::Indexed { .. } | Self::Separation { .. } | Self::CalGray { .. } => 1,
+            Self::Rgb | Self::Lab { .. } | Self::CalRgb { .. } => 3,
+            Self::Cmyk => 4,
+            Self::Icc { components, .. } => usize::from(*components),
+            Self::DeviceN { names, .. } => names.len(),
+        }
+    }
+}
+
+impl From<ColorSourceSpace> for ImageColorSpace {
+    fn from(space: ColorSourceSpace) -> Self {
+        match space {
+            ColorSourceSpace::Gray => Self::Gray,
+            ColorSourceSpace::Rgb => Self::Rgb,
+            ColorSourceSpace::Cmyk => Self::Cmyk,
+            ColorSourceSpace::Icc {
+                profile,
+                components,
+            } => Self::Icc {
+                profile,
+                components,
+            },
+            ColorSourceSpace::Separation {
+                name,
+                alternate,
+                tint,
+            } => Self::Separation {
+                name,
+                alternate: Box::new((*alternate).into()),
+                tint,
+            },
+            ColorSourceSpace::DeviceN {
+                names,
+                alternate,
+                tint,
+            } => Self::DeviceN {
+                names,
+                alternate: Box::new((*alternate).into()),
+                tint,
+            },
         }
     }
 }
