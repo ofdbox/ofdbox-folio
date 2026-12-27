@@ -21,11 +21,12 @@ use ofdbox_folio_ir::{
     AssetId, AttachmentId, BlendMode, CcittImage, Clip, Cluster, ColorSource, ColorSourceSpace,
     DateTime, Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource, DssCertificateInfo,
     Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend,
-    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient,
-    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
-    OptionalContentElement, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement,
-    Point, RadialGradient, Rect, Rgba, Rotation, SampledTint, Scene, Severity, SignatureInfo, Size,
-    SoftMask, SoftMaskMode, SourceFormat, StrokePaint, StrokeStyle, TextElement, TilingElement,
+    GradientStop, Group, ImageAsset, ImageColorSpace as IrImageColorSpace, ImageElement,
+    ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill,
+    MeshPoint, Metadata, NativeFill, OptionalContentElement, Page as FixedPage, PageError,
+    PageInfo, Paint, Path, PathElement, Point, RadialGradient, RawImage, Rect, Rgba, Rotation,
+    SampledTint, Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat,
+    StrokePaint, StrokeStyle, TextElement, TilingElement,
 };
 
 use ttf_parser::Face;
@@ -2823,9 +2824,171 @@ fn sample_tint_transform(
     })
 }
 
-fn image_color_source_space(dict: &Dict<'_>) -> Option<ColorSourceSpace> {
+fn image_color_space_source(dict: &Dict<'_>) -> Option<IrImageColorSpace> {
     let object = dict.get::<Object<'_>>(b"ColorSpace")?;
-    color_source_space_from_object(&object, 0)
+    image_color_space_source_from_object(&object, 0)
+}
+
+fn image_color_space_source_from_object(
+    object: &Object<'_>,
+    depth: usize,
+) -> Option<IrImageColorSpace> {
+    if depth > 8 {
+        return None;
+    }
+    match object {
+        Object::Name(name) => match name.as_ref() {
+            b"DeviceGray" | b"G" | b"CalGray" => Some(IrImageColorSpace::Gray),
+            b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(IrImageColorSpace::Rgb),
+            b"DeviceCMYK" | b"CMYK" => Some(IrImageColorSpace::Cmyk),
+            _ => None,
+        },
+        Object::Stream(stream) => {
+            let components = stream
+                .dict()
+                .get::<Object<'_>>(b"N")
+                .and_then(|object| number_of(&object))?;
+            if !(1.0..=4.0).contains(&components) {
+                return None;
+            }
+            let profile = stream.decoded_data().ok()?.into_owned();
+            if profile.is_empty() {
+                return None;
+            }
+            Some(IrImageColorSpace::Icc {
+                profile,
+                components: components as u8,
+            })
+        }
+        Object::Array(array) => {
+            let first = array.iter::<Name<'_>>().next()?;
+            match first.as_ref() {
+                b"Indexed" | b"I" => {
+                    let base = array
+                        .iter::<Object<'_>>()
+                        .nth(1)
+                        .and_then(|object| image_color_space_source_from_object(&object, depth + 1))
+                        .unwrap_or(IrImageColorSpace::Rgb);
+                    let hival = array
+                        .iter::<Object<'_>>()
+                        .nth(2)
+                        .and_then(|object| match object {
+                            Object::Number(number) => Some(number.as_f64() as u32),
+                            _ => None,
+                        })
+                        .unwrap_or(255);
+                    let lookup = match array.iter::<Object<'_>>().nth(3)? {
+                        Object::String(string) => Arc::<[u8]>::from(string.as_bytes().to_vec()),
+                        Object::Stream(stream) => {
+                            Arc::<[u8]>::from(stream.decoded_data().ok()?.into_owned())
+                        }
+                        _ => return None,
+                    };
+                    Some(IrImageColorSpace::Indexed {
+                        base: Box::new(base),
+                        hival,
+                        lookup,
+                    })
+                }
+                b"ICCBased" | b"Separation" | b"DeviceN" => {
+                    color_source_space_from_object(object, depth).map(Into::into)
+                }
+                b"CalGray" | b"CalRGB" => {
+                    let metadata = match array.iter::<Object<'_>>().nth(1) {
+                        Some(Object::Dict(dict)) => Some(dict),
+                        _ => None,
+                    };
+                    let numbers = |key: &[u8]| -> Vec<f64> {
+                        metadata
+                            .as_ref()
+                            .and_then(|dict| dict.get::<Array<'_>>(key))
+                            .map(|array| {
+                                array
+                                    .iter::<Object<'_>>()
+                                    .filter_map(|object| number_of(&object))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let white = numbers(b"WhitePoint");
+                    let white = if white.len() >= 3 {
+                        [white[0], white[1], white[2]]
+                    } else {
+                        [0.9505, 1.0, 1.089]
+                    };
+                    let black = numbers(b"BlackPoint");
+                    let black = (black.len() >= 3).then(|| [black[0], black[1], black[2]]);
+                    if first.as_ref() == b"CalGray" {
+                        let gamma = metadata
+                            .as_ref()
+                            .and_then(|dict| dict.get::<Object<'_>>(b"Gamma"))
+                            .and_then(|object| number_of(&object))
+                            .unwrap_or(1.0);
+                        Some(IrImageColorSpace::CalGray {
+                            white_point: white,
+                            black_point: black,
+                            gamma,
+                        })
+                    } else {
+                        let gamma = numbers(b"Gamma");
+                        let gamma = if gamma.len() >= 3 {
+                            [gamma[0], gamma[1], gamma[2]]
+                        } else {
+                            [1.0, 1.0, 1.0]
+                        };
+                        let matrix = numbers(b"Matrix");
+                        let matrix = if matrix.len() >= 9 {
+                            [
+                                matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5],
+                                matrix[6], matrix[7], matrix[8],
+                            ]
+                        } else {
+                            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+                        };
+                        Some(IrImageColorSpace::CalRgb {
+                            white_point: white,
+                            black_point: black,
+                            gamma,
+                            matrix,
+                        })
+                    }
+                }
+                b"Lab" => {
+                    let numbers = |index: usize| -> Vec<f64> {
+                        array
+                            .iter::<Object<'_>>()
+                            .nth(index)
+                            .map(|object| match object {
+                                Object::Array(values) => values
+                                    .iter::<Object<'_>>()
+                                    .filter_map(|item| number_of(&item))
+                                    .collect(),
+                                _ => Vec::new(),
+                            })
+                            .unwrap_or_default()
+                    };
+                    let white = numbers(1);
+                    let white = if white.len() >= 3 {
+                        [white[0], white[1], white[2]]
+                    } else {
+                        [0.9642, 1.0, 0.8249]
+                    };
+                    let range = numbers(2);
+                    let range = if range.len() >= 4 {
+                        [range[0], range[1], range[2], range[3]]
+                    } else {
+                        [-100.0, 100.0, -100.0, 100.0]
+                    };
+                    Some(IrImageColorSpace::Lab {
+                        white_point: white,
+                        range,
+                    })
+                }
+                _ => color_source_space_from_object(object, depth).map(Into::into),
+            }
+        }
+        _ => None,
+    }
 }
 
 fn color_source_space_from_object(object: &Object<'_>, depth: usize) -> Option<ColorSourceSpace> {
@@ -7567,6 +7730,9 @@ fn image_color_space_from_array(array: &Array<'_>) -> Option<ImageColorSpace> {
         b"CalGray" | b"CalRGB" => Some(ImageColorSpace::Color(Box::new(calibrated_color_space(
             array, &first,
         )))),
+        b"Lab" | b"Separation" | b"DeviceN" => Some(ImageColorSpace::Color(Box::new(
+            color_space_from_array(array),
+        ))),
         _ => image_color_space_from_name(first.as_ref()),
     }
 }
@@ -8302,6 +8468,7 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
         None => stream.raw_data().into_owned(),
     };
     let mut precomputed_color_key = None;
+    let mut raw_image = None;
     let asset = match filter {
         Some(Filter::DctDecode) => {
             let data = raw(stream);
@@ -8319,7 +8486,7 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                 asset
             } else {
                 let mut asset = ImageAsset::new(ImageFormat::Jpeg, Arc::from(data), width, height);
-                if let Some(space) = image_color_source_space(dict) {
+                if let Some(space) = image_color_space_source(dict) {
                     asset = asset.with_color_space(space);
                 }
                 asset
@@ -8505,9 +8672,27 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                     return;
                 };
                 let encoded = encode_png_rgba(width, height, &rgba);
-                ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height)
+                let mut asset =
+                    ImageAsset::new(ImageFormat::Png, Arc::from(encoded), width, height);
+                if let Some(space) = image_color_space_source(dict) {
+                    asset = asset.with_color_space(space.clone());
+                    if (1..=16).contains(&bits) {
+                        let decode = image_decode(dict);
+                        raw_image = Some(RawImage {
+                            samples: Arc::from(data.as_ref()),
+                            color_space: space,
+                            bits_per_component: bits as u8,
+                            decode: (!decode.is_empty()).then_some(decode),
+                        });
+                    }
+                }
+                asset
             }
         }
+    };
+    let asset = match raw_image {
+        Some(raw) => asset.with_raw_image(raw),
+        None => asset,
     };
     let asset = if let Some(mask_stream) = dict.get::<Stream<'_>>(b"SMask") {
         match soft_mask_asset(&mask_stream) {

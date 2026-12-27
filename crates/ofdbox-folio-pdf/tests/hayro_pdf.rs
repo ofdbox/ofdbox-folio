@@ -7,8 +7,8 @@ use std::io::Write as _;
 use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ofdbox_folio_ir::{
     BlendMode, ColorSource, ColorSourceSpace, DateTime, DiagnosticCode, DocumentSource, Element,
-    FixedDocument, ImageElement, LineCap, LineJoin, LinkTarget, Matrix, MeshFill, NativeFill,
-    Paint, PathElement, Point, Rect, Rgba, TextElement, TilingElement,
+    FixedDocument, ImageColorSpace, ImageElement, LineCap, LineJoin, LinkTarget, Matrix, MeshFill,
+    NativeFill, Paint, PathElement, Point, Rect, Rgba, TextElement, TilingElement,
 };
 use ofdbox_folio_pdf::hayro::HayroPdfDocument;
 use ofdbox_folio_pdf::{PdfError, PdfOptions, write_fixed};
@@ -3880,6 +3880,145 @@ fn preserves_icc_separation_and_devicen_paint_sources() {
             ..
         }
     )));
+}
+
+#[test]
+fn roundtrips_decoded_image_color_spaces_as_raw_images() {
+    fn flate(data: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).expect("compress");
+        encoder.finish().expect("finish")
+    }
+
+    fn source_pdf(color_space: Object, samples: &[u8], width: i64, height: i64) -> Vec<u8> {
+        let (mut document, pages_id, pages) = blank_document(1);
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => width,
+                "Height" => height,
+                "BitsPerComponent" => 8,
+                "ColorSpace" => color_space,
+                "Filter" => "FlateDecode"
+            },
+            flate(samples),
+        ));
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            format!("q {width} 0 0 {height} 0 0 cm /Im1 Do Q").into_bytes(),
+        ));
+        let page = document
+            .objects
+            .get_mut(&pages[0])
+            .expect("page")
+            .as_dict_mut()
+            .expect("page dict");
+        page.set("Contents", content_id);
+        page.set(
+            "Resources",
+            dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) }
+            },
+        );
+        finish(&mut document, pages_id, dictionary! {})
+    }
+
+    let cases = [
+        (
+            "[/Indexed",
+            Object::Array(vec![
+                Object::Name(b"Indexed".to_vec()),
+                Object::Name(b"DeviceRGB".to_vec()),
+                1.into(),
+                Object::String(vec![255, 0, 0, 0, 255, 0], StringFormat::Hexadecimal),
+            ]),
+            vec![0_u8, 1],
+            2,
+            1,
+        ),
+        (
+            "[/Lab",
+            Object::Array(vec![
+                Object::Name(b"Lab".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "WhitePoint" => vec![0.9505.into(), 1.into(), 1.089.into()],
+                    "Range" => vec![
+                        Object::Integer(-128),
+                        Object::Integer(127),
+                        Object::Integer(-128),
+                        Object::Integer(127),
+                    ],
+                }),
+            ]),
+            vec![128, 128, 128],
+            1,
+            1,
+        ),
+        (
+            "[/CalRGB",
+            Object::Array(vec![
+                Object::Name(b"CalRGB".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "WhitePoint" => vec![0.9505.into(), 1.0.into(), 1.089.into()],
+                    "Gamma" => vec![1.8.into(), 1.8.into(), 1.8.into()],
+                }),
+            ]),
+            vec![128, 64, 32],
+            1,
+            1,
+        ),
+        (
+            "[/CalGray",
+            Object::Array(vec![
+                Object::Name(b"CalGray".to_vec()),
+                Object::Dictionary(dictionary! {
+                    "WhitePoint" => vec![0.9505.into(), 1.0.into(), 1.089.into()],
+                    "Gamma" => Object::Real(2.2),
+                }),
+            ]),
+            vec![128],
+            1,
+            1,
+        ),
+    ];
+    for (marker, color_space, samples, width, height) in cases {
+        let bytes = source_pdf(color_space, &samples, width, height);
+        let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open source");
+        let page = reader.load_page(0).expect("source page");
+        let element = Element::Group(page.content.root.clone());
+        let image = find_image(&element).expect("source image");
+        assert!(image.image.raw.is_some(), "raw samples for {marker}");
+        assert!(
+            image.image.color_space.is_some(),
+            "source color space for {marker}"
+        );
+        drop(element);
+
+        let mut fixed = FixedDocument::default();
+        fixed.pages.push(page);
+        let written = write_fixed(&fixed, &PdfOptions::default()).expect("write");
+        let text = String::from_utf8_lossy(&written);
+        assert!(text.contains(marker), "missing {marker}: {text}");
+
+        let mut reopened = HayroPdfDocument::open_bytes(written).expect("reopen");
+        let page = reopened.load_page(0).expect("roundtrip page");
+        let element = Element::Group(page.content.root.clone());
+        let image = find_image(&element).expect("roundtrip image");
+        let space = image.image.color_space.as_ref().expect("roundtrip space");
+        let expected = match marker {
+            "[/Indexed" => matches!(space, ImageColorSpace::Indexed { .. }),
+            "[/Lab" => matches!(space, ImageColorSpace::Lab { .. }),
+            "[/CalRGB" => matches!(space, ImageColorSpace::CalRgb { .. }),
+            "[/CalGray" => matches!(space, ImageColorSpace::CalGray { .. }),
+            _ => false,
+        };
+        assert!(
+            expected,
+            "wrong roundtrip color space for {marker}: {space:?}"
+        );
+    }
 }
 
 #[test]
