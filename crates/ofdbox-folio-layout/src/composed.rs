@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Autofit, Block, BoxWrap, ColumnWidth, ComposedDocument, ComposedGroup, ComposedImage,
+    Autofit, Block, BoxWrap, Clip, ColumnWidth, ComposedDocument, ComposedGroup, ComposedImage,
     ComposedItem, ComposedPage, ComposedShape, ComposedTable, Diagnostic, DiagnosticCode, Element,
     FillRule, FixedDocument, FlowBox, FlowDocument, FontAsset, FontProvider, Group, ImageAsset,
     ImageElement, Inline, Insets, LineSpacing, LinkArea, LinkTarget, Margins, Matrix, Page,
@@ -283,12 +283,58 @@ impl Builder<'_, '_> {
         if let Some(text) = &shape.text {
             let start = self.elements.len();
             self.flow(text, transform)?;
-            if let Some(shadow) = &shape.text_shadow {
-                let children = self.elements.split_off(start);
-                if !children.is_empty() {
-                    self.elements
-                        .push(shadowed(children, shadow.in_space(parent)));
+            let children = self.elements.split_off(start);
+            if !children.is_empty() {
+                let visual = match &shape.text_shadow {
+                    Some(shadow) => vec![shadowed(children, shadow.in_space(parent))],
+                    None => children,
+                };
+                if let Some(reflection) = &shape.text_reflection
+                    && let Some(bounds) = ink_bounds(&visual)
+                {
+                    let opacity = reflection.opacity.clamp(0.0, 1.0) as f32;
+                    let distance = reflection.distance.max(0.0);
+                    if opacity > 0.0 && bounds.width > 0.0 && bounds.height > 0.0 {
+                        let mirror = Matrix::scale(1.0, -1.0)
+                            .then(Matrix::translate(0.0, 2.0 * bounds.bottom() + distance));
+                        let top = bounds.bottom() + distance;
+                        const BANDS: usize = 4;
+                        let mut bands = Vec::with_capacity(BANDS);
+                        for band in 0..BANDS {
+                            let fraction = band as f64 / BANDS as f64;
+                            let band_rect = Rect::new(
+                                bounds.x,
+                                top + bounds.height * fraction,
+                                bounds.width,
+                                bounds.height / BANDS as f64,
+                            );
+                            let fade = 1.0 - 0.8 * ((band as f64 + 0.5) / BANDS as f64);
+                            let mirrored = Element::Group(Group {
+                                transform: mirror,
+                                children: visual.clone(),
+                                ..Group::default()
+                            });
+                            bands.push(Element::Group(Group {
+                                transform: Matrix::IDENTITY,
+                                clip: Some(Arc::new(Clip {
+                                    path: Arc::new(band_rect.to_path()),
+                                    rule: FillRule::NonZero,
+                                })),
+                                opacity: opacity * fade as f32,
+                                children: vec![mirrored],
+                                ..Group::default()
+                            }));
+                        }
+                        self.elements.push(Element::Group(Group {
+                            transform: Matrix::IDENTITY,
+                            clip: None,
+                            opacity: 1.0,
+                            children: bands,
+                            ..Group::default()
+                        }));
+                    }
                 }
+                self.elements.extend(visual);
             }
         }
         Ok(())
@@ -777,7 +823,7 @@ fn blank_line_height(style: &TextStyle, paragraph: &ParaStyle) -> f64 {
 
 /// The ink bounds of laid-out elements: glyph outlines for text, geometry for
 /// paths and pictures, combined through group transforms.
-fn ink_bounds(children: &[Element]) -> Option<Rect> {
+pub(crate) fn ink_bounds(children: &[Element]) -> Option<Rect> {
     children
         .iter()
         .filter_map(ink_element_bounds)

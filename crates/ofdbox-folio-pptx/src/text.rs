@@ -14,8 +14,9 @@
 //!   justified;
 //! - a baseline shift is reduced to superscript/subscript, and small caps and
 //!   highlight are not drawn; a text outline that is not a solid colour is
-//!   skipped, a glow is approximated by a zero-offset shadow, and the other
-//!   text effects are not drawn;
+//!   skipped, a glow is approximated by a zero-offset shadow, a reflection is
+//!   approximated by four mirrored fade bands, and text inner shadows/soft edges
+//!   are not drawn;
 //! - fields use their cached `a:t` text, and bullet pictures are skipped.
 
 use ofdbox_folio_ir::{
@@ -26,7 +27,7 @@ use ofdbox_folio_ir::{
 
 use crate::PptxError;
 use crate::presentation::emu_to_mm;
-use crate::shape::ParseCtx;
+use crate::shape::{ParseCtx, Reflection};
 use crate::xml::{XmlReader, attr, attr_f64, attr_u64, skip_element, xml_error};
 
 /// Levels a paragraph can nest to (`a:pPr@lvl` is 0..=8).
@@ -287,6 +288,8 @@ pub(crate) struct LevelStyle {
     pub bullet_style: BulletStyle,
     /// Outer shadow of the level's text; `None` when the level declares none.
     pub shadow: Option<Shadow>,
+    /// Reflection of the level's text; `None` when the level declares none.
+    pub reflection: Option<Reflection>,
 }
 
 impl LevelStyle {
@@ -301,6 +304,9 @@ impl LevelStyle {
         }
         if over.shadow.is_some() {
             merged.shadow = over.shadow.clone();
+        }
+        if over.reflection.is_some() {
+            merged.reflection = over.reflection.clone();
         }
         merged
     }
@@ -427,6 +433,7 @@ fn parse_level_styles(
                         bullet: draft.own_bullet,
                         bullet_style: draft.own_bullet_style,
                         shadow: draft.own_shadow,
+                        reflection: draft.own_reflection,
                     });
                 } else {
                     skip_element(reader, &element)?;
@@ -502,6 +509,8 @@ pub(crate) struct TextBody {
     /// A flow box has no per-run effect slot, so the body keeps the first shadow
     /// its runs declare and counts the runs that disagree.
     pub text_shadow: Option<Shadow>,
+    /// Reflection of the body's runs, if any.
+    pub text_reflection: Option<Reflection>,
     /// The body's own `a:lstStyle` levels.
     ///
     /// A slide's placeholder carries the overrides PowerPoint applies on top of
@@ -529,6 +538,7 @@ impl Default for TextBody {
             wordart: None,
             blocks: Vec::new(),
             text_shadow: None,
+            text_reflection: None,
             list_style: TemplateText::default(),
         }
     }
@@ -736,6 +746,8 @@ struct ParaDraft {
     own_bullet_style: BulletStyle,
     /// Outer shadow its `defRPr` declares.
     own_shadow: Option<Shadow>,
+    /// Reflection its `defRPr` declares.
+    own_reflection: Option<Reflection>,
     /// Outline level, zero-based.
     level: u8,
     /// Resolved paragraph style: its level's with its own on top.
@@ -750,6 +762,8 @@ struct ParaDraft {
     bullet_style: BulletStyle,
     /// Resolved outer shadow.
     shadow: Option<Shadow>,
+    /// Resolved reflection.
+    reflection: Option<Reflection>,
 }
 
 /// Parse a `p:txBody` subtree; the caller has consumed its start tag.
@@ -769,6 +783,7 @@ pub(crate) fn parse_tx_body(
     let mut body_overlay = BodyOverlay::default();
     let mut counters = BulletCounters::default();
     ctx.body_text_shadow = None;
+    ctx.body_text_reflection = None;
     // The shape's own `a:lstStyle` refines the levels it inherits.
     let mut template = template.cloned();
     let mut list_style = TemplateText::default();
@@ -803,6 +818,7 @@ pub(crate) fn parse_tx_body(
                 body_overlay.apply(&mut body);
                 apply_autofit_scale(&mut body);
                 body.text_shadow = ctx.body_text_shadow.take();
+                body.text_reflection = ctx.body_text_reflection.take();
                 body.list_style = list_style;
                 if ctx.conflicting_text_shadows > 0 {
                     let conflicts = std::mem::take(&mut ctx.conflicting_text_shadows);
@@ -810,6 +826,15 @@ pub(crate) fn parse_tx_body(
                         DiagnosticCode::Approximation,
                         format!(
                             "{conflicts} text run(s) carry a shadow that differs from the body's; one shadow is used for the whole body"
+                        ),
+                    );
+                }
+                if ctx.conflicting_text_reflections > 0 {
+                    let conflicts = std::mem::take(&mut ctx.conflicting_text_reflections);
+                    ctx.warn(
+                        DiagnosticCode::Approximation,
+                        format!(
+                            "{conflicts} text run(s) carry a reflection that differs from the body's; one reflection is used for the whole body"
                         ),
                     );
                 }
@@ -1142,16 +1167,19 @@ fn parse_paragraph(
                 }
                 "r" => {
                     let mut run_shadow = None;
+                    let mut run_reflection = None;
                     if let Some(inline) = parse_run(
                         reader,
                         ctx,
                         draft.default_run.as_ref(),
                         draft.size_declared,
                         &mut run_shadow,
+                        &mut run_reflection,
                     )? {
                         runs.push(inline);
                     }
                     record_text_shadow(ctx, run_shadow.or(draft.shadow.clone()));
+                    record_text_reflection(ctx, run_reflection.or(draft.reflection.clone()));
                 }
                 "br" => {
                     // The line break carries its own run properties; without
@@ -1185,6 +1213,7 @@ fn parse_paragraph(
                         .unwrap_or_else(|| default_text_style(ctx));
                     overlay.apply(&mut style);
                     ctx.text_shadow = None;
+                    ctx.text_reflection = None;
                     runs.push(Inline::Text(TextRun::new("\n", style)));
                 }
                 "endParaRPr" => {
@@ -1193,22 +1222,26 @@ fn parse_paragraph(
                     end_mark = Some(overlay);
                     // The mark's effect list does not apply to any run.
                     ctx.text_shadow = None;
+                    ctx.text_reflection = None;
                 }
                 "fld" => {
                     // A field (such as the slide number) stores the text
                     // PowerPoint last showed in its `a:t`; draw that cached
                     // value as a plain run instead of re-evaluating the field.
                     let mut run_shadow = None;
+                    let mut run_reflection = None;
                     if let Some(inline) = parse_run(
                         reader,
                         ctx,
                         draft.default_run.as_ref(),
                         draft.size_declared,
                         &mut run_shadow,
+                        &mut run_reflection,
                     )? {
                         runs.push(inline);
                     }
                     record_text_shadow(ctx, run_shadow.or(draft.shadow.clone()));
+                    record_text_reflection(ctx, run_reflection.or(draft.reflection.clone()));
                     ctx.cached_fields += 1;
                 }
                 _ => skip_element(reader, &element)?,
@@ -1232,6 +1265,7 @@ fn parse_paragraph(
                     parse_run_props(reader, ctx, &element, false, &mut overlay)?;
                     end_mark = Some(overlay);
                     ctx.text_shadow = None;
+                    ctx.text_reflection = None;
                 }
             }
             quick_xml::events::Event::End(_) => break,
@@ -1359,6 +1393,7 @@ fn resolve_paragraph(draft: &mut ParaDraft, ctx: &ParseCtx, template: Option<&Te
     bullet_style.overlay_from(&draft.own_bullet_style);
     draft.bullet_style = bullet_style;
     draft.shadow = draft.own_shadow.clone().or(level.shadow.clone());
+    draft.reflection = draft.own_reflection.clone().or(level.reflection.clone());
 }
 
 /// Keep the first shadow a body's runs declare and count the ones that differ.
@@ -1369,6 +1404,17 @@ fn record_text_shadow(ctx: &mut ParseCtx, shadow: Option<Shadow>) {
     match &ctx.body_text_shadow {
         None => ctx.body_text_shadow = Some(shadow),
         Some(existing) if *existing != shadow => ctx.conflicting_text_shadows += 1,
+        _ => {}
+    }
+}
+
+fn record_text_reflection(ctx: &mut ParseCtx, reflection: Option<Reflection>) {
+    let Some(reflection) = reflection else {
+        return;
+    };
+    match &ctx.body_text_reflection {
+        None => ctx.body_text_reflection = Some(reflection),
+        Some(existing) if *existing != reflection => ctx.conflicting_text_reflections += 1,
         _ => {}
     }
 }
@@ -1572,6 +1618,9 @@ fn parse_para_props(
                     if let Some(shadow) = ctx.text_shadow.take() {
                         draft.own_shadow = Some(shadow);
                     }
+                    if let Some(reflection) = ctx.text_reflection.take() {
+                        draft.own_reflection = Some(reflection);
+                    }
                 }
                 _ => skip_element(reader, &child)?,
             },
@@ -1610,6 +1659,9 @@ fn parse_para_props(
                     parse_run_props(reader, ctx, &child, false, &mut draft.run)?;
                     if let Some(shadow) = ctx.text_shadow.take() {
                         draft.own_shadow = Some(shadow);
+                    }
+                    if let Some(reflection) = ctx.text_reflection.take() {
+                        draft.own_reflection = Some(reflection);
                     }
                 }
                 _ => {}
@@ -1783,6 +1835,7 @@ fn parse_run(
     base: Option<&TextStyle>,
     base_declares_size: bool,
     shadow: &mut Option<Shadow>,
+    reflection: &mut Option<Reflection>,
 ) -> Result<Option<Inline>, PptxError> {
     let mut run = RunOverlay::default();
     let mut explicit_size = false;
@@ -1795,6 +1848,7 @@ fn parse_run(
                         explicit_size = true;
                     }
                     *shadow = ctx.text_shadow.take();
+                    *reflection = ctx.text_reflection.take();
                 }
                 "t" => text.push_str(&crate::xml::read_text(reader)?),
                 _ => skip_element(reader, &element)?,
@@ -1805,6 +1859,7 @@ fn parse_run(
                         explicit_size = true;
                     }
                     *shadow = ctx.text_shadow.take();
+                    *reflection = ctx.text_reflection.take();
                 }
             }
             quick_xml::events::Event::End(_) => break,
@@ -2122,6 +2177,20 @@ mod tests {
             r#"<p:txBody><a:bodyPr><a:prstTxWarp prst="textNoShape"/></a:bodyPr><a:lstStyle/><a:p/></p:txBody>"#,
         );
         assert_eq!(normal.wordart, None);
+    }
+
+    #[test]
+    fn a_text_reflection_is_read_for_the_whole_body() {
+        let (body, _) = parse(
+            r#"<p:txBody><a:bodyPr/><a:lstStyle/>
+                 <a:p><a:r><a:rPr lang="en-US" sz="3600"><a:effectLst>
+                   <a:reflection stA="40000" dist="12700"/>
+                 </a:effectLst></a:rPr><a:t>Reflect</a:t></a:r></a:p>
+                 </p:txBody>"#,
+        );
+        let reflection = body.text_reflection.expect("reflection");
+        assert!((reflection.opacity - 0.4).abs() < 1e-9);
+        assert!((reflection.distance - 25.4 / 72.0).abs() < 1e-6);
     }
 
     #[test]

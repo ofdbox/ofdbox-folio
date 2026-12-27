@@ -16,7 +16,7 @@ use ofdbox_folio_ir::{
     AssetId, Block, Clip, ColumnWidth, ComposedGroup, ComposedImage, ComposedItem, ComposedShape,
     Diagnostic, DiagnosticCode, FillRule, FlowBox, Geometry, Inline, Insets, Margins, Matrix,
     Paint, Paragraph, Path, PathBuilder, PathSegment, Point, Rect, Rgba, Shadow, Size, StrokePaint,
-    StrokeStyle, Table, TableWidth, Twips,
+    StrokeStyle, Table, TableWidth, TextReflection, Twips,
 };
 
 use crate::PptxError;
@@ -1704,6 +1704,7 @@ fn line_end_items(
                 link: None,
                 shadow: None,
                 text_shadow: None,
+                text_reflection: None,
             })));
         }
     }
@@ -1737,6 +1738,13 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
     // no area at all; the IR rejects a flow box with no room for text, so those
     // bodies are dropped here instead of failing the whole page.
     let text_shadow = text.as_ref().and_then(|body| body.text_shadow.clone());
+    let text_reflection = text
+        .as_ref()
+        .and_then(|body| body.text_reflection.as_ref())
+        .map(|reflection| TextReflection {
+            opacity: reflection.opacity,
+            distance: reflection.distance,
+        });
     let flow = text
         .filter(|_| extent.width > 0.0 && extent.height > 0.0)
         .map(|body| body.into_flow_box(extent));
@@ -1753,6 +1761,7 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
             link: None,
             shadow: properties.shadow,
             text_shadow: None,
+            text_reflection: None,
         };
         let outline = ComposedShape {
             geometry: geometry.clone(),
@@ -1764,6 +1773,7 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
             link: None,
             shadow: None,
             text_shadow: None,
+            text_reflection: None,
         };
         let mut children = vec![ComposedItem::Shape(Box::new(fill_layer)), overlay];
         if let Some(flow) = flow {
@@ -1779,11 +1789,13 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
                     link: None,
                     shadow: None,
                     text_shadow,
+                    text_reflection,
                 })));
             } else {
                 children.push(ComposedItem::Shape(Box::new(ComposedShape {
                     text: Some(flow),
                     text_shadow,
+                    text_reflection,
                     ..outline
                 })));
             }
@@ -1813,6 +1825,7 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
                     link: None,
                     shadow: properties.shadow,
                     text_shadow: None,
+                    text_reflection: None,
                 };
                 let label = ComposedShape {
                     geometry: Geometry::Rect(Rect::new(0.0, 0.0, 0.0, 0.0)),
@@ -1824,6 +1837,7 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
                     link: None,
                     shadow: None,
                     text_shadow,
+                    text_reflection,
                 };
                 ComposedItem::Group(ComposedGroup {
                     transform: Matrix::IDENTITY,
@@ -1845,6 +1859,7 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
                 link: None,
                 shadow: properties.shadow,
                 text_shadow,
+                text_reflection,
             })),
         }
     };
@@ -1901,6 +1916,7 @@ fn apply_shape_effects(
                 link: None,
                 shadow: None,
                 text_shadow: None,
+                text_reflection: None,
             }))
         };
     if let Some(reflection) = &effects.reflection {
@@ -2038,6 +2054,7 @@ fn apply_shape_effects(
                     link: None,
                     shadow: None,
                     text_shadow: None,
+                    text_reflection: None,
                 })));
             }
             layers.push(ComposedItem::Group(ComposedGroup {
@@ -2082,6 +2099,7 @@ fn apply_shape_effects(
                     link: None,
                     shadow: None,
                     text_shadow: None,
+                    text_reflection: None,
                 }))],
             }));
         }

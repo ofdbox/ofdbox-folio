@@ -1755,6 +1755,7 @@ fn block_of(paragraphs: Vec<Paragraph>, anchor: VerticalAlign, rect: Rect) -> Co
         link: None,
         shadow: None,
         text_shadow: None,
+        text_reflection: None,
     }))
 }
 
@@ -1788,6 +1789,7 @@ fn rectangle(rect: Rect, fill: Option<Rgba>, stroke: Option<(Rgba, f64)>) -> Com
         link: None,
         shadow: None,
         text_shadow: None,
+        text_reflection: None,
     }))
 }
 
@@ -1803,6 +1805,7 @@ fn stroked_path(path: Path, stroke: (Rgba, f64)) -> ComposedItem {
         link: None,
         shadow: None,
         text_shadow: None,
+        text_reflection: None,
     }))
 }
 
@@ -1818,6 +1821,7 @@ fn filled_path(path: Path, fill: Rgba) -> ComposedItem {
         link: None,
         shadow: None,
         text_shadow: None,
+        text_reflection: None,
     }))
 }
 

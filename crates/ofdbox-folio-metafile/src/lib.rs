@@ -524,6 +524,7 @@ impl<'a> Canvas<'a> {
             link: None,
             shadow: None,
             text_shadow: None,
+            text_reflection: None,
         })));
     }
 
@@ -689,6 +690,7 @@ impl<'a> Canvas<'a> {
             link: None,
             shadow: None,
             text_shadow: None,
+            text_reflection: None,
         })));
     }
 
@@ -806,6 +808,7 @@ impl<'a> Canvas<'a> {
             link: None,
             shadow: None,
             text_shadow: None,
+            text_reflection: None,
         })));
     }
 }
