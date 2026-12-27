@@ -1265,7 +1265,7 @@ fn action_destination(pdf: &Pdf, target: Object<'_>) -> Option<Destination> {
     walker.resolve_destination(target)
 }
 
-fn annotation_parameters(annotation: &Dict<'_>) -> Vec<(String, String)> {
+fn annotation_parameters(annotation: &Dict<'_>) -> Vec<(String, AnnotationActionValue)> {
     const KNOWN: &[&str] = &[
         "AA",
         "AP",
@@ -1292,15 +1292,11 @@ fn annotation_parameters(annotation: &Dict<'_>) -> Vec<(String, String)> {
         if KNOWN.contains(&key.as_str()) {
             continue;
         }
-        if let Some(value) = annotation.get::<Object<'_>>(key.as_bytes()) {
-            let value = match &value {
-                Object::String(_) | Object::Name(_) | Object::Boolean(_) => pdf_object_text(&value),
-                Object::Number(number) => Some(number.as_f64().to_string()),
-                _ => None,
-            };
-            if let Some(value) = value {
-                parameters.push((key, value));
-            }
+        if let Some(value) = annotation
+            .get::<Object<'_>>(key.as_bytes())
+            .and_then(|object| annotation_action_value(&object))
+        {
+            parameters.push((key, value));
         }
     }
     parameters.sort_by(|left, right| left.0.cmp(&right.0));

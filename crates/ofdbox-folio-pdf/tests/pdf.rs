@@ -275,7 +275,35 @@ fn writes_native_pdf_annotations() {
                 parameters: Vec::new(),
             },
             appearance,
-            parameters: vec![("custom".to_owned(), "value".to_owned())],
+            parameters: vec![
+                (
+                    "custom".to_owned(),
+                    AnnotationActionValue::Text("value".to_owned()),
+                ),
+                (
+                    "array".to_owned(),
+                    AnnotationActionValue::Array(vec![
+                        AnnotationActionValue::Text("a".to_owned()),
+                        AnnotationActionValue::Number("1.5".to_owned()),
+                    ]),
+                ),
+                (
+                    "dictionary".to_owned(),
+                    AnnotationActionValue::Dictionary(vec![
+                        (
+                            "name".to_owned(),
+                            AnnotationActionValue::Name("Thing".to_owned()),
+                        ),
+                        (
+                            "nested".to_owned(),
+                            AnnotationActionValue::Array(vec![
+                                AnnotationActionValue::Boolean(true),
+                                AnnotationActionValue::Null,
+                            ]),
+                        ),
+                    ]),
+                ),
+            ],
         }));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
@@ -286,6 +314,11 @@ fn writes_native_pdf_annotations() {
     assert!(text.contains("/NM (note-1)"), "{text}");
     assert!(text.contains("/AS /On"), "{text}");
     assert!(text.contains("/C [1 0 0]"), "{text}");
+    assert!(text.contains("/array [(a) 1.5]"), "{text}");
+    assert!(
+        text.contains("/dictionary << /name /Thing /nested [true null] >>"),
+        "{text}"
+    );
     assert!(text.contains("/CA 0.5"), "{text}");
     assert!(
         text.contains("/A << /S /URI /URI (https://example.test) >>"),
@@ -397,7 +430,35 @@ fn writes_native_pdf_annotations() {
         );
         assert_eq!(
             note.parameters,
-            vec![("custom".to_owned(), "value".to_owned())]
+            vec![
+                (
+                    "array".to_owned(),
+                    AnnotationActionValue::Array(vec![
+                        AnnotationActionValue::Text("a".to_owned()),
+                        AnnotationActionValue::Number("1.5".to_owned()),
+                    ])
+                ),
+                (
+                    "custom".to_owned(),
+                    AnnotationActionValue::Text("value".to_owned())
+                ),
+                (
+                    "dictionary".to_owned(),
+                    AnnotationActionValue::Dictionary(vec![
+                        (
+                            "name".to_owned(),
+                            AnnotationActionValue::Name("Thing".to_owned())
+                        ),
+                        (
+                            "nested".to_owned(),
+                            AnnotationActionValue::Array(vec![
+                                AnnotationActionValue::Boolean(true),
+                                AnnotationActionValue::Null,
+                            ])
+                        ),
+                    ])
+                ),
+            ]
         );
         let mm = 72.0 / 25.4;
         assert!(
@@ -465,7 +526,7 @@ fn writes_nested_translated_pdf_annotations() {
 }
 
 #[test]
-fn nested_scaled_annotation_still_flattens() {
+fn writes_nested_scaled_pdf_annotations() {
     let mut scene = scene();
     let mut group = Group::new(Matrix::scale(2.0, 2.0));
     group.children.push(Element::Annotation(sample_annotation(
@@ -475,13 +536,21 @@ fn nested_scaled_annotation_still_flattens() {
     scene.root.children.push(Element::Group(group));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
-    assert!(!text.contains("/Annots ["), "{text}");
-    assert!(!text.contains("/Type /Annot"), "{text}");
+    assert!(text.contains("/Annots ["), "{text}");
+    assert!(text.contains("/Type /Annot /Subtype /Square"), "{text}");
 
     #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
     {
         let mut reader = open_reader(pdf, None).expect("open");
-        assert!(reader.info().annotations.is_empty());
+        let annotations = reader.info().annotations.clone();
+        assert_eq!(annotations.len(), 1, "annotations: {annotations:?}");
+        let annotation = &annotations[0];
+        assert_eq!(annotation.subtype, "Square");
+        let mm = 72.0 / 25.4;
+        assert!((annotation.rect.x - 20.0 * mm).abs() < 1.0e-3);
+        assert!((annotation.rect.y - 70.0 * mm).abs() < 1.0e-3);
+        assert!((annotation.rect.width - 20.0 * mm).abs() < 1.0e-3);
+        assert!((annotation.rect.height - 10.0 * mm).abs() < 1.0e-3);
         let page = reader.load_page(0).expect("page");
         assert_eq!(count_paths(&page.content.root), 1);
     }

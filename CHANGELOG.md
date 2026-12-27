@@ -8,6 +8,12 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **Annotation residuals**: PDF annotation parameters now retain scalar and
+  non-scalar values (arrays and dictionaries included) through writeback.
+  Annotations nested under unclipped affine (translation, scaling, rotation,
+  skew), opaque, normal-blend groups are written as native PDF annotations with
+  transformed rectangles and appearance matrices. `DocumentSource::load_fixed_document`
+  loads complete metadata, all pages and attachment bytes for conversion.
 - **GPU rendering**: `WgpuBackend::diagnostics()` / `take_diagnostics()` expose
   deduplicated warnings for image decode and mask failures, empty decoded
   images and unknown future paint/blend variants. `WgpuCapabilities` adds

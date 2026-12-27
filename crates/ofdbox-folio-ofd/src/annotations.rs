@@ -16,7 +16,9 @@ use ofdbox_core::model::annotation::Annot;
 use ofdbox_core::model::definition::{Action, ActionEvent, ActionKind, GotoKind};
 use ofdbox_core::model::document::{Document, PageEntry};
 use ofdbox_core::model::page::{GraphicObject, GraphicUnit};
-use ofdbox_folio_ir::{AnnotationAction, AnnotationInfo, DateTime, LinkTarget, Rect};
+use ofdbox_folio_ir::{
+    AnnotationAction, AnnotationActionValue, AnnotationInfo, DateTime, LinkTarget, Rect,
+};
 
 use crate::package::Loaded;
 
@@ -120,7 +122,12 @@ pub(crate) fn annotation_info(page: usize, annot: &Annot) -> AnnotationInfo {
                 parameters
                     .parameters
                     .iter()
-                    .map(|parameter| (parameter.name.clone(), parameter.value.clone()))
+                    .map(|parameter| {
+                        (
+                            parameter.name.clone(),
+                            AnnotationActionValue::Text(parameter.value.clone()),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default(),
