@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF image color spaces**: `ImageAsset::color_space` retains the original
+  ICCBased, Separation or DeviceN source color space for pass-through JPEG
+  images, and the PDF writer emits the corresponding `/ColorSpace` array.
+  Other image formats and Indexed/Lab/calibrated spaces still normalize to RGB.
 - **OFD signing**: `sign_package`, `sign_package_with_report` and
   `write_signed_fixed` add new OFD signatures through a `SignedValueProducer`
   (the SM2 producer is re-exported), using the core package signer for reference

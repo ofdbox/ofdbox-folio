@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::Rgba;
+use crate::{ColorSourceSpace, Rgba};
 
 /// Live encoded asset payload statistics, useful for memory diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -377,6 +377,8 @@ pub struct ImageAsset {
     pub effects: Vec<ImageEffect>,
     /// Original CCITT fax data, when this image was decoded from CCITT.
     pub ccitt: Option<CcittImage>,
+    /// Original PDF colour space retained for pass-through writeback.
+    pub color_space: Option<ColorSourceSpace>,
 }
 
 impl ImageAsset {
@@ -398,6 +400,7 @@ impl ImageAsset {
             mask: None,
             effects: Vec::new(),
             ccitt: None,
+            color_space: None,
         }
     }
 
@@ -422,6 +425,12 @@ impl ImageAsset {
     /// Retain raw CCITT fax data alongside the decoded image.
     pub fn with_ccitt(mut self, ccitt: CcittImage) -> Self {
         self.ccitt = Some(ccitt);
+        self
+    }
+
+    /// Retain the original colour space of a pass-through image.
+    pub fn with_color_space(mut self, color_space: ColorSourceSpace) -> Self {
+        self.color_space = Some(color_space);
         self
     }
 

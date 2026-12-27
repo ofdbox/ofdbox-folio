@@ -2102,11 +2102,19 @@ impl Writer {
     /// JPEG is embedded directly with DCTDecode, without re-encoding.
     fn embed_jpeg(&mut self, image: &ImageAsset, name: String) -> Result<ImageResource, PdfError> {
         let components = jpeg_components(&image.encoded).unwrap_or(3);
-        let colorspace = match components {
-            1 => "/DeviceGray",
-            4 => "/DeviceCMYK",
-            _ => "/DeviceRGB",
-        };
+        let colorspace = match image.color_space.as_ref() {
+            Some(
+                space @ (ColorSourceSpace::Icc { .. }
+                | ColorSourceSpace::Separation { .. }
+                | ColorSourceSpace::DeviceN { .. }),
+            ) => self.pdf_color_space_body(space),
+            _ => None,
+        }
+        .unwrap_or_else(|| match components {
+            1 => "/DeviceGray".to_owned(),
+            4 => "/DeviceCMYK".to_owned(),
+            _ => "/DeviceRGB".to_owned(),
+        });
         let object = self.writer.stream(
             &format!(
                 "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /DCTDecode",
