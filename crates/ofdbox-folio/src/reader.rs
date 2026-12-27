@@ -497,7 +497,9 @@ impl Document {
     /// The callback receives simple single-pass documents while pagination is
     /// still in progress, so a caller can render or display the first page
     /// before the rest of the document has been laid out. Documents that need
-    /// multiple layout passes receive their final pages after stabilization.
+    /// multiple layout passes first stabilize their page metadata, then stream
+    /// final pages during an additional pagination pass; if they do not
+    /// stabilize within the pass limit, final pages are reported after layout.
     #[cfg(all(feature = "docx", feature = "layout"))]
     pub fn open_docx_with_page_callback(
         bytes: Vec<u8>,

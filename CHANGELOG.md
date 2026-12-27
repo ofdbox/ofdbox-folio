@@ -25,8 +25,11 @@ All notable changes to this workspace are recorded here. The format follows
   OFD action kinds and trigger events remain unsupported.
 - **DOCX first-page-first layout**: `ofdbox_folio_layout::layout_with_page_callback`
   reports each finalized page; single-pass documents invoke the callback while
-  pagination is still in progress, while multi-pass documents (TOC, total-page
-  fields or floating objects) deliver final pages after stabilization.
+  pagination is still in progress. Multi-pass documents (TOC, total-page
+  fields or floating objects) first stabilize their page metadata without
+  callbacks, then run an additional final pagination pass that streams pages
+  as they are finalized. If metadata does not stabilize, final pages are
+  delivered after layout as before.
   `Document::open_docx_with_page_callback` exposes this for DOCX so callers can
   render the first page before the rest of the layout finishes.
 - **PPTX effect approximations**: filled-shape glows now use a zero-offset

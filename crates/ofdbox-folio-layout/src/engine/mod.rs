@@ -226,33 +226,19 @@ pub fn layout_with(
 
 /// Typeset a flow document and report each page as soon as it is finalized.
 ///
-/// For single-pass documents (no automatic TOC, total-page field or floating
-/// objects), `on_page` runs while pagination is still in progress, so callers
-/// can render the first page before the rest of the document is laid out.
-/// Multi-pass documents invoke the callback with the final pages after layout
-/// stabilizes.
+/// Single-pass documents invoke `on_page` while pagination is in progress.
+/// Multi-pass documents (automatic TOC, total-page fields or floating objects)
+/// first stabilize their page metadata without callbacks, then run a final
+/// pagination pass that reports pages while it is still in progress. If a
+/// document does not stabilize within the pass limit, its final pages are
+/// reported after layout completes instead.
 pub fn layout_with_page_callback<'a>(
     document: &'a FlowDocument,
     fonts: &mut dyn FontProvider,
     options: LayoutOptions,
     on_page: &'a mut dyn FnMut(&Page),
 ) -> Result<FixedDocument, LayoutError> {
-    if document.sections.is_empty() {
-        return Err(LayoutError::NoSection);
-    }
-    let needs_toc = uses_toc(document);
-    let needs_total = uses_total_pages(document);
-    let needs_floats = uses_floating(document);
-    if !needs_toc && !needs_total && !needs_floats {
-        let engine = Engine::new_with_wrap(document, options, false).with_page_callback(on_page);
-        let (fixed, _, _) = engine.run(fonts, None, None, None);
-        return Ok(fixed);
-    }
-    let fixed = layout_with_inner(document, fonts, options, false)?;
-    for page in &fixed.pages {
-        on_page(page);
-    }
-    Ok(fixed)
+    layout_with_callback_inner(document, fonts, options, false, Some(on_page))
 }
 
 /// Typeset a flow document whose paragraphs never break lines at the column
@@ -273,6 +259,16 @@ fn layout_with_inner(
     options: LayoutOptions,
     no_wrap: bool,
 ) -> Result<FixedDocument, LayoutError> {
+    layout_with_callback_inner(document, fonts, options, no_wrap, None)
+}
+
+fn layout_with_callback_inner<'a>(
+    document: &'a FlowDocument,
+    fonts: &mut dyn FontProvider,
+    options: LayoutOptions,
+    no_wrap: bool,
+    mut on_page: Option<&'a mut dyn FnMut(&Page)>,
+) -> Result<FixedDocument, LayoutError> {
     if document.sections.is_empty() {
         return Err(LayoutError::NoSection);
     }
@@ -280,8 +276,11 @@ fn layout_with_inner(
     let needs_total = uses_total_pages(document);
     let needs_floats = uses_floating(document);
     if !needs_toc && !needs_total && !needs_floats {
-        let (fixed, _, _) =
-            Engine::new_with_wrap(document, options, no_wrap).run(fonts, None, None, None);
+        let mut engine = Engine::new_with_wrap(document, options, no_wrap);
+        if let Some(callback) = on_page.take() {
+            engine = engine.with_page_callback(callback);
+        }
+        let (fixed, _, _) = engine.run(fonts, None, None, None);
         return Ok(fixed);
     }
 
@@ -331,6 +330,19 @@ fn layout_with_inner(
             DiagnosticCode::Geometry,
             "floating object placement did not stabilize after 4 passes",
         ));
+    }
+    if stable {
+        if let Some(callback) = on_page.take() {
+            let engine =
+                Engine::new_with_wrap(document, options, no_wrap).with_page_callback(callback);
+            let (streamed, _, _) =
+                engine.run(fonts, total_pages, toc_entries.clone(), float_plan.clone());
+            return Ok(streamed);
+        }
+    } else if let Some(callback) = on_page {
+        for page in &fixed.pages {
+            callback(page);
+        }
     }
     Ok(fixed)
 }
