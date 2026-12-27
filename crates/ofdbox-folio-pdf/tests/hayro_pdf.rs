@@ -1732,6 +1732,43 @@ fn loads_fixed_document_from_pdf_source() {
 }
 
 #[test]
+fn loads_fixed_document_with_annotation_metadata() {
+    let (mut document, pages_id, page_ids) = blank_document(1);
+    let annotation = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Square",
+        "Rect" => vec![10.into(), 10.into(), 50.into(), 50.into()],
+        "NM" => Object::String(b"note-1".to_vec(), StringFormat::Literal)
+    });
+    let page = document
+        .objects
+        .get_mut(&page_ids[0])
+        .expect("page")
+        .as_dict_mut()
+        .expect("page dict");
+    page.set("Annots", vec![Object::Reference(annotation)]);
+    let bytes = finish(&mut document, pages_id, dictionary! {});
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open");
+    let fixed = reader.load_fixed_document().expect("fixed document");
+    assert_eq!(fixed.annotations.len(), 1);
+    assert_eq!(fixed.annotations[0].subtype, "Square");
+    assert_eq!(fixed.annotations[0].page, Some(0));
+    assert_eq!(fixed.annotations[0].name.as_deref(), Some("note-1"));
+}
+
+#[test]
+fn loads_fixed_document_with_referenced_resources() {
+    let bytes = include_bytes!("fixtures/hayro-simple-text.pdf").to_vec();
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open fixture");
+    let fixed = reader.load_fixed_document().expect("fixed document");
+    assert_eq!(fixed.pages.len(), 1);
+    assert!(
+        fixed.resources.font_count() > 0 || fixed.resources.image_count() > 0,
+        "page assets should be collected into the resource store"
+    );
+}
+
+#[test]
 fn reads_committed_hidden_ocg_fixture() {
     let bytes = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),

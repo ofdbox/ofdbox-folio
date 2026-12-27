@@ -40,8 +40,8 @@ use lopdf::{Document, Object, ObjectId};
 
 #[cfg(feature = "lopdf-pdf")]
 use ofdbox_folio_ir::{
-    AttachmentId, DocumentInfo, DocumentSource, FontProvider, Metadata, Page, PageError, PageInfo,
-    SourceFormat,
+    AttachmentId, DocumentInfo, DocumentSource, FixedDocument, FontProvider, Metadata, Page,
+    PageError, PageInfo, SourceFormat,
 };
 
 pub use backend::{
@@ -148,6 +148,16 @@ impl PdfDocument {
     /// Resource store.
     pub fn resources(&self) -> &ofdbox_folio_ir::ResourceStore {
         &self.store
+    }
+
+    /// Loads every page and all document-level metadata into a standalone [`FixedDocument`].
+    ///
+    /// The conversion keeps the source metadata, outline, attachments, signatures,
+    /// optional-content state, output intents and the fonts and images referenced by
+    /// the loaded pages. Backend-specific metadata that this reader does not collect
+    /// (for example AcroForm widgets) remains empty.
+    pub fn load_fixed_document(&mut self) -> Result<FixedDocument, PageError> {
+        <Self as DocumentSource>::load_fixed_document(self)
     }
 
     /// Fills AcroForm fields in this document and regenerates their appearances.

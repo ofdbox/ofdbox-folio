@@ -9,6 +9,7 @@
 //! reader loads. Both use the same page content tree, but the reader does not build
 //! all pages at once.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::asset::{AssetId, FontAsset, ImageAsset, ResourceStore, TemplateId};
@@ -33,6 +34,8 @@ pub struct FixedDocument {
     pub pages: Vec<Page>,
     /// Shared template layers.
     pub templates: Vec<Arc<TemplateLayer>>,
+    /// Metadata for page annotations.
+    pub annotations: Vec<AnnotationInfo>,
     /// Outline resolved to page numbers and coordinates.
     pub outline: Vec<OutlineItem>,
     /// Attachments.
@@ -65,6 +68,7 @@ impl Default for FixedDocument {
             metadata: Metadata::default(),
             pages: Vec::new(),
             templates: Vec::new(),
+            annotations: Vec::new(),
             outline: Vec::new(),
             attachments: Vec::new(),
             resources: ResourceStore::new(),
@@ -107,6 +111,116 @@ impl FixedDocument {
     /// Copies OFD signature metadata from document-level information.
     pub fn import_signatures(&mut self, info: &DocumentInfo) {
         self.signatures = info.signatures.clone();
+    }
+
+    /// Populate the resource store from the fonts and images referenced by pages.
+    ///
+    /// Page elements carry shared `Arc` handles, so an asset with an assigned ID
+    /// keeps that ID in the store. Assets without an ID are copied with a new ID.
+    /// Page templates, page text layers, group masks and tiling-pattern children
+    /// are included as well.
+    pub fn collect_page_resources(&mut self) {
+        let mut fonts: Vec<Arc<FontAsset>> = Vec::new();
+        let mut images: Vec<Arc<ImageAsset>> = Vec::new();
+        for page in &self.pages {
+            collect_group_assets(&page.content.root, &mut fonts, &mut images);
+            for template in &page.templates {
+                collect_group_assets(&template.scene.root, &mut fonts, &mut images);
+            }
+            for item in &page.text.items {
+                fonts.push(Arc::clone(&item.font));
+            }
+        }
+        for template in &self.templates {
+            collect_group_assets(&template.scene.root, &mut fonts, &mut images);
+        }
+        let mut seen_fonts = HashSet::new();
+        for font in fonts {
+            if seen_fonts.insert(Arc::as_ptr(&font) as usize) {
+                self.resources.include_font(&font);
+            }
+        }
+        let mut seen_images = HashSet::new();
+        for image in images {
+            if seen_images.insert(Arc::as_ptr(&image) as usize) {
+                self.resources.include_image(&image);
+            }
+        }
+    }
+
+    /// Copy page-level template references into the document-level template list.
+    ///
+    /// Existing document templates keep their order; templates referenced only by
+    /// pages are appended once by ID.
+    pub fn collect_page_templates(&mut self) {
+        let mut seen = HashSet::new();
+        let mut templates = Vec::new();
+        for template in &self.templates {
+            if seen.insert(template.id) {
+                templates.push(Arc::clone(template));
+            }
+        }
+        for page in &self.pages {
+            for template in &page.templates {
+                if seen.insert(template.id) {
+                    templates.push(Arc::clone(template));
+                }
+            }
+        }
+        self.templates = templates;
+    }
+}
+
+fn collect_group_assets(
+    group: &Group,
+    fonts: &mut Vec<Arc<FontAsset>>,
+    images: &mut Vec<Arc<ImageAsset>>,
+) {
+    for child in &group.children {
+        collect_element_assets(child, fonts, images);
+    }
+    if let Some(mask) = &group.mask {
+        collect_group_assets(&mask.group, fonts, images);
+    }
+    if let Some(tiling) = &group.tiling {
+        for child in &tiling.children {
+            collect_element_assets(child, fonts, images);
+        }
+    }
+    if let Some(native) = &group.native_fill
+        && let NativeFill::Pattern(pattern) = native.as_ref()
+    {
+        for child in &pattern.children {
+            collect_element_assets(child, fonts, images);
+        }
+    }
+}
+
+fn collect_element_assets(
+    element: &Element,
+    fonts: &mut Vec<Arc<FontAsset>>,
+    images: &mut Vec<Arc<ImageAsset>>,
+) {
+    match element {
+        Element::Group(group) => collect_group_assets(group, fonts, images),
+        Element::Text(text) => fonts.push(Arc::clone(&text.font)),
+        Element::Image(image) => collect_image_assets(&image.image, images),
+        Element::Annotation(annotation) => {
+            collect_group_assets(&annotation.appearance, fonts, images);
+        }
+        Element::OptionalContent(optional) => {
+            for child in &optional.children {
+                collect_element_assets(child, fonts, images);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_image_assets(image: &Arc<ImageAsset>, images: &mut Vec<Arc<ImageAsset>>) {
+    images.push(Arc::clone(image));
+    if let Some(mask) = &image.mask {
+        collect_image_assets(mask, images);
     }
 }
 

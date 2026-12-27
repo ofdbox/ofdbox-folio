@@ -8,6 +8,14 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF-to-FixedDocument import**: `DocumentSource::load_fixed_document`,
+  `Document::load_fixed_document` and the hayro/lopdf readers' inherent
+  `load_fixed_document` methods load every page and copy metadata, outline,
+  attachments, form metadata, signatures, optional-content state, output
+  intents, annotation metadata and referenced fonts/images into one
+  `FixedDocument`. `FixedDocument` gains `annotations`,
+  `collect_page_resources` and `collect_page_templates`; `FixedDocumentSource`
+  round-trips annotations and rebuilds the shared resource store.
 - **PPTX writeback**: `PptxWriteOptions`, `write_fixed`, `write_fixed_path` and
   `write_fixed_with_report` write Fixed IR pages as slides. Paths become
   DrawingML custom geometry, text becomes editable text boxes, images are

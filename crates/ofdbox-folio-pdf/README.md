@@ -211,9 +211,14 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   OCG `/Intent` arrays and the common `/Usage` entries (creator, language,
   export, print, view, user and page-element), `/Usage /Zoom` and
   `/CreatorInfo` entries (including nested arrays, dictionaries and null) also round-trip.
-  A `DocumentSource` can copy OCG metadata into a `FixedDocument`
-  with `import_optional_content_metadata`; a complete PDF-to-`FixedDocument`
-  conversion remains outside the reader API.
+  `DocumentSource::load_fixed_document`, `Document::load_fixed_document` and the
+  inherent `HayroPdfDocument::load_fixed_document` / `PdfDocument::load_fixed_document`
+  methods load every page and copy document metadata, outline, attachment bytes,
+  form metadata, signatures, optional-content metadata, output intents,
+  annotation metadata and referenced fonts/images into one `FixedDocument`. The
+  hayro backend supplies annotation, form, OCG and signature metadata; the legacy
+  `lopdf` backend collects pages, metadata, attachments, output intents and
+  referenced resources.
 - The PDF writer emits non-normal blend modes, isolated groups, knockout groups, soft masks
   and group opacity as Form XObjects. Group opacity uses the nonstroking alpha constant at
   the form invocation rather than distributing it to child paints.
