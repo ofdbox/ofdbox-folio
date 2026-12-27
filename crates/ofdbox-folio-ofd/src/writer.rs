@@ -18,8 +18,10 @@
 //! applied to children in page coordinates, while group opacity is written as an OFD
 //! `CompositeObject` with its own alpha so overlapping children composite as a unit.
 //! Group blend modes and soft masks are not represented by OFD.
-//! Group shadows are baked as a hard-edged silhouette of the group's contents shifted by the
-//! shadow offset, since OFD has no blur; the silhouette keeps the group's clip and opacity.
+//! Group shadows are baked as silhouettes of the group's contents shifted by the
+//! shadow offset, since OFD has no blur; blurred shadows use a 3x3 set of translucent
+//! silhouette layers approximating a Gaussian kernel, and the silhouettes keep the
+//! group's clip and opacity.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -1064,19 +1066,44 @@ impl PageWriter<'_> {
     fn group_content(&mut self, group: &Group, transform: Matrix) {
         // A group's shadow is the silhouette of everything below it, shifted
         // by the shadow offset and painted beneath the content. OFD has no
-        // blur, so the silhouette is written with a hard edge. `Shadow.offset`
-        // is in the group's local space; the accumulated transform puts it in
-        // page space.
+        // blur, so a blurred shadow is approximated with a 3x3 Gaussian-like
+        // set of translucent silhouette layers. `Shadow.offset` and the blur
+        // radius are in the group's local space; the accumulated transform
+        // puts them in page space.
         if self.silhouette.is_none()
             && let Some(shadow) = &group.shadow
         {
             let previous_shift = self.shadow_shift;
-            self.shadow_shift = (
+            let base_shift = (
                 transform.a * shadow.offset.0 + transform.c * shadow.offset.1,
                 transform.b * shadow.offset.0 + transform.d * shadow.offset.1,
             );
-            self.silhouette = Some(shadow.color.clone());
-            self.children(group, transform);
+            let determinant = transform.a * transform.d - transform.b * transform.c;
+            let sigma = shadow.blur.max(0.0) * determinant.abs().sqrt();
+            if sigma > 1.0e-6 {
+                const WEIGHTS: [f64; 3] = [0.25, 0.5, 0.25];
+                for (row, wy) in WEIGHTS.iter().enumerate() {
+                    for (column, wx) in WEIGHTS.iter().enumerate() {
+                        let mut color = shadow.color.clone();
+                        color.a = (f32::from(shadow.color.a) * (wx * wy) as f32)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        if color.a == 0 {
+                            continue;
+                        }
+                        self.shadow_shift = (
+                            base_shift.0 + (column as f64 - 1.0) * sigma,
+                            base_shift.1 + (row as f64 - 1.0) * sigma,
+                        );
+                        self.silhouette = Some(color);
+                        self.children(group, transform);
+                    }
+                }
+            } else {
+                self.shadow_shift = base_shift;
+                self.silhouette = Some(shadow.color.clone());
+                self.children(group, transform);
+            }
             self.silhouette = None;
             self.shadow_shift = previous_shift;
         }
@@ -2720,19 +2747,19 @@ mod tests {
         let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
         let parsed: OfdPage = model_xml::from_str(&content).expect("parse page");
         let objects = &parsed.content.as_ref().expect("content").layers[0].objects;
-        assert_eq!(objects.len(), 2, "{content}");
-        let GraphicObject::Path(shadow) = &objects[0] else {
-            panic!("the shadow should be a path");
+        assert_eq!(objects.len(), 10, "{content}");
+        let GraphicObject::Path(shadow) = &objects[4] else {
+            panic!("the centre shadow should be a path");
         };
-        let GraphicObject::Path(normal) = &objects[1] else {
-            panic!("the content should follow its shadow");
+        let GraphicObject::Path(normal) = &objects[9] else {
+            panic!("the content should follow its shadows");
         };
         let shadow_ctm = &shadow.content.graphic.ctm.as_ref().expect("ctm").0;
         assert_eq!(shadow_ctm, &vec![1.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
         let normal_ctm = &normal.content.graphic.ctm.as_ref().expect("ctm").0;
         assert_eq!(normal_ctm, &vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let shadow_fill = shadow.content.fill_color.as_ref().expect("shadow fill");
-        assert_eq!(shadow_fill.alpha, 128);
+        assert_eq!(shadow_fill.alpha, 32);
         assert_eq!(shadow_fill.value.as_ref().expect("rgb").0, vec![0, 0, 0]);
         let normal_fill = normal.content.fill_color.as_ref().expect("fill");
         assert_eq!(normal_fill.alpha, 255);

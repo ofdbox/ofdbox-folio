@@ -26,7 +26,7 @@ The writer consumes Fixed IR and emits an OFD 1.0 package (`Version="1.0"`). It 
 
 ### Package Coverage
 
-Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, group opacity through `CompositeObject`/`CompositeGraphicUnit` resources, axial/radial gradients, font names and embedded font bytes. Group blend modes and soft masks are not represented by OFD; group clipping is distributed to children, and group shadows are hard-edged silhouettes.
+Paths, text (with `CGTransform` and `DeltaX/DeltaY`), images, group clipping, group opacity through `CompositeObject`/`CompositeGraphicUnit` resources, axial/radial gradients, font names and embedded font bytes. Group blend modes and soft masks are not represented by OFD; group clipping is distributed to children, and group shadows are silhouettes with a 3x3 translucent-layer approximation for blur.
 
 Page annotations round-trip as `Element::Annotation` entries with metadata, OFD `Parameters` and local appearance; the writer emits `Annots/Annotations.xml` and per-page annotation files. OFD signature index, description metadata and raw `SignedValue` bytes are exposed through `DocumentInfo.signatures` and `SignatureInfo::attributes`; `FixedDocument.signatures` can import them, and the writer re-emits `Signs/Signatures.xml`, per-signature descriptions and `SignedValue.dat` payloads. Rewriting content, references and seal files means cryptographic signatures are not preserved as valid signatures.
 
@@ -45,7 +45,7 @@ Embedded fonts are subsetted as TrueType based on the characters actually used i
 - Group opacity is represented by OFD `CompositeObject`/`CompositeGraphicUnit` resources so
   overlapping children composite as a unit, but group blend modes, isolated/knockout semantics and
   soft masks are not represented by OFD; group clipping is distributed to child objects, and
-  group shadows are hard-edged silhouettes without blur.
+  group shadows are silhouettes without true blur; a 3x3 translucent-layer kernel approximates blur.
 - OFD annotations round-trip metadata, parameters and local appearance as `Element::Annotation`;
   `DocumentInfo.annotations` exposes the same metadata including parameters. URI/Goto
   actions on annotation appearance objects are retained as `AnnotationInfo.actions` and
