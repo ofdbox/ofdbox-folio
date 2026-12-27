@@ -4,8 +4,8 @@
 //! transparency groups and text.
 //! Text prefers embedding a subsetted TrueType font and degrades to glyph
 //! outlines when the font is unavailable.
-//! JPEG is embedded as-is with DCTDecode; other images are decoded and embedded
-//! with FlateDecode.
+//! JPEG is embedded as-is with DCTDecode; raw CCITT fax data uses CCITTFaxDecode;
+//! other images are decoded and embedded with FlateDecode.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Write};
@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, Attachment,
-    BlendMode, ColorSource, ColorSourceSpace, DateTime, Element, FixedDocument, FontAsset,
-    FormFieldInfo, FormFieldWidgetInfo, GradientExtend, GradientStop, Group, ImageAsset,
+    BlendMode, CcittImage, ColorSource, ColorSourceSpace, DateTime, Element, FixedDocument,
+    FontAsset, FormFieldInfo, FormFieldWidgetInfo, GradientExtend, GradientStop, Group, ImageAsset,
     ImageElement, ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, MeshFill,
     MeshPoint, NativeFill, OptionalContentConfigurationInfo, OptionalContentElement,
     OptionalContentGroupInfo, OptionalContentProperties, OptionalContentUsageInfo,
@@ -2020,6 +2020,12 @@ impl Writer {
         } else {
             image.format
         };
+        if image.mask.is_none()
+            && image.effects.is_empty()
+            && let Some(ccitt) = &image.ccitt
+        {
+            return self.embed_ccitt(ccitt, name);
+        }
         // A JPEG with a mask cannot take the DCTDecode passthrough or the mask would be lost; decode it and write an SMask instead. CMYK JPEGs are also decoded here because not every PDF consumer applies Adobe's inverted CMYK convention consistently.
         if format == ImageFormat::Jpeg
             && image.mask.is_none()
@@ -2063,6 +2069,33 @@ impl Writer {
             object,
             width: decoded.width,
             height: decoded.height,
+        })
+    }
+
+    /// Raw CCITT fax data is embedded directly with CCITTFaxDecode.
+    fn embed_ccitt(&mut self, ccitt: &CcittImage, name: String) -> Result<ImageResource, PdfError> {
+        let mut dict = format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K {} /Columns {} /Rows {} /BlackIs1 {} /EndOfLine {} /EncodedByteAlign {} /EndOfBlock {} /DamagedRowsBeforeError {} >>",
+            ccitt.columns,
+            ccitt.rows,
+            ccitt.k,
+            ccitt.columns,
+            ccitt.rows,
+            ccitt.black_is_one,
+            ccitt.end_of_line,
+            ccitt.encoded_byte_align,
+            ccitt.end_of_block,
+            ccitt.damaged_rows_before_error
+        );
+        if ccitt.decode_inverted {
+            dict.push_str(" /Decode [1 0]");
+        }
+        let object = self.writer.stream(&dict, &ccitt.encoded);
+        Ok(ImageResource {
+            name,
+            object,
+            width: ccitt.columns,
+            height: ccitt.rows,
         })
     }
 
@@ -3500,7 +3533,6 @@ fn native_pattern_fill(group: &Group) -> Option<&PatternFill> {
         && pattern.height.is_finite()
         && x_step.is_finite()
         && y_step.is_finite())
-        || (pattern.relative_to_page && pattern.origin_offset.is_none())
     {
         return None;
     }
