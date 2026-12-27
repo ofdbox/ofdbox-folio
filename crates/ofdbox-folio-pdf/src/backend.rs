@@ -14,8 +14,8 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, Attachment,
     BlendMode, ColorSource, DateTime, Element, FixedDocument, FontAsset, FormFieldInfo,
-    GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin,
-    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
+    FormFieldWidgetInfo, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
+    ImageFormat, LineCap, LineJoin, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem,
     OutputIntentInfo, Page, Paint, Path, PathElement, PathSegment, PatternFill, PatternReflect,
@@ -974,6 +974,9 @@ impl Writer {
         }
         let mut field_ids = Vec::new();
         let mut field_by_name = HashMap::new();
+        let mut appearance_font = None;
+        let mut appearance_missing = false;
+        let mut appearance_count = 0usize;
         for field in &self.form_fields {
             let field_id = self.writer.placeholder();
             let mut widget_ids = Vec::new();
@@ -997,6 +1000,14 @@ impl Writer {
                 }
                 let (x0, x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
                 let (y0, y1) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                let appearance = form_widget_appearance(
+                    &mut self.writer,
+                    field,
+                    widget,
+                    x1 - x0,
+                    y1 - y0,
+                    &mut appearance_font,
+                );
                 let mut dict = format!(
                     "<< /Type /Annot /Subtype /Widget /Rect [{} {} {} {}] /P {page_id} 0 R /Parent {field_id} 0 R",
                     number(x0),
@@ -1007,13 +1018,25 @@ impl Writer {
                 if let Some(flags) = widget.flags {
                     dict.push_str(&format!(" /F {flags}"));
                 }
-                if let Some(state) = widget
-                    .appearance_state
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|state| !state.is_empty())
-                {
-                    dict.push_str(&format!(" /AS {}", pdf_name(state)));
+                if let Some(appearance) = appearance {
+                    if !appearance.dict.is_empty() {
+                        dict.push(' ');
+                        dict.push_str(&appearance.dict);
+                    }
+                    if let Some(state) = appearance.state.as_deref() {
+                        dict.push_str(&format!(" /AS {}", pdf_name(state)));
+                    }
+                    appearance_count += 1;
+                } else {
+                    appearance_missing = true;
+                    if let Some(state) = widget
+                        .appearance_state
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|state| !state.is_empty())
+                    {
+                        dict.push_str(&format!(" /AS {}", pdf_name(state)));
+                    }
                 }
                 let mut mk = String::new();
                 if widget.rotation != 0 {
@@ -1089,6 +1112,15 @@ impl Writer {
                     body.push_str(&format!(" {key} {}", pdf_text_string(value)));
                 }
             }
+            if field.default_appearance.is_none()
+                && appearance_font.is_some()
+                && matches!(
+                    field.kind.as_deref().map(str::trim),
+                    Some("Tx") | Some("Ch")
+                )
+            {
+                body.push_str(" /DA (/Helv 12 Tf 0 g)");
+            }
             for (key, value) in [
                 ("/V", field.value.as_deref()),
                 ("/DV", field.default_value.as_deref()),
@@ -1147,14 +1179,21 @@ impl Writer {
             field_by_name.insert(field.name.trim().to_owned(), field_id);
         }
 
+        let have_appearance = appearance_count > 0 && !appearance_missing;
         let mut form = format!(
-            "<< /Fields [{}] /NeedAppearances true",
+            "<< /Fields [{}]",
             field_ids
                 .iter()
                 .map(|id| format!("{id} 0 R"))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        if !have_appearance && (appearance_missing || self.acroform.need_appearances) {
+            form.push_str(" /NeedAppearances true");
+        }
+        if let Some(font) = appearance_font {
+            form.push_str(&format!(" /DR << /Font << /Helv {font} 0 R >> >>"));
+        }
         if self.acroform.signature_flags != 0 {
             form.push_str(&format!(" /SigFlags {}", self.acroform.signature_flags));
         }
@@ -4323,6 +4362,287 @@ fn pdf_name(value: &str) -> String {
         }
     }
     name
+}
+
+struct FormWidgetAppearance {
+    dict: String,
+    state: Option<String>,
+}
+
+fn form_helvetica_font(writer: &mut PdfWriter, font: &mut Option<u32>) -> u32 {
+    if let Some(id) = *font {
+        return id;
+    }
+    let id = writer.add(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    *font = Some(id);
+    id
+}
+
+fn form_appearance_stream(
+    writer: &mut PdfWriter,
+    width: f64,
+    height: f64,
+    content: &str,
+    font: Option<u32>,
+) -> u32 {
+    let resources = font
+        .map(|id| format!(" /Resources << /Font << /Helv {id} 0 R >> >>"))
+        .unwrap_or_default();
+    let dict = format!(
+        "/Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 {} {}]{resources}",
+        number(width),
+        number(height)
+    );
+    writer.stream(&dict, content.as_bytes())
+}
+
+fn form_appearance_frame(widget: &FormFieldWidgetInfo, width: f64, height: f64) -> String {
+    let mut content = String::new();
+    if let Some(color) = widget.background_color {
+        content.push_str(&format!(
+            "q {} {} {} rg 0 0 {} {} re f Q\n",
+            rgb_number(color.r),
+            rgb_number(color.g),
+            rgb_number(color.b),
+            number(width),
+            number(height)
+        ));
+    }
+    if let Some(color) = widget.border_color {
+        let inset = 0.5_f64.min(width / 4.0).min(height / 4.0);
+        let inner_width = (width - 2.0 * inset).max(0.0);
+        let inner_height = (height - 2.0 * inset).max(0.0);
+        content.push_str(&format!(
+            "q {} {} {} RG 1 w {} {} {} {} re S Q\n",
+            rgb_number(color.r),
+            rgb_number(color.g),
+            rgb_number(color.b),
+            number(inset),
+            number(inset),
+            number(inner_width),
+            number(inner_height)
+        ));
+    }
+    content
+}
+
+fn form_text_appearance(
+    writer: &mut PdfWriter,
+    widget: &FormFieldWidgetInfo,
+    width: f64,
+    height: f64,
+    text: &str,
+    quadding: Option<i64>,
+    font: &mut Option<u32>,
+) -> Option<u32> {
+    if !text.is_ascii() {
+        return None;
+    }
+    let text = text.replace(['\r', '\n'], " ");
+    let font_id = form_helvetica_font(writer, font);
+    let font_size = (height * 0.6).clamp(4.0, 12.0);
+    let estimated = text.chars().count() as f64 * font_size * 0.5;
+    let x = match quadding {
+        Some(1) => ((width - estimated) / 2.0).max(2.0),
+        Some(2) => (width - estimated - 2.0).max(2.0),
+        _ => 2.0,
+    };
+    let y = ((height - font_size) / 2.0).max(1.0);
+    let mut content = form_appearance_frame(widget, width, height);
+    content.push_str(&format!(
+        "BT /Helv {} Tf 0 g {} {} Td {} Tj ET\n",
+        number(font_size),
+        number(x),
+        number(y),
+        pdf_text_string(&text)
+    ));
+    Some(form_appearance_stream(
+        writer,
+        width,
+        height,
+        &content,
+        Some(font_id),
+    ))
+}
+
+fn form_button_appearance(
+    writer: &mut PdfWriter,
+    widget: &FormFieldWidgetInfo,
+    width: f64,
+    height: f64,
+    on: bool,
+    radio: bool,
+) -> u32 {
+    let mut content = form_appearance_frame(widget, width, height);
+    if on {
+        if radio {
+            let radius = (width.min(height) * 0.22).max(0.5);
+            let cx = width / 2.0;
+            let cy = height / 2.0;
+            content.push_str(&format!(
+                "q 0 g {} {} {} {} re f Q\n",
+                number(cx - radius),
+                number(cy - radius),
+                number(radius * 2.0),
+                number(radius * 2.0)
+            ));
+        } else {
+            content.push_str(&format!(
+                "q 0 G {} w {} {} m {} {} l {} {} l S Q\n",
+                number((height * 0.08).clamp(0.75, 2.0)),
+                number(width * 0.2),
+                number(height * 0.45),
+                number(width * 0.42),
+                number(height * 0.2),
+                number(width * 0.8),
+                number(height * 0.75)
+            ));
+        }
+    }
+    form_appearance_stream(writer, width, height, &content, None)
+}
+
+fn form_widget_appearance(
+    writer: &mut PdfWriter,
+    field: &FormFieldInfo,
+    widget: &FormFieldWidgetInfo,
+    width: f64,
+    height: f64,
+    font: &mut Option<u32>,
+) -> Option<FormWidgetAppearance> {
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let kind = field.kind.as_deref().map(str::trim).unwrap_or_default();
+    match kind {
+        "Tx" => {
+            let value = field
+                .value
+                .as_deref()
+                .or(field.default_value.as_deref())
+                .unwrap_or_default();
+            let stream =
+                form_text_appearance(writer, widget, width, height, value, field.quadding, font)?;
+            Some(FormWidgetAppearance {
+                dict: format!("/AP << /N {stream} 0 R >>"),
+                state: None,
+            })
+        }
+        "Ch" => {
+            let mut selected = Vec::new();
+            for index in &field.selected_indices {
+                let Ok(index) = usize::try_from(*index) else {
+                    continue;
+                };
+                if let Some(option) = field
+                    .options
+                    .get(index)
+                    .or_else(|| field.option_exports.get(index))
+                {
+                    selected.push(option.clone());
+                }
+            }
+            let value = field
+                .value
+                .as_deref()
+                .or(field.default_value.as_deref())
+                .unwrap_or_default();
+            if selected.is_empty() {
+                let display = field
+                    .option_exports
+                    .iter()
+                    .position(|export| export == value)
+                    .and_then(|index| field.options.get(index))
+                    .cloned()
+                    .unwrap_or_else(|| value.to_owned());
+                if !display.is_empty() {
+                    selected.push(display);
+                }
+            }
+            let text = selected.join(", ");
+            let stream =
+                form_text_appearance(writer, widget, width, height, &text, field.quadding, font)?;
+            Some(FormWidgetAppearance {
+                dict: format!("/AP << /N {stream} 0 R >>"),
+                state: None,
+            })
+        }
+        "Btn" => {
+            if field.flags & (1 << 16) != 0 {
+                let caption = widget
+                    .caption
+                    .as_deref()
+                    .or(field.value.as_deref())
+                    .unwrap_or_default();
+                let stream =
+                    form_text_appearance(writer, widget, width, height, caption, Some(1), font)?;
+                return Some(FormWidgetAppearance {
+                    dict: format!("/AP << /N {stream} 0 R >>"),
+                    state: None,
+                });
+            }
+            let radio = field.flags & (1 << 15) != 0;
+            let mut states: Vec<String> = field
+                .option_exports
+                .iter()
+                .map(|state| state.trim().to_owned())
+                .filter(|state| !state.is_empty() && state != "Off")
+                .collect();
+            if radio
+                && states.is_empty()
+                && let Some(state) = field
+                    .value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|state| !state.is_empty() && *state != "Off")
+            {
+                states.push(state.to_owned());
+            }
+            if states.is_empty()
+                && let Some(state) = widget
+                    .appearance_state
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|state| !state.is_empty() && *state != "Off")
+            {
+                states.push(state.to_owned());
+            }
+            if states.is_empty() {
+                states.push("Yes".to_owned());
+            }
+            let off = form_button_appearance(writer, widget, width, height, false, radio);
+            let on = form_button_appearance(writer, widget, width, height, true, radio);
+            let mut entries = String::from(" /Off ");
+            entries.push_str(&format!("{off} 0 R"));
+            for state in &states {
+                entries.push_str(&format!(" {} {on} 0 R", pdf_name(state)));
+            }
+            let state = widget
+                .appearance_state
+                .as_deref()
+                .map(str::trim)
+                .filter(|state| !state.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    field
+                        .value
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| states.iter().any(|state| state == *value))
+                        .map(str::to_owned)
+                })
+                .filter(|state| state == "Off" || states.iter().any(|candidate| candidate == state))
+                .unwrap_or_else(|| "Off".to_owned());
+            Some(FormWidgetAppearance {
+                dict: format!("/AP << /N <<{entries} >> >>"),
+                state: Some(state),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn pdf_form_value(kind: Option<&str>, value: &str) -> String {
