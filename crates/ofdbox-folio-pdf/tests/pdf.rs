@@ -3171,7 +3171,10 @@ fn writes_acroform_fields_from_metadata() {
     let text = pdf_text(&pdf);
     assert!(text.contains("/AcroForm "), "{text}");
     assert!(text.contains("/Fields ["), "{text}");
-    assert!(text.contains("/NeedAppearances true"), "{text}");
+    assert!(!text.contains("/NeedAppearances true"), "{text}");
+    assert!(text.contains("/AP << /N "), "{text}");
+    assert!(text.contains("/Resources << /Font << /Helv "), "{text}");
+    assert!(text.contains("BT /Helv "), "{text}");
     assert!(text.contains("/FT /Tx"), "{text}");
     assert!(text.contains("/T (name)"), "{text}");
     assert!(text.contains("/V (Alice)"), "{text}");
@@ -3197,6 +3200,103 @@ fn writes_acroform_fields_from_metadata() {
         assert_eq!(fields[0].widgets.len(), 1);
         assert_eq!(fields[0].widgets[0].page, Some(0));
     }
+}
+
+#[test]
+fn writes_acroform_appearances_for_choice_and_button_fields() {
+    let mut document = fixed(scene());
+    document.form_fields.push(FormFieldInfo {
+        name: "choice".to_owned(),
+        kind: Some("Ch".to_owned()),
+        value: Some("2".to_owned()),
+        options: vec!["One".to_owned(), "Two".to_owned()],
+        option_exports: vec!["1".to_owned(), "2".to_owned()],
+        selected_indices: vec![1],
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(10.0, 10.0, 50.0, 8.0),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    document.form_fields.push(FormFieldInfo {
+        name: "agree".to_owned(),
+        kind: Some("Btn".to_owned()),
+        value: Some("Yes".to_owned()),
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(70.0, 10.0, 8.0, 8.0),
+            appearance_state: Some("Yes".to_owned()),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    document.form_fields.push(FormFieldInfo {
+        name: "group".to_owned(),
+        kind: Some("Btn".to_owned()),
+        flags: 1 << 15,
+        value: Some("B".to_owned()),
+        option_exports: vec!["A".to_owned(), "B".to_owned()],
+        widgets: vec![
+            FormFieldWidgetInfo {
+                page: Some(0),
+                rect: Rect::new(10.0, 30.0, 8.0, 8.0),
+                appearance_state: Some("Off".to_owned()),
+                ..FormFieldWidgetInfo::default()
+            },
+            FormFieldWidgetInfo {
+                page: Some(0),
+                rect: Rect::new(30.0, 30.0, 8.0, 8.0),
+                appearance_state: Some("B".to_owned()),
+                ..FormFieldWidgetInfo::default()
+            },
+        ],
+        ..FormFieldInfo::default()
+    });
+    document.form_fields.push(FormFieldInfo {
+        name: "submit".to_owned(),
+        kind: Some("Btn".to_owned()),
+        flags: 1 << 16,
+        value: Some("Submit".to_owned()),
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(60.0, 30.0, 30.0, 10.0),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/NeedAppearances true"), "{text}");
+    assert!(text.contains("/AP << /N << /Off "), "{text}");
+    assert!(text.contains("/AP << /N "), "{text}");
+    assert!(text.contains("/Resources << /Font << /Helv "), "{text}");
+    assert!(text.contains("(Two)"), "{text}");
+    assert!(text.contains("(Submit)"), "{text}");
+    assert!(text.contains("/AS /Yes"), "{text}");
+    assert!(text.contains("/AS /B"), "{text}");
+    assert!(text.contains("/AS /Off"), "{text}");
+    assert!(text.contains("/DA (/Helv 12 Tf 0 g)"), "{text}");
+}
+
+#[test]
+fn keeps_need_appearances_when_text_cannot_be_encoded() {
+    let mut document = fixed(scene());
+    document.form_fields.push(FormFieldInfo {
+        name: "name".to_owned(),
+        kind: Some("Tx".to_owned()),
+        value: Some("你好".to_owned()),
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(10.0, 10.0, 50.0, 12.0),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/NeedAppearances true"), "{text}");
+    assert!(!text.contains("/AP << /N "), "{text}");
 }
 
 #[test]

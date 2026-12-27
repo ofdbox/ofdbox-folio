@@ -90,9 +90,11 @@ All notable changes to this workspace are recorded here. The format follows
   now returns true.
 - **PDF form creation**: `FixedDocument.form_fields` and `.acroform` now
   preserve AcroForm metadata through `DocumentSource::import_form_metadata`.
-  The PDF writer creates `/AcroForm` field and widget objects from that metadata
-  with `/NeedAppearances true`, skips native Widget annotations when form
-  metadata is supplied, and does not generate appearance streams.
+  The PDF writer creates `/AcroForm` field and widget objects from that metadata,
+  generates simple Helvetica/WinAnsi normal appearances for ASCII text/choice
+  values and checkbox, radio and pushbutton widgets, skips native `Widget`
+  annotations when form metadata is supplied, and omits `/NeedAppearances` when
+  every widget has an appearance; non-ASCII text and signature fields keep it.
 - **Third-party fixtures**: added regression coverage for a third-party OFD
   template package, a third-party OFD annotation-action package, a signed OFD
   package with two signatures, and a two-page soft-masked PDF. Template and
