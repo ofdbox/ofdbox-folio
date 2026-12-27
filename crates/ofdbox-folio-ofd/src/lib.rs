@@ -21,6 +21,7 @@ mod writer;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::io::Cursor;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::rc::Rc;
@@ -32,14 +33,56 @@ use ofdbox_core::model::document::{Document, PageEntry};
 use ofdbox_core::model::page::Page as PageModel;
 use ofdbox_core::store::OfdFile;
 use ofdbox_folio_ir::{
-    AttachmentId, DocumentInfo, DocumentSource, FontProvider, Metadata, Page, PageError, PageInfo,
-    Rect, ResourceStore, Rotation, SignatureInfo, SourceFormat,
+    AttachmentId, DocumentInfo, DocumentSource, FixedDocument, FontProvider, Metadata, Page,
+    PageError, PageInfo, Rect, ResourceStore, Rotation, SignatureInfo, SourceFormat,
 };
 
 use crate::package::{Ctx, Loaded, PackageReader};
 
 pub use frontend::{OfdReadOptions, UnsupportedPolicy};
+pub use ofdbox_core::{
+    ProtectScope, ProviderInfo, SignedValueProducer, SigningContext, SigningReport, SigningRequest,
+    StampAppearance,
+};
+pub use ofdbox_crypto::Sm2SignedDataProducer;
 pub use writer::{OfdWriteOptions, UnsupportedGroupPolicy, write_fixed};
+
+/// Signs an existing OFD package with a caller-supplied signature producer.
+///
+/// This appends a new signature to the package using the same
+/// [`SignedValueProducer`] contract as `ofdbox-core`: content files are hashed
+/// according to `request`, `Signature.xml`/`Signatures.xml` are added, and a
+/// producer such as [`Sm2SignedDataProducer`] creates `SignedValue.dat`.
+pub fn sign_package(
+    bytes: Vec<u8>,
+    request: &SigningRequest<'_>,
+    producer: &dyn SignedValueProducer,
+) -> Result<Vec<u8>, OfdError> {
+    sign_package_with_report(bytes, request, producer).map(|(bytes, _)| bytes)
+}
+
+/// Signs an existing OFD package and returns the signing report.
+pub fn sign_package_with_report(
+    bytes: Vec<u8>,
+    request: &SigningRequest<'_>,
+    producer: &dyn SignedValueProducer,
+) -> Result<(Vec<u8>, SigningReport), OfdError> {
+    let mut package = OfdPackage::from_bytes(bytes)?;
+    let mut writer = Cursor::new(Vec::new());
+    let report = package.sign_package(request, producer, &mut writer)?;
+    Ok((writer.into_inner(), report))
+}
+
+/// Writes a [`FixedDocument`] and signs the resulting OFD package in one step.
+pub fn write_signed_fixed(
+    document: &FixedDocument,
+    options: &OfdWriteOptions,
+    request: &SigningRequest<'_>,
+    producer: &dyn SignedValueProducer,
+) -> Result<Vec<u8>, OfdError> {
+    let bytes = write_fixed(document, options)?;
+    sign_package(bytes, request, producer)
+}
 
 /// Lenient parsing mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

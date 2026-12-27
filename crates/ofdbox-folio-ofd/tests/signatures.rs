@@ -3,7 +3,10 @@
 use std::io::{Cursor, Write};
 
 use ofdbox_folio_ir::{DocumentSource, FixedDocument, SignatureInfo};
-use ofdbox_folio_ofd::{OfdDocument, OfdReadOptions, OfdWriteOptions, write_fixed};
+use ofdbox_folio_ofd::{
+    OfdDocument, OfdReadOptions, OfdWriteOptions, SignedValueProducer, SigningContext,
+    SigningRequest, sign_package_with_report, write_fixed,
+};
 
 fn ofd_with_signature() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -81,6 +84,40 @@ fn attribute<'a>(signature: &'a SignatureInfo, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(key, _)| key == name)
         .map(|(_, value)| value.as_str())
+}
+
+#[test]
+fn signs_ofd_package_with_producer() {
+    struct TestProducer;
+
+    impl SignedValueProducer for TestProducer {
+        fn supports(&self, _signature_method: &str) -> bool {
+            true
+        }
+
+        fn digest(&self, data: &[u8]) -> Result<Vec<u8>, ofdbox_core::OfdError> {
+            Ok(data.to_vec())
+        }
+
+        fn produce(&self, context: &SigningContext<'_>) -> Result<Vec<u8>, ofdbox_core::OfdError> {
+            Ok(context.content.to_vec())
+        }
+    }
+
+    let request = SigningRequest::new("1.2.156.10197.1.501", "20260624163203");
+    let (bytes, report) = sign_package_with_report(ofd_with_signature(), &request, &TestProducer)
+        .expect("sign package");
+    assert!(!report.signature_id.is_empty());
+    assert!(!report.protected.is_empty());
+    let written = OfdDocument::open_bytes(bytes, OfdReadOptions::default()).expect("reopen");
+    assert_eq!(written.info().signatures.len(), 2);
+    assert!(
+        written
+            .info()
+            .signatures
+            .iter()
+            .any(|signature| signature.name.as_deref() == Some(report.signature_id.as_str()))
+    );
 }
 
 #[test]
