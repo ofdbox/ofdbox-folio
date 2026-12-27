@@ -9,8 +9,8 @@
 //!
 //! - a preset geometry missing from both the hand-written outlines and the
 //!   ECMA-376 definition table falls back to its bounding rectangle;
-//! - line gradients are ignored and pattern fills are approximated by a blended
-//!   solid colour;
+//! - line gradients are ignored and pattern fills are expanded into tiled vector
+//!   geometry, falling back to a blended solid colour when a preset is unknown;
 //! - outer shadows are read, and inner shadows, glows, reflections and soft
 //!   edges are approximated as extra composed layers; other effect entries
 //!   are counted and reported.
@@ -24,6 +24,7 @@ use ofdbox_folio_ir::{
 };
 
 use crate::PptxError;
+use crate::pattern::PatternSpec;
 use crate::presentation::emu_to_mm;
 use crate::slide::PageBackground;
 use crate::theme::{ColorMap, Theme, apply_color_transform};
@@ -587,6 +588,8 @@ impl GeometryKind {
 pub(crate) enum FillSpec {
     /// A solid colour.
     Solid(Rgba),
+    /// A preset pattern fill with foreground and background colours.
+    Pattern(PatternSpec),
     /// A gradient: linear with an angle, or a path gradient whose focus is a
     /// point in fractions of the box.
     Gradient {
@@ -605,6 +608,7 @@ impl FillSpec {
     pub fn build(&self, extent: Size) -> Paint {
         match self {
             Self::Solid(color) => Paint::Color(color.clone()),
+            Self::Pattern(pattern) => Paint::Color(pattern.blend()),
             Self::Gradient {
                 stops,
                 angle,
@@ -800,6 +804,14 @@ struct ParsedEffects {
 }
 
 impl ShapeProperties {
+    /// Return the preset pattern fill, when the shape declares one.
+    pub fn pattern(&self) -> Option<&PatternSpec> {
+        match &self.fill {
+            Some(FillSpec::Pattern(pattern)) => Some(pattern),
+            _ => None,
+        }
+    }
+
     /// Convert into the three pieces of a composed shape.
     pub fn build(
         &self,
@@ -2136,6 +2148,18 @@ fn parse_pattern_fill(
             _ => {}
         }
     }
+    let pattern = PatternSpec {
+        preset: preset.clone(),
+        foreground: foreground.clone(),
+        background: background.clone(),
+    };
+    if crate::pattern::supported(&preset) {
+        ctx.warn(
+            DiagnosticCode::Approximation,
+            format!("pattern fill {preset} is drawn as tiled geometry"),
+        );
+        return Ok(Some(FillSpec::Pattern(pattern)));
+    }
     // Use the preset density when it is a percentage, otherwise a half blend.
     let density = preset
         .strip_prefix("pct")
@@ -3044,7 +3068,7 @@ mod tests {
     }
 
     #[test]
-    fn pattern_fill_blends_its_colours_by_preset_density() {
+    fn pattern_fill_keeps_its_preset_and_colours() {
         let (properties, mut ctx) = parse(
             r#"<p:spPr><a:pattFill prst="pct25">
                  <a:fgClr><a:srgbClr val="FF0000"/></a:fgClr>
@@ -3052,10 +3076,13 @@ mod tests {
                </a:pattFill></p:spPr>"#,
         );
         match properties.fill {
-            Some(FillSpec::Solid(color)) => {
-                assert_eq!(color, Rgba::new(63, 0, 191, 255));
+            Some(FillSpec::Pattern(pattern)) => {
+                assert_eq!(pattern.preset, "pct25");
+                assert_eq!(pattern.foreground, Rgba::new(255, 0, 0, 255));
+                assert_eq!(pattern.background, Rgba::new(0, 0, 255, 255));
+                assert_eq!(pattern.blend(), Rgba::new(63, 0, 191, 255));
             }
-            other => panic!("expected the blended pattern colour, got {other:?}"),
+            other => panic!("expected a preset pattern fill, got {other:?}"),
         }
         ctx.finish();
         assert!(

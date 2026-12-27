@@ -20,6 +20,7 @@ use ofdbox_folio_ir::{
 };
 
 use crate::PptxError;
+use crate::pattern;
 use crate::shape::{
     LineEndKind, ParseCtx, ShapeEffects, ShapeProperties, Xfrm, parse_background,
     parse_group_properties, parse_sp_pr,
@@ -1710,12 +1711,23 @@ fn line_end_items(
 }
 
 fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> ComposedItem {
-    let (geometry, fill, stroke, _approximated) = properties.build();
+    let pattern_spec = properties.pattern().cloned();
+    let (geometry, mut fill, stroke, _approximated) = properties.build();
     let marker_items = stroke
         .as_ref()
         .map(|stroke| line_end_items(&properties, &geometry, stroke))
         .unwrap_or_default();
     let extent = properties.xfrm.extent;
+    let pattern_overlay = pattern_spec.as_ref().and_then(|pattern| {
+        pattern::compose_group(pattern, extent, &geometry, properties.xfrm.matrix())
+    });
+    if let Some(pattern) = &pattern_spec {
+        fill = Some(Paint::Color(if pattern_overlay.is_some() {
+            pattern.background.clone()
+        } else {
+            pattern.blend()
+        }));
+    }
     let effects = properties.effects.clone();
     let effect_geometry = geometry.clone();
     let effect_transform = properties.xfrm.matrix();
@@ -1728,55 +1740,113 @@ fn composed_shape(properties: ShapeProperties, text: Option<TextBody>) -> Compos
     let flow = text
         .filter(|_| extent.width > 0.0 && extent.height > 0.0)
         .map(|body| body.into_flow_box(extent));
-    let base = match flow {
-        Some(flow) if properties.xfrm.flip_h || properties.xfrm.flip_v => {
-            // PowerPoint mirrors a flipped shape's outline but keeps its glyphs
-            // upright. Draw the outline with the flipped transform and the text
-            // in an unfilled sibling that keeps only the placement and the
-            // rotation.
-            let outline = ComposedShape {
+    let base = if let Some(overlay) = pattern_overlay {
+        let pattern = pattern_spec.as_ref().expect("pattern overlay has a spec");
+        let transform = properties.xfrm.matrix();
+        let fill_layer = ComposedShape {
+            geometry: geometry.clone(),
+            transform,
+            fill: Some(Paint::Color(pattern.background.clone())),
+            stroke: None,
+            rule: FillRule::NonZero,
+            text: None,
+            link: None,
+            shadow: properties.shadow,
+            text_shadow: None,
+        };
+        let outline = ComposedShape {
+            geometry: geometry.clone(),
+            transform,
+            fill: None,
+            stroke,
+            rule: FillRule::NonZero,
+            text: None,
+            link: None,
+            shadow: None,
+            text_shadow: None,
+        };
+        let mut children = vec![ComposedItem::Shape(Box::new(fill_layer)), overlay];
+        if let Some(flow) = flow {
+            if properties.xfrm.flip_h || properties.xfrm.flip_v {
+                children.push(ComposedItem::Shape(Box::new(outline)));
+                children.push(ComposedItem::Shape(Box::new(ComposedShape {
+                    geometry: Geometry::Rect(Rect::new(0.0, 0.0, 0.0, 0.0)),
+                    transform: properties.xfrm.text_matrix(),
+                    fill: None,
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                    text: Some(flow),
+                    link: None,
+                    shadow: None,
+                    text_shadow,
+                })));
+            } else {
+                children.push(ComposedItem::Shape(Box::new(ComposedShape {
+                    text: Some(flow),
+                    text_shadow,
+                    ..outline
+                })));
+            }
+        } else {
+            children.push(ComposedItem::Shape(Box::new(outline)));
+        }
+        ComposedItem::Group(ComposedGroup {
+            transform: Matrix::IDENTITY,
+            clip: None,
+            opacity: 1.0,
+            children,
+        })
+    } else {
+        match flow {
+            Some(flow) if properties.xfrm.flip_h || properties.xfrm.flip_v => {
+                // PowerPoint mirrors a flipped shape's outline but keeps its glyphs
+                // upright. Draw the outline with the flipped transform and the text
+                // in an unfilled sibling that keeps only the placement and the
+                // rotation.
+                let outline = ComposedShape {
+                    geometry,
+                    transform: properties.xfrm.matrix(),
+                    fill,
+                    stroke,
+                    rule: FillRule::NonZero,
+                    text: None,
+                    link: None,
+                    shadow: properties.shadow,
+                    text_shadow: None,
+                };
+                let label = ComposedShape {
+                    geometry: Geometry::Rect(Rect::new(0.0, 0.0, 0.0, 0.0)),
+                    transform: properties.xfrm.text_matrix(),
+                    fill: None,
+                    stroke: None,
+                    rule: FillRule::NonZero,
+                    text: Some(flow),
+                    link: None,
+                    shadow: None,
+                    text_shadow,
+                };
+                ComposedItem::Group(ComposedGroup {
+                    transform: Matrix::IDENTITY,
+                    clip: None,
+                    opacity: 1.0,
+                    children: vec![
+                        ComposedItem::Shape(Box::new(outline)),
+                        ComposedItem::Shape(Box::new(label)),
+                    ],
+                })
+            }
+            flow => ComposedItem::Shape(Box::new(ComposedShape {
                 geometry,
                 transform: properties.xfrm.matrix(),
                 fill,
                 stroke,
                 rule: FillRule::NonZero,
-                text: None,
+                text: flow,
                 link: None,
                 shadow: properties.shadow,
-                text_shadow: None,
-            };
-            let label = ComposedShape {
-                geometry: Geometry::Rect(Rect::new(0.0, 0.0, 0.0, 0.0)),
-                transform: properties.xfrm.text_matrix(),
-                fill: None,
-                stroke: None,
-                rule: FillRule::NonZero,
-                text: Some(flow),
-                link: None,
-                shadow: None,
                 text_shadow,
-            };
-            ComposedItem::Group(ComposedGroup {
-                transform: Matrix::IDENTITY,
-                clip: None,
-                opacity: 1.0,
-                children: vec![
-                    ComposedItem::Shape(Box::new(outline)),
-                    ComposedItem::Shape(Box::new(label)),
-                ],
-            })
+            })),
         }
-        flow => ComposedItem::Shape(Box::new(ComposedShape {
-            geometry,
-            transform: properties.xfrm.matrix(),
-            fill,
-            stroke,
-            rule: FillRule::NonZero,
-            text: flow,
-            link: None,
-            shadow: properties.shadow,
-            text_shadow,
-        })),
     };
     let base = apply_shape_effects(
         base,
@@ -1989,6 +2059,7 @@ fn apply_shape_effects(
 #[cfg(test)]
 mod tests {
     use super::{Crop, composed_picture, composed_shape};
+    use crate::pattern::PatternSpec;
     use crate::shape::{
         FillSpec, GeometryKind, Glow, LineEnd, LineEndKind, Reflection, ShapeEffects,
         ShapeProperties, Xfrm,
@@ -2024,6 +2095,42 @@ mod tests {
             composed_shape(properties, None),
             ComposedItem::Shape(_)
         ));
+    }
+
+    #[test]
+    fn pattern_fill_composes_background_pattern_and_outline_layers() {
+        let properties = ShapeProperties {
+            xfrm: xfrm(),
+            fill: Some(FillSpec::Pattern(PatternSpec {
+                preset: "pct25".to_owned(),
+                foreground: Rgba::new(255, 0, 0, 255),
+                background: Rgba::new(0, 0, 255, 255),
+            })),
+            ..ShapeProperties::default()
+        };
+        let ComposedItem::Group(group) = composed_shape(properties, None) else {
+            panic!("expected pattern fill layers");
+        };
+        assert_eq!(group.children.len(), 3);
+        let ComposedItem::Shape(fill) = &group.children[0] else {
+            panic!("expected background fill layer");
+        };
+        assert_eq!(fill.fill, Some(Paint::Color(Rgba::new(0, 0, 255, 255))));
+        assert!(fill.stroke.is_none());
+        let ComposedItem::Group(pattern) = &group.children[1] else {
+            panic!("expected a clipped pattern overlay");
+        };
+        assert!(pattern.clip.is_some());
+        assert!(!pattern.children.is_empty());
+        assert!(pattern.children.iter().all(|item| matches!(
+            item,
+            ComposedItem::Shape(shape)
+                if shape.fill == Some(Paint::Color(Rgba::new(255, 0, 0, 255)))
+        )));
+        let ComposedItem::Shape(outline) = &group.children[2] else {
+            panic!("expected outline layer");
+        };
+        assert!(outline.fill.is_none());
     }
 
     #[test]
