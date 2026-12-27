@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ofdbox_core::model::definition::{PageArea, StArray, StBox, StId, StLoc, StRefId};
+use ofdbox_core::model::definition::{Actions, PageArea, StArray, StBox, StId, StLoc, StRefId};
 use ofdbox_core::model::document::{Document, PageZOrder};
 use ofdbox_core::model::page::{
     Cap, ClipContent, Color, ColorKind, CompositeObject, GraphicObject, GraphicUnit, ImageObject,
@@ -29,8 +29,8 @@ use ofdbox_folio_ir::cff::{parse_bare_cff, wrap_otf};
 use ofdbox_folio_ir::{
     AnnotationElement, Clip, Cluster, Diagnostic, DiagnosticCode, Element, FillRule, FontAsset,
     FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset,
-    ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, NativeFill, Page,
-    PageInfo, Paint, Path, PathElement, PathSegment, PatternFill,
+    ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, Matrix, NativeFill,
+    Page, PageInfo, Paint, Path, PathElement, PathSegment, PatternFill,
     PatternReflect as IrPatternReflect, Point, RadialGradient, RadialShading, Rect, Rgba, Rotation,
     Scene, Size, StrokePaint, StrokeStyle, TemplateId, TemplateLayer,
     TemplateZOrder as IrTemplateZOrder, TextElement, TextItem, TextLayer, TextLine,
@@ -94,7 +94,7 @@ pub fn build_page(
     font_cache: &mut HashMap<String, Option<ResolvedFont>>,
     font_provider: &mut Option<Box<dyn FontProvider>>,
 ) -> Result<Page, OfdError> {
-    let (scene, templates) = build_scene(
+    let (scene, templates, links) = build_scene(
         document,
         page,
         page_index,
@@ -115,11 +115,13 @@ pub fn build_page(
         content: scene,
         text: TextLayer::default(),
         templates,
-        links: Vec::new(),
+        links,
     };
     page.text = build_text_layer(&page.composed_scene());
     Ok(page)
 }
+
+type BuiltScene = (Scene, Vec<Arc<TemplateLayer>>, Vec<LinkArea>);
 
 fn build_scene(
     document: &Loaded<Document>,
@@ -129,7 +131,7 @@ fn build_scene(
     store: &mut ofdbox_folio_ir::ResourceStore,
     font_cache: &mut HashMap<String, Option<ResolvedFont>>,
     font_provider: &mut Option<Box<dyn FontProvider>>,
-) -> Result<(Scene, Vec<Arc<TemplateLayer>>), OfdError> {
+) -> Result<BuiltScene, OfdError> {
     let common = &document.data.common_data;
 
     // Template pages: `CommonData/TemplatePage` is indexed by numeric ID; an in-page `Template`
@@ -193,6 +195,14 @@ fn build_scene(
     );
     let default_color_space = common.default_cs.map(|id| id.to_string());
     let page_id = page.id().map(str::to_owned);
+    let page_indices: HashMap<String, usize> = document
+        .data
+        .pages
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| (page.id.clone(), index))
+        .collect();
     let mut builder = Builder {
         document,
         page_id: page_id.clone(),
@@ -207,6 +217,9 @@ fn build_scene(
         depth: 0,
         composites: HashSet::new(),
         layer_draw_param: None,
+        page_indices: page_indices.clone(),
+        physical,
+        links: Vec::new(),
     };
     if page.data.area.is_none() && common.page_area.physical_box == StBox::default() {
         builder.diagnostic(
@@ -222,6 +235,11 @@ fn build_scene(
     if options.draw_annotations {
         builder.render_annotations(&mut children);
     }
+    builder.push_actions(
+        page.data.actions.as_ref(),
+        Rect::new(0.0, 0.0, physical.width, physical.height),
+    );
+    let links = std::mem::take(&mut builder.links);
     let mut diagnostics = std::mem::take(&mut builder.diagnostics);
     drop(builder);
     if visible.is_none() {
@@ -305,6 +323,7 @@ fn build_scene(
             diagnostics,
         },
         template_layers,
+        links,
     ))
 }
 
@@ -353,6 +372,16 @@ fn build_template_scene(
         depth: 0,
         composites: HashSet::new(),
         layer_draw_param: None,
+        page_indices: document
+            .data
+            .pages
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(index, page)| (page.id.clone(), index))
+            .collect(),
+        physical,
+        links: Vec::new(),
     };
     let mut children = Vec::new();
     let mut visited = HashSet::new();
@@ -746,6 +775,9 @@ struct Builder<'a> {
     depth: usize,
     composites: HashSet<String>,
     layer_draw_param: Option<String>,
+    page_indices: HashMap<String, usize>,
+    physical: Rect,
+    links: Vec<LinkArea>,
 }
 
 fn object_common(object: &GraphicObject) -> Option<&GraphicUnit> {
@@ -890,11 +922,35 @@ impl Builder<'_> {
         }));
         wrapper.children.push(Element::Group(object_group));
         output.push(Element::Group(wrapper));
+        let link_rect = Rect::new(
+            boundary.x - self.physical.x,
+            boundary.y - self.physical.y,
+            boundary.width,
+            boundary.height,
+        );
+        self.push_actions(common.actions.as_ref(), link_rect);
         if let GraphicObject::Image(image) = object
             && let Some(border) = self.build_image_border(image, &boundary)
         {
             output.push(border);
         }
+    }
+
+    fn push_actions(&mut self, actions: Option<&Actions>, rect: Rect) {
+        let Some(actions) = actions else {
+            return;
+        };
+        let page_indices = &self.page_indices;
+        let mut links = Vec::new();
+        for action in &actions.actions {
+            if let Some(mapped) =
+                crate::annotations::map_action(action, &|id| page_indices.get(id).copied())
+                && let Some(target) = mapped.target
+            {
+                links.push(LinkArea { rect, target });
+            }
+        }
+        self.links.extend(links);
     }
 
     fn render_layers(&mut self, content: &PageContent, output: &mut Vec<Element>) {

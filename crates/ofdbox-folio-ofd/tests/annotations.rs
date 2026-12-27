@@ -85,6 +85,87 @@ fn ofd_with_annotation(annotation_page_id: &str) -> Vec<u8> {
     zip.finish().expect("zip finish").into_inner()
 }
 
+fn ofd_with_page_and_object_actions() -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let entries = [
+        (
+            "OFD.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.0" DocType="OFD">
+  <ofd:DocBody>
+    <ofd:DocInfo><ofd:DocID>actions</ofd:DocID><ofd:Creator>test</ofd:Creator></ofd:DocInfo>
+    <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#,
+        ),
+        (
+            "Doc_0/Document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData>
+    <ofd:MaxUnitID>50</ofd:MaxUnitID>
+    <ofd:PageArea><ofd:PhysicalBox>0 0 100 100</ofd:PhysicalBox></ofd:PageArea>
+  </ofd:CommonData>
+  <ofd:Pages><ofd:Page ID="1" BaseLoc="Pages/Page_0/Content.xml"/></ofd:Pages>
+</ofd:Document>"#,
+        ),
+        (
+            "Doc_0/Pages/Page_0/Content.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Area><ofd:PhysicalBox>0 0 100 100</ofd:PhysicalBox></ofd:Area>
+  <ofd:Actions>
+    <ofd:Action Event="Click"><ofd:URI URI="https://page.test"/></ofd:Action>
+  </ofd:Actions>
+  <ofd:Content><ofd:Layer ID="2">
+    <ofd:PathObject ID="10" Boundary="10 20 30 40" Fill="true" Stroke="false">
+      <ofd:AbbreviatedData>M 10 20 L 40 20 L 40 60 L 10 60 C</ofd:AbbreviatedData>
+      <ofd:Actions>
+        <ofd:Action Event="Click"><ofd:URI URI="https://object.test"/></ofd:Action>
+        <ofd:Action Event="DO"><ofd:Goto><ofd:Dest Type="Fit" PageID="1"/></ofd:Goto></ofd:Action>
+      </ofd:Actions>
+    </ofd:PathObject>
+  </ofd:Layer></ofd:Content>
+</ofd:Page>"#,
+        ),
+    ];
+    for (name, content) in entries {
+        zip.start_file(name, options).expect("zip entry");
+        zip.write_all(content.as_bytes()).expect("zip write");
+    }
+    zip.finish().expect("zip finish").into_inner()
+}
+
+#[test]
+fn reads_page_and_object_actions_as_link_areas() {
+    let mut document = OfdDocument::open_bytes(
+        ofd_with_page_and_object_actions(),
+        OfdReadOptions::default(),
+    )
+    .expect("open");
+    let page = document.load_page(0).expect("page");
+    assert!(
+        page.links
+            .iter()
+            .any(|link| link.target == LinkTarget::Uri("https://page.test".to_owned()))
+    );
+    let object = page
+        .links
+        .iter()
+        .find(|link| link.target == LinkTarget::Uri("https://object.test".to_owned()))
+        .expect("object URI action");
+    assert_eq!(object.rect.x, 10.0);
+    assert_eq!(object.rect.y, 20.0);
+    assert_eq!(object.rect.width, 30.0);
+    assert_eq!(object.rect.height, 40.0);
+    assert!(
+        page.links
+            .iter()
+            .any(|link| link.target == LinkTarget::Page(0))
+    );
+}
+
 #[test]
 fn reads_committed_annotation_action_fixture() {
     let bytes = include_bytes!("fixtures/annotation-actions.ofd").to_vec();
