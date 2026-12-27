@@ -58,7 +58,7 @@ document.page(0)?;
 ## Loading Model
 
 - **Metadata first (OFD/PDF)**: opening a native document parses only metadata, the page table, outlines and resource indexes; `DocumentSource::load_page()` parses a single page on demand.
-- **DOCX is eager**: opening DOCX parses `word/document.xml` into Flow IR, runs layout with the supplied `FontProvider`, and wraps the resulting `FixedDocument` in `FixedDocumentSource`; all pages exist right after open. `Document::open_docx_with_page_callback` additionally reports finalized pages during single-pass layout (and after stabilization for multi-pass documents) so callers can render the first page first.
+- **DOCX is eager**: opening DOCX parses `word/document.xml` into Flow IR, runs layout with the supplied `FontProvider`, and wraps the resulting `FixedDocument` in `FixedDocumentSource`; all pages exist right after open. `Document::open_docx_with_page_callback` additionally reports finalized pages during single-pass layout and streams pages during the final pagination pass after multi-pass metadata stabilizes (falling back to reporting after layout if it does not stabilize), so callers can render the first page first.
 - **Layout output is a source**: `Document::from_fixed` and `Document::from_flow` expose the same cache, selection, search and hit-testing APIs for laid-out documents.
 - **Immutable pages**: a `Page` can be cached and shared across threads; OFD/PDF never build all pages at once, while DOCX pages already exist after layout.
 - **Shared resources**: fonts and images belong to the document, not to a page, so loading another page does not reload them.
@@ -71,7 +71,7 @@ document.page(0)?;
 - **Separated resources**: fonts and images are shared by content; images decode into quantized DPI tiers and are cached under the renderer budget; the encoded source is still decoded at full resolution before downscaling.
 - **Prepared geometry**: `PreparedScene` resolves the Fixed IR tree into a backend-neutral command list; all three renderers consume it for paths, text and images and cache the current page's prepared scene across tiles.
 - **Independent text layer**: drawing order is not reading order; the text layer stores line boxes, baselines and character mappings, so selection and search do not re-parse the page.
-- **Eager DOCX layout**: DOCX is parsed into Flow IR and fully laid out when opened; page count and layout cost are paid up front, and the page cache then caches laid-out pages. `Document::open_docx_with_page_callback` reports finalized pages during single-pass layout (and after stabilization for multi-pass documents), allowing first-page-first rendering.
+- **Eager DOCX layout**: DOCX is parsed into Flow IR and fully laid out when opened; page count and layout cost are paid up front, and the page cache then caches laid-out pages. `Document::open_docx_with_page_callback` reports finalized pages during single-pass layout and streams pages during the final pagination pass after multi-pass metadata stabilizes (falling back to reporting after layout if it does not stabilize), allowing first-page-first rendering.
 
 ## Page Snapshot Service
 

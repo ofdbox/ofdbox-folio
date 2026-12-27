@@ -40,6 +40,10 @@ let options = LayoutOptions {
 let fixed = layout_with(&flow, &mut fonts, options)?;
 ```
 
+### `layout_with_page_callback`
+
+`layout_with_page_callback(document, fonts, options, on_page)` reports each page as it is finalized. Single-pass documents call `on_page` during the only pagination pass. Documents that need extra passes first stabilize their page metadata without callbacks, then run one additional pagination pass with the callback so the first finalized page can be rendered before the rest of that pass completes. If metadata does not stabilize within the pass limit, final pages are reported after layout.
+
 ### `LayoutOptions`
 
 | Field | Type | Default | Meaning |

@@ -79,6 +79,49 @@ fn page_callback_reports_finalized_pages_in_order() {
 }
 
 #[test]
+fn page_callback_streams_multipass_pages_without_duplicates() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = doc();
+    for index in 0..80 {
+        flow.push(Block::Paragraph(paragraph(&format!(
+            "Filler line {index}, lorem ipsum dolor sit amet consectetur."
+        ))));
+    }
+    let mut footer = Paragraph::plain("Page ", body_style());
+    footer
+        .runs
+        .push(Inline::Field(Field::new(FieldKind::PageNumber)));
+    footer
+        .runs
+        .push(Inline::Text(TextRun::new(" of ", body_style())));
+    footer
+        .runs
+        .push(Inline::Field(Field::new(FieldKind::TotalPages)));
+    flow.push(Block::Paragraph(footer));
+
+    let mut seen = Vec::new();
+    let fixed =
+        layout_with_page_callback(&flow, &mut fonts, LayoutOptions::default(), &mut |page| {
+            seen.push(page.text.page)
+        })
+        .expect("layout");
+    let total = fixed.pages.len();
+    assert!(total > 1);
+    assert_eq!(seen, (0..total).collect::<Vec<_>>());
+    assert!(
+        fixed
+            .pages
+            .last()
+            .expect("last page")
+            .text
+            .plain_text()
+            .contains(&format!("Page {total} of {total}"))
+    );
+}
+
+#[test]
 fn lays_out_headings_paragraphs_and_text_layer() {
     let Some(mut fonts) = fonts() else {
         return;
