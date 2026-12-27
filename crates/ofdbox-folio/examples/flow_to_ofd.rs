@@ -59,6 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         heading_level: None,
         anchor: None,
         mark: None,
+        numbering: None,
     }));
     flow.push(Block::Paragraph(heading("分页与页码", 16.0)));
     for index in 0..40 {
@@ -74,6 +75,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             heading_level: None,
             anchor: None,
             mark: None,
+            numbering: None,
         }));
     }
     let mut footer = Paragraph::plain("第 ", TextStyle::default());

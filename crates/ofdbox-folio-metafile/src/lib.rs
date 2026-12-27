@@ -662,6 +662,7 @@ impl<'a> Canvas<'a> {
             heading_level: None,
             anchor: None,
             mark: None,
+            numbering: None,
         };
         let mut flow = FlowBox::new(Size::new(width, height), vec![Block::Paragraph(paragraph)]);
         flow.insets = Insets {
@@ -780,6 +781,7 @@ impl<'a> Canvas<'a> {
                 heading_level: None,
                 anchor: None,
                 mark: None,
+                numbering: None,
             }));
         }
         if blocks.is_empty() {

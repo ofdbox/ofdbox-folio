@@ -1,6 +1,8 @@
 //! `numbering.xml`: list numbering and bullets.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use ofdbox_folio_ir::{ListLevel, ListMarkerFormat, ListRestart, NumberingDefinition, Twips};
 
 use crate::xml::{XmlReader, attr, attr_i32, attr_u32, is_element, local_name, skip_element};
 
@@ -58,6 +60,69 @@ pub(crate) struct Level {
 pub(crate) struct Numbering {
     /// `(numId, ilvl)` → definition.
     levels: HashMap<(u32, u8), Level>,
+}
+
+impl Numbering {
+    /// Convert the parsed levels into Flow IR numbering definitions.
+    ///
+    /// Levels are grouped by `numId`, ordered from outermost to innermost, and
+    /// gaps are filled with default levels so writers can emit a contiguous
+    /// `w:lvl` list.
+    pub(crate) fn definitions(&self) -> Vec<NumberingDefinition> {
+        let mut grouped: BTreeMap<u32, BTreeMap<u8, Level>> = BTreeMap::new();
+        for ((num_id, level), definition) in &self.levels {
+            if *num_id == 0 {
+                continue;
+            }
+            grouped
+                .entry(*num_id)
+                .or_default()
+                .insert(*level, definition.clone());
+        }
+        grouped
+            .into_iter()
+            .map(|(id, levels)| {
+                let max_level = levels.keys().copied().max().unwrap_or(0);
+                let mut out = Vec::with_capacity(usize::from(max_level) + 1);
+                for level in 0..=max_level {
+                    out.push(
+                        levels
+                            .get(&level)
+                            .map(|definition| ListLevel {
+                                format: list_format(definition.format),
+                                text: definition.text.clone(),
+                                start: definition.start,
+                                left: definition.left.map(Twips::new),
+                                hanging: definition.hanging.map(Twips::new),
+                                restart: list_restart(definition.restart),
+                            })
+                            .unwrap_or_default(),
+                    );
+                }
+                NumberingDefinition { id, levels: out }
+            })
+            .collect()
+    }
+}
+
+fn list_format(format: MarkerFormat) -> ListMarkerFormat {
+    match format {
+        MarkerFormat::Bullet => ListMarkerFormat::Bullet,
+        MarkerFormat::Decimal => ListMarkerFormat::Decimal,
+        MarkerFormat::LowerLetter => ListMarkerFormat::LowerLetter,
+        MarkerFormat::UpperLetter => ListMarkerFormat::UpperLetter,
+        MarkerFormat::LowerRoman => ListMarkerFormat::LowerRoman,
+        MarkerFormat::UpperRoman => ListMarkerFormat::UpperRoman,
+        MarkerFormat::None => ListMarkerFormat::None,
+    }
+}
+
+fn list_restart(restart: RestartRule) -> ListRestart {
+    match restart {
+        RestartRule::Default => ListRestart::Default,
+        RestartRule::Never => ListRestart::Never,
+        RestartRule::At(level) => ListRestart::At(level),
+    }
 }
 
 /// Numbering counters: the current value of each `(numId, ilvl)`.

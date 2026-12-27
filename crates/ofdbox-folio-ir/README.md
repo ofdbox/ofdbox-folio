@@ -20,7 +20,9 @@ The dependency direction never reverses: `ofdbox-folio-ir` has no format depende
 
 ### Flow IR
 
-`FlowDocument` is the semantic, editable document model: sections, paragraphs and inline runs, headings, tables, images, fields, tables of contents, headers and footers, footnotes and endnotes. It records intent — a heading, a centered paragraph, a page break — rather than positions, and it never carries absolute coordinates.
+`FlowDocument` is the semantic, editable document model: sections, paragraphs and inline runs, headings, native list numbering, tables, images, fields, tables of contents, headers and footers, footnotes and endnotes. It records intent — a heading, a centered paragraph, a list level, a page break — rather than positions, and it never carries absolute coordinates.
+
+Native list numbering is represented by `StyleSheet.numbering` (`NumberingDefinition`/`ListLevel`) and `Paragraph.numbering` (`ParagraphNumbering`); section start and first-page/even-page header switches live on `Section` and `PageSetup`; tables may carry a `style_id`. Readers that flatten list markers into runs record the marker in `ParagraphNumbering.marker` so semantic writers can remove it and emit native numbering instead.
 
 ### Fixed IR
 

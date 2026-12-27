@@ -70,6 +70,8 @@ impl FlowDocument {
 pub struct Section {
     /// Page setup.
     pub setup: PageSetup,
+    /// How this section starts relative to the preceding section.
+    pub start: SectionStart,
     /// Headers.
     pub headers: HeaderFooterSet,
     /// Footers.
@@ -83,11 +85,28 @@ impl Section {
     pub fn new(setup: PageSetup) -> Self {
         Self {
             setup,
+            start: SectionStart::default(),
             headers: HeaderFooterSet::default(),
             footers: HeaderFooterSet::default(),
             blocks: Vec::new(),
         }
     }
+}
+
+/// How a section starts relative to the preceding section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SectionStart {
+    /// On a new page (Word `nextPage`).
+    #[default]
+    NextPage,
+    /// Immediately after the preceding section (Word `continuous`).
+    Continuous,
+    /// On the next even page (`evenPage`).
+    EvenPage,
+    /// On the next odd page (`oddPage`).
+    OddPage,
+    /// In the next column (`nextColumn`).
+    NextColumn,
 }
 
 impl Default for Section {
@@ -113,6 +132,10 @@ pub struct PageSetup {
     pub columns: u16,
     /// Spacing between columns.
     pub column_gap: Twips,
+    /// Whether the first page uses a distinct first-page header/footer (`w:titlePg`).
+    pub title_page: bool,
+    /// Whether odd/even page headers and footers are distinct (`w:evenAndOddHeaders`).
+    pub even_and_odd_headers: bool,
 }
 
 impl PageSetup {
@@ -126,6 +149,8 @@ impl PageSetup {
             footer_distance: Twips(720),
             columns: 1,
             column_gap: Twips::from_mm(8.0),
+            title_page: false,
+            even_and_odd_headers: false,
         }
     }
 }
@@ -281,6 +306,8 @@ pub struct Paragraph {
     /// Character style of the paragraph mark. An empty paragraph still occupies a line, and
     /// that line is the height of the mark, which has no run to take its style from.
     pub mark: Option<TextStyle>,
+    /// Optional native list numbering reference.
+    pub numbering: Option<ParagraphNumbering>,
 }
 
 impl Paragraph {
@@ -292,6 +319,7 @@ impl Paragraph {
             heading_level: None,
             anchor: None,
             mark: None,
+            numbering: None,
         }
     }
 
@@ -303,8 +331,94 @@ impl Paragraph {
             heading_level: None,
             anchor: None,
             mark: None,
+            numbering: None,
         }
     }
+}
+
+/// Marker format of a list numbering level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ListMarkerFormat {
+    /// Decimal numbering (`1, 2, 3`).
+    #[default]
+    Decimal,
+    /// Bullet symbols.
+    Bullet,
+    /// Lowercase letters.
+    LowerLetter,
+    /// Uppercase letters.
+    UpperLetter,
+    /// Lowercase Roman numerals.
+    LowerRoman,
+    /// Uppercase Roman numerals.
+    UpperRoman,
+    /// No visible marker.
+    None,
+}
+
+/// One level of a list numbering definition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListLevel {
+    /// Marker format.
+    pub format: ListMarkerFormat,
+    /// Marker template, such as `%1.` or `•`.
+    pub text: String,
+    /// First number shown at this level.
+    pub start: u32,
+    /// Left indent in twips.
+    pub left: Option<Twips>,
+    /// Hanging indent in twips.
+    pub hanging: Option<Twips>,
+    /// When this level restarts.
+    pub restart: ListRestart,
+}
+
+/// When a list numbering level restarts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListRestart {
+    /// Restart whenever a higher level is used (Word's default).
+    #[default]
+    Default,
+    /// Never restart automatically.
+    Never,
+    /// Restart when the level at or above this zero-based level is used.
+    At(u8),
+}
+
+impl Default for ListLevel {
+    fn default() -> Self {
+        Self {
+            format: ListMarkerFormat::Decimal,
+            text: "%1.".to_owned(),
+            start: 1,
+            left: None,
+            hanging: None,
+            restart: ListRestart::Default,
+        }
+    }
+}
+
+/// A list numbering definition shared by paragraphs with the same `num_id`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumberingDefinition {
+    /// Numbering instance ID (`w:numId`).
+    pub id: u32,
+    /// Levels in ascending order; index 0 is the outermost level.
+    pub levels: Vec<ListLevel>,
+}
+
+/// A paragraph's reference to a native list numbering definition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParagraphNumbering {
+    /// Numbering definition ID (`w:numId`).
+    pub num_id: u32,
+    /// Zero-based level (`w:ilvl`).
+    pub level: u8,
+    /// Marker text a reader may have inserted into the paragraph runs for layout.
+    ///
+    /// When this is present, the DOCX writer removes the matching prefix before
+    /// emitting native numbering, so the marker is not duplicated.
+    pub marker: Option<String>,
 }
 
 /// Paragraph style.
@@ -773,6 +887,8 @@ pub struct Table {
     pub width: TableWidth,
     /// Whether column widths should be derived from cell content.
     pub autofit: bool,
+    /// Optional Word table style ID (`w:tblStyle`).
+    pub style_id: Option<String>,
 }
 
 impl Table {
@@ -788,6 +904,7 @@ impl Table {
             indent: Twips::default(),
             width: TableWidth::Auto,
             autofit: false,
+            style_id: None,
         }
     }
 }
@@ -992,6 +1109,8 @@ pub struct StyleSheet {
     pub paragraph: Vec<NamedStyle<ParaStyle>>,
     /// Named character styles.
     pub character: Vec<NamedStyle<TextStyle>>,
+    /// Native list numbering definitions.
+    pub numbering: Vec<NumberingDefinition>,
 }
 
 /// A named style.

@@ -1326,6 +1326,7 @@ fn parse_paragraph(
         // An empty text paragraph still occupies a line, and its height is the
         // height of the paragraph mark, which takes the paragraph's run defaults.
         mark,
+        numbering: None,
     })
 }
 

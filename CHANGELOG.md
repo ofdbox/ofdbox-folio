@@ -8,6 +8,16 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX semantic writeback**: Flow IR now carries native list numbering
+  (`StyleSheet.numbering`, `Paragraph.numbering`), section start, title-page and
+  even/odd header flags, and table style IDs. The DOCX writer emits
+  `numbering.xml` with levels and restart rules, strips the marker prefixes
+  readers insert for layout, writes section `w:type`, `w:titlePg`, and
+  `settings.xml` (even/odd headers and TOC field update), and writes
+  `w:tblStyle` plus a style entry in `styles.xml`. Readers round-trip these
+  fields. Original named paragraph/character style chains, conditional table
+  style definitions, picture bullets and numbering-level marker run formatting
+  remain flattened or omitted.
 - **PDF-to-FixedDocument import**: `DocumentSource::load_fixed_document`,
   `Document::load_fixed_document` and the hayro/lopdf readers' inherent
   `load_fixed_document` methods load every page and copy metadata, outline,
