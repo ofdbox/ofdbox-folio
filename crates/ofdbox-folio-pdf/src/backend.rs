@@ -1836,6 +1836,7 @@ impl Writer {
                 "gradient has no color stops".to_owned(),
             ));
         }
+        let kind = PdfColorKind::common(stops.iter().map(|stop| stop.color));
         let mut domain = String::new();
         let mut extend = format!("[{extend_start} {extend_end}]");
         let mut parameter_range = None;
@@ -1851,34 +1852,33 @@ impl Writer {
             parameter_range = Some((low, high));
             extend = "[false false]".to_owned();
             domain = "/Domain [0 1]".to_owned();
-            let mut channel_functions = Vec::with_capacity(3);
-            for channel in 0..3 {
+            let mut channel_functions = Vec::with_capacity(kind.len());
+            for channel in 0..kind.len() {
                 let code = radial_channel_code(
                     stops,
                     gradient.extend,
                     shading.color_frequency,
                     low,
                     high,
+                    kind,
                     channel,
                 );
                 let dictionary = "/FunctionType 4 /Domain [0 1] /Range [0 1]";
                 channel_functions.push(self.writer.stream(dictionary, code.as_bytes()));
             }
-            format!(
-                "[{} 0 R {} 0 R {} 0 R]",
-                channel_functions[0], channel_functions[1], channel_functions[2]
-            )
+            let functions = channel_functions
+                .iter()
+                .map(|id| format!("{id} 0 R"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("[{functions}]")
         } else {
             let mut functions = Vec::new();
             for pair in stops.windows(2) {
                 let body = format!(
-                    "<< /FunctionType 2 /Domain [0 1] /C0 [{} {} {}] /C1 [{} {} {}] /N 1 >>",
-                    rgb_number(pair[0].color.r),
-                    rgb_number(pair[0].color.g),
-                    rgb_number(pair[0].color.b),
-                    rgb_number(pair[1].color.r),
-                    rgb_number(pair[1].color.g),
-                    rgb_number(pair[1].color.b)
+                    "<< /FunctionType 2 /Domain [0 1] /C0 [{}] /C1 [{}] /N 1 >>",
+                    kind.values(pair[0].color),
+                    kind.values(pair[1].color)
                 );
                 functions.push(self.writer.add(body.into_bytes()));
             }
@@ -1930,7 +1930,8 @@ impl Writer {
         let name_index = self.writer.objects.len() + 1;
         let object = self.writer.add(
             format!(
-                "<< /ShadingType {shading_type} /ColorSpace /DeviceRGB /Coords {coords} /Function {function} {domain} /Extend {extend} >>"
+                "<< /ShadingType {shading_type} /ColorSpace {} /Coords {coords} /Function {function} {domain} /Extend {extend} >>",
+                kind.space()
             )
             .into_bytes(),
         );
@@ -3456,20 +3457,31 @@ fn push_mesh_vertex(data: &mut Vec<u8>, point: &MeshPoint, bounds: Rect) {
 
 fn build_mesh_shading(mesh: &MeshFill) -> Option<(String, Vec<u8>)> {
     let (triangles, bounds) = mesh_shading_geometry(mesh)?;
+    let kind = PdfColorKind::common(mesh.points.iter().map(|point| point.color));
     let mut data = Vec::new();
     for triangle in &triangles {
         for index in triangle {
             let point = mesh.points.get(*index)?;
             push_mesh_vertex(&mut data, point, bounds);
-            data.extend_from_slice(&[point.color.r, point.color.g, point.color.b]);
+            for channel in 0..kind.len() {
+                let value = (kind.component(point.color, channel) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                data.push(value);
+            }
         }
     }
-    let dict = format!(
-        "/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 32 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [{} {} {} {} 0 1 0 1 0 1] /Filter /FlateDecode",
+    let decode = format!(
+        "{} {} {} {} {}",
         number(bounds.x),
         number(bounds.right()),
         number(bounds.y),
         number(bounds.bottom()),
+        kind.decode()
+    );
+    let dict = format!(
+        "/ShadingType 4 /ColorSpace {} /BitsPerCoordinate 32 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [{decode}] /Filter /FlateDecode",
+        kind.space()
     );
     Some((dict, data))
 }
@@ -4620,12 +4632,38 @@ fn write_annotation(
         body.push_str(&format!(" /AS {}", pdf_name(state)));
     }
     if let Some(color) = info.color {
-        body.push_str(&format!(
-            " /C [{} {} {}]",
-            rgb_number(color.r),
-            rgb_number(color.g),
-            rgb_number(color.b)
-        ));
+        body.push_str(" /C [");
+        match color.color_source() {
+            Some(ColorSource::Gray(value)) => {
+                body.push_str(&number(f64::from(value)));
+            }
+            Some(ColorSource::Rgb(values)) => {
+                body.push_str(&format!(
+                    "{} {} {}",
+                    number(f64::from(values[0])),
+                    number(f64::from(values[1])),
+                    number(f64::from(values[2]))
+                ));
+            }
+            Some(ColorSource::Cmyk(values)) => {
+                body.push_str(&format!(
+                    "{} {} {} {}",
+                    number(f64::from(values[0])),
+                    number(f64::from(values[1])),
+                    number(f64::from(values[2])),
+                    number(f64::from(values[3]))
+                ));
+            }
+            None => {
+                body.push_str(&format!(
+                    "{} {} {}",
+                    rgb_number(color.r),
+                    rgb_number(color.g),
+                    rgb_number(color.b)
+                ));
+            }
+        }
+        body.push(']');
     }
     if let Some(opacity) = info.opacity.filter(|value| value.is_finite()) {
         body.push_str(&format!(
@@ -5088,6 +5126,7 @@ fn radial_channel_code(
     frequency: f64,
     low: f64,
     high: f64,
+    kind: PdfColorKind,
     channel_index: usize,
 ) -> String {
     let frequency = if frequency.is_finite() && frequency > 0.0 {
@@ -5113,24 +5152,22 @@ fn radial_channel_code(
             ));
         }
     }
-    append_radial_channel_code(&mut code, stops, channel_index);
+    append_radial_channel_code(&mut code, stops, kind, channel_index);
     code.push('}');
     code
 }
 
-fn append_radial_channel_code(code: &mut String, stops: &[GradientStop], channel_index: usize) {
+fn append_radial_channel_code(
+    code: &mut String,
+    stops: &[GradientStop],
+    kind: PdfColorKind,
+    channel_index: usize,
+) {
     let Some(first) = stops.first() else {
         code.push_str("pop 0");
         return;
     };
-    let value = |color: Rgba| -> f64 {
-        let channel = match channel_index {
-            0 => color.r,
-            1 => color.g,
-            _ => color.b,
-        };
-        f64::from(channel) / 255.0
-    };
+    let value = |color: Rgba| -> f64 { kind.component(color, channel_index) };
     code.push_str(&format!(
         "dup {} le {{ pop {} }} {{ ",
         number(first.offset),
@@ -5221,4 +5258,84 @@ fn trim_number(mut text: String) -> String {
 
 fn rgb_number(value: u8) -> String {
     number(f64::from(value) / 255.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdfColorKind {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+impl PdfColorKind {
+    fn common(colors: impl IntoIterator<Item = Rgba>) -> Self {
+        let mut count = 0usize;
+        let mut all_gray = true;
+        let mut all_cmyk = true;
+        for color in colors {
+            count += 1;
+            all_gray &= matches!(color.color_source(), Some(ColorSource::Gray(_)));
+            all_cmyk &= matches!(color.color_source(), Some(ColorSource::Cmyk(_)));
+        }
+        if count > 0 && all_gray {
+            Self::Gray
+        } else if count > 0 && all_cmyk {
+            Self::Cmyk
+        } else {
+            Self::Rgb
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::Rgb => 3,
+            Self::Cmyk => 4,
+        }
+    }
+
+    fn space(self) -> &'static str {
+        match self {
+            Self::Gray => "/DeviceGray",
+            Self::Rgb => "/DeviceRGB",
+            Self::Cmyk => "/DeviceCMYK",
+        }
+    }
+
+    fn decode(self) -> String {
+        std::iter::repeat_n("0 1", self.len())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn component(self, color: Rgba, channel: usize) -> f64 {
+        match self {
+            Self::Gray => match color.color_source() {
+                Some(ColorSource::Gray(value)) => f64::from(value),
+                _ => f64::from(color.r) / 255.0,
+            },
+            Self::Rgb => match color.color_source() {
+                Some(ColorSource::Rgb(values)) => f64::from(values[channel.min(2)]),
+                _ => {
+                    let channel = match channel {
+                        0 => color.r,
+                        1 => color.g,
+                        _ => color.b,
+                    };
+                    f64::from(channel) / 255.0
+                }
+            },
+            Self::Cmyk => match color.color_source() {
+                Some(ColorSource::Cmyk(values)) => f64::from(values[channel.min(3)]),
+                _ => 0.0,
+            },
+        }
+    }
+
+    fn values(self, color: Rgba) -> String {
+        (0..self.len())
+            .map(|channel| number(self.component(color, channel)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }

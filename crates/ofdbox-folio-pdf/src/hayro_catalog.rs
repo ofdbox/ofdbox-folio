@@ -12,7 +12,7 @@ use hayro_syntax::object::{
 };
 use ofdbox_folio_ir::{
     AcroFormInfo, AnnotationAction, AnnotationActionValue, AnnotationInfo, AttachmentId,
-    AttachmentInfo, DateTime, Destination, DssVriInfo, FieldMdpInfo, FormFieldInfo,
+    AttachmentInfo, ColorSource, DateTime, Destination, DssVriInfo, FieldMdpInfo, FormFieldInfo,
     FormFieldWidgetInfo, LinkTarget, OptionalContentConfigurationInfo, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue, OutlineItem,
     OutputIntentInfo, Point, Rect, Rgba, SignatureInfo,
@@ -1334,17 +1334,36 @@ fn annotation_color(array: &Array<'_>) -> Option<Rgba> {
         .filter_map(|object| number_of_object(&object))
         .collect();
     let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let source = |values: &[f64]| match values.len() {
+        1 => Some(ColorSource::Gray(values[0] as f32)),
+        3 => Some(ColorSource::Rgb([
+            values[0] as f32,
+            values[1] as f32,
+            values[2] as f32,
+        ])),
+        4 => Some(ColorSource::Cmyk([
+            values[0] as f32,
+            values[1] as f32,
+            values[2] as f32,
+            values[3] as f32,
+        ])),
+        _ => None,
+    };
+    let attach = |color: Rgba| match source(&values) {
+        Some(source) => color.with_source(source),
+        None => color,
+    };
     match values.len() {
         1 => {
             let gray = channel(values[0]);
-            Some(Rgba::new(gray, gray, gray, 255))
+            Some(attach(Rgba::new(gray, gray, gray, 255)))
         }
-        3 => Some(Rgba::new(
+        3 => Some(attach(Rgba::new(
             channel(values[0]),
             channel(values[1]),
             channel(values[2]),
             255,
-        )),
+        ))),
         4 => {
             let (c, m, y, k) = (
                 u32::from(channel(values[0])),
@@ -1352,12 +1371,12 @@ fn annotation_color(array: &Array<'_>) -> Option<Rgba> {
                 u32::from(channel(values[2])),
                 u32::from(channel(values[3])),
             );
-            Some(Rgba::new(
+            Some(attach(Rgba::new(
                 ((255 - c) * (255 - k) / 255) as u8,
                 ((255 - m) * (255 - k) / 255) as u8,
                 ((255 - y) * (255 - k) / 255) as u8,
                 255,
-            ))
+            )))
         }
         _ => None,
     }

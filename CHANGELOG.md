@@ -111,10 +111,15 @@ All notable changes to this workspace are recorded here. The format follows
   metadata and `SignedValue` bytes; the OFD writer re-emits the signature index,
   description XML and payloads. Rewriting invalidates cryptographic signatures and seal
   files are not copied.
+- **Paint color sources**: device gray/RGB/CMYK sources now round-trip for PDF
+  gradient stops (including repeating radial Type 4 channel functions), mesh
+  vertices and annotation colors. Reader/writer choose matching component counts
+  for shading functions, mesh streams and annotation `/C` arrays; ICC/spot and
+  image color spaces still normalize to sRGB.
 - **Device color sources**: `Rgba` can retain an original DeviceGray, DeviceRGB
   or DeviceCMYK source. The PDF reader attaches it to solid path/text paints and
-  the PDF writer emits `g`/`rg`/`k` operators again; per-paint ICC/spot and
-  gradient/mesh/annotation color spaces still normalize to sRGB.
+  the PDF writer emits `g`/`rg`/`k` operators again; ICC/spot and image color
+  spaces still normalize to sRGB.
 - **PDF output intents**: `DocumentInfo.output_intents` and
   `FixedDocument.output_intents` preserve `/OutputIntents` dictionaries and
   destination ICC profiles, with a `DocumentSource::import_output_intents`
