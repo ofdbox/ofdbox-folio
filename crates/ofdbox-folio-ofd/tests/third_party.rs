@@ -1,6 +1,6 @@
 //! Regression coverage for third-party OFD documents checked into `tests/fixtures`.
 
-use ofdbox_folio_ir::{DocumentSource, FixedDocument, LinkTarget};
+use ofdbox_folio_ir::{AnnotationActionValue, DocumentSource, FixedDocument, LinkTarget};
 use ofdbox_folio_ofd::{OfdDocument, OfdReadOptions, OfdWriteOptions, write_fixed};
 
 const TEMPLATE: &[u8] = include_bytes!("fixtures/third-party-template.ofd");
@@ -63,12 +63,9 @@ fn reads_third_party_annotation_actions() {
             "unexpected action target: {:?}",
             action.target
         );
-        assert!(
-            annotation
-                .parameters
-                .iter()
-                .any(|(key, value)| { key == "Author" && value == "root" })
-        );
+        assert!(annotation.parameters.iter().any(|(key, value)| {
+            key == "Author" && *value == AnnotationActionValue::Text("root".to_owned())
+        }));
     }
     let page = reader.load_page(0).expect("load page");
     assert!((page.content.size.width - 210.0).abs() < 0.01);

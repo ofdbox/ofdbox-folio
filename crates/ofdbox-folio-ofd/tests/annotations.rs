@@ -2,7 +2,9 @@
 
 use std::io::{Cursor, Write};
 
-use ofdbox_folio_ir::{AnnotationAction, DocumentSource, Element, LinkTarget, Matrix};
+use ofdbox_folio_ir::{
+    AnnotationAction, AnnotationActionValue, DocumentSource, Element, LinkTarget, Matrix,
+};
 use ofdbox_folio_ofd::{OfdDocument, OfdReadOptions};
 
 fn ofd_with_annotation(annotation_page_id: &str) -> Vec<u8> {
@@ -111,7 +113,10 @@ fn reads_committed_annotation_action_fixture() {
     );
     assert_eq!(
         info.annotations[0].parameters,
-        vec![("Author".to_owned(), "root".to_owned())]
+        vec![(
+            "Author".to_owned(),
+            AnnotationActionValue::Text("root".to_owned())
+        )]
     );
     let page = document.load_page(0).expect("load page");
     let annotations = page
@@ -213,7 +218,10 @@ fn reads_annotation_elements_with_appearance() {
     assert_eq!(annotations[0].info.actions.len(), 2);
     assert_eq!(
         annotations[0].parameters,
-        vec![("Author".to_owned(), "root".to_owned())]
+        vec![(
+            "Author".to_owned(),
+            AnnotationActionValue::Text("root".to_owned())
+        )]
     );
     assert_eq!(annotations[0].appearance.children.len(), 1);
     assert_eq!(annotations[0].appearance.transform, Matrix::IDENTITY);

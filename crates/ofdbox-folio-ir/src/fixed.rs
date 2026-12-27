@@ -18,8 +18,9 @@ use crate::meta::{Metadata, Report};
 use crate::paint::{BlendMode, FillRule, Paint, Rgba, Shadow, StrokePaint};
 use crate::path::Path;
 use crate::source::{
-    AcroFormInfo, AnnotationInfo, DocumentInfo, FormFieldInfo, OptionalContentConfigurationInfo,
-    OptionalContentGroupInfo, OptionalContentProperties, OutputIntentInfo, SignatureInfo,
+    AcroFormInfo, AnnotationActionValue, AnnotationInfo, DocumentInfo, FormFieldInfo,
+    OptionalContentConfigurationInfo, OptionalContentGroupInfo, OptionalContentProperties,
+    OutputIntentInfo, SignatureInfo,
 };
 use crate::text::{GlyphRun, TextLayer};
 
@@ -480,8 +481,8 @@ pub struct AnnotationElement {
     pub info: AnnotationInfo,
     /// Appearance drawing, in annotation-local coordinates.
     pub appearance: Group,
-    /// Format-neutral annotation parameters, in document order.
-    pub parameters: Vec<(String, String)>,
+    /// Format-neutral annotation parameters, sorted by key.
+    pub parameters: Vec<(String, AnnotationActionValue)>,
 }
 
 /// Content associated with optional content groups.
@@ -675,7 +676,7 @@ fn element_bytes(element: &Element) -> usize {
                 + annotation
                     .parameters
                     .iter()
-                    .map(|(name, value)| name.len() + value.len())
+                    .map(|(name, value)| name.len() + annotation_value_bytes(value))
                     .sum::<usize>()
         }
         Element::OptionalContent(optional) => {
@@ -683,6 +684,20 @@ fn element_bytes(element: &Element) -> usize {
                 + optional.groups.iter().map(String::len).sum::<usize>()
                 + optional.children.iter().map(element_bytes).sum::<usize>()
         }
+    }
+}
+
+fn annotation_value_bytes(value: &AnnotationActionValue) -> usize {
+    match value {
+        AnnotationActionValue::Text(text)
+        | AnnotationActionValue::Name(text)
+        | AnnotationActionValue::Number(text) => text.len(),
+        AnnotationActionValue::Boolean(_) | AnnotationActionValue::Null => 1,
+        AnnotationActionValue::Array(values) => values.iter().map(annotation_value_bytes).sum(),
+        AnnotationActionValue::Dictionary(entries) => entries
+            .iter()
+            .map(|(key, value)| key.len() + annotation_value_bytes(value))
+            .sum(),
     }
 }
 

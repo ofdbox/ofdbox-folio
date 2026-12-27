@@ -55,10 +55,10 @@ use ofdbox_core::model_xml;
 use ofdbox_core::store::{CreateOptions, ObjectContext, OfdFile, Storage, Stored};
 
 use ofdbox_folio_ir::{
-    AnnotationAction, AnnotationElement, DateTime, Destination, Element, FillRule, FixedDocument,
-    FontAsset, Glyph, GradientExtend, Group, ImageAsset, ImageElement, ImageFormat, LineCap,
-    LineJoin, LinkTarget, Matrix, NativeFill, OutlineItem, Page, Paint, Path, PathElement,
-    PathSegment, Point, Rect, Rgba, SignatureInfo, StrokeStyle, TemplateLayer,
+    AnnotationAction, AnnotationActionValue, AnnotationElement, DateTime, Destination, Element,
+    FillRule, FixedDocument, FontAsset, Glyph, GradientExtend, Group, ImageAsset, ImageElement,
+    ImageFormat, LineCap, LineJoin, LinkTarget, Matrix, NativeFill, OutlineItem, Page, Paint, Path,
+    PathElement, PathSegment, Point, Rect, Rgba, SignatureInfo, StrokeStyle, TemplateLayer,
     TemplateZOrder as IrTemplateZOrder, TextElement, extract_truetype_face, subset_truetype,
 };
 
@@ -776,9 +776,11 @@ fn build_annotation(
         parameters: annotation
             .parameters
             .iter()
-            .map(|(name, value)| Parameter {
-                name: name.clone(),
-                value: value.clone(),
+            .filter_map(|(name, value)| {
+                annotation_parameter_text(value).map(|value| Parameter {
+                    name: name.clone(),
+                    value,
+                })
             })
             .collect(),
     });
@@ -880,6 +882,18 @@ fn ofd_actions(actions: &[AnnotationAction], page_ids: &[u32]) -> Option<Actions
         });
     }
     (!mapped.is_empty()).then_some(Actions { actions: mapped })
+}
+
+fn annotation_parameter_text(value: &AnnotationActionValue) -> Option<String> {
+    match value {
+        AnnotationActionValue::Text(text)
+        | AnnotationActionValue::Name(text)
+        | AnnotationActionValue::Number(text) => Some(text.clone()),
+        AnnotationActionValue::Boolean(value) => Some(value.to_string()),
+        AnnotationActionValue::Null
+        | AnnotationActionValue::Array(_)
+        | AnnotationActionValue::Dictionary(_) => None,
+    }
 }
 
 fn annotation_type(subtype: &str) -> AnnotationType {
@@ -2042,12 +2056,13 @@ mod tests {
     use ofdbox_core::model::res::Res;
     use ofdbox_core::model_xml;
     use ofdbox_folio_ir::{
-        AnnotationAction, AnnotationElement, AnnotationInfo, Clip, Cluster, DateTime, Destination,
-        DocumentSource, Element, FillRule, FixedDocument, FontAsset, Glyph, GlyphRun,
-        GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LinearGradient,
-        LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill, OptionalContentElement, OutlineItem,
-        Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point, Rect, Rgba,
-        Rotation, Scene, Shadow, Size, TemplateId, TemplateLayer, TemplateZOrder, TextElement,
+        AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Clip, Cluster,
+        DateTime, Destination, DocumentSource, Element, FillRule, FixedDocument, FontAsset, Glyph,
+        GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
+        LinearGradient, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
+        OptionalContentElement, OutlineItem, Page, PageInfo, Paint, Path, PathElement, PatternFill,
+        PatternReflect, Point, Rect, Rgba, Rotation, Scene, Shadow, Size, TemplateId,
+        TemplateLayer, TemplateZOrder, TextElement,
     };
     use std::io::{Cursor, Read};
     use std::sync::Arc;
@@ -2902,7 +2917,10 @@ mod tests {
                     ..AnnotationInfo::default()
                 },
                 appearance,
-                parameters: vec![("Author".to_owned(), "root".to_owned())],
+                parameters: vec![(
+                    "Author".to_owned(),
+                    AnnotationActionValue::Text("root".to_owned()),
+                )],
             }));
 
         let mut document = FixedDocument::default();
@@ -2945,11 +2963,9 @@ mod tests {
                 utc_offset_minutes: 0,
             })
         );
-        assert!(
-            info.parameters
-                .iter()
-                .any(|(name, value)| name == "Author" && value == "root")
-        );
+        assert!(info.parameters.iter().any(|(name, value)| {
+            name == "Author" && *value == AnnotationActionValue::Text("root".to_owned())
+        }));
         assert_eq!(
             info.actions,
             vec![
@@ -2985,7 +3001,10 @@ mod tests {
         assert_eq!(annotation.info.actions.len(), 2);
         assert_eq!(
             annotation.parameters,
-            vec![("Author".to_owned(), "root".to_owned())]
+            vec![(
+                "Author".to_owned(),
+                AnnotationActionValue::Text("root".to_owned())
+            )]
         );
         assert_eq!(annotation.appearance.children.len(), 1);
     }

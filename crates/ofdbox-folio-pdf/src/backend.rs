@@ -411,7 +411,7 @@ impl Writer {
         }
         let mut native_annotations = Vec::new();
         for element in &scene.root.children {
-            collect_native_annotations(element, Point::new(0.0, 0.0), &mut native_annotations);
+            collect_native_annotations(element, Matrix::IDENTITY, &mut native_annotations);
         }
         if !self.form_fields.is_empty() {
             native_annotations.retain(|(_, annotation, _)| {
@@ -929,23 +929,35 @@ impl Writer {
         let resources = resources.join(" ");
 
         let mut page_annotations = Vec::with_capacity(native_annotations.len());
-        for (_, annotation, offset) in &native_annotations {
+        for (_, annotation, transform) in &native_annotations {
             let has_appearance =
                 annotation.info.has_appearance || !annotation.appearance.children.is_empty();
             let mut element = (*annotation).clone();
-            element.info.rect.x += offset.x;
-            element.info.rect.y += offset.y;
+            let local_rect = Rect::new(
+                0.0,
+                0.0,
+                annotation.info.rect.width,
+                annotation.info.rect.height,
+            );
+            let transformed = transform.transform_rect(local_rect);
+            if !(transformed.x.is_finite()
+                && transformed.y.is_finite()
+                && transformed.width.is_finite()
+                && transformed.height.is_finite()
+                && transformed.width > 0.0
+                && transformed.height > 0.0)
+            {
+                continue;
+            }
+            element.info.rect = transformed;
             let appearance = if has_appearance {
-                let width = element.info.rect.width * MM_TO_PT;
-                let height = element.info.rect.height * MM_TO_PT;
+                let width = transformed.width * MM_TO_PT;
+                let height = transformed.height * MM_TO_PT;
                 let mut builder = ContentBuilder::new(&content_resources);
+                let local = Matrix::translate(-transformed.x, -transformed.y).then(*transform);
+                let matrix = local.then(Matrix::new(MM_TO_PT, 0.0, 0.0, -MM_TO_PT, 0.0, height));
                 builder.raw("q\n");
-                builder.raw(&format!(
-                    "{} 0 0 -{} 0 {} cm\n",
-                    number(MM_TO_PT),
-                    number(MM_TO_PT),
-                    number(height)
-                ));
+                builder.matrix(matrix);
                 builder.group(&element.appearance, 1.0);
                 builder.raw("Q\n");
                 let content = builder.into_bytes();
@@ -5023,45 +5035,46 @@ fn annotation_key(annotation: &AnnotationElement) -> usize {
 
 /// Collects annotations that can become native PDF annotations.
 ///
-/// Annotations nested under translation-only, draw-transparent groups are moved to
-/// page coordinates and kept native; annotations under any scaling, rotation,
-/// clipping, opacity, blend, mask or other effect stay flattened into page content.
+/// Annotations nested under unclipped, draw-transparent affine groups are moved
+/// to page coordinates and kept native; annotations under clipping, opacity,
+/// blend, mask or other effect groups stay flattened into page content.
 fn collect_native_annotations<'a>(
     element: &'a Element,
-    offset: Point,
-    output: &mut Vec<(usize, &'a AnnotationElement, Point)>,
+    transform: Matrix,
+    output: &mut Vec<(usize, &'a AnnotationElement, Matrix)>,
 ) {
     match element {
         Element::Annotation(annotation) if native_annotation(annotation) => {
             let rect = annotation.info.rect;
-            let translated = Rect::new(
-                rect.x + offset.x,
-                rect.y + offset.y,
-                rect.width,
-                rect.height,
-            );
-            if translated.is_finite() {
-                output.push((annotation_key(annotation), annotation, offset));
+            let placed = Matrix::translate(rect.x, rect.y).then(transform);
+            let local = Rect::new(0.0, 0.0, rect.width, rect.height);
+            let transformed = placed.transform_rect(local);
+            if transformed.is_finite() && transformed.width > 0.0 && transformed.height > 0.0 {
+                output.push((annotation_key(annotation), annotation, placed));
             }
         }
-        Element::Group(group) if annotation_group_translation(group) => {
-            let offset = Point::new(offset.x + group.transform.e, offset.y + group.transform.f);
+        Element::Group(group) if annotation_group_transform(group) => {
+            let transform = group.transform.then(transform);
             for child in &group.children {
-                collect_native_annotations(child, offset, output);
+                collect_native_annotations(child, transform, output);
             }
         }
         _ => {}
     }
 }
 
-fn annotation_group_translation(group: &Group) -> bool {
+fn annotation_group_transform(group: &Group) -> bool {
     let transform = group.transform;
-    (transform.a - 1.0).abs() <= 1.0e-9
-        && transform.b.abs() <= 1.0e-9
-        && transform.c.abs() <= 1.0e-9
-        && (transform.d - 1.0).abs() <= 1.0e-9
-        && transform.e.is_finite()
-        && transform.f.is_finite()
+    [
+        transform.a,
+        transform.b,
+        transform.c,
+        transform.d,
+        transform.e,
+        transform.f,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
         && group.clip.is_none()
         && (group.opacity - 1.0).abs() <= 1.0e-6
         && group.blend == BlendMode::Normal
@@ -5206,7 +5219,11 @@ fn write_annotation(
         if name.is_empty() || known_annotation_key(name) {
             continue;
         }
-        body.push_str(&format!(" {} {}", pdf_name(name), pdf_text_string(value)));
+        body.push_str(&format!(
+            " {} {}",
+            pdf_name(name),
+            annotation_action_value_string(value)
+        ));
     }
     let mut main_action = None;
     let mut additional_actions = String::new();

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::asset::AttachmentId;
 use crate::fixed::{FixedDocument, OutlineItem, Page, PageInfo};
-use crate::flow::LinkTarget;
+use crate::flow::{Attachment, LinkTarget};
 use crate::geometry::Rect;
 use crate::meta::{AttachmentInfo, DateTime, Metadata};
 use crate::paint::Rgba;
@@ -172,8 +172,8 @@ pub struct AnnotationInfo {
     /// otherwise the PDF `/AA` key or OFD action event string. Targets are
     /// mapped to [`LinkTarget`] when the source uses a URI or page destination.
     pub actions: Vec<AnnotationAction>,
-    /// Format-specific annotation parameters, in document order.
-    pub parameters: Vec<(String, String)>,
+    /// Format-specific annotation parameters, sorted by key.
+    pub parameters: Vec<(String, AnnotationActionValue)>,
 }
 
 /// A PDF value preserved from an annotation action dictionary.
@@ -587,6 +587,41 @@ pub trait DocumentSource {
     /// Copies this source's signature metadata into `document`.
     fn import_signatures(&self, document: &mut FixedDocument) {
         document.import_signatures(self.info());
+    }
+
+    /// Loads the complete document into a [`FixedDocument`].
+    ///
+    /// Copies all document-level metadata this source exposes, loads every page and
+    /// reads the bytes of every attachment. Page content itself is loaded on demand by
+    /// [`load_page`](Self::load_page); this helper is intended for conversions that
+    /// need the whole document in memory.
+    fn load_fixed_document(&mut self) -> Result<FixedDocument, PageError> {
+        let info = self.info().clone();
+        let mut document = FixedDocument {
+            metadata: info.metadata.clone(),
+            pages: Vec::with_capacity(info.page_count),
+            outline: info.outline.clone(),
+            attachments: Vec::with_capacity(info.attachments.len()),
+            form_fields: info.form_fields.clone(),
+            acroform: info.acroform.clone(),
+            signatures: info.signatures.clone(),
+            optional_content_groups: info.optional_content_groups.clone(),
+            optional_content_configurations: info.optional_content_configurations.clone(),
+            optional_content_properties: info.optional_content_properties.clone(),
+            output_intents: info.output_intents.clone(),
+            ..FixedDocument::default()
+        };
+        for index in 0..info.page_count {
+            document.pages.push(self.load_page(index)?);
+        }
+        for attachment in info.attachments {
+            let bytes = self.load_attachment(attachment.id)?;
+            document.attachments.push(Attachment {
+                info: attachment,
+                bytes,
+            });
+        }
+        Ok(document)
     }
 }
 

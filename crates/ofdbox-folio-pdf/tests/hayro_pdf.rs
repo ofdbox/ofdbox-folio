@@ -1715,6 +1715,23 @@ fn reads_uri_link_annotations() {
 }
 
 #[test]
+fn loads_fixed_document_from_pdf_source() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/hidden-ocg.pdf"
+    ))
+    .to_vec();
+    let mut reader = HayroPdfDocument::open_bytes(bytes).expect("open fixture");
+    let fixed = reader.load_fixed_document().expect("fixed document");
+    assert_eq!(fixed.pages.len(), 1);
+    assert_eq!(
+        fixed.pages[0].info.media_box,
+        reader.page_info(0).expect("page info").media_box
+    );
+    assert!(!fixed.optional_content_groups.is_empty());
+}
+
+#[test]
 fn reads_committed_hidden_ocg_fixture() {
     let bytes = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
