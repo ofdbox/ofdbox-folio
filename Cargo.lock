@@ -1660,6 +1660,7 @@ dependencies = [
 name = "ofdbox-folio-pptx"
 version = "0.5.0"
 dependencies = [
+ "kurbo",
  "ofdbox-folio-ir",
  "ofdbox-folio-layout",
  "ofdbox-folio-metafile",

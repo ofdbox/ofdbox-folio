@@ -8,6 +8,15 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PPTX writeback**: `PptxWriteOptions`, `write_fixed`, `write_fixed_path` and
+  `write_fixed_with_report` write Fixed IR pages as slides. Paths become
+  DrawingML custom geometry, text becomes editable text boxes, images are
+  embedded as media, and solid or approximated gradient fills, strokes, alpha
+  and transforms are carried across. A default slide master, layout, theme and
+  deterministic ZIP timestamps make the output reproducible. Group clips,
+  masks, blend modes, isolation, knockout, shadows, image masks/colour effects,
+  annotations, page links, outline items and attachments are flattened or
+  omitted and reported as downgrade diagnostics.
 - **PDF image color spaces**: `ImageAsset::color_space` retains the original
   image colour space and `RawImage`/`ImageAsset::raw` retains decoded samples
   for generic images without masks or effects; the PDF writer emits device,
