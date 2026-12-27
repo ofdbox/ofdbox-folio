@@ -10,7 +10,7 @@ use ofdbox_folio_ir::{
     ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, Metadata, NamedStyle, PageSetup,
     ParaStyle, Paragraph, Size, TextRun, TextStyle, Twips,
 };
-use ofdbox_folio_layout::{LayoutOptions, layout, layout_with};
+use ofdbox_folio_layout::{LayoutOptions, layout, layout_with, layout_with_page_callback};
 
 /// Provider that always returns the same font bytes.
 struct SystemFonts {
@@ -50,6 +50,32 @@ fn paragraph(text: &str) -> Paragraph {
 
 fn doc() -> FlowDocument {
     FlowDocument::new(Metadata::default())
+}
+
+#[test]
+fn page_callback_reports_finalized_pages_in_order() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = doc();
+    for index in 0..2 {
+        flow.push(Block::Paragraph(paragraph(
+            "The quick brown fox jumps over the lazy dog. \
+             Pack my box with five dozen liquor jugs.",
+        )));
+        if index == 0 {
+            flow.push(Block::PageBreak);
+        }
+    }
+    let mut seen = Vec::new();
+    let fixed =
+        layout_with_page_callback(&flow, &mut fonts, LayoutOptions::default(), &mut |page| {
+            seen.push(page.text.page)
+        })
+        .expect("layout");
+    assert!(fixed.pages.len() > 1);
+    assert_eq!(seen.len(), fixed.pages.len());
+    assert_eq!(seen, (0..fixed.pages.len()).collect::<Vec<_>>());
 }
 
 #[test]
