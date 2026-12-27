@@ -16,13 +16,18 @@ Status terms:
 | --- | --- | --- | --- | --- |
 | OFD | Fixed IR, lazy pages | CPU, tiny-skia, wgpu | Fixed IR → OFD | `ofdbox-folio-ofd` unit and integration tests, `ofdbox-folio-render` tests |
 | PDF | Fixed IR, lazy pages | CPU, tiny-skia, wgpu | Fixed IR → PDF; existing-PDF AcroForm fill with `lopdf-pdf` | `ofdbox-folio-pdf/tests/hayro_pdf.rs`, `pdf.rs`, renderer tests |
-| PPTX | Composed IR → Fixed IR, eager | CPU, tiny-skia, wgpu | None yet | `ofdbox-folio-pptx/tests/pptx.rs`, `ofdbox-folio/tests/pptx.rs` |
+| PPTX | Composed IR → Fixed IR, eager | CPU, tiny-skia, wgpu | Fixed IR → PPTX (paths, text boxes and images; unsupported group/image state flattened or omitted with downgrade diagnostics) | `ofdbox-folio-pptx/tests/pptx.rs`, `writer.rs`, `ofdbox-folio/tests/pptx.rs` |
 | DOCX | Flow IR → layout → Fixed IR, eager | CPU, tiny-skia, wgpu | Flow IR → DOCX | `ofdbox-folio-docx/tests/docx.rs`, `writer.rs`, layout tests |
 | Markdown | Flow IR → layout → Fixed IR | CPU, tiny-skia, wgpu | None | layout and facade tests |
 
-OFD and PDF are the fixed-layout readers and also the only fixed-layout writers. PPTX reading resolves
+OFD and PDF are the fixed-layout readers; OFD, PDF and PPTX have fixed-layout writers. PPTX reading resolves
 layouts, masters, and themes into slide content; DOCX reading produces Flow IR and pages are laid out
-once when opened.
+once when opened. The PPTX writer consumes Fixed IR pages: paths become DrawingML custom geometry,
+text becomes editable text boxes, and images are embedded as media. Group clips, masks, blend modes,
+isolation, knockout, tiling/native fills, shadows, image masks/colour effects, annotations, page
+links, the outline and attachments are flattened or omitted and reported as downgrade diagnostics;
+paints are written as sRGB without ICC/spot/CMYK preservation, gradients are approximated, and every
+slide uses the first page's dimensions.
 
 ## IR capability usage
 
@@ -56,6 +61,7 @@ prioritized format/IR items to the current code.
 | P3: PDF residuals and DOCX layout fidelity | PDF residuals are tracked in the PDF adapter notes; DOCX layout remains approximate |
 | P4: AcroForm and signatures | Existing-PDF AcroForm filling, Fixed IR AcroForm field/widget creation with simple generated text/choice/button appearances, RSA/ECDSA P-256 CMS verification, and new OFD signatures through `sign_package`/`write_signed_fixed` with a `SignedValueProducer` are present; PDF/Fixed IR signing, broader signature algorithms, external revocation and full CAdES/RFC 3161 coverage are open |
 | P5: colour management | Reader-side colour conversion exists for PDF; document-level output intent metadata and destination ICC profiles round-trip, and device gray/RGB/CMYK paint sources round-trip through Rgba/PDF writeback for solid paints, gradient stops, mesh vertices and annotation colors, and solid path/text paints also retain ICCBased profiles and Separation/DeviceN colour spaces with sampled tint transforms; pass-through non-CMYK JPEG images retain ICCBased, Separation and DeviceN source color spaces, and decoded images without masks or effects retain device, ICCBased, Separation/DeviceN, Indexed, Lab, CalGray and CalRGB colour spaces through raw sample writeback; images with masks or effects, JBIG2/JPEG 2000 images, 16-bit grayscale JPEGs, CMYK JPEG writeback and ICC/spot colours in gradients, meshes and annotations still normalize to RGB |
+| P6: PPTX writeback | Fixed IR pages are written as slides: paths become DrawingML custom geometry, text becomes editable text boxes, images are embedded as PNG/JPEG/GIF/BMP/TIFF media, transforms and paint alpha are preserved, and solid paints plus approximated linear/radial gradients are written. Group clips, masks, blend modes, isolation, knockout, tiling/native fills and shadows, image masks/colour effects, annotations, page links, the outline and attachments are flattened or omitted and reported as downgrade diagnostics; even-odd path fills become nonzero, text layout is reflowed by PowerPoint, sRGB is the only paint space, and all slides use the first page's dimensions |
 
 ## Fixtures and roundtrip tests
 
@@ -78,7 +84,9 @@ alpha composition, and native fallback behavior. Annotation coverage adds nested
 fallback for varying vertex alpha.
 
 Synthetic in-repo fixtures cover OFD template layers, OFD annotation actions, signed OFD metadata,
-hidden OCG content and alpha soft-masked PDFs. Third-party fixtures add an OFD template package,
+hidden OCG content and alpha soft-masked PDFs, plus Fixed-IR-to-PPTX writer roundtrips through the
+PPTX reader (paths, text, images, multiple slides, deterministic output and downgrade reports).
+Third-party fixtures add an OFD template package,
 an OFD package with real annotation actions, a signed OFD package and a two-page soft-masked PDF;
 the OFD template and signed fixtures also run read/write/read checks.
 

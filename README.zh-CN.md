@@ -8,7 +8,8 @@ OFDBox Folio 是以“页”为中心的多格式文档引擎：读取 OFD、PDF
 
 - 用同一个 Reader 打开 OFD/PDF/DOCX/PPTX：OFD/PDF 按需加载页面，DOCX 读入 Flow IR 后立即排版，PPTX 组版成幻灯片（解析版式、母版与主题）后立即排版。
 - 将 Markdown 导入 Flow IR（标题、强调、链接、列表、代码块、表格与图片），并走同一套排版与 OFD/PDF 写出。
-- 用一套创建 API 构建 Flow IR：可直接写 DOCX，也可排版后写 OFD/PDF/位图。
+- 用一套创建 API 构建 Flow IR：可直接写 DOCX，也可排版后从 Fixed IR 写 OFD/PDF/PPTX/位图。
+- 支持把 Fixed IR 页面写回 PPTX：路径写为 DrawingML 自定义几何，文本写为可编辑文本框，图片作为媒体嵌入；不支持的组/图片状态以诊断降级。
 - 以 Fixed IR 作为统一读取模型：按需加载、文本选择/搜索、页面缓存、增量渲染。
 - 排版产出的 `FixedDocument` 可以包回 Reader（`FixedDocumentSource`），复用缓存、选择与搜索。
 - 相同输入、相同字体字节、相同引擎版本，输出确定。
@@ -25,12 +26,13 @@ DOCX 读取 ──┘        │
                      ▼
                 Fixed IR ──────┬──► 位图渲染
                      ▲         ├──► OFD 写出
-                     │         └──► PDF 写出
+                     │         ├──► PDF 写出
+                     │         └──► PPTX 写出
                      │
 OFD / PDF 读取 ──────┘
 ```
 
-Flow IR 是语义化、可编辑的流式模型（twip，无绝对坐标）；Fixed IR 是不可变、可缓存的页面模型（毫米，原点左上、y 向下）。排版是唯一向下路径；OFD/PDF 读取绕过排版，DOCX 写出直接消费 Flow IR。
+Flow IR 是语义化、可编辑的流式模型（twip，无绝对坐标）；Fixed IR 是不可变、可缓存的页面模型（毫米，原点左上、y 向下）。排版是唯一向下路径；OFD/PDF 读取绕过排版，DOCX 写出直接消费 Flow IR，OFD/PDF/PPTX 写出消费 Fixed IR。
 
 ## 架构
 
@@ -39,6 +41,7 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 ├─ ofdbox-folio-ofd        OFD 读写              → ofdbox-core
 ├─ ofdbox-folio-pdf        PDF 读写              → hayro-syntax（lopdf 可选）
 ├─ ofdbox-folio-docx       DOCX 读写             → zip + quick-xml
+├─ ofdbox-folio-pptx       PPTX 读写             → zip + quick-xml
 ├─ ofdbox-folio-markdown   Markdown → Flow IR
 ├─ ofdbox-folio-layout     Flow → Fixed，单向排版
 ├─ ofdbox-folio-render     Fixed → 位图，CPU/GPU 渲染与缓存
@@ -113,7 +116,7 @@ cargo run -p ofdbox-folio --example docx_to_ofd -- input.docx output.ofd
 - GPU 后端覆盖实色填充、路径和文字的实色/渐变描边、路径和文字填充的线性/径向渐变、裁剪、atlas 文字和 RGBA 图片；混合模式回退到 CPU 绘制。
 - OFD 的 Pattern/Mesh 填充尚未写出；PDF 的平铺 Pattern 和 JPEG2000 尚未读取。
 - DOCX 在打开时立即排版，页数与排版耗时都在打开阶段支付；页面缓存缓存的是排版后的页面，而不是延迟解析。PPTX 同理，组版后立即排版。
-- PPTX 读取是对 PowerPoint 的近似：已实现集合之外的预设几何退化为外接矩形；除内置的 Medium Style 2 - Accent 1 外的表格样式以普通网格代替；图表支持柱状/条形、折线、散点和饼图（三维变体按平面绘制，圆环按饼图绘制，平滑曲线和虚线/点线分别按直线/实线绘制），气泡图、雷达图、面积图、股价图、曲面图和复合饼图只记诊断不绘制；SmartArt 使用其存储的绘图；OLE 对象使用预览图；WMF/EMF 图片通过原生 EMF+ 与纯 Rust 的 legacy GDI 回退绘制，并会把 EMF+ 缺口和回退记录计数写入诊断（EMF+ `DrawImage` / `DrawImagePoints` 绘制的压缩位图和内嵌 EMF 图元文件图片（位图源矩形按目标四边形裁剪）、EMF+ Replace/Intersect/Union/XOR/Exclude/Complement 裁剪路径与矩形（Union/XOR/Complement 按析取项各绘制一次并裁剪，重叠项可能重复叠加半透明颜色；同时应用 `OffsetClip`、页面缩放/单位与平移/缩放/旋转世界变换）、EMF+ 矩形、路径及布尔 Region 节点树填充（布尔区域按裁剪组合绘制，重叠项可能重复叠加半透明颜色）、饼形/扇形填充与弧线描边、闭合/开放基数样条曲线与 Bezier 曲线（含相对坐标点数组）、矩形、多边形、椭圆和路径填充上的全部 53 种 EMF+ hatch 样式、无 GetDC 回退且不带 brush 变换或设备空间标志的位图 Texture 画刷的 Tile/TileFlipX/TileFlipY/TileFlipXY 平铺，带布局对齐的 `DrawString` 文本框支持换行/NoWrap、版式矩形裁剪与对齐，已原生支持；EMF+ 画笔端点、连接、斜接限制、虚线样式、偏移和自定义虚线数组已应用；legacy GDI `ExtTextOutW` 在存在 Dx 字符步进数组时按精确字符步进绘制，并支持 `ETO_OPAQUE` 背景矩形与 `ETO_CLIPPED` 文本裁剪范围；`EMR_SMALLTEXTOUT` 支持 UTF-16 或 8-bit 小字符字符串以及可选 bounds；`EMR_POLYTEXTOUTA/W` 的 EmrText 数组复用同一文本输出逻辑；legacy `IntersectClipRect`、`ExcludeClipRect`、`OffsetClipRgn` 会在 save/restore 之间维护 DC 裁剪状态；`SelectClipPath` 支持 AND/DIFF/COPY，以及无现有裁剪时的 XOR（无现有裁剪时 OR 为 no-op；对已有裁剪做并集/XOR 会记为 skipped）；`ExtSelectClipRgn` 支持矩形区域数据的 COPY/AND/DIFF，以及无现有裁剪时的 OR/XOR；带变换或 Clamp 的 Texture 画刷、字符串截断、tracking、边距、RTL/竖排文字与高级字符串格式、复杂 hatch 图案仍有近似）；内阴影、发光、倒影、柔化边缘采用组合层近似（填充形状的发光使用零偏移模糊阴影、倒影使用四段裁剪渐隐、内阴影在偏移硬边新月之外增加四层裁剪内描边以近似模糊）；已知 Pattern 预设用裁剪后的平铺矢量几何绘制（密度/彩纸等图案有简化，未知预设或标记数超过上限时回退为混合纯色），文字倒影用四段镜像渐隐绘制，文字内阴影和柔边仍未绘制；音频/视频、动画、切换、备注和批注忽略。主题色（按 PowerPoint 自己的变换算法：tint/shade 在线性光下向白/黑混合，亮度与饱和度变换在 HSL 中计算）与主题字体、版式/母版的占位符定位与 `p:txStyles` 级联、主题背景填充（`p:bgRef`，其路径渐变遵循 PowerPoint 的平方距离色带）与图片背景均已解析；文字样式级联会逐级逐字段套用版式与母版占位符以及形状自身的 `a:lstStyle` 覆盖。字间距（`a:rPr@spc`）会参与排版；项目符号保留自身的字体、颜色与字号；图片的颜色效果（`a:duotone`、`a:lum`、`a:grayscl`、`a:biLevel`）会绘制；形状、图片与文字 run 的 `a:outerShdw` 外阴影由 CPU 渲染器绘制，wgpu 后端通过回退到 CPU 绘制（tiny-skia 后端暂不绘制）。真实样例可用 `scripts/pptx-compare.ps1` 与 PowerPoint 逐页对比。
+- PPTX 写回把每个 Fixed IR 页面写成一个幻灯片：路径、文本与图片分别写为自定义几何、可编辑文本框和嵌入媒体；组裁剪/遮罩/混合模式/隔离/挖空/阴影、图片遮罩/颜色效果、注解、页面链接、大纲和附件会被展平或省略并写入降级诊断；填充与描边以 sRGB 写出，渐变近似，所有页面使用第一页尺寸。PPTX 读取是对 PowerPoint 的近似：已实现集合之外的预设几何退化为外接矩形；除内置的 Medium Style 2 - Accent 1 外的表格样式以普通网格代替；图表支持柱状/条形、折线、散点和饼图（三维变体按平面绘制，圆环按饼图绘制，平滑曲线和虚线/点线分别按直线/实线绘制），气泡图、雷达图、面积图、股价图、曲面图和复合饼图只记诊断不绘制；SmartArt 使用其存储的绘图；OLE 对象使用预览图；WMF/EMF 图片通过原生 EMF+ 与纯 Rust 的 legacy GDI 回退绘制，并会把 EMF+ 缺口和回退记录计数写入诊断（EMF+ `DrawImage` / `DrawImagePoints` 绘制的压缩位图和内嵌 EMF 图元文件图片（位图源矩形按目标四边形裁剪）、EMF+ Replace/Intersect/Union/XOR/Exclude/Complement 裁剪路径与矩形（Union/XOR/Complement 按析取项各绘制一次并裁剪，重叠项可能重复叠加半透明颜色；同时应用 `OffsetClip`、页面缩放/单位与平移/缩放/旋转世界变换）、EMF+ 矩形、路径及布尔 Region 节点树填充（布尔区域按裁剪组合绘制，重叠项可能重复叠加半透明颜色）、饼形/扇形填充与弧线描边、闭合/开放基数样条曲线与 Bezier 曲线（含相对坐标点数组）、矩形、多边形、椭圆和路径填充上的全部 53 种 EMF+ hatch 样式、无 GetDC 回退且不带 brush 变换或设备空间标志的位图 Texture 画刷的 Tile/TileFlipX/TileFlipY/TileFlipXY 平铺，带布局对齐的 `DrawString` 文本框支持换行/NoWrap、版式矩形裁剪与对齐，已原生支持；EMF+ 画笔端点、连接、斜接限制、虚线样式、偏移和自定义虚线数组已应用；legacy GDI `ExtTextOutW` 在存在 Dx 字符步进数组时按精确字符步进绘制，并支持 `ETO_OPAQUE` 背景矩形与 `ETO_CLIPPED` 文本裁剪范围；`EMR_SMALLTEXTOUT` 支持 UTF-16 或 8-bit 小字符字符串以及可选 bounds；`EMR_POLYTEXTOUTA/W` 的 EmrText 数组复用同一文本输出逻辑；legacy `IntersectClipRect`、`ExcludeClipRect`、`OffsetClipRgn` 会在 save/restore 之间维护 DC 裁剪状态；`SelectClipPath` 支持 AND/DIFF/COPY，以及无现有裁剪时的 XOR（无现有裁剪时 OR 为 no-op；对已有裁剪做并集/XOR 会记为 skipped）；`ExtSelectClipRgn` 支持矩形区域数据的 COPY/AND/DIFF，以及无现有裁剪时的 OR/XOR；带变换或 Clamp 的 Texture 画刷、字符串截断、tracking、边距、RTL/竖排文字与高级字符串格式、复杂 hatch 图案仍有近似）；内阴影、发光、倒影、柔化边缘采用组合层近似（填充形状的发光使用零偏移模糊阴影、倒影使用四段裁剪渐隐、内阴影在偏移硬边新月之外增加四层裁剪内描边以近似模糊）；已知 Pattern 预设用裁剪后的平铺矢量几何绘制（密度/彩纸等图案有简化，未知预设或标记数超过上限时回退为混合纯色），文字倒影用四段镜像渐隐绘制，文字内阴影和柔边仍未绘制；音频/视频、动画、切换、备注和批注忽略。主题色（按 PowerPoint 自己的变换算法：tint/shade 在线性光下向白/黑混合，亮度与饱和度变换在 HSL 中计算）与主题字体、版式/母版的占位符定位与 `p:txStyles` 级联、主题背景填充（`p:bgRef`，其路径渐变遵循 PowerPoint 的平方距离色带）与图片背景均已解析；文字样式级联会逐级逐字段套用版式与母版占位符以及形状自身的 `a:lstStyle` 覆盖。字间距（`a:rPr@spc`）会参与排版；项目符号保留自身的字体、颜色与字号；图片的颜色效果（`a:duotone`、`a:lum`、`a:grayscl`、`a:biLevel`）会绘制；形状、图片与文字 run 的 `a:outerShdw` 外阴影由 CPU 渲染器绘制，wgpu 后端通过回退到 CPU 绘制（tiny-skia 后端暂不绘制）。真实样例可用 `scripts/pptx-compare.ps1` 与 PowerPoint 逐页对比。
 - DOCX 排版只是近似 Word（不保证逐行一致）；表格、页眉页脚的保真度仍在打磨。
 
 EMF/EMF+ 正确性优先的剩余工作计划见 [docs/emf-fidelity-plan.md](docs/emf-fidelity-plan.md)。

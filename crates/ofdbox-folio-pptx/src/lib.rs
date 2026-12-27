@@ -2,7 +2,9 @@
 //!
 //! Reads a `.pptx` package into [`ofdbox_folio_ir::ComposedDocument`]: one
 //! composed page per slide, sized in millimetres, ready for
-//! `ofdbox_folio_layout::layout_composed`.
+//! `ofdbox_folio_layout::layout_composed`. It also writes [`ofdbox_folio_ir::FixedDocument`]
+//! pages as a PPTX package with [`write_fixed`], mapping paths to DrawingML custom
+//! geometry, text to text boxes and images to embedded media.
 //!
 //! This slice reads the package, the presentation part (slide size and order),
 //! the theme (colour scheme, font scheme and the master's colour map), the slide
@@ -42,6 +44,7 @@ mod table;
 mod template;
 mod text;
 mod theme;
+mod writer;
 mod xml;
 
 use std::path::Path;
@@ -49,6 +52,7 @@ use std::path::Path;
 use ofdbox_folio_ir::ComposedDocument;
 
 pub use presentation::{emu_to_mm, mm_to_emu};
+pub use writer::{PptxWriteOptions, write_fixed, write_fixed_path, write_fixed_with_report};
 
 /// PPTX read options.
 #[derive(Clone, Debug)]

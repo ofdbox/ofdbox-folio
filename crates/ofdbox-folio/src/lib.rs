@@ -73,7 +73,7 @@ pub use ofdbox_folio_pdf as pdf;
 #[cfg(feature = "docx")]
 pub use ofdbox_folio_docx as docx;
 
-/// Read adapter between PPTX and Composed IR.
+/// Read/write adapter between PPTX and Fixed/Composed IR.
 #[cfg(feature = "pptx")]
 pub use ofdbox_folio_pptx as pptx;
 

@@ -14,6 +14,7 @@ categories = ["text-processing"]
 [dependencies]
 ofdbox-folio-ir.workspace = true
 ofdbox-folio-metafile.workspace = true
+kurbo.workspace = true
 quick-xml.workspace = true
 zip.workspace = true
 thiserror.workspace = true
