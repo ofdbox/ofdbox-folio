@@ -1047,6 +1047,16 @@ impl Document {
         self.source.clear_caches();
     }
 
+    /// Loads every page and all document-level metadata into a standalone `FixedDocument`.
+    ///
+    /// This convenience wraps [`DocumentSource::load_fixed_document`] for callers that
+    /// need the whole document in memory. It preserves the source metadata, outline,
+    /// attachments, form metadata, signatures, optional-content state, output intents,
+    /// annotation metadata and the fonts and images referenced by loaded pages.
+    pub fn load_fixed_document(&mut self) -> Result<FixedDocument, Error> {
+        Ok(self.source.load_fixed_document()?)
+    }
+
     /// Font names declared by the document.
     pub fn font_names(&mut self) -> Result<Vec<String>, Error> {
         Ok(self.source.font_names()?)
@@ -1438,6 +1448,10 @@ mod tests {
         let page = reader.page(0).expect("page");
         assert!((page.display_size().width - 100.0).abs() < 0.01);
         assert!((page.display_size().height - 80.0).abs() < 0.01);
+        let fixed = reader.load_fixed_document().expect("fixed document");
+        assert_eq!(fixed.pages.len(), 1);
+        assert!((fixed.pages[0].content.size.width - 100.0).abs() < 0.01);
+        assert!((fixed.pages[0].content.size.height - 80.0).abs() < 0.01);
     }
 
     #[test]

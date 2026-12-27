@@ -12,6 +12,7 @@ OFDBox Folio 是以“页”为中心的多格式文档引擎：读取 OFD、PDF
 - 支持把 Fixed IR 页面写回 PPTX：路径写为 DrawingML 自定义几何，文本写为可编辑文本框，图片作为媒体嵌入；不支持的组/图片状态以诊断降级。
 - 以 Fixed IR 作为统一读取模型：按需加载、文本选择/搜索、页面缓存、增量渲染。
 - 排版产出的 `FixedDocument` 可以包回 Reader（`FixedDocumentSource`），复用缓存、选择与搜索。
+- 可用 `Document::load_fixed_document` / `DocumentSource::load_fixed_document` 把完整文档读入单个 `FixedDocument`，保留页面、元数据、附件、表单、签名、可选内容、输出意图、注解元数据和引用资源。
 - 相同输入、相同字体字节、相同引擎版本，输出确定。
 - CPU 渲染器 + 可选 GPU 后端；GPU 后端按构建时 `gpu27` / `gpu30` 特性二选一（wgpu 27 或 30）。
 - OFD/PDF 写出支持字体子集化。

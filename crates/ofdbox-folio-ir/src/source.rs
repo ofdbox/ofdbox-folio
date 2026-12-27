@@ -596,7 +596,9 @@ pub trait DocumentSource {
     /// Copies all document-level metadata this source exposes, loads every page and
     /// reads the bytes of every attachment. Page content itself is loaded on demand by
     /// [`load_page`](Self::load_page); this helper is intended for conversions that
-    /// need the whole document in memory.
+    /// need the whole document in memory. The returned document's shared font/image
+    /// store is populated from the loaded pages and templates, and page templates are
+    /// copied into the document-level template list.
     fn load_fixed_document(&mut self) -> Result<FixedDocument, PageError> {
         let info = self.info().clone();
         let mut document = FixedDocument {
@@ -611,6 +613,7 @@ pub trait DocumentSource {
             optional_content_configurations: info.optional_content_configurations.clone(),
             optional_content_properties: info.optional_content_properties.clone(),
             output_intents: info.output_intents.clone(),
+            annotations: info.annotations.clone(),
             ..FixedDocument::default()
         };
         for index in 0..info.page_count {
@@ -623,6 +626,8 @@ pub trait DocumentSource {
                 bytes,
             });
         }
+        document.collect_page_resources();
+        document.collect_page_templates();
         Ok(document)
     }
 }
@@ -639,7 +644,9 @@ pub struct FixedDocumentSource {
 
 impl FixedDocumentSource {
     /// Wrap a laid-out document and record its source format.
-    pub fn new(document: FixedDocument, format: SourceFormat) -> Self {
+    pub fn new(mut document: FixedDocument, format: SourceFormat) -> Self {
+        document.collect_page_resources();
+        document.collect_page_templates();
         let info = DocumentInfo {
             format,
             metadata: document.metadata.clone(),
@@ -655,7 +662,7 @@ impl FixedDocumentSource {
             optional_content_groups: document.optional_content_groups.clone(),
             optional_content_configurations: document.optional_content_configurations.clone(),
             optional_content_properties: document.optional_content_properties.clone(),
-            annotations: Vec::new(),
+            annotations: document.annotations.clone(),
             acroform: document.acroform.clone(),
             output_intents: document.output_intents.clone(),
         };
@@ -772,6 +779,21 @@ mod tests {
             target.optional_content_properties,
             source.info().optional_content_properties
         );
+    }
+
+    #[test]
+    fn fixed_source_preserves_annotation_metadata_through_conversion() {
+        let mut document = crate::fixed::FixedDocument::default();
+        document.annotations.push(crate::source::AnnotationInfo {
+            subtype: "Square".to_owned(),
+            contents: Some("converted".to_owned()),
+            ..crate::source::AnnotationInfo::default()
+        });
+        let mut source = FixedDocumentSource::new(document, SourceFormat::Pdf);
+        assert_eq!(source.info().annotations.len(), 1);
+        assert_eq!(source.info().annotations[0].subtype, "Square");
+        let converted = source.load_fixed_document().expect("fixed document");
+        assert_eq!(converted.annotations, source.info().annotations);
     }
 
     #[test]

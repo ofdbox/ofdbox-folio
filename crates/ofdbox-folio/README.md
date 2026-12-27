@@ -37,7 +37,7 @@ cargo run -p ofdbox-folio --example ofd_search -- input.ofd query
 
 Every format adapter implements `DocumentSource`, and `Document` drives any source through one page cache:
 
-- **`Document`** — `open_path` / `open_bytes` to open, then `info`, `metadata`, `page_count`, `outline`, `attachments`, `page_info`, `page`, `page_text`, `text_position`, `prefetch`, `prefetch_around`, `cache_stats` and `clear_cache`.
+- **`Document`** — `open_path` / `open_bytes` to open, then `info`, `metadata`, `page_count`, `outline`, `attachments`, `page_info`, `page`, `page_text`, `text_position`, `prefetch`, `prefetch_around`, `cache_stats`, `clear_cache`, `font_names` and `load_fixed_document`.
 - **`DocumentSource`** — the contract every format implements: `info`, `page_info`, `load_page`, `load_attachment`, plus optional `font_names` and `clear_caches`. `FixedDocumentSource` adapts a laid-out `FixedDocument` to the same contract.
 - **Laid-out documents are sources** — `Document::from_fixed` wraps a `FixedDocument` directly; `Document::from_flow` lays out a `FlowDocument` first (requires the `layout` feature). Both take `ReaderOptions` and reuse the cache, selection, search and hit-testing APIs.
 - **Cache** — one `CacheOptions` per document, set through `OpenOptions::cache` or `ReaderOptions::cache`; see [Reader Cache](#reader-cache).

@@ -20,13 +20,13 @@ use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
     AssetId, AttachmentId, BlendMode, CcittImage, Clip, Cluster, ColorSource, ColorSourceSpace,
     DateTime, Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource, DssCertificateInfo,
-    Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend,
-    GradientStop, Group, ImageAsset, ImageColorSpace as IrImageColorSpace, ImageElement,
-    ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill,
-    MeshPoint, Metadata, NativeFill, OptionalContentElement, Page as FixedPage, PageError,
-    PageInfo, Paint, Path, PathElement, Point, RadialGradient, RawImage, Rect, Rgba, Rotation,
-    SampledTint, Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode, SourceFormat,
-    StrokePaint, StrokeStyle, TextElement, TilingElement,
+    Element, FillRule, FixedDocument, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun,
+    GradientExtend, GradientStop, Group, ImageAsset, ImageColorSpace as IrImageColorSpace,
+    ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea, LinkTarget, Matrix,
+    MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentElement, Page as FixedPage,
+    PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, RawImage, Rect, Rgba,
+    Rotation, SampledTint, Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode,
+    SourceFormat, StrokePaint, StrokeStyle, TextElement, TilingElement,
 };
 
 use ttf_parser::Face;
@@ -315,6 +315,15 @@ impl HayroPdfDocument {
         let mut document = Self::from_pdf_with_password(Arc::new(bytes), password)?;
         document.font_provider = font_provider;
         Ok(document)
+    }
+
+    /// Loads every page and all document-level metadata into a standalone [`FixedDocument`].
+    ///
+    /// The conversion keeps the page tree, metadata, outline, attachments, form
+    /// metadata, signatures, optional-content state, output intents, annotations and
+    /// the fonts and images referenced by the loaded pages.
+    pub fn load_fixed_document(&mut self) -> Result<FixedDocument, PageError> {
+        <Self as DocumentSource>::load_fixed_document(self)
     }
 
     /// Opens a PDF by memory-mapping the file.

@@ -558,6 +558,68 @@ impl ResourceStore {
         id
     }
 
+    /// Add an existing shared font asset, preserving an assigned ID.
+    ///
+    /// Page elements carry `Arc<FontAsset>` handles whose IDs must stay stable for
+    /// later resource lookups and writeback. An unassigned asset is copied into the
+    /// store with a newly allocated ID.
+    pub fn include_font(&mut self, font: &Arc<FontAsset>) -> AssetId {
+        if let Some(existing) = self.fonts.iter().find(|existing| existing.id == font.id()) {
+            return existing.id;
+        }
+        let id = font.id();
+        if id != AssetId::UNASSIGNED {
+            self.next_id = self.next_id.max(id.get());
+            self.fonts.push(Arc::clone(font));
+            return id;
+        }
+        let id = self.allocate();
+        let mut copy = FontAsset::new(Arc::clone(&font.data), font.face_index);
+        copy.id = id;
+        copy.font_name = font.font_name.clone();
+        copy.family = font.family.clone();
+        copy.postscript_name = font.postscript_name.clone();
+        self.fonts.push(Arc::new(copy));
+        id
+    }
+
+    /// Add an existing shared image asset, preserving an assigned ID.
+    ///
+    /// The same stable-ID rule as [`Self::include_font`] applies. An unassigned
+    /// image is copied with a newly allocated ID, including its mask, colour
+    /// effects and raw sample metadata.
+    pub fn include_image(&mut self, image: &Arc<ImageAsset>) -> AssetId {
+        if let Some(existing) = self
+            .images
+            .iter()
+            .find(|existing| existing.id == image.id())
+        {
+            return existing.id;
+        }
+        let id = image.id();
+        if id != AssetId::UNASSIGNED {
+            self.next_id = self.next_id.max(id.get());
+            self.images.push(Arc::clone(image));
+            return id;
+        }
+        let id = self.allocate();
+        let mut copy = ImageAsset::new(
+            image.format,
+            Arc::clone(&image.encoded),
+            image.pixel_width,
+            image.pixel_height,
+        );
+        copy.id = id;
+        copy.dpi = image.dpi;
+        copy.mask = image.mask.clone();
+        copy.effects = image.effects.clone();
+        copy.ccitt = image.ccitt.clone();
+        copy.color_space = image.color_space.clone();
+        copy.raw = image.raw.clone();
+        self.images.push(Arc::new(copy));
+        id
+    }
+
     /// Look up a font by ID.
     pub fn font(&self, id: AssetId) -> Option<&Arc<FontAsset>> {
         self.fonts.iter().find(|font| font.id == id)
@@ -885,6 +947,32 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(store.image_count(), 1);
         assert_eq!(store.image(first).map(|image| image.pixel_width), Some(10));
+    }
+
+    #[test]
+    fn including_shared_assets_preserves_ids() {
+        let mut store = ResourceStore::new();
+        let font = Arc::new(
+            FontAsset::new(Arc::from(&b"font"[..]), 0)
+                .with_family("Shared")
+                .with_id(AssetId::new(7)),
+        );
+        let image = Arc::new(
+            ImageAsset::new(ImageFormat::Png, Arc::from(&b"png"[..]), 10, 20)
+                .with_id(AssetId::new(9)),
+        );
+        assert_eq!(store.include_font(&font), AssetId::new(7));
+        assert_eq!(store.include_font(&font), AssetId::new(7));
+        assert_eq!(store.include_image(&image), AssetId::new(9));
+        assert_eq!(store.include_image(&image), AssetId::new(9));
+        assert_eq!(store.font_count(), 1);
+        assert_eq!(store.image_count(), 1);
+        assert_eq!(
+            store
+                .font(AssetId::new(7))
+                .and_then(|font| font.family.as_deref()),
+            Some("Shared")
+        );
     }
 
     #[test]
