@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PPTX effect approximations**: filled-shape glows now use a zero-offset
+  group shadow with a blur derived from the glow radius, and reflections are
+  split into four clipped vertical bands with decreasing opacity instead of one
+  flat-opacity mirrored copy.
 - **OFD seal-file copy**: `SignatureInfo::seal` retains referenced OFD seal file
   bytes, and the writer re-emits them as `Sign_{n}/Seal.esl` while updating the
   signature's `Seal/BaseLoc`; seal files without readable bytes keep the
