@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **OFD signing**: `sign_package`, `sign_package_with_report` and
+  `write_signed_fixed` add new OFD signatures through a `SignedValueProducer`
+  (the SM2 producer is re-exported), using the core package signer for reference
+  digests, `Signature.xml`/`Signatures.xml` and stamp appearances.
 - **OFD page and object actions**: URI and Go-to actions on OFD pages and
   graphic units are mapped to `Page.links` link areas (using the page box or the
   object boundary), so PDF export can expose them as link annotations. Other
