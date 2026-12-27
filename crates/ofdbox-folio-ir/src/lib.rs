@@ -42,8 +42,9 @@ pub use fixed::{
 pub use flow::{
     Align, Attachment, Block, Border, BorderStyle, Cell, CellBorders, Column, ColumnWidth, Field,
     FieldKind, FloatingObject, FlowDocument, FontFamily, HeaderFooter, HeaderFooterSet, ImageBlock,
-    Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, NamedStyle, Note, NoteKind,
-    NoteRef, PageSetup, ParaStyle, Paragraph, PositionFrom, Row, RowHeightRule, Section,
+    Inline, InlineImage, LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat, ListRestart,
+    Margins, NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, PageSetup, ParaStyle,
+    Paragraph, ParagraphNumbering, PositionFrom, Row, RowHeightRule, Section, SectionStart,
     StyleSheet, TabAlign, TabLeader, TabStop, Table, TableBorders, TableWidth, TextOutline,
     TextRun, TextStyle, TocBlock, TocStyle, VMerge, VerticalAlign, WrapMode,
 };

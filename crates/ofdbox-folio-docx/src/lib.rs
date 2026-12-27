@@ -12,8 +12,11 @@
 //!   then **flattened** into direct formatting in the Flow IR. This also makes an
 //!   "explicitly written back default" take effect; the IR named style chain is kept
 //!   only for documents constructed in code.
-//! - List numbering comes from `numbering.xml` and is written out as a marker on the
-//!   paragraph's first text run, together with a hanging indent.
+//! - List numbering comes from `numbering.xml`; readers also insert the rendered
+//!   marker into the paragraph's first text run for layout, and the writer removes
+//!   that prefix when it can emit native numbering from the Flow IR definitions.
+//! - Section start, title-page and even/odd header switches and table style IDs are
+//!   carried through Flow IR and written back as WordprocessingML properties.
 //! - Floating images downgraded to inline images and merged cells treated as ordinary
 //!   cells both leave a diagnostic in `FlowDocument.report`; content is never dropped
 //!   silently.

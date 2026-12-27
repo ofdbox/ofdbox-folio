@@ -7,9 +7,9 @@ use ofdbox_folio_ir::{
     Align, AnchorId, AssetId, Attachment, AttachmentId, AttachmentInfo, Block, Border, BorderStyle,
     Cell, CellBorders, Column, ColumnWidth, Diagnostic, DiagnosticCode, Field, FieldKind,
     FloatingObject, FlowDocument, HeaderFooter, ImageAsset, ImageBlock, Inline, InlineImage, Link,
-    LinkTarget, Margins, Metadata, Note, NoteKind, NoteRef, Paragraph, Point, Rgba, Row,
-    RowHeightRule, Section, Table, TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge,
-    VerticalAlign, WrapMode, detect_image_format, image_dimensions,
+    LinkTarget, Margins, Metadata, Note, NoteKind, NoteRef, Paragraph, ParagraphNumbering, Point,
+    Rgba, Row, RowHeightRule, Section, Table, TableWidth, TextRun, TextStyle, TocBlock, Twips,
+    VMerge, VerticalAlign, WrapMode, detect_image_format, image_dimensions,
 };
 
 use crate::DocxError;
@@ -22,8 +22,8 @@ use crate::props::{
 };
 use crate::styles::{Styles, heading_level_from_name, parse_theme};
 use crate::xml::{
-    XmlReader, attr, attr_f64, attr_i32, attr_u32, is_element, local_name, resolve_reference,
-    skip_element,
+    XmlReader, attr, attr_f64, attr_i32, attr_on_off, attr_u32, is_element, local_name,
+    resolve_reference, skip_element,
 };
 
 /// Give a cell paragraph the spacing its table style declares, unless the paragraph set its own.
@@ -78,6 +78,8 @@ struct Builder<'a> {
     images: HashMap<String, Option<AssetId>>,
     /// Diagnostics already reported, so the same problem is not spammed.
     reported: HashSet<String>,
+    /// Whether `w:evenAndOddHeaders` was enabled in `word/settings.xml`.
+    even_and_odd_headers: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -95,6 +97,8 @@ impl<'a> Builder<'a> {
             .unwrap_or_else(|| "word/theme/theme1.xml".to_owned());
         let numbering_target = target_by_kind(&relations, "/numbering")
             .unwrap_or_else(|| "word/numbering.xml".to_owned());
+        let settings_target = target_by_kind(&relations, "/settings")
+            .unwrap_or_else(|| "word/settings.xml".to_owned());
 
         let theme = match package.read_text(&theme_target)? {
             Some(text) => parse_theme(&text),
@@ -107,6 +111,10 @@ impl<'a> Builder<'a> {
         let numbering = match package.read_text(&numbering_target)? {
             Some(text) => Numbering::parse(&text),
             None => Numbering::default(),
+        };
+        let even_and_odd_headers = match package.read_text(&settings_target)? {
+            Some(text) => settings_even_and_odd_headers(&text),
+            None => false,
         };
 
         let mut metadata = match package.read_text("docProps/core.xml")? {
@@ -122,6 +130,7 @@ impl<'a> Builder<'a> {
         let anchors = collect_bookmarks(&document_xml);
         let mut doc = FlowDocument::new(metadata);
         doc.sections.clear();
+        doc.styles.numbering = numbering.definitions();
 
         Ok(Self {
             package,
@@ -136,6 +145,7 @@ impl<'a> Builder<'a> {
             anchors,
             images: HashMap::new(),
             reported: HashSet::new(),
+            even_and_odd_headers,
         })
     }
 
@@ -151,6 +161,14 @@ impl<'a> Builder<'a> {
         }
         self.finish_section();
         self.fill_headers_footers()?;
+        let even =
+            self.even_and_odd_headers
+                || self.doc.sections.iter().any(|section| {
+                    section.headers.even.is_some() || section.footers.even.is_some()
+                });
+        for section in &mut self.doc.sections {
+            section.setup.even_and_odd_headers = even;
+        }
         self.parse_notes(NoteKind::Footnote)?;
         self.parse_notes(NoteKind::Endnote)?;
         self.parse_attachments()?;
@@ -212,6 +230,7 @@ impl<'a> Builder<'a> {
                             heading_level: None,
                             anchor: None,
                             mark: Some(self.styles.mark_run_style(&default_props)),
+                            numbering: None,
                         }));
                     }
                 }
@@ -235,6 +254,7 @@ impl<'a> Builder<'a> {
             return;
         }
         let mut section = Section::new(self.section_props.to_setup());
+        section.start = self.section_props.section_type.unwrap_or_default();
         section.blocks = std::mem::take(&mut self.blocks);
         self.doc.sections.push(section);
         self.section_log.push(self.section_props.clone());
@@ -296,6 +316,13 @@ impl<'a> Builder<'a> {
                 .resolve_run(&resolved, &RawRunProps::default())
                 .to_style(&self.styles.theme)
         });
+        let numbering_ref = resolved
+            .numbering
+            .map(|(num_id, level)| ParagraphNumbering {
+                num_id,
+                level,
+                marker: marker.as_ref().map(|marker| format!("{marker} ")),
+            });
 
         let mut blocks = Vec::new();
         if resolved.page_break_before.unwrap_or(false) {
@@ -335,6 +362,11 @@ impl<'a> Builder<'a> {
                     heading_level,
                     anchor: sink.anchor,
                     mark: Some(self.styles.mark_run_style(&resolved)),
+                    numbering: if index == 0 {
+                        numbering_ref.clone()
+                    } else {
+                        None
+                    },
                 }));
                 pushed = true;
             }
@@ -978,6 +1010,7 @@ impl<'a> Builder<'a> {
         table.indent = resolved.indent.unwrap_or_default();
         table.width = resolved.width.unwrap_or(TableWidth::Auto);
         table.autofit = resolved.autofit.unwrap_or(false);
+        table.style_id = resolved.style_id.clone();
         Ok(table)
     }
 
@@ -1806,4 +1839,21 @@ fn position_from(value: Option<&str>) -> ofdbox_folio_ir::PositionFrom {
 
 fn emu_to_twips(emu: f64) -> Twips {
     Twips::new((emu / 635.0).round() as i64)
+}
+
+/// Read `w:evenAndOddHeaders` from `word/settings.xml`.
+fn settings_even_and_odd_headers(text: &str) -> bool {
+    let mut reader = XmlReader::from_str(text);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(element))
+            | Ok(quick_xml::events::Event::Empty(element)) => {
+                if local_name(&element) == "evenAndOddHeaders" {
+                    return attr_on_off(&element).unwrap_or(true);
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
 }

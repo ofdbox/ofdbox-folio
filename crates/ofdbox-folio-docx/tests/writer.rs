@@ -6,9 +6,10 @@ use ofdbox_folio_docx::{DocxReadOptions, DocxWriteOptions, read_flow, write_flow
 use ofdbox_folio_ir::{
     Align, Block, Cell, Column, ColumnWidth, Field, FieldKind, FloatingObject, FlowDocument,
     FontFamily, HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, Link,
-    LinkTarget, Margins, Metadata, Note, NoteKind, NoteRef, PageSetup, ParaStyle, Paragraph, Point,
-    Row, TabAlign, TabLeader, TabStop, Table, TableBorders, TextRun, TextStyle, TocBlock, Twips,
-    WrapMode,
+    LinkTarget, ListLevel, ListMarkerFormat, Margins, Metadata, Note, NoteKind, NoteRef,
+    NumberingDefinition, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, Point, Row, Section,
+    SectionStart, TabAlign, TabLeader, TabStop, Table, TableBorders, TextRun, TextStyle, TocBlock,
+    Twips, WrapMode,
 };
 
 /// A 1×1 RGBA PNG.
@@ -35,6 +36,15 @@ fn paragraph(text: &str) -> Paragraph {
 fn read_back(document: &FlowDocument) -> FlowDocument {
     let bytes = write_flow(document, &DocxWriteOptions::default()).expect("write");
     read_flow(&bytes, &DocxReadOptions::default()).expect("read back")
+}
+
+fn read_part(document: &FlowDocument, path: &str) -> String {
+    let bytes = write_flow(document, &DocxWriteOptions::default()).expect("write");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+    let mut part = archive.by_name(path).expect("part");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut part, &mut text).expect("read part");
+    text
 }
 
 #[test]
@@ -475,6 +485,7 @@ fn round_trips_footnotes_links_and_toc() {
         heading_level: None,
         anchor: None,
         mark: None,
+        numbering: None,
     }));
 
     flow.push(Block::Toc(TocBlock {
@@ -622,6 +633,141 @@ fn round_trips_attachments() {
     );
     assert_eq!(back.attachments[0].info.name, "说明.txt");
     assert_eq!(&back.attachments[0].bytes[..], b"attachment!");
+}
+
+#[test]
+fn round_trips_table_style_ids() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    let mut table = Table::new(vec![Column {
+        width: ColumnWidth::Twips(Twips::from_mm(60.0)),
+    }]);
+    table.style_id = Some("TableGrid".to_owned());
+    table.rows = vec![Row::new(vec![cell("单元格")])];
+    flow.push(Block::Table(table));
+
+    let styles = read_part(&flow, "word/styles.xml");
+    assert!(
+        styles.contains("w:type=\"table\" w:styleId=\"TableGrid\""),
+        "styles: {styles}"
+    );
+    let document = read_part(&flow, "word/document.xml");
+    assert!(document.contains("<w:tblStyle w:val=\"TableGrid\"/>"));
+
+    let back = read_back(&flow);
+    let table = back.sections[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Table(table) => Some(table),
+            _ => None,
+        })
+        .expect("table");
+    assert_eq!(table.style_id.as_deref(), Some("TableGrid"));
+}
+
+#[test]
+fn round_trips_section_start_and_header_modes() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.sections[0].setup.title_page = true;
+    flow.sections[0].headers.first = Some(HeaderFooter {
+        blocks: vec![Block::Paragraph(paragraph("first page header"))],
+    });
+    flow.sections[0].headers.even = Some(HeaderFooter {
+        blocks: vec![Block::Paragraph(paragraph("even page header"))],
+    });
+    flow.sections[0]
+        .blocks
+        .push(Block::Paragraph(paragraph("first section")));
+    let mut second = Section::new(PageSetup::default());
+    second.start = SectionStart::Continuous;
+    second
+        .blocks
+        .push(Block::Paragraph(paragraph("second section")));
+    flow.sections.push(second);
+
+    let settings = read_part(&flow, "word/settings.xml");
+    assert!(
+        settings.contains("<w:evenAndOddHeaders/>"),
+        "settings: {settings}"
+    );
+    let document = read_part(&flow, "word/document.xml");
+    assert!(document.contains("<w:titlePg/>"), "document: {document}");
+    assert!(document.contains("<w:type w:val=\"continuous\"/>"));
+
+    let back = read_back(&flow);
+    assert_eq!(back.sections.len(), 2);
+    assert!(back.sections[0].setup.title_page);
+    assert!(back.sections[0].setup.even_and_odd_headers);
+    assert!(back.sections[0].headers.first.is_some());
+    assert!(back.sections[0].headers.even.is_some());
+    assert_eq!(back.sections[1].start, SectionStart::Continuous);
+}
+
+#[test]
+fn round_trips_native_list_numbering() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.styles.numbering.push(NumberingDefinition {
+        id: 2,
+        levels: vec![ListLevel {
+            format: ListMarkerFormat::Decimal,
+            text: "%1.".to_owned(),
+            start: 1,
+            left: Some(Twips::from_mm(6.0)),
+            hanging: Some(Twips::from_mm(6.0)),
+            restart: ofdbox_folio_ir::ListRestart::At(0),
+        }],
+    });
+    let mut item = Paragraph::new(ParaStyle {
+        left_indent: Twips::from_mm(6.0),
+        first_line_indent: Twips::from_mm(-6.0),
+        ..ParaStyle::default()
+    });
+    item.runs
+        .push(Inline::Text(TextRun::new("1. ", style(11.0, false))));
+    item.runs
+        .push(Inline::Text(TextRun::new("first item", style(11.0, false))));
+    item.numbering = Some(ParagraphNumbering {
+        num_id: 2,
+        level: 0,
+        marker: Some("1. ".to_owned()),
+    });
+    flow.push(Block::Paragraph(item));
+
+    let numbering = read_part(&flow, "word/numbering.xml");
+    assert!(numbering.contains("<w:abstractNum w:abstractNumId=\"2\">"));
+    assert!(numbering.contains("<w:numFmt w:val=\"decimal\"/>"));
+    assert!(numbering.contains("<w:lvlText w:val=\"%1.\"/>"));
+
+    let back = read_back(&flow);
+    assert_eq!(back.styles.numbering.len(), 1);
+    assert_eq!(back.styles.numbering[0].id, 2);
+    assert_eq!(
+        back.styles.numbering[0].levels[0].format,
+        ListMarkerFormat::Decimal
+    );
+    assert_eq!(
+        back.styles.numbering[0].levels[0].restart,
+        ofdbox_folio_ir::ListRestart::At(0)
+    );
+    let paragraph = back.sections[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        })
+        .expect("paragraph");
+    let numbering = paragraph.numbering.as_ref().expect("numbering");
+    assert_eq!(numbering.num_id, 2);
+    assert_eq!(numbering.level, 0);
+    assert_eq!(numbering.marker.as_deref(), Some("1. "));
+    let mut text = String::new();
+    for inline in &paragraph.runs {
+        if let Inline::Text(run) = inline {
+            text.push_str(&run.text);
+        }
+    }
+    assert_eq!(text, "1. first item");
 }
 
 #[test]

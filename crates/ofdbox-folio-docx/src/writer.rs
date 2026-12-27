@@ -8,16 +8,16 @@
 //!
 //! Output uses fixed ZIP timestamps, so identical input produces identical bytes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Align, Block, Border, BorderStyle, Cell, CellBorders, ColumnWidth, Diagnostic, DiagnosticCode,
     Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageFormat, Inline, LineSpacing,
-    LinkTarget, Margins, Metadata, NoteKind, PageSetup, ParaStyle, Paragraph, PositionFrom, Report,
-    Row, TabAlign, TabLeader, TableBorders, TableWidth, TextStyle, TocBlock, Twips, VerticalAlign,
-    WrapMode,
+    LinkTarget, ListMarkerFormat, ListRestart, Margins, Metadata, NoteKind, PageSetup, ParaStyle,
+    Paragraph, ParagraphNumbering, PositionFrom, Report, Row, SectionStart, TabAlign, TabLeader,
+    TableBorders, TableWidth, TextStyle, TocBlock, Twips, VerticalAlign, WrapMode,
 };
 
 use crate::DocxError;
@@ -106,6 +106,8 @@ struct Writer<'a> {
     content_width: i64,
     /// Downgrade diagnostics collected during the write.
     report: Report,
+    /// Whether an automatic TOC field was written.
+    has_toc: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -125,6 +127,7 @@ impl<'a> Writer<'a> {
             next_anchor: 1,
             content_width: 0,
             report: Report::new(),
+            has_toc: false,
         }
     }
 
@@ -155,11 +158,21 @@ impl<'a> Writer<'a> {
             self.body.push_str(&blocks);
             let last = index + 1 == sections.len();
             if last {
-                let sect = self.section_props(section.setup, &section.headers, &section.footers);
+                let sect = self.section_props(
+                    section.setup,
+                    section.start,
+                    &section.headers,
+                    &section.footers,
+                );
                 self.body.push_str(&sect);
             } else {
                 // The section break hangs off the paragraph's pPr.
-                let sect = self.section_props(section.setup, &section.headers, &section.footers);
+                let sect = self.section_props(
+                    section.setup,
+                    section.start,
+                    &section.headers,
+                    &section.footers,
+                );
                 self.body
                     .push_str(&format!("<w:p><w:pPr>{sect}</w:pPr></w:p>"));
             }
@@ -169,6 +182,7 @@ impl<'a> Writer<'a> {
     fn section_props(
         &mut self,
         setup: PageSetup,
+        start: SectionStart,
         headers: &ofdbox_folio_ir::HeaderFooterSet,
         footers: &ofdbox_folio_ir::HeaderFooterSet,
     ) -> String {
@@ -197,6 +211,16 @@ impl<'a> Writer<'a> {
                 ));
             }
         }
+        if start != SectionStart::NextPage {
+            let value = match start {
+                SectionStart::Continuous => "continuous",
+                SectionStart::EvenPage => "evenPage",
+                SectionStart::OddPage => "oddPage",
+                SectionStart::NextColumn => "nextColumn",
+                _ => "nextPage",
+            };
+            xml.push_str(&format!("<w:type w:val=\"{value}\"/>"));
+        }
         xml.push_str(&format!(
             "<w:pgSz w:w=\"{}\" w:h=\"{}\"/>",
             setup.width.0, setup.height.0
@@ -215,6 +239,9 @@ impl<'a> Writer<'a> {
                 "<w:cols w:num=\"{}\" w:space=\"{}\"/>",
                 setup.columns, setup.column_gap.0
             ));
+        }
+        if setup.title_page || headers.first.is_some() || footers.first.is_some() {
+            xml.push_str("<w:titlePg/>");
         }
         xml.push_str("</w:sectPr>");
         xml
@@ -274,6 +301,7 @@ impl<'a> Writer<'a> {
                     heading_level: None,
                     anchor: None,
                     mark: None,
+                    numbering: None,
                 };
                 out.push_str(&self.paragraph_xml(&paragraph));
             }
@@ -288,7 +316,15 @@ impl<'a> Writer<'a> {
 
     fn paragraph_xml(&mut self, paragraph: &Paragraph) -> String {
         let mut xml = String::from("<w:p>");
-        xml.push_str(&self.paragraph_props_with_heading(&paragraph.style, paragraph.heading_level));
+        let numbering = paragraph
+            .numbering
+            .as_ref()
+            .filter(|numbering| self.has_numbering_definition(numbering.num_id));
+        xml.push_str(&self.paragraph_props_with_context(
+            &paragraph.style,
+            paragraph.heading_level,
+            numbering,
+        ));
         let bookmark = paragraph
             .anchor
             .map(|anchor| self.anchor_name(anchor))
@@ -299,7 +335,21 @@ impl<'a> Writer<'a> {
                 esc(name)
             ));
         }
+        let mut marker = numbering.and_then(|numbering| numbering.marker.as_deref());
         for inline in &paragraph.runs {
+            if let Some(prefix) = marker
+                && let Inline::Text(run) = inline
+                && let Some(rest) = run.text.strip_prefix(prefix)
+            {
+                if !rest.is_empty() {
+                    let mut stripped = run.clone();
+                    stripped.text = rest.to_owned();
+                    self.inline_xml(&Inline::Text(stripped), &mut xml);
+                }
+                marker = None;
+                continue;
+            }
+            marker = None;
             self.inline_xml(inline, &mut xml);
         }
         if let Some((_, id)) = &bookmark {
@@ -309,11 +359,24 @@ impl<'a> Writer<'a> {
         xml
     }
 
-    fn paragraph_props(&mut self, style: &ParaStyle) -> String {
-        self.paragraph_props_with_heading(style, None)
+    fn has_numbering_definition(&self, num_id: u32) -> bool {
+        self.document
+            .styles
+            .numbering
+            .iter()
+            .any(|definition| definition.id == num_id)
     }
 
-    fn paragraph_props_with_heading(&mut self, style: &ParaStyle, heading: Option<u8>) -> String {
+    fn paragraph_props(&mut self, style: &ParaStyle) -> String {
+        self.paragraph_props_with_context(style, None, None)
+    }
+
+    fn paragraph_props_with_context(
+        &mut self,
+        style: &ParaStyle,
+        heading: Option<u8>,
+        numbering: Option<&ParagraphNumbering>,
+    ) -> String {
         let mut props = String::new();
         if let Some(id) = &style.style_id {
             props.push_str(&format!("<w:pStyle w:val=\"{}\"/>", esc(id)));
@@ -323,6 +386,12 @@ impl<'a> Writer<'a> {
         }
         if style.keep_lines_together {
             props.push_str("<w:keepLines/>");
+        }
+        if let Some(numbering) = numbering {
+            props.push_str(&format!(
+                "<w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{}\"/></w:numPr>",
+                numbering.level, numbering.num_id
+            ));
         }
         // Tab stops.
         if !style.tabs.is_empty() {
@@ -566,7 +635,13 @@ impl<'a> Writer<'a> {
             }
             _ => format!("<w:tblW w:type=\"dxa\" w:w=\"{total}\"/>"),
         };
-        out.push_str(&format!("<w:tbl><w:tblPr>{width_xml}"));
+        out.push_str("<w:tbl><w:tblPr>");
+        if let Some(style_id) = &table.style_id
+            && !style_id.trim().is_empty()
+        {
+            out.push_str(&format!("<w:tblStyle w:val=\"{}\"/>", esc(style_id)));
+        }
+        out.push_str(&width_xml);
         if table.autofit {
             out.push_str("<w:tblLayout w:type=\"autofit\"/>");
         }
@@ -853,6 +928,7 @@ impl<'a> Writer<'a> {
     // ---- Table of contents ----
 
     fn toc_xml(&mut self, toc: &TocBlock, out: &mut String) {
+        self.has_toc = true;
         if let Some(title) = &toc.title
             && !title.trim().is_empty()
         {
@@ -976,6 +1052,31 @@ impl<'a> Writer<'a> {
             target: "styles.xml".to_owned(),
             external: false,
         });
+        // Document settings relationship.
+        let settings_rel = self.next_rel_id();
+        self.relationships.push(Relationship {
+            id: settings_rel,
+            kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings"
+                .to_owned(),
+            target: "settings.xml".to_owned(),
+            external: false,
+        });
+        // Numbering relationship when list definitions are present.
+        let numbering_xml = self.numbering_xml();
+        let numbering_rel = if !self.document.styles.numbering.is_empty() {
+            let id = self.next_rel_id();
+            self.relationships.push(Relationship {
+                id,
+                kind:
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering"
+                        .to_owned(),
+                target: "numbering.xml".to_owned(),
+                external: false,
+            });
+            Some(id)
+        } else {
+            None
+        };
         // Attachments: a manifest part plus the original file parts (DOCX has no
         // standard attachment concept; this is a convention of this library).
         let attachments: Vec<(String, String, Arc<[u8]>)> = self
@@ -1062,6 +1163,15 @@ impl<'a> Writer<'a> {
             styles_xml.as_bytes(),
             zip_options,
         )?;
+        write_entry(
+            &mut zip,
+            "word/settings.xml",
+            self.settings_xml().as_bytes(),
+            zip_options,
+        )?;
+        if let (Some(_), Some(xml)) = (numbering_rel, numbering_xml) {
+            write_entry(&mut zip, "word/numbering.xml", xml.as_bytes(), zip_options)?;
+        }
         for area in &self.areas {
             write_entry(
                 &mut zip,
@@ -1124,6 +1234,10 @@ impl<'a> Writer<'a> {
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
             ),
             (
+                "/word/settings.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml",
+            ),
+            (
                 "/docProps/core.xml",
                 "application/vnd.openxmlformats-package.core-properties+xml",
             ),
@@ -1159,11 +1273,67 @@ impl<'a> Writer<'a> {
                 "<Override PartName=\"/word/attachments.xml\" ContentType=\"application/vnd.ofdbox.attachments+xml\"/>",
             );
         }
+        if !self.document.styles.numbering.is_empty() {
+            xml.push_str(
+                "<Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/>",
+            );
+        }
         xml.push_str("</Types>");
         xml
     }
 
+    fn settings_xml(&self) -> String {
+        let even = self.document.sections.iter().any(|section| {
+            section.setup.even_and_odd_headers
+                || section.headers.even.is_some()
+                || section.footers.even.is_some()
+        });
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:settings xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
+        );
+        if even {
+            xml.push_str("<w:evenAndOddHeaders/>");
+        }
+        if self.has_toc {
+            xml.push_str("<w:updateFields w:val=\"true\"/>");
+        }
+        xml.push_str("</w:settings>");
+        xml
+    }
+
+    fn numbering_xml(&self) -> Option<String> {
+        if self.document.styles.numbering.is_empty() {
+            return None;
+        }
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
+        );
+        for definition in &self.document.styles.numbering {
+            xml.push_str(&format!(
+                "<w:abstractNum w:abstractNumId=\"{}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>",
+                definition.id
+            ));
+            if definition.levels.is_empty() {
+                push_numbering_level(&mut xml, 0, &ofdbox_folio_ir::ListLevel::default());
+            } else {
+                for (index, level) in definition.levels.iter().enumerate() {
+                    push_numbering_level(&mut xml, index, level);
+                }
+            }
+            xml.push_str("</w:abstractNum>");
+        }
+        for definition in &self.document.styles.numbering {
+            xml.push_str(&format!(
+                "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{}\"/></w:num>",
+                definition.id, definition.id
+            ));
+        }
+        xml.push_str("</w:numbering>");
+        Some(xml)
+    }
+
     fn styles_xml(&mut self) -> String {
+        let table_styles = self.table_style_ids();
         let styles = &self.document.styles;
         let mut xml = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:docDefaults><w:rPrDefault>",
@@ -1196,8 +1366,43 @@ impl<'a> Writer<'a> {
             xml.push_str(&self.run_props(&named.props, None));
             xml.push_str("</w:style>");
         }
+        for id in &table_styles {
+            xml.push_str(&format!(
+                "<w:style w:type=\"table\" w:styleId=\"{}\"><w:name w:val=\"{}\"/></w:style>",
+                esc(id),
+                esc(id)
+            ));
+        }
         xml.push_str("</w:styles>");
         xml
+    }
+
+    fn table_style_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for section in &self.document.sections {
+            collect_table_style_ids(&section.blocks, &mut ids);
+            for area in [
+                &section.headers.default,
+                &section.headers.first,
+                &section.headers.even,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                collect_table_style_ids(&area.blocks, &mut ids);
+            }
+            for area in [
+                &section.footers.default,
+                &section.footers.first,
+                &section.footers.even,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                collect_table_style_ids(&area.blocks, &mut ids);
+            }
+        }
+        ids
     }
 
     fn doc_default_run(&mut self, style: &TextStyle) -> String {
@@ -1394,6 +1599,67 @@ fn relative_from(value: PositionFrom) -> &'static str {
 }
 
 /// XML escaping.
+fn collect_table_style_ids(blocks: &[Block], ids: &mut BTreeSet<String>) {
+    for block in blocks {
+        match block {
+            Block::Table(table) => {
+                if let Some(id) = &table.style_id
+                    && !id.trim().is_empty()
+                {
+                    ids.insert(id.clone());
+                }
+                for row in &table.rows {
+                    for cell in &row.cells {
+                        collect_table_style_ids(&cell.blocks, ids);
+                    }
+                }
+            }
+            Block::Floating(floating) => {
+                collect_table_style_ids(std::slice::from_ref(floating.block.as_ref()), ids);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_numbering_level(xml: &mut String, index: usize, level: &ofdbox_folio_ir::ListLevel) {
+    let format = match level.format {
+        ListMarkerFormat::Bullet => "bullet",
+        ListMarkerFormat::Decimal => "decimal",
+        ListMarkerFormat::LowerLetter => "lowerLetter",
+        ListMarkerFormat::UpperLetter => "upperLetter",
+        ListMarkerFormat::LowerRoman => "lowerRoman",
+        ListMarkerFormat::UpperRoman => "upperRoman",
+        ListMarkerFormat::None => "none",
+    };
+    xml.push_str(&format!(
+        "<w:lvl w:ilvl=\"{index}\"><w:start w:val=\"{}\"/><w:numFmt w:val=\"{format}\"/>",
+        level.start
+    ));
+    match level.restart {
+        ListRestart::Default => {}
+        ListRestart::Never => xml.push_str("<w:lvlRestart w:val=\"0\"/>"),
+        ListRestart::At(level) => {
+            xml.push_str(&format!(
+                "<w:lvlRestart w:val=\"{}\"/>",
+                u32::from(level) + 1
+            ));
+        }
+    }
+    xml.push_str(&format!(
+        "<w:lvlText w:val=\"{}\"/><w:lvlJc w:val=\"left\"/>",
+        esc(&level.text)
+    ));
+    if level.left.is_some() || level.hanging.is_some() {
+        let left = level.left.map_or(0, |value| value.0);
+        let hanging = level.hanging.map_or(0, |value| value.0);
+        xml.push_str(&format!(
+            "<w:pPr><w:ind w:left=\"{left}\" w:hanging=\"{hanging}\"/></w:pPr>"
+        ));
+    }
+    xml.push_str("</w:lvl>");
+}
+
 fn esc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {

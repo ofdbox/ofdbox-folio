@@ -1710,6 +1710,7 @@ fn paragraph_of(runs: &[(String, RunStyle)], align: Align) -> Paragraph {
         heading_level: None,
         anchor: None,
         mark: None,
+        numbering: None,
     }
 }
 

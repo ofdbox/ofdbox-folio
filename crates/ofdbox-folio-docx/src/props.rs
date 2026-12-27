@@ -10,7 +10,7 @@
 
 use ofdbox_folio_ir::{
     Align, Border, BorderStyle, FontFamily, LineSpacing, Margins, PageSetup, ParaStyle, Rgba,
-    TabAlign, TabLeader, TabStop, TableBorders, TableWidth, TextStyle, Twips,
+    SectionStart, TabAlign, TabLeader, TabStop, TableBorders, TableWidth, TextStyle, Twips,
 };
 
 use crate::DocxError;
@@ -368,6 +368,8 @@ pub(crate) struct RawSectionProps {
     pub footer: Option<Twips>,
     /// Different first page.
     pub title_page: Option<bool>,
+    /// How the section starts relative to the preceding section (`w:type`).
+    pub section_type: Option<SectionStart>,
     /// Header references: `(type, rId)`.
     pub headers: Vec<(String, String)>,
     /// Footer references: `(type, rId)`.
@@ -389,7 +391,17 @@ impl RawSectionProps {
             };
         }
         fill!(
-            width, height, top, bottom, left, right, header, footer, title_page, columns,
+            width,
+            height,
+            top,
+            bottom,
+            left,
+            right,
+            header,
+            footer,
+            title_page,
+            section_type,
+            columns,
             column_gap,
         );
         if !over.headers.is_empty() {
@@ -426,6 +438,9 @@ impl RawSectionProps {
         }
         if let Some(value) = self.footer {
             setup.footer_distance = value;
+        }
+        if let Some(value) = self.title_page {
+            setup.title_page = value;
         }
         if let Some(value) = self.columns {
             setup.columns = u16::try_from(value).unwrap_or(1).max(1);
@@ -629,11 +644,13 @@ pub(crate) fn parse_section_props(
             quick_xml::events::Event::Start(element) => match local_name(&element).as_str() {
                 "pgSz" | "pgMar" => apply_page_attrs(&element, &mut props),
                 "cols" => apply_columns(&element, &mut props),
+                "type" => props.section_type = parse_section_type(&element),
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(element) => match local_name(&element).as_str() {
                 "pgSz" | "pgMar" => apply_page_attrs(&element, &mut props),
                 "titlePg" => props.title_page = attr_on_off(&element),
+                "type" => props.section_type = parse_section_type(&element),
                 "headerReference" => {
                     if let (Some(kind), Some(id)) = (attr(&element, "type"), attr(&element, "id")) {
                         props.headers.push((kind, id));
@@ -656,6 +673,18 @@ pub(crate) fn parse_section_props(
         }
     }
     Ok(props)
+}
+
+/// Parse the `w:type` section start value.
+fn parse_section_type(element: &quick_xml::events::BytesStart<'_>) -> Option<SectionStart> {
+    match attr(element, "val")?.as_str() {
+        "nextPage" => Some(SectionStart::NextPage),
+        "continuous" => Some(SectionStart::Continuous),
+        "evenPage" => Some(SectionStart::EvenPage),
+        "oddPage" => Some(SectionStart::OddPage),
+        "nextColumn" => Some(SectionStart::NextColumn),
+        _ => None,
+    }
 }
 
 /// Apply `w:cols`: column count and column gap.

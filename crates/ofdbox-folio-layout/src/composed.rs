@@ -530,6 +530,8 @@ impl Builder<'_, '_> {
                 footer_distance: Twips::ZERO,
                 columns: flow.columns.max(1),
                 column_gap: Twips::ZERO,
+                title_page: false,
+                even_and_odd_headers: false,
             };
             section.blocks = blocks.to_vec();
         }

@@ -365,6 +365,7 @@ fn parse_table(reader: &mut XmlReader<'_>, ctx: &mut ParseCtx) -> Result<Table, 
         indent: Twips::ZERO,
         width: TableWidth::Twips(width),
         autofit: false,
+        style_id: None,
     };
     apply_table_style(
         &mut table,

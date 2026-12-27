@@ -634,6 +634,7 @@ fn linked_run_stays_in_the_text_layer() {
         heading_level: None,
         anchor: None,
         mark: None,
+        numbering: None,
     };
     page.items.push(ComposedItem::Flow(FlowBox::new(
         Size::new(80.0, 20.0),
