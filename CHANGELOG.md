@@ -8,6 +8,12 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF pattern and image residuals**: page-relative `NativeFill::Pattern` fills
+  without an `origin_offset` now use the native tiling-pattern path (anchored at
+  the current user-space origin via the pattern matrix) instead of approximation
+  children. The hayro reader retains raw CCITT fax bytes and decode parameters on
+  `ImageAsset::ccitt`; the PDF writer passes them through with
+  `/CCITTFaxDecode` when no mask or colour effect forces re-encoding.
 - **OFD soft shadows**: group shadows in the OFD writer now approximate blur
   with a 3x3 translucent silhouette kernel instead of a single hard-edged
   silhouette; the kernel is derived from the blur radius after the group

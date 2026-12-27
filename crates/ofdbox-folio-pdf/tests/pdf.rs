@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Attachment,
-    AttachmentId, AttachmentInfo, BlendMode, Clip, ColorSource, DateTime, DocumentSource, Element,
-    FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo, GradientExtend, GradientStop,
-    Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, LinearGradient, LinkArea,
-    LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
+    AttachmentId, AttachmentInfo, BlendMode, CcittImage, Clip, ColorSource, DateTime,
+    DocumentSource, Element, FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo,
+    GradientExtend, GradientStop, Group, ImageAsset, ImageEffect, ImageElement, ImageFormat,
+    LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue,
     OutputIntentInfo, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point,
@@ -1566,6 +1566,59 @@ fn masked_jpeg_is_not_passed_through() {
     assert!(!text.contains("/SMask"));
 }
 
+#[test]
+fn embeds_raw_ccitt_images_with_decode_parameters() {
+    let raw = [
+        0x26_u8, 0xa0, 0xbf, 0x2f, 0xff, 0xff, 0x1e, 0x00, 0x20, 0x02,
+    ];
+    let asset = ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(solid_png(16, 8, [255, 255, 255, 255])),
+        16,
+        8,
+    )
+    .with_ccitt(CcittImage {
+        encoded: Arc::from(raw.as_slice()),
+        columns: 16,
+        rows: 8,
+        k: -1,
+        black_is_one: true,
+        decode_inverted: false,
+        end_of_line: false,
+        encoded_byte_align: false,
+        end_of_block: true,
+        damaged_rows_before_error: 0,
+    });
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Image(image_element(plain_image(asset))));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Filter /CCITTFaxDecode"), "{text}");
+    assert!(
+        text.contains("/K -1 /Columns 16 /Rows 8 /BlackIs1 true"),
+        "{text}"
+    );
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let image = find_image(&Element::Group(page.content.root))
+            .map(|image| Arc::clone(&image.image))
+            .expect("image");
+        let ccitt = image.ccitt.as_ref().expect("raw CCITT data");
+        assert_eq!(ccitt.encoded.as_ref(), raw);
+        assert_eq!(ccitt.columns, 16);
+        assert_eq!(ccitt.rows, 8);
+        assert_eq!(ccitt.k, -1);
+        assert!(ccitt.black_is_one);
+        assert!(ccitt.end_of_block);
+    }
+}
+
 fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut bytes = Vec::new();
     {
@@ -1592,6 +1645,17 @@ fn plain_image(image: ImageAsset) -> Arc<ImageAsset> {
     let mut store = ResourceStore::new();
     let id = store.add_image(image);
     store.image(id).cloned().expect("image")
+}
+
+fn find_image(element: &Element) -> Option<&ImageElement> {
+    match element {
+        Element::Image(image) => Some(image),
+        Element::Group(group) => group.children.iter().find_map(find_image),
+        Element::OptionalContent(optional) if optional.visible => {
+            optional.children.iter().find_map(find_image)
+        }
+        _ => None,
+    }
 }
 
 fn image_element(image: Arc<ImageAsset>) -> ImageElement {
@@ -3519,7 +3583,7 @@ fn writes_page_relative_native_pattern_fill() {
 }
 
 #[test]
-fn page_relative_pattern_without_origin_falls_back_to_children() {
+fn page_relative_pattern_without_origin_uses_native_pattern() {
     let mut pattern = test_pattern(true, 1.0);
     pattern.origin_offset = None;
     let mut scene = scene();
@@ -3530,8 +3594,8 @@ fn page_relative_pattern_without_origin_falls_back_to_children() {
     ));
     let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
     let text = pdf_text(&pdf);
-    assert!(!text.contains("/PatternType 1"));
-    assert!(!text.contains("/Pattern <<"));
+    assert!(text.contains("/PatternType 1"));
+    assert!(text.contains("/Pattern <<"));
 
     #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
     {
@@ -3551,8 +3615,8 @@ fn page_relative_pattern_without_origin_falls_back_to_children() {
             .iter()
             .filter(|pixel| pixel[1] > 200 && pixel[0] < 80 && pixel[2] < 80 && pixel[3] > 0)
             .count();
-        assert!(green > 0, "approximation children should paint");
-        assert_eq!(red, 0, "page-relative native pattern must not be used");
+        assert!(red > 0, "native pattern should paint");
+        assert_eq!(green, 0, "approximation children must not be painted");
     }
 }
 

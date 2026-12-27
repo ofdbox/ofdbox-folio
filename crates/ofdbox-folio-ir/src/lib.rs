@@ -24,7 +24,7 @@ pub mod text;
 pub mod units;
 
 pub use asset::{
-    AnchorId, AssetId, AttachmentId, FontAsset, ImageAsset, ImageEffect, ImageFormat,
+    AnchorId, AssetId, AttachmentId, CcittImage, FontAsset, ImageAsset, ImageEffect, ImageFormat,
     ResourceStore, TemplateId, apply_image_effects, apply_image_mask, detect_image_format,
     image_dimensions,
 };

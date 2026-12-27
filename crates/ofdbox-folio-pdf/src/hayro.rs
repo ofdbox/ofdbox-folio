@@ -18,14 +18,14 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::page::Rotation as HayroRotation;
 use hayro_syntax::{DecryptionError, LoadPdfError};
 use ofdbox_folio_ir::{
-    AssetId, AttachmentId, BlendMode, Clip, Cluster, ColorSource, ColorSourceSpace, DateTime,
-    Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource, DssCertificateInfo, Element,
-    FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend, GradientStop,
-    Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient, LinkArea,
-    LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill, OptionalContentElement,
-    Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement, Point, RadialGradient, Rect,
-    Rgba, Rotation, SampledTint, Scene, Severity, SignatureInfo, Size, SoftMask, SoftMaskMode,
-    SourceFormat, StrokePaint, StrokeStyle, TextElement, TilingElement,
+    AssetId, AttachmentId, BlendMode, CcittImage, Clip, Cluster, ColorSource, ColorSourceSpace,
+    DateTime, Diagnostic, DiagnosticCode, DocumentInfo, DocumentSource, DssCertificateInfo,
+    Element, FillRule, FontAsset, FontProvider, FontRequest, Glyph, GlyphRun, GradientExtend,
+    GradientStop, Group, ImageAsset, ImageElement, ImageFormat, LineCap, LineJoin, LinearGradient,
+    LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
+    OptionalContentElement, Page as FixedPage, PageError, PageInfo, Paint, Path, PathElement,
+    Point, RadialGradient, Rect, Rgba, Rotation, SampledTint, Scene, Severity, SignatureInfo, Size,
+    SoftMask, SoftMaskMode, SourceFormat, StrokePaint, StrokeStyle, TextElement, TilingElement,
 };
 
 use ttf_parser::Face;
@@ -8329,12 +8329,16 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                 return;
             };
             let encoded = encode_png_rgba(ccitt_width, ccitt_height, &rgba);
-            ImageAsset::new(
+            let mut asset = ImageAsset::new(
                 ImageFormat::Png,
                 Arc::from(encoded),
                 ccitt_width,
                 ccitt_height,
-            )
+            );
+            if let Some(ccitt) = ccitt_image(&data, dict, ccitt_width, ccitt_height) {
+                asset = asset.with_ccitt(ccitt);
+            }
+            asset
         }
         Some(Filter::JpxDecode) => {
             let data = raw(stream);
@@ -8618,26 +8622,70 @@ impl hayro_ccitt::Decoder for CcittPixels {
 ///
 /// `/BlackIs1` flips the meaning of the bits, and a `/Decode` array starting at 1
 /// flips it a second time; both appear in the wild and must be combined.
-fn ccitt_inverted(dict: &Dict<'_>) -> bool {
-    let black_is_1 = dict
-        .get::<Object<'_>>(b"DecodeParms")
-        .and_then(|object| match object {
-            Object::Dict(dict) => {
-                dict.get::<Object<'_>>(b"BlackIs1")
-                    .and_then(|value| match value {
-                        Object::Boolean(value) => Some(value),
-                        _ => None,
-                    })
-            }
-            _ => None,
+fn ccitt_decode_parms<'a>(dict: &Dict<'a>) -> Option<Dict<'a>> {
+    dict.get::<Dict<'_>>(b"DecodeParms").or_else(|| {
+        dict.get::<Array<'_>>(b"DecodeParms").and_then(|array| {
+            array
+                .iter::<Object<'_>>()
+                .filter_map(|object| match object {
+                    Object::Dict(inner) => Some(inner),
+                    _ => None,
+                })
+                .last()
         })
-        .unwrap_or(false);
-    let decode_starts_at_one = dict
-        .get::<Array<'_>>(b"Decode")
+    })
+}
+
+fn ccitt_decode_starts_at_one(dict: &Dict<'_>) -> bool {
+    dict.get::<Array<'_>>(b"Decode")
         .and_then(|array| array.iter::<Object<'_>>().next())
         .and_then(|object| number_of(&object))
-        .is_some_and(|first| first >= 0.5);
-    black_is_1 ^ decode_starts_at_one
+        .is_some_and(|first| first >= 0.5)
+}
+
+fn ccitt_image(data: &[u8], dict: &Dict<'_>, columns: u32, rows: u32) -> Option<CcittImage> {
+    let params = ccitt_decode_parms(dict);
+    let number = |key: &[u8]| {
+        params
+            .as_ref()
+            .and_then(|params| params.get::<Object<'_>>(key))
+            .and_then(|object| number_of(&object))
+    };
+    let boolean = |key: &[u8]| {
+        params
+            .as_ref()
+            .and_then(|params| params.get::<Object<'_>>(key))
+            .and_then(|object| match object {
+                Object::Boolean(value) => Some(value),
+                _ => None,
+            })
+    };
+    Some(CcittImage {
+        encoded: Arc::from(data),
+        columns,
+        rows,
+        k: number(b"K").unwrap_or(0.0).round() as i32,
+        black_is_one: boolean(b"BlackIs1").unwrap_or(false),
+        decode_inverted: ccitt_decode_starts_at_one(dict),
+        end_of_line: boolean(b"EndOfLine").unwrap_or(false),
+        encoded_byte_align: boolean(b"EncodedByteAlign").unwrap_or(false),
+        end_of_block: boolean(b"EndOfBlock").unwrap_or(true),
+        damaged_rows_before_error: number(b"DamagedRowsBeforeError").unwrap_or(0.0).max(0.0) as u32,
+    })
+}
+
+fn ccitt_inverted(dict: &Dict<'_>) -> bool {
+    let black_is_1 = ccitt_decode_parms(dict)
+        .and_then(|params| {
+            params
+                .get::<Object<'_>>(b"BlackIs1")
+                .and_then(|value| match value {
+                    Object::Boolean(value) => Some(value),
+                    _ => None,
+                })
+        })
+        .unwrap_or(false);
+    black_is_1 ^ ccitt_decode_starts_at_one(dict)
 }
 
 /// Decodes a CCITT Fax stream into packed RGBA8.

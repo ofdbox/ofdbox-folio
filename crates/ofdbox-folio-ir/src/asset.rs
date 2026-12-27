@@ -332,6 +332,31 @@ fn mix(from: u8, to: u8, t: f64) -> f64 {
     f64::from(from) * (1.0 - t) + f64::from(to) * t
 }
 
+/// Raw CCITT fax data and the parameters needed to write it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CcittImage {
+    /// Original CCITT Group 3/4 encoded bytes.
+    pub encoded: Arc<[u8]>,
+    /// Number of columns (image width).
+    pub columns: u32,
+    /// Number of rows (image height).
+    pub rows: u32,
+    /// CCITT K parameter: negative for Group 4, zero for Group 3 1D, positive for Group 3 2D.
+    pub k: i32,
+    /// Whether a decoded one bit represents black (`/BlackIs1`).
+    pub black_is_one: bool,
+    /// Whether the image `/Decode` array starts at one and inverts the decoded samples.
+    pub decode_inverted: bool,
+    /// Whether end-of-line markers are present (`/EndOfLine`).
+    pub end_of_line: bool,
+    /// Whether each encoded row is byte-aligned (`/EncodedByteAlign`).
+    pub encoded_byte_align: bool,
+    /// Whether an end-of-block marker terminates the stream (`/EndOfBlock`).
+    pub end_of_block: bool,
+    /// Number of damaged rows tolerated before an error (`/DamagedRowsBeforeError`).
+    pub damaged_rows_before_error: u32,
+}
+
 /// An image resource.
 #[derive(Debug, PartialEq)]
 pub struct ImageAsset {
@@ -350,6 +375,8 @@ pub struct ImageAsset {
     pub mask: Option<Arc<ImageAsset>>,
     /// Colour effects applied to the pixels when the image is drawn.
     pub effects: Vec<ImageEffect>,
+    /// Original CCITT fax data, when this image was decoded from CCITT.
+    pub ccitt: Option<CcittImage>,
 }
 
 impl ImageAsset {
@@ -370,6 +397,7 @@ impl ImageAsset {
             dpi: None,
             mask: None,
             effects: Vec::new(),
+            ccitt: None,
         }
     }
 
@@ -388,6 +416,12 @@ impl ImageAsset {
     /// Set the colour effects applied when the image is drawn.
     pub fn with_effects(mut self, effects: Vec<ImageEffect>) -> Self {
         self.effects = effects;
+        self
+    }
+
+    /// Retain raw CCITT fax data alongside the decoded image.
+    pub fn with_ccitt(mut self, ccitt: CcittImage) -> Self {
+        self.ccitt = Some(ccitt);
         self
     }
 
