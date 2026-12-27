@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Attachment,
-    AttachmentId, AttachmentInfo, BlendMode, CcittImage, Clip, ColorSource, DateTime,
-    DocumentSource, Element, FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo,
+    AttachmentId, AttachmentInfo, BlendMode, CcittImage, Clip, ColorSource, ColorSourceSpace,
+    DateTime, DocumentSource, Element, FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo,
     GradientExtend, GradientStop, Group, ImageAsset, ImageEffect, ImageElement, ImageFormat,
     LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata, NativeFill,
     OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
@@ -1564,6 +1564,51 @@ fn masked_jpeg_is_not_passed_through() {
         "a JPEG without a mask should still be passed through"
     );
     assert!(!text.contains("/SMask"));
+}
+
+#[test]
+fn embeds_jpeg_with_icc_color_space() {
+    let jpeg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/stamp.jpg"
+    ))
+    .expect("jpeg fixture");
+    let profile = vec![0_u8, 1, 2, 3, 4, 5, 6, 7];
+    let image = plain_image(
+        ImageAsset::new(ImageFormat::Jpeg, Arc::from(jpeg), 8, 8).with_color_space(
+            ColorSourceSpace::Icc {
+                profile: profile.clone(),
+                components: 3,
+            },
+        ),
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Image(image_element(image)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Filter /DCTDecode"), "{text}");
+    assert!(text.contains("/ColorSpace [/ICCBased"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let element = Element::Group(page.content.root);
+        let image = find_image(&element).expect("image");
+        match image.image.color_space.as_ref().expect("colour space") {
+            ColorSourceSpace::Icc {
+                profile: retained,
+                components,
+            } => {
+                assert_eq!(retained, &profile);
+                assert_eq!(*components, 3);
+            }
+            other => panic!("unexpected colour space: {other:?}"),
+        }
+    }
 }
 
 #[test]

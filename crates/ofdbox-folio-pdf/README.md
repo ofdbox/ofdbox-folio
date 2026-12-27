@@ -230,7 +230,9 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
 - Raw CCITT fax streams captured by the hayro reader retain their original bytes plus
   `Columns`, `Rows`, `K`, `BlackIs1`, decode/alignment/end-of-block flags and
   `/DamagedRowsBeforeError`; the writer emits them with `/CCITTFaxDecode`, while images with
-  masks or colour effects still decode and re-encode. The lopdf reader still decodes CCITT to
+  masks or colour effects still decode and re-encode. Pass-through JPEG images retain
+  ICCBased, Separation and DeviceN source color spaces; indexed, Lab/calibrated and decoded
+  non-JPEG image color spaces still normalize to sRGB. The lopdf reader still decodes CCITT to
   PNG without retaining the raw stream. TIFF resources are decoded and embedded as Flate images.
 - An `/Encrypt` inlined directly in the trailer is first rewritten as an indirect object
   and forces an xref rebuild, so opening large encrypted files is noticeably slower the

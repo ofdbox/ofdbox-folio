@@ -2823,6 +2823,11 @@ fn sample_tint_transform(
     })
 }
 
+fn image_color_source_space(dict: &Dict<'_>) -> Option<ColorSourceSpace> {
+    let object = dict.get::<Object<'_>>(b"ColorSpace")?;
+    color_source_space_from_object(&object, 0)
+}
+
 fn color_source_space_from_object(object: &Object<'_>, depth: usize) -> Option<ColorSourceSpace> {
     if depth > 8 {
         return None;
@@ -8313,7 +8318,11 @@ fn pdf_image(stream: &Stream<'_>, state: &State, scene: &mut Scene, next_asset_i
                 };
                 asset
             } else {
-                ImageAsset::new(ImageFormat::Jpeg, Arc::from(data), width, height)
+                let mut asset = ImageAsset::new(ImageFormat::Jpeg, Arc::from(data), width, height);
+                if let Some(space) = image_color_source_space(dict) {
+                    asset = asset.with_color_space(space);
+                }
+                asset
             }
         }
         Some(Filter::Jbig2Decode) => {
