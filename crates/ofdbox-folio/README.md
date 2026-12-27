@@ -71,7 +71,7 @@ document.page(0)?;
 - **Separated resources**: fonts and images are shared by content; images decode into quantized DPI tiers and are cached under the renderer budget; the encoded source is still decoded at full resolution before downscaling.
 - **Prepared geometry**: `PreparedScene` resolves the Fixed IR tree into a backend-neutral command list; all three renderers consume it for paths, text and images and cache the current page's prepared scene across tiles.
 - **Independent text layer**: drawing order is not reading order; the text layer stores line boxes, baselines and character mappings, so selection and search do not re-parse the page.
-- **Eager DOCX layout**: DOCX is parsed into Flow IR and fully laid out when opened; page count and layout cost are paid up front, and the page cache then caches laid-out pages. Progressive first-page-first layout is not implemented yet.
+- **Eager DOCX layout**: DOCX is parsed into Flow IR and fully laid out when opened; page count and layout cost are paid up front, and the page cache then caches laid-out pages. `Document::open_docx_with_page_callback` reports finalized pages during single-pass layout (and after stabilization for multi-pass documents), allowing first-page-first rendering.
 
 ## Page Snapshot Service
 
