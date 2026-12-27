@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **OFD page and object actions**: URI and Go-to actions on OFD pages and
+  graphic units are mapped to `Page.links` link areas (using the page box or the
+  object boundary), so PDF export can expose them as link annotations. Other
+  OFD action kinds and trigger events remain unsupported.
 - **DOCX first-page-first layout**: `ofdbox_folio_layout::layout_with_page_callback`
   reports each finalized page; single-pass documents invoke the callback while
   pagination is still in progress, while multi-pass documents (TOC, total-page
