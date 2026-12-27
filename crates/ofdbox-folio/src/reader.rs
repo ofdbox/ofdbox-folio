@@ -492,6 +492,39 @@ impl Document {
         Ok(Self::from_fixed(fixed, format, options))
     }
 
+    /// Opens a DOCX and reports each finalized page through a callback.
+    ///
+    /// The callback receives simple single-pass documents while pagination is
+    /// still in progress, so a caller can render or display the first page
+    /// before the rest of the document has been laid out. Documents that need
+    /// multiple layout passes receive their final pages after stabilization.
+    #[cfg(all(feature = "docx", feature = "layout"))]
+    pub fn open_docx_with_page_callback(
+        bytes: Vec<u8>,
+        options: OpenOptions,
+        on_page: &mut dyn FnMut(&Page),
+    ) -> Result<Self, Error> {
+        let OpenOptions {
+            cache,
+            font_provider,
+            ..
+        } = options;
+        let flow =
+            ofdbox_folio_docx::read_flow(&bytes, &ofdbox_folio_docx::DocxReadOptions::default())?;
+        let mut fonts = font_provider.unwrap_or_else(|| Box::new(NoFonts));
+        let fixed = ofdbox_folio_layout::layout_with_page_callback(
+            &flow,
+            fonts.as_mut(),
+            ofdbox_folio_layout::LayoutOptions::default(),
+            on_page,
+        )?;
+        Ok(Self::from_fixed(
+            fixed,
+            SourceFormat::Docx,
+            ReaderOptions { cache },
+        ))
+    }
+
     /// Opens a document from in-memory bytes.
     pub fn open_bytes(bytes: Vec<u8>, options: OpenOptions) -> Result<Self, Error> {
         let OpenOptions {
@@ -1465,6 +1498,29 @@ mod tests {
         let page = document.page(0).expect("page");
         assert!(page.display_size().width > 0.0);
         assert!(page.display_size().height > 0.0);
+    }
+
+    #[cfg(all(feature = "docx", feature = "layout"))]
+    #[test]
+    fn opens_docx_with_page_callback() {
+        let mut flow = ofdbox_folio_ir::FlowDocument::new(Metadata::default());
+        let mut paragraph = Paragraph::new(ParaStyle::default());
+        paragraph.runs.push(Inline::Text(TextRun::new(
+            "Hello DOCX",
+            TextStyle::default(),
+        )));
+        flow.push(Block::Paragraph(paragraph));
+        let bytes = crate::docx::write_flow(&flow, &crate::docx::DocxWriteOptions::default())
+            .expect("write docx");
+        let mut seen = Vec::new();
+        let document =
+            Document::open_docx_with_page_callback(bytes, OpenOptions::default(), &mut |page| {
+                seen.push(page.text.page)
+            })
+            .expect("open docx");
+        assert_eq!(document.format(), SourceFormat::Docx);
+        assert_eq!(seen.len(), document.page_count());
+        assert_eq!(seen, (0..document.page_count()).collect::<Vec<_>>());
     }
 
     #[cfg(all(feature = "docx", feature = "layout"))]

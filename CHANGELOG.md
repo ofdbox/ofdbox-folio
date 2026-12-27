@@ -8,6 +8,12 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX first-page-first layout**: `ofdbox_folio_layout::layout_with_page_callback`
+  reports each finalized page; single-pass documents invoke the callback while
+  pagination is still in progress, while multi-pass documents (TOC, total-page
+  fields or floating objects) deliver final pages after stabilization.
+  `Document::open_docx_with_page_callback` exposes this for DOCX so callers can
+  render the first page before the rest of the layout finishes.
 - **PPTX effect approximations**: filled-shape glows now use a zero-offset
   group shadow with a blur derived from the glow radius, and reflections are
   split into four clipped vertical bands with decreasing opacity instead of one

@@ -73,10 +73,8 @@ PDF writer/reader tests for non-normal blend modes, isolated and knockout groups
 XObject bounds, and alpha/luminosity soft masks. Tiling pattern coverage adds PDF
 reader/writer/reader tests for native PatternType 1 output, pattern parameters, isolation,
 image-backed cells, rendering, fill alpha and unclipped tiling groups using their paint bounds. `NativeFill` pattern coverage adds writer tests for
-native object-relative and page-relative (with origin offset) pattern output, reflected super-cells,
-alpha composition, and fallback to approximation children for page-relative patterns without an
-origin offset. Annotation coverage adds nested translation placement, flattening fallback for
-scaled nested annotations, and the existing top-level metadata/AP checks. Mesh coverage adds writer tests for Type 4 output, retention of a lattice mesh above the former 65,536-triangle cap, triangle-ribbon and lattice triangulation, rounded background extension, alpha composition, and
+native object-relative and page-relative (with or without origin offset) pattern output, reflected super-cells,
+alpha composition, and native fallback behavior. Annotation coverage adds nested translation and scaled/affine placement, structured parameter round-trips, flattening fallback for clipped/effect annotations, and the existing top-level metadata/AP checks. Mesh coverage adds writer tests for Type 4 output, retention of a lattice mesh above the former 65,536-triangle cap, triangle-ribbon and lattice triangulation, rounded background extension, alpha composition, and
 fallback for varying vertex alpha.
 
 Synthetic in-repo fixtures cover OFD template layers, OFD annotation actions, signed OFD metadata,

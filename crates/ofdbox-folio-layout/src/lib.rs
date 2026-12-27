@@ -20,4 +20,6 @@ mod composed;
 mod engine;
 
 pub use composed::{layout_composed, layout_composed_with};
-pub use engine::{LAYOUT_VERSION, LayoutError, LayoutOptions, layout, layout_with};
+pub use engine::{
+    LAYOUT_VERSION, LayoutError, LayoutOptions, layout, layout_with, layout_with_page_callback,
+};

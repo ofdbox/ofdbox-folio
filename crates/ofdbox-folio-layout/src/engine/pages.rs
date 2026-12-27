@@ -163,6 +163,11 @@ impl<'a> Engine<'a> {
         };
         page.links = std::mem::take(&mut self.page.links);
         self.fixed.pages.push(page);
+        if let Some(callback) = self.page_callback.as_deref_mut()
+            && let Some(page) = self.fixed.pages.last()
+        {
+            callback(page);
+        }
     }
 
     /// Snapshot the current page, used to roll back a failed placement.

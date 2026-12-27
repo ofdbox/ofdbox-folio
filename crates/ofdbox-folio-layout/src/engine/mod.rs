@@ -224,6 +224,37 @@ pub fn layout_with(
     layout_with_inner(document, fonts, options, false)
 }
 
+/// Typeset a flow document and report each page as soon as it is finalized.
+///
+/// For single-pass documents (no automatic TOC, total-page field or floating
+/// objects), `on_page` runs while pagination is still in progress, so callers
+/// can render the first page before the rest of the document is laid out.
+/// Multi-pass documents invoke the callback with the final pages after layout
+/// stabilizes.
+pub fn layout_with_page_callback<'a>(
+    document: &'a FlowDocument,
+    fonts: &mut dyn FontProvider,
+    options: LayoutOptions,
+    on_page: &'a mut dyn FnMut(&Page),
+) -> Result<FixedDocument, LayoutError> {
+    if document.sections.is_empty() {
+        return Err(LayoutError::NoSection);
+    }
+    let needs_toc = uses_toc(document);
+    let needs_total = uses_total_pages(document);
+    let needs_floats = uses_floating(document);
+    if !needs_toc && !needs_total && !needs_floats {
+        let engine = Engine::new_with_wrap(document, options, false).with_page_callback(on_page);
+        let (fixed, _, _) = engine.run(fonts, None, None, None);
+        return Ok(fixed);
+    }
+    let fixed = layout_with_inner(document, fonts, options, false)?;
+    for page in &fixed.pages {
+        on_page(page);
+    }
+    Ok(fixed)
+}
+
 /// Typeset a flow document whose paragraphs never break lines at the column
 /// width: text runs past the right edge instead. Used for flow boxes declared
 /// with `wrap = none`.
@@ -592,6 +623,8 @@ struct Engine<'a> {
     /// Count of characters missing glyphs in their font, summarized into one
     /// diagnostic at the end.
     missing_chars: usize,
+    /// Optional page callback used by progressive layout.
+    page_callback: Option<&'a mut dyn FnMut(&Page)>,
 }
 
 impl<'a> Engine<'a> {
@@ -599,6 +632,11 @@ impl<'a> Engine<'a> {
         let mut engine = Self::new(document, options);
         engine.no_wrap = no_wrap;
         engine
+    }
+
+    fn with_page_callback(mut self, callback: &'a mut dyn FnMut(&Page)) -> Self {
+        self.page_callback = Some(callback);
+        self
     }
 
     /// Break widths for a paragraph: an unbounded line when the flow box does
@@ -675,6 +713,7 @@ impl<'a> Engine<'a> {
             body_element_start: 0,
             headings: Vec::new(),
             missing_chars: 0,
+            page_callback: None,
         }
     }
 
