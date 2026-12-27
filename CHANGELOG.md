@@ -32,6 +32,12 @@ All notable changes to this workspace are recorded here. The format follows
   delivered after layout as before.
   `Document::open_docx_with_page_callback` exposes this for DOCX so callers can
   render the first page before the rest of the layout finishes.
+- **PPTX preset pattern fills**: known DrawingML `a:pattFill` presets now
+  expand into clipped tiled vector geometry (percentage dots, horizontal and
+  vertical lines, grids, checks, diagonals, diamonds, bricks, confetti and
+  zigzags) using the declared foreground/background colours. Density and
+  confetti motifs are simplified, and unknown presets or fills whose generated
+  mark count exceeds the cap keep the blended-solid fallback.
 - **PPTX effect approximations**: filled-shape glows now use a zero-offset
   group shadow with a blur derived from the glow radius, and reflections are
   split into four clipped vertical bands with decreasing opacity instead of one

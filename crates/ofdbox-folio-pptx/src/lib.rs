@@ -8,7 +8,7 @@
 //! the theme (colour scheme, font scheme and the master's colour map), the slide
 //! master and its layouts (including placeholder placement and text styles) and
 //! the slide shape tree: autoshapes and connectors with their placement,
-//! rotation, flips, groups, solid and gradient fills, strokes, pictures and text
+//! rotation, flips, groups, solid, gradient and pattern fills, strokes, pictures and text
 //! bodies with their paragraphs, runs and bullets.
 //!
 //! A slide shape that declares no placement of its own inherits it from the
@@ -32,6 +32,7 @@
 
 mod chart;
 mod package;
+mod pattern;
 mod presentation;
 mod preset;
 mod preset_geometry;
