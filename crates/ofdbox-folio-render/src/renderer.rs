@@ -583,6 +583,7 @@ impl CpuRenderer {
             height,
             None,
             0,
+            &[],
         )?;
         context.flush();
         let mut pixmap = Pixmap::new(width, height);
@@ -600,10 +601,12 @@ impl CpuRenderer {
         height: u16,
         device_plan: Option<&crate::prepared::DevicePlan>,
         outer_layers: usize,
+        initial_frames: &[CpuLayerFrame],
     ) -> Result<(), RenderError> {
         let mut layer_depth = outer_layers;
         let mut layer_pushes = Vec::new();
-        let mut frames: Vec<CpuLayerFrame> = Vec::new();
+        let mut frames: Vec<CpuLayerFrame> = initial_frames.to_vec();
+        let base_frames = frames.len();
         for (index, command) in commands.iter().enumerate() {
             if device_plan.is_some_and(|plan| !plan.is_visible(index)) {
                 continue;
@@ -618,6 +621,11 @@ impl CpuRenderer {
             {
                 continue;
             }
+            let frames_before = matches!(
+                command,
+                PreparedCommand::DrawTiling { .. } | PreparedCommand::ShadowGroup { .. }
+            )
+            .then(|| frames.clone());
             if !matches!(command, PreparedCommand::PushLayer { .. }) {
                 for frame in &mut frames {
                     frame.commands.push(command.clone());
@@ -713,13 +721,16 @@ impl CpuRenderer {
                         width,
                         height,
                         layer_depth,
+                        frames_before.as_deref().unwrap_or(&[]),
                     )?;
                 }
                 PreparedCommand::PopLayer => {
                     if layer_pushes.pop().unwrap_or(true) {
                         context.pop_layer();
                         layer_depth = layer_depth.saturating_sub(1);
-                        frames.pop();
+                        if frames.len() > base_frames {
+                            frames.pop();
+                        }
                     } else {
                         context.pop_clip();
                     }
@@ -730,7 +741,29 @@ impl CpuRenderer {
                         u32::from(width),
                         u32::from(height),
                     )?;
+                    let parent_frames = frames_before.as_deref().unwrap_or(&[]);
+                    let baseline = if layer_depth > 0 {
+                        if let Some(frame) = parent_frames.last() {
+                            Some(self.snapshot_local_frame(frame, width, height)?)
+                        } else {
+                            context.flush();
+                            let mut pixmap = Pixmap::new(width, height);
+                            context.render(&mut pixmap, &mut self.resources);
+                            Some(Arc::new(pixmap))
+                        }
+                    } else {
+                        None
+                    };
                     for tile_device in transforms {
+                        let initial = baseline
+                            .clone()
+                            .map(|seed| CpuLayerFrame {
+                                commands: Vec::new(),
+                                device: tile_device,
+                                seed: Some(seed),
+                            })
+                            .into_iter()
+                            .collect::<Vec<_>>();
                         self.draw_command_list(
                             context,
                             &tiling.commands,
@@ -739,6 +772,7 @@ impl CpuRenderer {
                             height,
                             None,
                             layer_depth,
+                            &initial,
                         )?;
                     }
                 }
@@ -915,6 +949,7 @@ impl CpuRenderer {
         width: u16,
         height: u16,
         outer_layers: usize,
+        outer_frames: &[CpuLayerFrame],
     ) -> Result<(), RenderError> {
         if shadow.color.a > 0 {
             let shadow_device = Matrix::translate(shadow.offset.0, shadow.offset.1).then(device);
@@ -938,7 +973,16 @@ impl CpuRenderer {
             ));
             context.pop_layer();
         }
-        self.draw_command_list(context, children, device, width, height, None, outer_layers)
+        self.draw_command_list(
+            context,
+            children,
+            device,
+            width,
+            height,
+            None,
+            outer_layers,
+            outer_frames,
+        )
     }
 
     fn render_prepared_with(
@@ -965,6 +1009,7 @@ impl CpuRenderer {
             target.height,
             device_plan,
             0,
+            &[],
         )?;
 
         context.flush();
@@ -2304,6 +2349,121 @@ mod tests {
                 && pixel[2] < 200
                 && (i16::from(pixel[0]) - i16::from(pixel[1])).abs() < 40,
             "nested multiply should inherit the outer layer's blue content: {pixel:?}"
+        );
+    }
+
+    #[test]
+    fn nested_non_isolated_group_inherits_backdrop_inside_tiling() {
+        let rect = |r: u8, g: u8, b: u8| {
+            let mut path = Path::new();
+            path.move_to(Point::new(0.0, 0.0));
+            path.line_to(Point::new(20.0, 0.0));
+            path.line_to(Point::new(20.0, 20.0));
+            path.line_to(Point::new(0.0, 20.0));
+            path.close();
+            Element::Path(PathElement {
+                path: Arc::new(path),
+                transform: Matrix::IDENTITY,
+                fill: Some(Paint::Color(Rgba::from_rgb(r, g, b))),
+                stroke: None,
+                rule: FillRule::NonZero,
+            })
+        };
+        let cell = Element::Group(Group {
+            blend: ofdbox_folio_ir::BlendMode::Multiply,
+            children: vec![rect(255, 0, 0)],
+            ..Group::default()
+        });
+        let tiling = Element::Group(Group {
+            tiling: Some(Arc::new(ofdbox_folio_ir::TilingElement {
+                children: vec![cell],
+                transform: Matrix::IDENTITY,
+                bbox: Some(Rect::new(0.0, 0.0, 20.0, 20.0)),
+                bbox_clip: None,
+                cell_width: 20.0,
+                cell_height: 20.0,
+                tiling_type: 1,
+                isolated: false,
+                paint_bounds: Some(Rect::new(0.0, 0.0, 20.0, 20.0)),
+                scene_size: Size::new(20.0, 20.0),
+            })),
+            ..Group::default()
+        });
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    opacity: 0.5,
+                    isolated: false,
+                    children: vec![rect(0, 0, 255), tiling],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (data, width, _) = render_scene(&scene);
+        let x = (10.0_f64 / 25.4 * 96.0) as usize;
+        let y = (10.0_f64 / 25.4 * 96.0) as usize;
+        let index = (y * width as usize + x) * 4;
+        let pixel = &data[index..index + 4];
+        assert!(
+            pixel[0] < 200 && pixel[1] < 200 && pixel[2] < 200,
+            "nested multiply inside tiling should inherit the outer layer's blue content: {pixel:?}"
+        );
+    }
+
+    #[test]
+    fn nested_non_isolated_group_inherits_backdrop_inside_shadow_group() {
+        let rect = |r: u8, g: u8, b: u8| {
+            let mut path = Path::new();
+            path.move_to(Point::new(0.0, 0.0));
+            path.line_to(Point::new(20.0, 0.0));
+            path.line_to(Point::new(20.0, 20.0));
+            path.line_to(Point::new(0.0, 20.0));
+            path.close();
+            Element::Path(PathElement {
+                path: Arc::new(path),
+                transform: Matrix::IDENTITY,
+                fill: Some(Paint::Color(Rgba::from_rgb(r, g, b))),
+                stroke: None,
+                rule: FillRule::NonZero,
+            })
+        };
+        let shadowed = Element::Group(Group {
+            shadow: Some(ofdbox_folio_ir::Shadow {
+                color: Rgba::new(0, 0, 0, 0),
+                offset: (0.0, 0.0),
+                blur: 0.0,
+            }),
+            children: vec![Element::Group(Group {
+                blend: ofdbox_folio_ir::BlendMode::Multiply,
+                children: vec![rect(255, 0, 0)],
+                ..Group::default()
+            })],
+            ..Group::default()
+        });
+        let scene = Scene {
+            size: Size::new(20.0, 20.0),
+            root: Group {
+                children: vec![Element::Group(Group {
+                    opacity: 0.5,
+                    isolated: false,
+                    children: vec![rect(0, 0, 255), shadowed],
+                    ..Group::default()
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        let (data, width, _) = render_scene(&scene);
+        let x = (10.0_f64 / 25.4 * 96.0) as usize;
+        let y = (10.0_f64 / 25.4 * 96.0) as usize;
+        let index = (y * width as usize + x) * 4;
+        let pixel = &data[index..index + 4];
+        assert!(
+            pixel[0] < 200 && pixel[1] < 200 && pixel[2] < 200,
+            "nested multiply inside a shadow group should inherit the outer layer's blue content: {pixel:?}"
         );
     }
 

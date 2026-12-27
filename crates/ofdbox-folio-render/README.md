@@ -171,8 +171,9 @@ the API contract, benchmark procedure, and host measurements.
 - Full-scene compositing has documented parity limitations: tiny-skia and GPU
   implement non-isolated transparency-group backdrops, including knockout groups;
   CPU inherits the backdrop for clip-only groups and layered groups through
-  backdrop snapshots, including nested non-isolated groups opened in the same
-  traversal; layers spanning tiling or shadow sub-renders remain approximated—and
+  backdrop snapshots, including nested non-isolated groups opened inside tiling
+  and shadow sub-renders; layers opened outside those sub-renders remain
+  approximated—and
   Gaussian shadow blur is tile-local and cannot sample
   neighboring tiles at target boundaries unless captures reserve context with
   `create_capture_with_margin`. GPU image-decode failures, image commands without

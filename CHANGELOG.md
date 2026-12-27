@@ -85,8 +85,8 @@ All notable changes to this workspace are recorded here. The format follows
 - **Transparency groups**: tiny-skia and wgpu now inherit the backdrop for
   non-isolated groups, including knockout groups; CPU uses backdrop snapshots
   for clip-only groups and layered groups, including nested non-isolated groups
-  opened in the same traversal, while layers spanning tiling or shadow sub-renders
-  remain approximated. `WgpuCapabilities::supports_isolated_groups()`
+  opened inside tiling or shadow sub-renders, while layers opened outside those
+  sub-renders remain approximated. `WgpuCapabilities::supports_isolated_groups()`
   now returns true.
 - **PDF form creation**: `FixedDocument.form_fields` and `.acroform` now
   preserve AcroForm metadata through `DocumentSource::import_form_metadata`.
