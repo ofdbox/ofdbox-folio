@@ -252,7 +252,7 @@ fn decode_bmp_deep(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, rgba))
 }
 
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     let opaque = rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255);
     let mut png = Vec::new();
     {

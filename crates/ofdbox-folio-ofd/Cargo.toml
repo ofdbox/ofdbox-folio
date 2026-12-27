@@ -13,6 +13,7 @@ categories = ["parser-implementations", "text-processing"]
 
 [dependencies]
 ofdbox-folio-ir.workspace = true
+ofdbox-folio-render.workspace = true
 ofdbox-core.workspace = true
 ofdbox-crypto.workspace = true
 quick-xml.workspace = true
@@ -23,8 +24,6 @@ png.workspace = true
 jpeg-decoder.workspace = true
 bmp.workspace = true
 
-[dev-dependencies]
-ofdbox-folio-render.workspace = true
 
 [lints]
 workspace = true

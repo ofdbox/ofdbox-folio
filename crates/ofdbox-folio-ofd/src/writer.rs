@@ -57,14 +57,17 @@ use ofdbox_core::model_xml;
 use ofdbox_core::store::{CreateOptions, ObjectContext, OfdFile, Storage, Stored};
 
 use ofdbox_folio_ir::{
-    AnnotationAction, AnnotationActionValue, AnnotationElement, DateTime, Destination, Element,
-    FillRule, FixedDocument, FontAsset, Glyph, GradientExtend, Group, ImageAsset, ImageElement,
-    ImageFormat, LineCap, LineJoin, LinkTarget, Matrix, NativeFill, OutlineItem, Page, Paint, Path,
-    PathElement, PathSegment, Point, Rect, Rgba, SignatureInfo, StrokeStyle, TemplateLayer,
-    TemplateZOrder as IrTemplateZOrder, TextElement, extract_truetype_face, subset_truetype,
+    AnnotationAction, AnnotationActionValue, AnnotationElement, AssetId, DateTime, Destination,
+    Element, FillRule, FixedDocument, FontAsset, Glyph, GradientExtend, Group, ImageAsset,
+    ImageElement, ImageFormat, LineCap, LineJoin, LinkTarget, Matrix, NativeFill, OutlineItem,
+    Page, Paint, Path, PathElement, PathSegment, Point, Rect, Rgba, Scene, SignatureInfo,
+    StrokeStyle, TemplateLayer, TemplateZOrder as IrTemplateZOrder, TextElement,
+    extract_truetype_face, subset_truetype,
 };
+use ofdbox_folio_render::{CpuRenderer, RasterTarget};
 
 use crate::OfdError;
+use crate::image::encode_png;
 
 /// Maximum nesting depth of the outline tree, so abnormal input cannot drag writing into deep recursion.
 const MAX_OUTLINE_DEPTH: usize = 16;
@@ -78,6 +81,24 @@ pub struct OfdWriteOptions {
     pub doc_id: Option<String>,
     /// Retained field: core always uses fixed ZIP timestamps when packaging, so this value no longer affects output.
     pub deterministic: bool,
+    /// How groups with blend modes, soft masks, isolation or knockout are written.
+    pub unsupported_group_policy: UnsupportedGroupPolicy,
+}
+
+/// Handling of group effects OFD cannot represent directly.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum UnsupportedGroupPolicy {
+    /// Use the existing approximations: blend modes and masks are dropped,
+    /// isolation/knockout state is ignored, and opacity is written as a composite unit.
+    #[default]
+    Approximate,
+    /// Rasterize an entire affected page through the CPU renderer at the given DPI
+    /// and write it as one image. Pages containing annotations skip rasterization
+    /// so their interactive metadata remains representable.
+    Rasterize {
+        /// Rendering resolution in pixels per inch.
+        dpi: f64,
+    },
 }
 
 impl Default for OfdWriteOptions {
@@ -86,6 +107,7 @@ impl Default for OfdWriteOptions {
             creator: "OFDBox Folio".to_owned(),
             doc_id: None,
             deterministic: true,
+            unsupported_group_policy: UnsupportedGroupPolicy::default(),
         }
     }
 }
@@ -104,6 +126,20 @@ pub fn write_fixed(
     // Old behavior: both the document-wide common area and each page area use the page size.
     let first_size = page_size(&document.pages[0]);
     let page_area = page_area_value(first_size);
+
+    let rasterized;
+    let document = match options.unsupported_group_policy {
+        UnsupportedGroupPolicy::Rasterize { dpi } => {
+            if !(dpi.is_finite() && dpi > 0.0) {
+                return Err(OfdError::InvalidStructure(
+                    "rasterization DPI must be positive and finite".to_owned(),
+                ));
+            }
+            rasterized = rasterize_unsupported_pages(document, dpi)?;
+            &rasterized
+        }
+        UnsupportedGroupPolicy::Approximate => document,
+    };
 
     let mut state = State {
         next_id: 1,
@@ -1618,6 +1654,87 @@ impl PageWriter<'_> {
     }
 }
 
+/// Rasterizes pages containing group effects OFD cannot model.
+fn rasterize_unsupported_pages(
+    document: &FixedDocument,
+    dpi: f64,
+) -> Result<FixedDocument, OfdError> {
+    let mut document = document.clone();
+    for (index, page) in document.pages.iter_mut().enumerate() {
+        let composed = page.composed_scene();
+        if !group_has_unsupported_effects(&composed.root) {
+            continue;
+        }
+        // Rasterization would bake annotation appearances into pixels and hide
+        // their metadata, so keep those pages on the approximation path.
+        if group_has_annotations(&composed.root) {
+            continue;
+        }
+        let mut target = RasterTarget::from_size(composed.size, dpi)
+            .map_err(|error| OfdError::Image(format!("rasterization failed: {error}")))?;
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&composed, &mut target)
+            .map_err(|error| OfdError::Image(format!("rasterization failed: {error}")))?;
+        let width = u32::from(target.width());
+        let height = u32::from(target.height());
+        let png = encode_png(width, height, target.data())
+            .ok_or_else(|| OfdError::Image("rasterization PNG encoding failed".to_owned()))?;
+        let image = Arc::new(
+            ImageAsset::new(ImageFormat::Png, Arc::from(png), width, height)
+                .with_id(AssetId::new((1u64 << 62) | index as u64)),
+        );
+        page.content = Scene {
+            size: composed.size,
+            root: Group {
+                children: vec![Element::Image(ImageElement {
+                    image,
+                    rect: Rect::new(0.0, 0.0, composed.size.width, composed.size.height),
+                    transform: Matrix::IDENTITY,
+                    alpha: 1.0,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        page.templates.clear();
+        page.text = Default::default();
+    }
+    Ok(document)
+}
+
+fn group_has_unsupported_effects(group: &Group) -> bool {
+    group.blend != ofdbox_folio_ir::BlendMode::Normal
+        || group.mask.is_some()
+        || group.isolated
+        || group.knockout
+        || group.children.iter().any(element_has_unsupported_effects)
+}
+
+fn element_has_unsupported_effects(element: &Element) -> bool {
+    match element {
+        Element::Group(group) => group_has_unsupported_effects(group),
+        Element::OptionalContent(optional) => optional
+            .children
+            .iter()
+            .any(element_has_unsupported_effects),
+        _ => false,
+    }
+}
+
+fn group_has_annotations(group: &Group) -> bool {
+    group.children.iter().any(element_has_annotations)
+}
+
+fn element_has_annotations(element: &Element) -> bool {
+    match element {
+        Element::Annotation(_) => true,
+        Element::Group(group) => group_has_annotations(group),
+        Element::OptionalContent(optional) => optional.children.iter().any(element_has_annotations),
+        _ => false,
+    }
+}
+
 /// Writes `PublicRes.xml` / `DocumentRes.xml` through the document context.
 fn save_res(
     doc: &Stored<ofdbox_core::model::document::Document>,
@@ -2076,17 +2193,17 @@ fn image_format_name(format: ImageFormat) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{OfdWriteOptions, write_fixed};
+    use super::{OfdWriteOptions, UnsupportedGroupPolicy, write_fixed};
     use crate::{OfdDocument, OfdReadOptions};
     use ofdbox_core::model::definition::{StBox, StId};
     use ofdbox_core::model::page::{ColorKind, GraphicObject, MapType, Page as OfdPage};
     use ofdbox_core::model::res::Res;
     use ofdbox_core::model_xml;
     use ofdbox_folio_ir::{
-        AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Clip, Cluster,
-        DateTime, Destination, DocumentSource, Element, FillRule, FixedDocument, FontAsset, Glyph,
-        GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement, ImageFormat,
-        LinearGradient, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
+        AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, BlendMode,
+        Clip, Cluster, DateTime, Destination, DocumentSource, Element, FillRule, FixedDocument,
+        FontAsset, Glyph, GlyphRun, GradientExtend, GradientStop, Group, ImageAsset, ImageElement,
+        ImageFormat, LinearGradient, LinkTarget, Matrix, MeshFill, MeshPoint, NativeFill,
         OptionalContentElement, OutlineItem, Page, PageInfo, Paint, Path, PathElement, PatternFill,
         PatternReflect, Point, Rect, Rgba, Rotation, Scene, Shadow, Size, TemplateId,
         TemplateLayer, TemplateZOrder, TextElement,
@@ -2715,6 +2832,42 @@ mod tests {
                 .any(|name| name.starts_with("Doc_0/Res/Image_")),
             "missing image entry"
         );
+    }
+
+    #[test]
+    fn rasterizes_unsupported_group_effects_when_requested() {
+        let mut page = sample_page();
+        let children = std::mem::take(&mut page.content.root.children);
+        page.content.root.children.push(Element::Group(Group {
+            blend: BlendMode::Multiply,
+            children,
+            ..Group::default()
+        }));
+        let mut document = FixedDocument::default();
+        document.pages.push(page);
+        let default_bytes =
+            write_fixed(&document, &OfdWriteOptions::default()).expect("default write");
+        let default_content = read_entry(&default_bytes, "Doc_0/Pages/Page_0/Content.xml");
+        assert!(default_content.contains("PathObject"), "{default_content}");
+        assert!(
+            !default_content.contains("ImageObject"),
+            "{default_content}"
+        );
+
+        let options = OfdWriteOptions {
+            unsupported_group_policy: UnsupportedGroupPolicy::Rasterize { dpi: 96.0 },
+            ..OfdWriteOptions::default()
+        };
+        let bytes = write_fixed(&document, &options).expect("rasterized write");
+        let content = read_entry(&bytes, "Doc_0/Pages/Page_0/Content.xml");
+        let parsed: OfdPage = model_xml::from_str(&content).expect("parse page");
+        let objects = &parsed.content.as_ref().expect("content").layers[0].objects;
+        assert_eq!(objects.len(), 1, "{content}");
+        let GraphicObject::Image(image) = &objects[0] else {
+            panic!("the rasterized page should be an image: {content}");
+        };
+        assert!(image.content.resource_id.0 > 0);
+        assert_eq!(image.content.graphic.boundary.to_string(), "0 0 100 100");
     }
 
     #[test]
