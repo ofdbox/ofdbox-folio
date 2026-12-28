@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **Malformed-input smoke tests**: deterministic truncation, bit-flip, fill and
+  swap mutations of OFD and PDF fixtures plus arbitrary bytes are opened through
+  the facade, with bounded page/page-text reads, so parser panic regressions
+  surface in regular CI runs.
 - **Background page loader**: the native `threaded` feature now exposes
   `PageLoader` / `PageLoaderEvent`. A worker owns the `Document` and returns
   immutable `Arc<Page>` values for requests and prefetches; queued requests can
