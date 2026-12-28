@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX advanced section properties**: `PageSetup` now round-trips
+  `w:pgNumType` page-number format/start, `w:vAlign` section vertical
+  alignment and `w:lnNumType` line-numbering settings through the DOCX reader
+  and writer. Text direction, bidi, right-to-left gutters and document-grid
+  properties remain unmodelled.
 - **PDF list-box, multi-select and comb appearances**: generated `/AP`
   appearance streams now draw choice list boxes with all visible options and
   selected-row highlights, multi-select selections, and `Comb` text fields as

@@ -15,10 +15,10 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     Align, AssetId, Block, Border, BorderStyle, Cell, CellBorders, ColumnWidth, Diagnostic,
     DiagnosticCode, Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageFormat, Inline,
-    LineSpacing, LinkTarget, ListMarkerFormat, ListRestart, Margins, Metadata, NoteKind, PageSetup,
-    ParaStyle, Paragraph, ParagraphNumbering, PositionFrom, Report, Row, SectionStart, TabAlign,
-    TabLeader, TableBorders, TableLook, TableStyle, TableStyleRegion, TableWidth, TextStyle,
-    TocBlock, Twips, VerticalAlign, WrapMode,
+    LineSpacing, LinkTarget, ListMarkerFormat, ListRestart, Margins, Metadata, NoteKind,
+    PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, PositionFrom, Report,
+    Row, SectionStart, SectionVerticalAlignment, TabAlign, TabLeader, TableBorders, TableLook,
+    TableStyle, TableStyleRegion, TableWidth, TextStyle, TocBlock, Twips, VerticalAlign, WrapMode,
 };
 
 use crate::DocxError;
@@ -241,10 +241,38 @@ impl<'a> Writer<'a> {
             setup.header_distance.0,
             setup.footer_distance.0
         ));
+        if let Some(line) = setup.line_numbering {
+            xml.push_str(&format!(
+                "<w:lnNumType w:start=\"{}\" w:countBy=\"{}\"",
+                line.start, line.increment
+            ));
+            if let Some(distance) = line.distance {
+                xml.push_str(&format!(" w:distance=\"{}\"", distance.0));
+            }
+            xml.push_str(&format!(" w:restart=\"{}\"/>", line.restart.as_str()));
+        }
+        if setup.page_number_format != PageNumberFormat::Decimal
+            || setup.page_number_start.is_some()
+        {
+            xml.push_str("<w:pgNumType");
+            if setup.page_number_format != PageNumberFormat::Decimal {
+                xml.push_str(&format!(" w:fmt=\"{}\"", setup.page_number_format.as_str()));
+            }
+            if let Some(start) = setup.page_number_start {
+                xml.push_str(&format!(" w:start=\"{start}\""));
+            }
+            xml.push_str("/>");
+        }
         if setup.columns > 1 {
             xml.push_str(&format!(
                 "<w:cols w:num=\"{}\" w:space=\"{}\"/>",
                 setup.columns, setup.column_gap.0
+            ));
+        }
+        if setup.vertical_alignment != SectionVerticalAlignment::Top {
+            xml.push_str(&format!(
+                "<w:vAlign w:val=\"{}\"/>",
+                setup.vertical_alignment.as_str()
             ));
         }
         if setup.title_page || headers.first.is_some() || footers.first.is_some() {

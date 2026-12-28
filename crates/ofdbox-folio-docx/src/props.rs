@@ -9,9 +9,9 @@
 //! IR.
 
 use ofdbox_folio_ir::{
-    Align, Border, BorderStyle, FontFamily, LineSpacing, Margins, PageSetup, ParaStyle, Rgba,
-    SectionStart, TabAlign, TabLeader, TabStop, TableBorders, TableLook, TableWidth, TextStyle,
-    Twips,
+    Align, Border, BorderStyle, FontFamily, LineNumberRestart, LineNumbering, LineSpacing, Margins,
+    PageNumberFormat, PageSetup, ParaStyle, Rgba, SectionStart, SectionVerticalAlignment, TabAlign,
+    TabLeader, TabStop, TableBorders, TableLook, TableWidth, TextStyle, Twips,
 };
 
 use crate::DocxError;
@@ -379,6 +379,14 @@ pub(crate) struct RawSectionProps {
     pub columns: Option<u32>,
     /// Column gap.
     pub column_gap: Option<Twips>,
+    /// Page number format.
+    pub page_number_format: Option<PageNumberFormat>,
+    /// Page number start.
+    pub page_number_start: Option<u32>,
+    /// Vertical alignment of the section body.
+    pub vertical_alignment: Option<SectionVerticalAlignment>,
+    /// Line numbering settings.
+    pub line_numbering: Option<LineNumbering>,
 }
 
 impl RawSectionProps {
@@ -404,6 +412,10 @@ impl RawSectionProps {
             section_type,
             columns,
             column_gap,
+            page_number_format,
+            page_number_start,
+            vertical_alignment,
+            line_numbering,
         );
         if !over.headers.is_empty() {
             self.headers = over.headers.clone();
@@ -448,6 +460,18 @@ impl RawSectionProps {
         }
         if let Some(value) = self.column_gap {
             setup.column_gap = value;
+        }
+        if let Some(value) = self.page_number_format {
+            setup.page_number_format = value;
+        }
+        if let Some(value) = self.page_number_start {
+            setup.page_number_start = Some(value);
+        }
+        if let Some(value) = self.vertical_alignment {
+            setup.vertical_alignment = value;
+        }
+        if let Some(value) = self.line_numbering {
+            setup.line_numbering = Some(value);
         }
         setup
     }
@@ -663,12 +687,26 @@ pub(crate) fn parse_section_props(
                 "pgSz" | "pgMar" => apply_page_attrs(&element, &mut props),
                 "cols" => apply_columns(&element, &mut props),
                 "type" => props.section_type = parse_section_type(&element),
+                "pgNumType" => apply_page_number(&element, &mut props),
+                "vAlign" => {
+                    props.vertical_alignment = attr(&element, "val")
+                        .as_deref()
+                        .and_then(SectionVerticalAlignment::parse);
+                }
+                "lnNumType" => apply_line_numbering(&element, &mut props),
                 _ => skip_element(reader, &element)?,
             },
             quick_xml::events::Event::Empty(element) => match local_name(&element).as_str() {
                 "pgSz" | "pgMar" => apply_page_attrs(&element, &mut props),
                 "titlePg" => props.title_page = attr_on_off(&element),
                 "type" => props.section_type = parse_section_type(&element),
+                "pgNumType" => apply_page_number(&element, &mut props),
+                "vAlign" => {
+                    props.vertical_alignment = attr(&element, "val")
+                        .as_deref()
+                        .and_then(SectionVerticalAlignment::parse);
+                }
+                "lnNumType" => apply_line_numbering(&element, &mut props),
                 "headerReference" => {
                     if let (Some(kind), Some(id)) = (attr(&element, "type"), attr(&element, "id")) {
                         props.headers.push((kind, id));
@@ -703,6 +741,36 @@ fn parse_section_type(element: &quick_xml::events::BytesStart<'_>) -> Option<Sec
         "nextColumn" => Some(SectionStart::NextColumn),
         _ => None,
     }
+}
+
+/// Apply `w:pgNumType`: page-number format and start.
+fn apply_page_number(element: &quick_xml::events::BytesStart<'_>, props: &mut RawSectionProps) {
+    if let Some(format) = attr(element, "fmt") {
+        props.page_number_format = PageNumberFormat::parse(&format);
+    }
+    if let Some(start) = attr_u32(element, "start") {
+        props.page_number_start = Some(start);
+    }
+}
+
+/// Apply `w:lnNumType`: line numbering settings.
+fn apply_line_numbering(element: &quick_xml::events::BytesStart<'_>, props: &mut RawSectionProps) {
+    let mut numbering = props.line_numbering.unwrap_or_default();
+    if let Some(start) = attr_u32(element, "start") {
+        numbering.start = start;
+    }
+    if let Some(increment) = attr_u32(element, "countBy") {
+        numbering.increment = increment;
+    }
+    if let Some(distance) = attr_i32(element, "distance") {
+        numbering.distance = Some(Twips::new(i64::from(distance)));
+    }
+    if let Some(restart) = attr(element, "restart")
+        && let Some(restart) = LineNumberRestart::parse(&restart)
+    {
+        numbering.restart = restart;
+    }
+    props.line_numbering = Some(numbering);
 }
 
 /// Apply `w:cols`: column count and column gap.
