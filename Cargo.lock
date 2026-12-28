@@ -1664,6 +1664,8 @@ dependencies = [
  "ofdbox-folio-ir",
  "ofdbox-folio-layout",
  "ofdbox-folio-metafile",
+ "ofdbox-folio-render",
+ "png 0.18.1",
  "quick-xml",
  "thiserror 2.0.21",
  "zip",
