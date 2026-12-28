@@ -1,0 +1,1627 @@
+//! Restricted LaTeX document reader for OFDBox Folio.
+//!
+//! This is a document-level adapter, not a TeX engine. It handles a practical
+//! subset of article-like LaTeX and maps it to Flow IR:
+//!
+//! - sections and headings, paragraphs, emphasis, inline and display math;
+//! - itemize/enumerate lists, quotes, verbatim blocks and basic `tabular`;
+//! - `\includegraphics`, `\caption`, `\footnote`, `\url` and `\href`;
+//! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
+//! - simple `\newcommand`/`\renewcommand` definitions with required arguments
+//!   and an optional default, expanded before parsing with a bounded budget.
+//!
+//! Math is stored as a [`ofdbox_folio_ir::MathRun`] source fragment and laid out
+//! later by the RaTeX-backed math subsystem. Unsupported commands and
+//! environments are reported as Flow IR diagnostics instead of failing the
+//! whole document.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ofdbox_folio_ir::{
+    Align, Block, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, FlowDocument, ImageAsset,
+    ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata,
+    Note, NoteKind, NoteRef, ParaStyle, Paragraph, Row, Severity, Table, TableWidth, TextRun,
+    TextStyle, TocBlock, Twips, detect_image_format, image_dimensions,
+};
+
+/// Error returned when a LaTeX file cannot be read.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LatexError {
+    /// File system error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The file is not valid UTF-8.
+    #[error("invalid UTF-8: {0}")]
+    Utf8(#[from] std::str::Utf8Error),
+}
+
+/// LaTeX parsing options.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LatexOptions {
+    /// Body text style.
+    pub body: TextStyle,
+    /// Code and verbatim style.
+    pub code: TextStyle,
+    /// Page setup.
+    pub page_setup: ofdbox_folio_ir::PageSetup,
+    /// Base directory for relative `\includegraphics` paths.
+    pub base_dir: Option<PathBuf>,
+}
+
+impl Default for LatexOptions {
+    fn default() -> Self {
+        let body = TextStyle {
+            family: ofdbox_folio_ir::FontFamily::new("SimSun"),
+            size: Twips::from_pt(11.0),
+            ..TextStyle::default()
+        };
+        let code = TextStyle {
+            family: ofdbox_folio_ir::FontFamily::new("Courier New"),
+            size: Twips::from_pt(9.5),
+            ..TextStyle::default()
+        };
+        Self {
+            body,
+            code,
+            page_setup: ofdbox_folio_ir::PageSetup::a4(),
+            base_dir: None,
+        }
+    }
+}
+
+impl LatexOptions {
+    /// Use a base directory for relative image paths.
+    pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(dir.into());
+        self
+    }
+}
+
+/// Parse LaTeX from a string.
+pub fn read_latex(text: &str, options: &LatexOptions) -> FlowDocument {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    Parser::new(options).parse(&normalized)
+}
+
+/// Parse LaTeX from UTF-8 bytes.
+pub fn read_latex_bytes(bytes: &[u8], options: &LatexOptions) -> Result<FlowDocument, LatexError> {
+    let text = std::str::from_utf8(bytes)?;
+    Ok(read_latex(text, options))
+}
+
+/// Read and parse a LaTeX file.
+///
+/// Relative image paths are resolved against the file's parent directory
+/// unless [`LatexOptions::base_dir`] is already set.
+pub fn read_latex_path(
+    path: impl AsRef<Path>,
+    mut options: LatexOptions,
+) -> Result<FlowDocument, LatexError> {
+    let path = path.as_ref();
+    let bytes = fs::read(path)?;
+    if options.base_dir.is_none() {
+        options.base_dir = path.parent().map(Path::to_path_buf);
+    }
+    read_latex_bytes(&bytes, &options)
+}
+
+#[derive(Clone, Debug)]
+struct Macro {
+    args: usize,
+    default: Option<String>,
+    body: String,
+}
+
+struct Parser<'a> {
+    options: &'a LatexOptions,
+    document: FlowDocument,
+    macros: HashMap<String, Macro>,
+    lines: Vec<String>,
+    index: usize,
+    list_depth: usize,
+    footnote_depth: usize,
+    next_note: u32,
+    title: Option<String>,
+    author: Option<String>,
+    date: Option<String>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(options: &'a LatexOptions) -> Self {
+        let mut document = FlowDocument::new(Metadata::default());
+        document.sections[0].setup = options.page_setup;
+        document.styles.default_character = options.body.clone();
+        Self {
+            options,
+            document,
+            macros: HashMap::new(),
+            lines: Vec::new(),
+            index: 0,
+            list_depth: 0,
+            footnote_depth: 0,
+            next_note: 1,
+            title: None,
+            author: None,
+            date: None,
+        }
+    }
+
+    fn parse(mut self, text: &str) -> FlowDocument {
+        let uncommented = strip_comments(text);
+        let (preamble, body) = split_document(&uncommented);
+        self.parse_preamble(preamble);
+        let (expanded, truncated) = expand_macros(body, &self.macros);
+        if truncated {
+            self.warn(
+                DiagnosticCode::LimitExceeded,
+                "macro expansion exceeded its output budget; remaining input may be truncated",
+            );
+        }
+        self.lines = expanded.lines().map(str::to_owned).collect();
+        self.index = 0;
+        self.parse_block_lines();
+        self.document
+    }
+
+    fn parse_preamble(&mut self, preamble: &str) {
+        let chars: Vec<char> = preamble.chars().collect();
+        let mut position = 0usize;
+        while position < chars.len() {
+            if chars[position] != '\\' {
+                position += 1;
+                continue;
+            }
+            let start = position;
+            position += 1;
+            let name = parse_command_name(&chars, &mut position);
+            if name.is_empty() {
+                continue;
+            }
+            match name.as_str() {
+                "newcommand" | "renewcommand" => {
+                    if chars.get(position) == Some(&'*') {
+                        position += 1;
+                    }
+                    let Some(definition) = parse_macro_definition(&chars, &mut position) else {
+                        continue;
+                    };
+                    self.macros.insert(definition.0, definition.1);
+                }
+                "title" => {
+                    if let Some(value) = take_argument(&chars, &mut position) {
+                        let expanded = expand_macros(&value, &self.macros).0;
+                        self.title = Some(expanded.trim().to_owned());
+                    }
+                }
+                "author" => {
+                    if let Some(value) = take_argument(&chars, &mut position) {
+                        let expanded = expand_macros(&value, &self.macros).0;
+                        self.author = Some(expanded.trim().to_owned());
+                    }
+                }
+                "date" => {
+                    if let Some(value) = take_argument(&chars, &mut position) {
+                        let expanded = expand_macros(&value, &self.macros).0;
+                        self.date = Some(expanded.trim().to_owned());
+                    }
+                }
+                _ => {
+                    // Skip the command name; arguments are left for the loop so
+                    // that definitions nested in a preamble command still work.
+                    let _ = start;
+                }
+            }
+        }
+    }
+
+    fn parse_block_lines(&mut self) {
+        let mut paragraph = String::new();
+        while self.index < self.lines.len() {
+            let line = self.lines[self.index].trim().to_owned();
+            self.index += 1;
+            if line.is_empty() {
+                self.flush_paragraph(&mut paragraph);
+                continue;
+            }
+            if let Some((environment, rest)) = parse_environment_start(&line) {
+                self.flush_paragraph(&mut paragraph);
+                let content = self.collect_environment(&environment, &rest);
+                self.handle_environment(&environment, &content);
+                continue;
+            }
+            if line.starts_with("\\end{") {
+                self.flush_paragraph(&mut paragraph);
+                continue;
+            }
+            if let Some((level, title)) = parse_heading_line(&line) {
+                self.flush_paragraph(&mut paragraph);
+                self.emit_heading(level, &title);
+                continue;
+            }
+            if let Some(content) = line.strip_prefix("\\caption") {
+                self.flush_paragraph(&mut paragraph);
+                let chars: Vec<char> = content.chars().collect();
+                let mut position = 0usize;
+                if chars.first() == Some(&'[') {
+                    let _ = take_optional(&chars, &mut position);
+                }
+                if let Some(text) = take_argument(&chars, &mut position) {
+                    self.emit_caption(&text);
+                }
+                continue;
+            }
+            if let Some((name, mut position)) = leading_command(&line) {
+                match name.as_str() {
+                    "newcommand" | "renewcommand" => {
+                        self.flush_paragraph(&mut paragraph);
+                        let chars: Vec<char> = line.chars().collect();
+                        if chars.get(position) == Some(&'*') {
+                            position += 1;
+                        }
+                        if let Some((key, definition)) =
+                            parse_macro_definition(&chars, &mut position)
+                        {
+                            self.macros.insert(key, definition);
+                        }
+                        continue;
+                    }
+                    "maketitle" => {
+                        self.flush_paragraph(&mut paragraph);
+                        self.emit_title();
+                        continue;
+                    }
+                    "tableofcontents" => {
+                        self.flush_paragraph(&mut paragraph);
+                        self.document.push(Block::Toc(TocBlock::default()));
+                        continue;
+                    }
+                    "newpage" | "clearpage" | "pagebreak" => {
+                        self.flush_paragraph(&mut paragraph);
+                        self.document.push(Block::PageBreak);
+                        continue;
+                    }
+                    "centering" | "noindent" | "smallskip" | "medskip" | "bigskip" => {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if !paragraph.is_empty() {
+                paragraph.push('\n');
+            }
+            paragraph.push_str(&line);
+        }
+        self.flush_paragraph(&mut paragraph);
+    }
+
+    fn collect_environment(&mut self, environment: &str, rest: &str) -> String {
+        let end = format!("\\end{{{environment}}}");
+        let mut content = String::new();
+        if !rest.trim().is_empty() {
+            content.push_str(rest);
+        }
+        while self.index < self.lines.len() {
+            let line = self.lines[self.index].clone();
+            self.index += 1;
+            if let Some(position) = line.find(&end) {
+                content.push_str(&line[..position]);
+                return content;
+            }
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&line);
+        }
+        self.warn(
+            DiagnosticCode::Other,
+            format!("environment {environment} has no matching \\end"),
+        );
+        content
+    }
+
+    fn handle_environment(&mut self, environment: &str, content: &str) {
+        match environment {
+            "itemize" => self.parse_list(content, false),
+            "enumerate" => self.parse_list(content, true),
+            "quote" | "quotation" => {
+                let text = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                let style = self.paragraph_style();
+                let mut paragraph = Paragraph::new(style.clone());
+                paragraph.style.left_indent = Twips::from_mm(6.0);
+                paragraph.style.right_indent = Twips::from_mm(2.0);
+                paragraph
+                    .runs
+                    .push(Inline::Text(TextRun::new("▏ ", self.options.body.clone())));
+                paragraph
+                    .runs
+                    .extend(self.parse_inlines(&text, &self.options.body.clone()));
+                self.document.push(Block::Paragraph(paragraph));
+            }
+            "center" | "flushleft" | "flushright" => {
+                let text = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut style = self.paragraph_style();
+                style.align = match environment {
+                    "center" => Align::Center,
+                    "flushright" => Align::Right,
+                    _ => Align::Left,
+                };
+                let mut paragraph = Paragraph::new(style);
+                paragraph
+                    .runs
+                    .extend(self.parse_inlines(&text, &self.options.body.clone()));
+                self.document.push(Block::Paragraph(paragraph));
+            }
+            "verbatim" | "lstlisting" => self.emit_verbatim(content),
+            "equation" | "equation*" | "displaymath" | "math" => {
+                self.emit_display_math(content.trim());
+            }
+            "align" | "align*" | "gather" | "gather*" | "multline" | "multline*" => {
+                let star = environment.trim_end_matches('*');
+                let source = format!("\\begin{{{star}*}}{}\\end{{{star}*}}", content.trim());
+                self.emit_display_math(&source);
+            }
+            "figure" | "table" | "abstract" | "document" => self.parse_fragment(content),
+            "tabular" => self.parse_tabular(content),
+            other => {
+                self.warn(
+                    DiagnosticCode::Unsupported,
+                    format!("unsupported LaTeX environment: {other}"),
+                );
+                self.parse_fragment(content);
+            }
+        }
+    }
+
+    fn parse_fragment(&mut self, text: &str) {
+        let saved_lines = std::mem::replace(
+            &mut self.lines,
+            text.lines().map(str::to_owned).collect::<Vec<_>>(),
+        );
+        let saved_index = std::mem::replace(&mut self.index, 0);
+        self.parse_block_lines();
+        self.lines = saved_lines;
+        self.index = saved_index;
+    }
+
+    fn parse_list(&mut self, content: &str, ordered: bool) {
+        let parts = split_items(content);
+        let depth = self.list_depth;
+        let item_style = self.paragraph_style();
+        self.list_depth += 1;
+        for (index, item) in parts.into_iter().enumerate() {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let mut style = item_style.clone();
+            style.left_indent = Twips::from_mm(6.0 + depth as f64 * 6.0);
+            style.first_line_indent = Twips::from_mm(-4.0);
+            style.space_after = Twips::from_pt(2.0);
+            let marker = if ordered {
+                format!("{}. ", index + 1)
+            } else {
+                "• ".to_owned()
+            };
+            let mut paragraph = Paragraph::new(style);
+            paragraph.runs.push(Inline::Text(TextRun::new(
+                marker,
+                self.options.body.clone(),
+            )));
+            paragraph
+                .runs
+                .extend(self.parse_inlines(item, &self.options.body.clone()));
+            self.document.push(Block::Paragraph(paragraph));
+        }
+        self.list_depth = depth;
+    }
+
+    fn parse_tabular(&mut self, content: &str) {
+        let chars: Vec<char> = content.trim_start().chars().collect();
+        let mut position = 0usize;
+        if chars.first() == Some(&'[') {
+            let _ = take_optional(&chars, &mut position);
+        }
+        let Some(spec) = take_argument(&chars, &mut position) else {
+            self.warn(DiagnosticCode::Other, "tabular has no column specification");
+            return;
+        };
+        let columns = count_table_columns(&spec).max(1);
+        let body = chars[position..].iter().collect::<String>();
+        let rows = split_table_rows(&body);
+        let mut table = Table::new(
+            (0..columns)
+                .map(|_| Column {
+                    width: ColumnWidth::Weight(1),
+                })
+                .collect(),
+        );
+        table.width = TableWidth::Percent(100.0);
+        table.alignment = Align::Center;
+        table.cell_padding = Margins::uniform(Twips::from_mm(1.5));
+        for row in rows {
+            let cells = split_table_cells(&row)
+                .into_iter()
+                .map(|cell| {
+                    cell.replace("\\hline", "")
+                        .replace("\\toprule", "")
+                        .replace("\\midrule", "")
+                        .replace("\\bottomrule", "")
+                })
+                .collect::<Vec<_>>();
+            if cells.iter().all(|cell| cell.trim().is_empty()) {
+                continue;
+            }
+            let mut cells_ir = Vec::new();
+            for column in 0..columns {
+                let text = cells.get(column).map(String::as_str).unwrap_or("");
+                let mut style = self.paragraph_style();
+                style.line_spacing = LineSpacing::Single;
+                style.space_after = Twips::ZERO;
+                let mut paragraph = Paragraph::new(style);
+                paragraph
+                    .runs
+                    .extend(self.parse_inlines(text.trim(), &self.options.body.clone()));
+                cells_ir.push(Cell::new(vec![Block::Paragraph(paragraph)]));
+            }
+            table.rows.push(Row::new(cells_ir));
+        }
+        if !table.rows.is_empty() {
+            self.document.push(Block::Table(table));
+        }
+    }
+
+    fn emit_verbatim(&mut self, content: &str) {
+        let mut style = self.paragraph_style();
+        style.line_spacing = LineSpacing::Single;
+        style.space_after = Twips::from_pt(0.0);
+        for line in content.lines() {
+            let mut paragraph = Paragraph::new(style.clone());
+            if !line.is_empty() {
+                paragraph.runs.push(Inline::Text(TextRun::new(
+                    line.to_owned(),
+                    self.options.code.clone(),
+                )));
+            }
+            self.document.push(Block::Paragraph(paragraph));
+        }
+    }
+
+    fn emit_display_math(&mut self, source: &str) {
+        if source.is_empty() {
+            return;
+        }
+        let mut style = self.paragraph_style();
+        style.align = Align::Center;
+        style.space_before = Twips::from_pt(6.0);
+        style.space_after = Twips::from_pt(6.0);
+        let mut paragraph = Paragraph::new(style);
+        paragraph.runs.push(Inline::Math(MathRun {
+            source: source.to_owned(),
+            display: true,
+            style: self.options.body.clone(),
+        }));
+        self.document.push(Block::Paragraph(paragraph));
+    }
+
+    fn emit_heading(&mut self, level: u8, title: &str) {
+        let size = match level {
+            1 => 18.0,
+            2 => 15.0,
+            3 => 13.0,
+            4 => 12.0,
+            _ => 11.0,
+        };
+        let style = TextStyle {
+            size: Twips::from_pt(size),
+            bold: true,
+            ..self.options.body.clone()
+        };
+        let mut paragraph = Paragraph::new(self.paragraph_style());
+        paragraph.heading_level = Some(level);
+        paragraph.style.keep_with_next = true;
+        paragraph.style.space_before = Twips::from_pt(if level == 1 { 12.0 } else { 8.0 });
+        paragraph.style.space_after = Twips::from_pt(4.0);
+        paragraph.runs = self.parse_inlines(title, &style);
+        if self.document.metadata.title.is_none() {
+            self.document.metadata.title = Some(plain_text(&paragraph.runs));
+        }
+        self.document.push(Block::Paragraph(paragraph));
+    }
+
+    fn emit_caption(&mut self, text: &str) {
+        let mut style = self.paragraph_style();
+        style.align = Align::Center;
+        style.space_after = Twips::from_pt(8.0);
+        let mut paragraph = Paragraph::new(style);
+        let caption_style = TextStyle {
+            size: Twips::from_pt(9.0),
+            italic: true,
+            ..self.options.body.clone()
+        };
+        paragraph
+            .runs
+            .extend(self.parse_inlines(text, &caption_style));
+        self.document.push(Block::Paragraph(paragraph));
+    }
+
+    fn emit_title(&mut self) {
+        if let Some(title) = self.title.clone() {
+            let style = TextStyle {
+                size: Twips::from_pt(24.0),
+                bold: true,
+                ..self.options.body.clone()
+            };
+            let mut style_paragraph = self.paragraph_style();
+            style_paragraph.align = Align::Center;
+            style_paragraph.space_after = Twips::from_pt(8.0);
+            let mut paragraph = Paragraph::new(style_paragraph);
+            paragraph.runs = self.parse_inlines(&title, &style);
+            if self.document.metadata.title.is_none() {
+                self.document.metadata.title = Some(plain_text(&paragraph.runs));
+            }
+            self.document.push(Block::Paragraph(paragraph));
+        }
+        if let Some(author) = self.author.clone() {
+            let mut style_paragraph = self.paragraph_style();
+            style_paragraph.align = Align::Center;
+            style_paragraph.space_after = Twips::from_pt(4.0);
+            let mut paragraph = Paragraph::new(style_paragraph);
+            paragraph
+                .runs
+                .extend(self.parse_inlines(&author, &self.options.body.clone()));
+            self.document.push(Block::Paragraph(paragraph));
+        }
+        if let Some(date) = self.date.clone() {
+            let mut style_paragraph = self.paragraph_style();
+            style_paragraph.align = Align::Center;
+            style_paragraph.space_after = Twips::from_pt(12.0);
+            let mut paragraph = Paragraph::new(style_paragraph);
+            paragraph
+                .runs
+                .extend(self.parse_inlines(&date, &self.options.body.clone()));
+            self.document.push(Block::Paragraph(paragraph));
+        }
+    }
+
+    fn flush_paragraph(&mut self, paragraph: &mut String) {
+        let text = paragraph.trim().to_owned();
+        paragraph.clear();
+        if text.is_empty() {
+            return;
+        }
+        let runs = self.parse_inlines(&text, &self.options.body.clone());
+        if runs.is_empty() {
+            return;
+        }
+        if runs.len() == 1
+            && let Inline::Image(image) = &runs[0]
+        {
+            let mut block = ImageBlock::new(image.image);
+            block.size = image.size;
+            block.align = Align::Center;
+            block.alt = image.alt.clone();
+            self.document.push(Block::Image(block));
+            return;
+        }
+        let mut style = self.paragraph_style();
+        if runs.len() == 1
+            && let Inline::Math(math) = &runs[0]
+            && math.display
+        {
+            style.align = Align::Center;
+            style.space_before = Twips::from_pt(6.0);
+            style.space_after = Twips::from_pt(6.0);
+        }
+        let mut output = Paragraph::new(style);
+        output.runs = runs;
+        self.document.push(Block::Paragraph(output));
+    }
+
+    fn paragraph_style(&self) -> ParaStyle {
+        ParaStyle {
+            line_spacing: LineSpacing::Multiple(1.25),
+            space_after: Twips::from_pt(6.0),
+            ..ParaStyle::default()
+        }
+    }
+
+    fn parse_inlines(&mut self, text: &str, style: &TextStyle) -> Vec<Inline> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut runs = self.parse_inline_chars(&chars, style);
+        trim_inlines(&mut runs);
+        runs
+    }
+
+    fn parse_inline_chars(&mut self, chars: &[char], style: &TextStyle) -> Vec<Inline> {
+        let mut runs = Vec::new();
+        let mut buffer = String::new();
+        let mut index = 0usize;
+        while index < chars.len() {
+            let ch = chars[index];
+            match ch {
+                '\\' => {
+                    index += 1;
+                    let command = parse_command_name(chars, &mut index);
+                    if command.is_empty() {
+                        buffer.push('\\');
+                        continue;
+                    }
+                    match command.as_str() {
+                        "\\" => {
+                            flush_text(&mut runs, &mut buffer, style);
+                            runs.push(Inline::Text(TextRun::new("\n", style.clone())));
+                        }
+                        "(" | "[" => {
+                            let close = if command == "(" { "\\)" } else { "\\]" };
+                            if let Some((source, next)) = take_until_sequence(chars, index, close) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                runs.push(Inline::Math(MathRun {
+                                    source: source.trim().to_owned(),
+                                    display: command == "[",
+                                    style: style.clone(),
+                                }));
+                                index = next;
+                            } else {
+                                self.warn(
+                                    DiagnosticCode::Other,
+                                    "unclosed math delimiter; kept as text",
+                                );
+                                buffer.push('\\');
+                                buffer.push_str(&command);
+                            }
+                        }
+                        "textbf" | "bfseries" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.bold = true;
+                                },
+                            );
+                        }
+                        "textit" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.italic = true;
+                                },
+                            );
+                        }
+                        "emph" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.italic = !s.italic;
+                                },
+                            );
+                        }
+                        "texttt" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.family = self.options.code.family.clone();
+                                },
+                            );
+                        }
+                        "textrm" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.family = self.options.body.family.clone();
+                                },
+                            );
+                        }
+                        "textsf" | "textnormal" | "mbox" | "text" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |_| {},
+                            );
+                        }
+                        "underline" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.underline = true;
+                                },
+                            );
+                        }
+                        "textsuperscript" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.superscript = true;
+                                },
+                            );
+                        }
+                        "textsubscript" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.subscript = true;
+                                },
+                            );
+                        }
+                        "url" => {
+                            if let Some(url) = take_argument(chars, &mut index) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                runs.push(Inline::Link(Link::new(
+                                    LinkTarget::Uri(url.clone()),
+                                    vec![Inline::Text(TextRun::new(url, style.clone()))],
+                                )));
+                            }
+                        }
+                        "href" => {
+                            let url = take_argument(chars, &mut index);
+                            let text = take_argument(chars, &mut index);
+                            if let (Some(url), Some(text)) = (url, text) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                let chars: Vec<char> = text.chars().collect();
+                                let inner = self.parse_inline_chars(&chars, style);
+                                runs.push(Inline::Link(Link::new(LinkTarget::Uri(url), inner)));
+                            }
+                        }
+                        "includegraphics" => {
+                            let options = take_optional(chars, &mut index);
+                            if let Some(path) = take_argument(chars, &mut index) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                if let Some(image) = self.load_image(&path, options.as_deref()) {
+                                    runs.push(image);
+                                }
+                            }
+                        }
+                        "footnote" => {
+                            if let Some(text) = take_argument(chars, &mut index) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                if let Some(note) = self.push_footnote(&text) {
+                                    runs.push(Inline::Note(note));
+                                }
+                            }
+                        }
+                        "newline" | "linebreak" | "par" => {
+                            flush_text(&mut runs, &mut buffer, style);
+                            runs.push(Inline::Text(TextRun::new("\n", style.clone())));
+                        }
+                        " " | "," | ";" | ":" | "!" | "quad" | "qquad" | "enspace"
+                        | "thinspace" => {
+                            buffer.push(' ');
+                        }
+                        "%" | "$" | "&" | "#" | "_" | "{" | "}" => {
+                            buffer.push(command.chars().next().unwrap())
+                        }
+                        "label" | "ref" | "cite" | "bibliography" | "bibliographystyle"
+                        | "vspace" | "hspace" | "pagebreak" | "begin" | "end" | "item"
+                        | "caption" => {
+                            let _ = take_argument(chars, &mut index);
+                            if matches!(command.as_str(), "label" | "ref" | "cite") {
+                                self.warn(
+                                    DiagnosticCode::Unsupported,
+                                    format!("LaTeX {command} is not resolved yet"),
+                                );
+                            }
+                        }
+                        "noindent" | "centering" | "smallskip" | "medskip" | "bigskip"
+                        | "hline" | "toprule" | "midrule" | "bottomrule" => {}
+                        _ => {
+                            if let Some(argument) = take_argument(chars, &mut index) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                let inner_chars: Vec<char> = argument.chars().collect();
+                                runs.extend(self.parse_inline_chars(&inner_chars, style));
+                            }
+                            self.warn(
+                                DiagnosticCode::Unsupported,
+                                format!("unsupported LaTeX command: \\{command}"),
+                            );
+                        }
+                    }
+                }
+                '$' => {
+                    let double = chars.get(index + 1) == Some(&'$');
+                    let closer = if double { "$$" } else { "$" };
+                    if let Some((source, next)) =
+                        take_until_sequence(chars, index + if double { 2 } else { 1 }, closer)
+                    {
+                        flush_text(&mut runs, &mut buffer, style);
+                        runs.push(Inline::Math(MathRun {
+                            source: source.trim().to_owned(),
+                            display: double,
+                            style: style.clone(),
+                        }));
+                        index = next;
+                    } else {
+                        buffer.push_str(closer);
+                        index += if double { 2 } else { 1 };
+                    }
+                }
+                '{' => {
+                    let mut position = index;
+                    if let Some(inner) = take_group(chars, &mut position) {
+                        let inner_chars: Vec<char> = inner.chars().collect();
+                        flush_text(&mut runs, &mut buffer, style);
+                        runs.extend(self.parse_inline_chars(&inner_chars, style));
+                        index = position;
+                    } else {
+                        buffer.push('{');
+                        index += 1;
+                    }
+                }
+                '}' => index += 1,
+                '~' => {
+                    buffer.push('\u{00A0}');
+                    index += 1;
+                }
+                ch if ch.is_whitespace() => {
+                    if buffer.is_empty() {
+                        if !runs.is_empty() {
+                            buffer.push(' ');
+                        }
+                    } else if !buffer.ends_with(' ') {
+                        buffer.push(' ');
+                    }
+                    index += 1;
+                }
+                _ => {
+                    buffer.push(ch);
+                    index += 1;
+                }
+            }
+        }
+        flush_text(&mut runs, &mut buffer, style);
+        runs
+    }
+
+    fn parse_styled_argument(
+        &mut self,
+        chars: &[char],
+        index: &mut usize,
+        style: &TextStyle,
+        runs: &mut Vec<Inline>,
+        buffer: &mut String,
+        apply: impl FnOnce(&mut TextStyle),
+    ) {
+        let Some(argument) = take_argument(chars, index) else {
+            return;
+        };
+        let mut inner_style = style.clone();
+        apply(&mut inner_style);
+        let inner_chars: Vec<char> = argument.chars().collect();
+        flush_text(runs, buffer, style);
+        runs.extend(self.parse_inline_chars(&inner_chars, &inner_style));
+    }
+
+    fn push_footnote(&mut self, text: &str) -> Option<NoteRef> {
+        if self.footnote_depth > 0 {
+            self.warn(
+                DiagnosticCode::Unsupported,
+                "nested footnotes are not supported",
+            );
+            return None;
+        }
+        self.footnote_depth += 1;
+        let chars: Vec<char> = text.chars().collect();
+        let runs = self.parse_inline_chars(&chars, &self.options.body.clone());
+        self.footnote_depth -= 1;
+        let id = self.next_note;
+        self.next_note += 1;
+        let mut style = self.paragraph_style();
+        style.space_after = Twips::ZERO;
+        let mut paragraph = Paragraph::new(style);
+        paragraph.runs = runs;
+        self.document.notes.push(Note::new(
+            NoteKind::Footnote,
+            id,
+            vec![Block::Paragraph(paragraph)],
+        ));
+        Some(NoteRef::new(NoteKind::Footnote, id))
+    }
+
+    fn load_image(&mut self, path: &str, options: Option<&str>) -> Option<Inline> {
+        let src = path.trim();
+        if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+            self.warn(
+                DiagnosticCode::Image,
+                format!("remote image is not fetched: {src}"),
+            );
+            return None;
+        }
+        let path = match &self.options.base_dir {
+            Some(dir) => dir.join(src),
+            None => PathBuf::from(src),
+        };
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.warn(
+                    DiagnosticCode::Image,
+                    format!("image could not be read {}: {error}", path.display()),
+                );
+                return None;
+            }
+        };
+        let Some(format) = detect_image_format(&bytes) else {
+            self.warn(
+                DiagnosticCode::Image,
+                format!("unsupported image format: {}", path.display()),
+            );
+            return None;
+        };
+        let Some((pixel_width, pixel_height)) = image_dimensions(&bytes) else {
+            self.warn(
+                DiagnosticCode::Image,
+                format!("image dimensions are unknown: {}", path.display()),
+            );
+            return None;
+        };
+        let asset = ImageAsset::new(
+            format,
+            Arc::from(bytes.as_slice()),
+            pixel_width,
+            pixel_height,
+        );
+        let id = self.document.resources.add_image(asset);
+        let size = options.and_then(|options| parse_image_size(options, pixel_width, pixel_height));
+        Some(Inline::Image(InlineImage {
+            image: id,
+            size,
+            alt: None,
+        }))
+    }
+
+    fn warn(&mut self, code: DiagnosticCode, message: impl Into<String>) {
+        self.document
+            .report
+            .push(Diagnostic::new(Severity::Warning, code, message));
+    }
+}
+
+fn parse_image_size(options: &str, pixel_width: u32, pixel_height: u32) -> Option<(Twips, Twips)> {
+    let mut width = None;
+    let mut height = None;
+    for part in options.split(',') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let value = parse_length(value)?;
+        match key.trim() {
+            "width" => width = Some(value),
+            "height" => height = Some(value),
+            _ => {}
+        }
+    }
+    match (width, height) {
+        (Some(width), None) if pixel_width > 0 => Some((
+            width,
+            Twips(width.0 * i64::from(pixel_height) / i64::from(pixel_width)),
+        )),
+        (None, Some(height)) if pixel_height > 0 => Some((
+            Twips(height.0 * i64::from(pixel_width) / i64::from(pixel_height)),
+            height,
+        )),
+        (Some(width), Some(height)) => Some((width, height)),
+        _ => None,
+    }
+}
+
+fn parse_length(value: &str) -> Option<Twips> {
+    let value = value.trim();
+    for (suffix, factor) in [
+        ("cm", 566.929),
+        ("mm", 56.6929),
+        ("in", 1440.0),
+        ("pt", 20.0),
+    ] {
+        if let Some(number) = value.strip_suffix(suffix) {
+            let number: f64 = number.trim().parse().ok()?;
+            return Some(Twips((number * factor).round() as i64));
+        }
+    }
+    None
+}
+
+fn parse_environment_start(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("\\begin{")?;
+    let end = rest.find('}')?;
+    Some((
+        rest[..end].trim().to_owned(),
+        rest[end + 1..].trim().to_owned(),
+    ))
+}
+
+fn parse_heading_line(line: &str) -> Option<(u8, String)> {
+    let (name, mut position) = leading_command(line)?;
+    let level = match name.as_str() {
+        "chapter" | "section" => 1,
+        "subsection" => 2,
+        "subsubsection" => 3,
+        "paragraph" => 4,
+        "subparagraph" => 5,
+        _ => return None,
+    };
+    let chars: Vec<char> = line.chars().collect();
+    if chars.get(position) == Some(&'*') {
+        position += 1;
+    }
+    let _ = take_optional(&chars, &mut position);
+    let title = take_argument(&chars, &mut position)?;
+    if chars[position..].iter().any(|ch| !ch.is_whitespace()) {
+        return None;
+    }
+    Some((level, title))
+}
+
+fn leading_command(line: &str) -> Option<(String, usize)> {
+    if !line.starts_with('\\') {
+        return None;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut position = 1usize;
+    let name = parse_command_name(&chars, &mut position);
+    (!name.is_empty()).then_some((name, position))
+}
+
+fn split_items(content: &str) -> Vec<String> {
+    let chars: Vec<char> = content.chars().collect();
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            let mut position = index + 1;
+            let name = parse_command_name(&chars, &mut position);
+            if name == "item" {
+                if !current.trim().is_empty() {
+                    items.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+                index = position;
+                if chars.get(index) == Some(&'[') {
+                    let _ = take_optional(&chars, &mut index);
+                }
+                continue;
+            }
+        }
+        current.push(chars[index]);
+        index += 1;
+    }
+    if !current.trim().is_empty() {
+        items.push(current);
+    }
+    items
+}
+
+fn split_table_rows(content: &str) -> Vec<String> {
+    let chars: Vec<char> = content.chars().collect();
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        match ch {
+            '{' => {
+                depth += 1;
+                current.push(ch);
+                index += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+                index += 1;
+            }
+            '\\' if depth == 0 && chars.get(index + 1) == Some(&'\\') => {
+                rows.push(std::mem::take(&mut current));
+                index += 2;
+            }
+            '\\' => {
+                let mut position = index + 1;
+                let name = parse_command_name(&chars, &mut position);
+                current.push('\\');
+                current.push_str(&name);
+                index = position;
+            }
+            _ => {
+                current.push(ch);
+                index += 1;
+            }
+        }
+    }
+    rows.push(current);
+    rows
+}
+
+fn split_table_cells(row: &str) -> Vec<String> {
+    let chars: Vec<char> = row.chars().collect();
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        match ch {
+            '{' => {
+                depth += 1;
+                current.push(ch);
+                index += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+                index += 1;
+            }
+            '&' if depth == 0 => {
+                cells.push(std::mem::take(&mut current));
+                index += 1;
+            }
+            '\\' => {
+                current.push('\\');
+                index += 1;
+                if let Some(next) = chars.get(index) {
+                    current.push(*next);
+                    index += 1;
+                }
+            }
+            _ => {
+                current.push(ch);
+                index += 1;
+            }
+        }
+    }
+    cells.push(current);
+    cells
+}
+
+fn count_table_columns(spec: &str) -> usize {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            'l' | 'c' | 'r' | 'X' => {
+                count += 1;
+                index += 1;
+            }
+            'p' | 'm' | 'b' => {
+                count += 1;
+                index += 1;
+                skip_whitespace(&chars, &mut index);
+                if chars.get(index) == Some(&'{') {
+                    let _ = take_group(&chars, &mut index);
+                }
+            }
+            '@' | '!' => {
+                index += 1;
+                skip_whitespace(&chars, &mut index);
+                if chars.get(index) == Some(&'{') {
+                    let _ = take_group(&chars, &mut index);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    count
+}
+
+fn split_document(text: &str) -> (&str, &str) {
+    if let Some(start) = text.find("\\begin{document}") {
+        let preamble = &text[..start];
+        let rest = &text[start + "\\begin{document}".len()..];
+        let body = match rest.find("\\end{document}") {
+            Some(end) => &rest[..end],
+            None => rest,
+        };
+        (preamble, body)
+    } else {
+        ("", text)
+    }
+}
+
+fn strip_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    let mut verbatim = None::<String>;
+    while index < chars.len() {
+        if let Some(end) = &verbatim {
+            if starts_with_chars(&chars[index..], end) {
+                out.push_str(end);
+                index += end.chars().count();
+                verbatim = None;
+                continue;
+            }
+            out.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        if starts_with_chars(&chars[index..], "\\begin{verbatim}") {
+            let token = "\\begin{verbatim}";
+            out.push_str(token);
+            index += token.chars().count();
+            verbatim = Some("\\end{verbatim}".to_owned());
+            continue;
+        }
+        if starts_with_chars(&chars[index..], "\\begin{lstlisting}") {
+            let token = "\\begin{lstlisting}";
+            out.push_str(token);
+            index += token.chars().count();
+            verbatim = Some("\\end{lstlisting}".to_owned());
+            continue;
+        }
+        if chars[index] == '%' {
+            let mut backslashes = 0usize;
+            let mut before = index;
+            while before > 0 && chars[before - 1] == '\\' {
+                backslashes += 1;
+                before -= 1;
+            }
+            if backslashes.is_multiple_of(2) {
+                while index < chars.len() && chars[index] != '\n' {
+                    index += 1;
+                }
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn starts_with_chars(chars: &[char], needle: &str) -> bool {
+    let needle: Vec<char> = needle.chars().collect();
+    chars.len() >= needle.len() && chars[..needle.len()] == needle
+}
+
+fn find_sequence(chars: &[char], from: usize, needle: &str) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() || from > chars.len() {
+        return None;
+    }
+    let last = chars.len().checked_sub(needle.len())?;
+    if from > last {
+        return None;
+    }
+    (from..=last).find(|&position| chars[position..position + needle.len()] == needle[..])
+}
+
+fn parse_command_name(chars: &[char], position: &mut usize) -> String {
+    if *position >= chars.len() {
+        return String::new();
+    }
+    if chars[*position].is_alphabetic() {
+        let start = *position;
+        while *position < chars.len() && chars[*position].is_alphabetic() {
+            *position += 1;
+        }
+        chars[start..*position].iter().collect()
+    } else {
+        *position += 1;
+        chars[*position - 1].to_string()
+    }
+}
+
+fn skip_whitespace(chars: &[char], position: &mut usize) {
+    while *position < chars.len() && chars[*position].is_whitespace() {
+        *position += 1;
+    }
+}
+
+fn take_argument(chars: &[char], position: &mut usize) -> Option<String> {
+    skip_whitespace(chars, position);
+    take_group(chars, position).or_else(|| {
+        if *position >= chars.len() {
+            return None;
+        }
+        if chars[*position] == '\\' {
+            let start = *position;
+            *position += 1;
+            let _ = parse_command_name(chars, position);
+            Some(chars[start..*position].iter().collect())
+        } else {
+            *position += 1;
+            Some(chars[*position - 1].to_string())
+        }
+    })
+}
+
+fn take_group(chars: &[char], position: &mut usize) -> Option<String> {
+    if chars.get(*position) != Some(&'{') {
+        return None;
+    }
+    let start = *position + 1;
+    let mut depth = 1usize;
+    *position += 1;
+    while *position < chars.len() {
+        match chars[*position] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = chars[start..*position].iter().collect();
+                    *position += 1;
+                    return Some(inner);
+                }
+            }
+            _ => {}
+        }
+        *position += 1;
+    }
+    None
+}
+
+fn take_optional(chars: &[char], position: &mut usize) -> Option<String> {
+    let saved = *position;
+    while *position < chars.len() && chars[*position].is_whitespace() {
+        *position += 1;
+    }
+    if chars.get(*position) != Some(&'[') {
+        *position = saved;
+        return None;
+    }
+    let start = *position + 1;
+    let mut depth = 0usize;
+    *position += 1;
+    while *position < chars.len() {
+        match chars[*position] {
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 {
+                    let inner = chars[start..*position].iter().collect();
+                    *position += 1;
+                    return Some(inner);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        *position += 1;
+    }
+    None
+}
+
+fn take_until_sequence(
+    chars: &[char],
+    mut position: usize,
+    closer: &str,
+) -> Option<(String, usize)> {
+    let closer: Vec<char> = closer.chars().collect();
+    let start = position;
+    while position + closer.len() <= chars.len() {
+        if chars[position..position + closer.len()] == closer[..] {
+            let mut backslashes = 0usize;
+            let mut before = position;
+            while before > start && chars[before - 1] == '\\' {
+                backslashes += 1;
+                before -= 1;
+            }
+            if closer.first() != Some(&'$') || backslashes.is_multiple_of(2) {
+                let source = chars[start..position].iter().collect();
+                return Some((source, position + closer.len()));
+            }
+        }
+        position += 1;
+    }
+    None
+}
+
+fn parse_macro_definition(chars: &[char], position: &mut usize) -> Option<(String, Macro)> {
+    let name_argument = take_argument(chars, position)?;
+    let name = name_argument.trim().trim_start_matches('\\').to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let mut args = 0usize;
+    let mut default = None;
+    skip_whitespace(chars, position);
+    if chars.get(*position) == Some(&'[') {
+        let segment = take_optional(chars, position)?;
+        args = segment.trim().parse().ok()?;
+    }
+    skip_whitespace(chars, position);
+    if chars.get(*position) == Some(&'[') {
+        default = take_optional(chars, position);
+    }
+    let body = take_argument(chars, position)?;
+    Some((
+        name,
+        Macro {
+            args,
+            default,
+            body,
+        },
+    ))
+}
+
+const MAX_EXPAND_DEPTH: usize = 32;
+const MAX_EXPANDED_CHARS: usize = 4_000_000;
+
+fn expand_macros(text: &str, macros: &HashMap<String, Macro>) -> (String, bool) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut truncated = false;
+    expand_range(&chars, 0, macros, &mut out, 0, &mut truncated);
+    (out, truncated)
+}
+
+fn expand_range(
+    chars: &[char],
+    mut position: usize,
+    macros: &HashMap<String, Macro>,
+    out: &mut String,
+    depth: usize,
+    truncated: &mut bool,
+) -> usize {
+    'outer: while position < chars.len() {
+        if out.len() > MAX_EXPANDED_CHARS {
+            *truncated = true;
+            break;
+        }
+        for environment in ["verbatim", "lstlisting"] {
+            let start = format!("\\begin{{{environment}}}");
+            if starts_with_chars(&chars[position..], &start) {
+                let end = format!("\\end{{{environment}}}");
+                let after_start = position + start.chars().count();
+                if let Some(end_position) = find_sequence(chars, after_start, &end) {
+                    let after_end = end_position + end.chars().count();
+                    out.extend(chars[position..after_end].iter());
+                    position = after_end;
+                    continue 'outer;
+                }
+            }
+        }
+        if chars[position] == '\\' {
+            let saved = position;
+            position += 1;
+            let name = parse_command_name(chars, &mut position);
+            if let Some(definition) = macros.get(&name) {
+                let mut arguments = Vec::new();
+                let mut cursor = position;
+                let mut ok = true;
+                for argument_index in 0..definition.args {
+                    if argument_index == 0
+                        && let Some(default) = &definition.default
+                    {
+                        let mut lookahead = cursor;
+                        while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                            lookahead += 1;
+                        }
+                        if chars.get(lookahead) == Some(&'[') {
+                            cursor = lookahead;
+                            if let Some(value) = take_optional(chars, &mut cursor) {
+                                arguments.push(value);
+                            } else {
+                                arguments.push(default.clone());
+                            }
+                        } else {
+                            arguments.push(default.clone());
+                        }
+                    } else if let Some(argument) = take_argument(chars, &mut cursor) {
+                        arguments.push(argument);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && depth < MAX_EXPAND_DEPTH {
+                    position = cursor;
+                    let substituted = substitute_arguments(&definition.body, &arguments);
+                    let expanded_chars: Vec<char> = substituted.chars().collect();
+                    let mut inner_position = 0usize;
+                    inner_position = expand_range(
+                        &expanded_chars,
+                        inner_position,
+                        macros,
+                        out,
+                        depth + 1,
+                        truncated,
+                    );
+                    let _ = inner_position;
+                    continue;
+                }
+                position = saved + 1 + name.chars().count();
+            }
+            out.push('\\');
+            out.push_str(&name);
+            continue;
+        }
+        out.push(chars[position]);
+        position += 1;
+    }
+    position
+}
+
+fn substitute_arguments(body: &str, arguments: &[String]) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::with_capacity(body.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '#' && index + 1 < chars.len() {
+            if chars[index + 1] == '#' {
+                out.push('#');
+                index += 2;
+                continue;
+            }
+            if let Some(digit) = chars[index + 1].to_digit(10)
+                && digit > 0
+                && let Some(argument) = arguments.get((digit - 1) as usize)
+            {
+                out.push_str(argument);
+                index += 2;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn flush_text(runs: &mut Vec<Inline>, buffer: &mut String, style: &TextStyle) {
+    if buffer.is_empty() {
+        return;
+    }
+    let text = std::mem::take(buffer);
+    runs.push(Inline::Text(TextRun::new(text, style.clone())));
+}
+
+fn trim_inlines(runs: &mut Vec<Inline>) {
+    if let Some(Inline::Text(first)) = runs.first_mut() {
+        first.text = first.text.trim_start().to_owned();
+    }
+    if let Some(Inline::Text(last)) = runs.last_mut() {
+        last.text = last.text.trim_end().to_owned();
+    }
+    runs.retain(|inline| !matches!(inline, Inline::Text(run) if run.text.is_empty()));
+}
+
+fn plain_text(runs: &[Inline]) -> String {
+    let mut text = String::new();
+    for inline in runs {
+        match inline {
+            Inline::Text(run) => text.push_str(&run.text),
+            Inline::Link(link) => text.push_str(&plain_text(&link.runs)),
+            Inline::Math(math) => text.push_str(&math.source),
+            _ => {}
+        }
+    }
+    text
+}

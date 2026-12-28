@@ -86,3 +86,11 @@ pub use ofdbox_folio_pptx as pptx;
 /// Markdown to Flow IR adapter.
 #[cfg(feature = "markdown")]
 pub use ofdbox_folio_markdown as markdown;
+
+/// LaTeX to Flow IR adapter.
+#[cfg(feature = "latex")]
+pub use ofdbox_folio_latex as latex;
+
+/// RaTeX-backed math layout.
+#[cfg(feature = "math")]
+pub use ofdbox_folio_math as math;

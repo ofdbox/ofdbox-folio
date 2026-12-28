@@ -2,11 +2,11 @@ English | [简体中文](README.zh-CN.md)
 
 # ofdbox-folio
 
-`ofdbox-folio` is the facade crate of [OFDBox Folio](../../README.md): one reader for OFD, PDF and DOCX, with page caching, selection, search and hit testing over Fixed IR.
+`ofdbox-folio` is the facade crate of [OFDBox Folio](../../README.md): one reader for OFD, PDF, DOCX, PPTX, Markdown and restricted LaTeX, with page caching, selection, search and hit testing over Fixed IR.
 
 ## Quick Start
 
-OFD, PDF and DOCX open through the same `Document` API; the format is probed from the file content unless `OpenOptions::format` says otherwise. OFD and PDF stay lazy, while DOCX is read into Flow IR and laid out eagerly, so all of its pages already exist once it is open:
+OFD, PDF and DOCX open through the same `Document` API; the format is probed from the file content unless `OpenOptions::format` says otherwise. OFD and PDF stay lazy, while DOCX is read into Flow IR and laid out eagerly, so all of its pages already exist once it is open. A `.tex`/`.latex` path selects the restricted LaTeX reader, and `Document::from_latex` is available when a caller already has bytes and LaTeX options:
 
 ```rust
 use ofdbox_folio::{Document, OpenOptions};
@@ -24,6 +24,10 @@ let page = document.page(0)?;
 // DOCX: read into Flow IR and laid out eagerly on open, so every page already exists.
 let mut document = Document::open_path("input.docx", OpenOptions::default())?;
 let page = document.page(0)?;
+
+// LaTeX: the .tex extension selects the restricted document reader.
+let mut document = Document::open_path("paper.tex", OpenOptions::default())?;
+let page = document.page(0)?;
 ```
 
 The bundled examples exercise the same API end to end:
@@ -39,6 +43,7 @@ Every format adapter implements `DocumentSource`, and `Document` drives any sour
 
 - **`Document`** — `open_path` / `open_bytes` to open, then `info`, `metadata`, `page_count`, `outline`, `attachments`, `page_info`, `page`, `page_text`, `text_position`, `prefetch`, `prefetch_around`, `cache_stats`, `clear_cache`, `font_names` and `load_fixed_document`.
 - **`DocumentSource`** — the contract every format implements: `info`, `page_info`, `load_page`, `load_attachment`, plus optional `font_names` and `clear_caches`. `FixedDocumentSource` adapts a laid-out `FixedDocument` to the same contract.
+- **`LaTeX`** — `Document::from_latex(bytes, fonts, &LatexOptions, ReaderOptions)` reads the restricted LaTeX subset and lays it out; `OpenOptions { format: Some(SourceFormat::Latex), .. }` and `.tex`/`.latex` paths use the same path.
 - **Laid-out documents are sources** — `Document::from_fixed` wraps a `FixedDocument` directly; `Document::from_flow` lays out a `FlowDocument` first (requires the `layout` feature). Both take `ReaderOptions` and reuse the cache, selection, search and hit-testing APIs.
 - **Cache** — one `CacheOptions` per document, set through `OpenOptions::cache` or `ReaderOptions::cache`; see [Reader Cache](#reader-cache).
 - **Search, selection and hit testing** — `search` / `search_all`, `selection_text`, `selection_rects` and `hit_test` read the text layer and return page-space geometry; see [Cross-Page Selection and Search](#cross-page-selection-and-search).
@@ -59,6 +64,7 @@ document.page(0)?;
 
 - **Metadata first (OFD/PDF)**: opening a native document parses only metadata, the page table, outlines and resource indexes; `DocumentSource::load_page()` parses a single page on demand.
 - **DOCX is eager**: opening DOCX parses `word/document.xml` into Flow IR, runs layout with the supplied `FontProvider`, and wraps the resulting `FixedDocument` in `FixedDocumentSource`; all pages exist right after open. `Document::open_docx_with_page_callback` additionally reports finalized pages during single-pass layout and streams pages during the final pagination pass after multi-pass metadata stabilizes (falling back to reporting after layout if it does not stabilize), so callers can render the first page first.
+- **LaTeX is eager**: a `.tex`/`.latex` path (or a `SourceFormat::Latex` hint or `Document::from_latex`) reads the restricted subset into Flow IR and lays it out immediately. Inline and display formulas are retained as `MathRun` source and laid out by the RaTeX-backed math subsystem into vector paths; malformed formulas fall back to text with a diagnostic. Unsupported document commands and environments are reported as Flow IR diagnostics.
 - **Layout output is a source**: `Document::from_fixed` and `Document::from_flow` expose the same cache, selection, search and hit-testing APIs for laid-out documents.
 - **Immutable pages**: a `Page` can be cached and shared across threads; OFD/PDF never build all pages at once, while DOCX pages already exist after layout.
 - **Shared resources**: fonts and images belong to the document, not to a page, so loading another page does not reload them.

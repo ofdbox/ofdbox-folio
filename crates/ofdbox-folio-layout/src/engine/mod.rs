@@ -477,15 +477,19 @@ impl Default for PageBuffer {
     }
 }
 
-/// A measured inline image.
-#[derive(Clone, Copy, Debug)]
+/// A measured inline object: an image or a laid-out math formula.
+#[derive(Clone, Debug)]
 struct MeasuredImage {
-    /// Image ID in the Flow resource table.
+    /// Image ID in the Flow resource table; unassigned for math.
     asset: ofdbox_folio_ir::AssetId,
     /// Display width, millimeters.
     width: f64,
-    /// Display height, millimeters.
+    /// Height above the baseline, millimeters (the full height for images).
     height: f64,
+    /// Depth below the baseline, millimeters.
+    depth: f64,
+    /// Vector math content relative to the object's top-left corner.
+    content: Option<Arc<Vec<Element>>>,
 }
 
 /// Paragraph measurement result: line breaking pieces, link ranges, inline
@@ -1081,13 +1085,14 @@ fn collect_block_chars(
     }
 }
 
-/// Height of the tallest inline image on a line.
-fn line_image_height(pieces: &[Piece], line: &LineSpan, images: &[MeasuredImage]) -> f64 {
+/// Height above and depth below the baseline of inline objects on a line.
+fn line_image_metrics(pieces: &[Piece], line: &LineSpan, images: &[MeasuredImage]) -> (f64, f64) {
     pieces[line.start..line.end]
         .iter()
         .filter_map(|piece| piece.object.and_then(|index| images.get(index)))
-        .map(|image| image.height)
-        .fold(0.0, f64::max)
+        .fold((0.0_f64, 0.0_f64), |(height, depth), image| {
+            (height.max(image.height), depth.max(image.depth))
+        })
 }
 
 /// TOC entry: level, title, page number.

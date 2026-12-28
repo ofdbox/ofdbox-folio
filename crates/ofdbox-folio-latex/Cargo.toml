@@ -1,0 +1,19 @@
+[package]
+name = "ofdbox-folio-latex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "Restricted LaTeX document reader for OFDBox Folio."
+keywords = ["latex", "tex", "document", "ofd"]
+categories = ["text-processing"]
+
+[dependencies]
+ofdbox-folio-ir.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

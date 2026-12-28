@@ -787,7 +787,11 @@ fn trailing_blank_height(flow: &FlowBox) -> f64 {
                         break;
                     }
                 }
-                Inline::Image(_) | Inline::Field(_) | Inline::Link(_) | Inline::Note(_) => {
+                Inline::Image(_)
+                | Inline::Math(_)
+                | Inline::Field(_)
+                | Inline::Link(_)
+                | Inline::Note(_) => {
                     visible = true;
                     break;
                 }
@@ -968,6 +972,7 @@ fn scale_inline(inline: &mut Inline, scale: f64) {
                 scale_inline(inner, scale);
             }
         }
+        Inline::Math(math) => scale_text_style(&mut math.style, scale),
         _ => {}
     }
 }

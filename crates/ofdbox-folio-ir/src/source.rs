@@ -28,6 +28,8 @@ pub enum SourceFormat {
     Pptx,
     /// Markdown.
     Markdown,
+    /// LaTeX source.
+    Latex,
 }
 
 /// Document-level information that can be obtained without loading page content.

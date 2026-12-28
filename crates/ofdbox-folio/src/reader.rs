@@ -431,6 +431,17 @@ pub struct Document {
     snapshots: PageSnapshotCache,
 }
 
+/// Format hint for path-based opening when the file has no magic signature.
+#[cfg(not(target_arch = "wasm32"))]
+fn format_from_path(path: &Path) -> Option<SourceFormat> {
+    let extension = path.extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("tex") || extension.eq_ignore_ascii_case("latex") {
+        Some(SourceFormat::Latex)
+    } else {
+        None
+    }
+}
+
 impl Document {
     /// Creates a reader from an existing document source.
     pub fn from_source(source: Box<dyn DocumentSource>, options: ReaderOptions) -> Self {
@@ -474,6 +485,18 @@ impl Document {
     ) -> Result<Self, Error> {
         let flow = ofdbox_folio_markdown::read_markdown_bytes(bytes, markdown)?;
         Self::from_flow(&flow, fonts, SourceFormat::Markdown, options)
+    }
+
+    /// Lays out LaTeX and wraps the result in a reader.
+    #[cfg(all(feature = "latex", feature = "layout"))]
+    pub fn from_latex(
+        bytes: &[u8],
+        fonts: &mut dyn FontProvider,
+        latex: &ofdbox_folio_latex::LatexOptions,
+        options: ReaderOptions,
+    ) -> Result<Self, Error> {
+        let flow = ofdbox_folio_latex::read_latex_bytes(bytes, latex)?;
+        Self::from_flow(&flow, fonts, SourceFormat::Latex, options)
     }
 
     /// Lays out Flow IR and wraps the result in a reader.
@@ -654,6 +677,26 @@ impl Document {
                     "PPTX support is not enabled".to_owned(),
                 ));
             }
+            #[cfg(all(feature = "latex", feature = "layout"))]
+            SourceFormat::Latex => {
+                let flow = ofdbox_folio_latex::read_latex_bytes(
+                    &bytes,
+                    &ofdbox_folio_latex::LatexOptions::default(),
+                )?;
+                let mut fonts = font_provider.unwrap_or_else(|| Box::new(NoFonts));
+                let fixed = ofdbox_folio_layout::layout_with(
+                    &flow,
+                    fonts.as_mut(),
+                    ofdbox_folio_layout::LayoutOptions::default(),
+                )?;
+                Box::new(FixedDocumentSource::new(fixed, SourceFormat::Latex))
+            }
+            #[cfg(not(all(feature = "latex", feature = "layout")))]
+            SourceFormat::Latex => {
+                return Err(Error::UnsupportedFormat(
+                    "LaTeX support is not enabled".to_owned(),
+                ));
+            }
             _ => {
                 return Err(Error::UnsupportedFormat(format!("{format:?}")));
             }
@@ -690,7 +733,9 @@ impl Document {
             let mut file = std::fs::File::open(path)?;
             let read = file.read(&mut header)?;
             drop(file);
-            let detected = format.or_else(|| detect_format(&header[..read]).ok());
+            let detected = format
+                .or_else(|| detect_format(&header[..read]).ok())
+                .or_else(|| format_from_path(path));
             let prefer_hayro = use_hayro();
             let use_mmap = std::env::var("OFDBOX_PDF_MMAP").map_or(true, |value| value != "0");
             if detected == Some(SourceFormat::Pdf) && prefer_hayro && use_mmap {
@@ -718,6 +763,15 @@ impl Document {
         }
         #[cfg(not(all(feature = "pdf", feature = "hayro-syntax")))]
         {
+            let path = path.as_ref();
+            let options = if options.format.is_none() {
+                OpenOptions {
+                    format: format_from_path(path),
+                    ..options
+                }
+            } else {
+                options
+            };
             let bytes = std::fs::read(path)?;
             Self::open_bytes(bytes, options)
         }

@@ -32,6 +32,10 @@ pub enum Error {
     #[cfg(feature = "markdown")]
     #[error(transparent)]
     Markdown(#[from] ofdbox_folio_markdown::MarkdownError),
+    /// LaTeX adapter error.
+    #[cfg(feature = "latex")]
+    #[error(transparent)]
+    Latex(#[from] ofdbox_folio_latex::LatexError),
     /// Flow → Fixed layout error.
     #[cfg(feature = "layout")]
     #[error(transparent)]

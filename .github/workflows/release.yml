@@ -112,6 +112,8 @@ jobs:
 
           publish ofdbox-folio-ir
           publish ofdbox-folio-metafile
+          publish ofdbox-folio-latex
+          publish ofdbox-folio-math
           publish ofdbox-folio-layout
           publish ofdbox-folio-render
           publish ofdbox-folio-markdown

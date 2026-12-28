@@ -9,7 +9,9 @@ members = [
     "crates/ofdbox-folio-pdf",
     "crates/ofdbox-folio-docx",
     "crates/ofdbox-folio-markdown",
+    "crates/ofdbox-folio-latex",
     "crates/ofdbox-folio-metafile",
+    "crates/ofdbox-folio-math",
     "crates/ofdbox-folio-pptx",
 ]
 
@@ -56,6 +58,11 @@ kurbo = "0.13"
 wgpu = "30"
 wgpu27 = { package = "wgpu", version = "27" }
 pollster = "1"
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
 
 ofdbox-folio-ir = { path = "crates/ofdbox-folio-ir", version = "0.6.0" }
 ofdbox-folio-layout = { path = "crates/ofdbox-folio-layout", version = "0.6.0" }
@@ -65,5 +72,7 @@ ofdbox-folio-pdf = { path = "crates/ofdbox-folio-pdf", version = "0.6.0", defaul
 ofdbox-folio-pptx = { path = "crates/ofdbox-folio-pptx", version = "0.6.0" }
 ofdbox-folio-docx = { path = "crates/ofdbox-folio-docx", version = "0.6.0" }
 ofdbox-folio-markdown = { path = "crates/ofdbox-folio-markdown", version = "0.6.0" }
+ofdbox-folio-latex = { path = "crates/ofdbox-folio-latex", version = "0.6.0" }
+ofdbox-folio-math = { path = "crates/ofdbox-folio-math", version = "0.6.0" }
 ofdbox-folio-metafile = { path = "crates/ofdbox-folio-metafile", version = "0.6.0" }
 

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Align, Block, Element, Field, FieldKind, FlowDocument, FontError, FontProvider, FontRequest,
-    ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, Metadata, NamedStyle, PageSetup,
-    ParaStyle, Paragraph, ParagraphStyle, Size, TextRun, TextStyle, Twips,
+    ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, MathRun, Metadata, NamedStyle,
+    PageSetup, ParaStyle, Paragraph, ParagraphStyle, Size, TextRun, TextStyle, Twips,
 };
 use ofdbox_folio_layout::{LayoutOptions, layout, layout_with, layout_with_page_callback};
 
@@ -50,6 +50,71 @@ fn paragraph(text: &str) -> Paragraph {
 
 fn doc() -> FlowDocument {
     FlowDocument::new(Metadata::default())
+}
+
+fn count_paths(element: &Element) -> usize {
+    match element {
+        Element::Path(_) => 1,
+        Element::Group(group) => group.children.iter().map(count_paths).sum(),
+        Element::OptionalContent(optional) => {
+            optional.children.iter().map(count_paths).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+#[test]
+fn lays_out_inline_math_as_vector_paths_on_the_baseline() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = doc();
+    let mut paragraph = paragraph("Value ");
+    paragraph.runs.push(Inline::Math(MathRun::new(
+        "x_i + \\frac{1}{2}",
+        body_style(),
+    )));
+    flow.push(Block::Paragraph(paragraph));
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    let paths: usize = fixed.pages[0]
+        .content
+        .root
+        .children
+        .iter()
+        .map(count_paths)
+        .sum();
+    assert!(paths > 0, "math should produce vector path elements");
+    assert!(
+        fixed
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| { !diagnostic.message.contains("math formula") }),
+        "valid math should not produce a math diagnostic: {:?}",
+        fixed.report.diagnostics
+    );
+}
+
+#[test]
+fn invalid_math_falls_back_to_source_text_with_a_diagnostic() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = doc();
+    let mut paragraph = paragraph("");
+    paragraph
+        .runs
+        .push(Inline::Math(MathRun::new("\\frac{", body_style())));
+    flow.push(Block::Paragraph(paragraph));
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    assert!(
+        fixed
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("math formula")),
+        "invalid math should be reported"
+    );
 }
 
 #[test]
