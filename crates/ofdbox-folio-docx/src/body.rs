@@ -8,8 +8,8 @@ use ofdbox_folio_ir::{
     Cell, CellBorders, Column, ColumnWidth, Diagnostic, DiagnosticCode, Field, FieldKind,
     FloatingObject, FlowDocument, HeaderFooter, ImageAsset, ImageBlock, Inline, InlineImage, Link,
     LinkTarget, Margins, Metadata, Note, NoteKind, NoteRef, Paragraph, ParagraphNumbering, Point,
-    Rgba, Row, RowHeightRule, Section, Table, TableWidth, TextRun, TextStyle, TocBlock, Twips,
-    VMerge, VerticalAlign, WrapMode, detect_image_format, image_dimensions,
+    ResourceStore, Rgba, Row, RowHeightRule, Section, Table, TableWidth, TextRun, TextStyle,
+    TocBlock, Twips, VMerge, VerticalAlign, WrapMode, detect_image_format, image_dimensions,
 };
 
 use crate::DocxError;
@@ -47,6 +47,36 @@ fn apply_cell_spacing(
 /// Read a DOCX and produce Flow IR.
 pub(crate) fn read(bytes: &[u8], options: &DocxReadOptions) -> Result<FlowDocument, DocxError> {
     Builder::new(bytes, options)?.run()
+}
+
+/// Resolve numbering picture-bullet relationships into Flow image resources.
+fn resolve_numbering_pictures(
+    package: &mut Package<'_>,
+    relations: &HashMap<String, Relation>,
+    numbering: &Numbering,
+    resources: &mut ResourceStore,
+) -> Result<HashMap<u32, AssetId>, DocxError> {
+    let mut pictures = HashMap::new();
+    for (picture_id, relationship_id) in numbering.picture_relationships() {
+        let Some(relation) = relations.get(relationship_id) else {
+            continue;
+        };
+        if relation.external {
+            continue;
+        }
+        let Some(bytes) = package.read(&relation.target)? else {
+            continue;
+        };
+        let Some(format) = detect_image_format(&bytes) else {
+            continue;
+        };
+        let Some((width, height)) = image_dimensions(&bytes) else {
+            continue;
+        };
+        let asset = ImageAsset::new(format, Arc::from(bytes.as_slice()), width, height);
+        pictures.insert(*picture_id, resources.add_image(asset));
+    }
+    Ok(pictures)
 }
 
 /// Result of parsing one `w:drawing`.
@@ -108,7 +138,7 @@ impl<'a> Builder<'a> {
             Some(text) => Styles::parse(&text, theme)?,
             None => Styles::default(),
         };
-        let numbering = match package.read_text(&numbering_target)? {
+        let mut numbering = match package.read_text(&numbering_target)? {
             Some(text) => Numbering::parse(&text),
             None => Numbering::default(),
         };
@@ -131,6 +161,16 @@ impl<'a> Builder<'a> {
         let mut doc = FlowDocument::new(metadata);
         doc.sections.clear();
         doc.styles = styles.to_flow_styles();
+        if !numbering.picture_relationships().is_empty() {
+            let relations = package.relations(&numbering_target)?;
+            let pictures = resolve_numbering_pictures(
+                &mut package,
+                &relations,
+                &numbering,
+                &mut doc.resources,
+            )?;
+            numbering.set_picture_assets(pictures);
+        }
         doc.styles.numbering = numbering.definitions(&styles.theme);
 
         Ok(Self {

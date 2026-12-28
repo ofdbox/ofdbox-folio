@@ -13,12 +13,12 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Align, Block, Border, BorderStyle, Cell, CellBorders, ColumnWidth, Diagnostic, DiagnosticCode,
-    Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageFormat, Inline, LineSpacing,
-    LinkTarget, ListMarkerFormat, ListRestart, Margins, Metadata, NoteKind, PageSetup, ParaStyle,
-    Paragraph, ParagraphNumbering, PositionFrom, Report, Row, SectionStart, TabAlign, TabLeader,
-    TableBorders, TableLook, TableStyle, TableStyleRegion, TableWidth, TextStyle, TocBlock, Twips,
-    VerticalAlign, WrapMode,
+    Align, AssetId, Block, Border, BorderStyle, Cell, CellBorders, ColumnWidth, Diagnostic,
+    DiagnosticCode, Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageFormat, Inline,
+    LineSpacing, LinkTarget, ListMarkerFormat, ListRestart, Margins, Metadata, NoteKind, PageSetup,
+    ParaStyle, Paragraph, ParagraphNumbering, PositionFrom, Report, Row, SectionStart, TabAlign,
+    TabLeader, TableBorders, TableLook, TableStyle, TableStyleRegion, TableWidth, TextStyle,
+    TocBlock, Twips, VerticalAlign, WrapMode,
 };
 
 use crate::DocxError;
@@ -94,6 +94,10 @@ struct Writer<'a> {
     next_doc_pr: u32,
     /// Image asset → (rId, package path).
     images: HashMap<u64, (u32, String)>,
+    /// Picture-bullet image asset → relationship in numbering.xml.rels.
+    numbering_images: HashMap<u64, u32>,
+    /// Relationships for word/_rels/numbering.xml.rels.
+    numbering_relationships: Vec<Relationship>,
     /// Media files: package path plus bytes.
     media: Vec<(String, Arc<[u8]>)>,
     /// Header/footer parts.
@@ -121,6 +125,8 @@ impl<'a> Writer<'a> {
             next_rel: 1,
             next_doc_pr: 1,
             images: HashMap::new(),
+            numbering_images: HashMap::new(),
+            numbering_relationships: Vec::new(),
             media: Vec::new(),
             areas: Vec::new(),
             next_area: 1,
@@ -800,6 +806,24 @@ impl<'a> Writer<'a> {
         format!("<w:r>{drawing}</w:r>")
     }
 
+    /// Register an image relationship for a numbering part picture bullet.
+    fn picture_bullet_relationship(&mut self, asset: AssetId) -> Option<u32> {
+        if let Some(relationship) = self.numbering_images.get(&asset.get()) {
+            return Some(*relationship);
+        }
+        let (_, name, _) = self.image_relationship(asset)?;
+        let relationship = self.numbering_relationships.len() as u32 + 1;
+        self.numbering_relationships.push(Relationship {
+            id: relationship,
+            kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+                .to_owned(),
+            target: format!("media/{name}"),
+            external: false,
+        });
+        self.numbering_images.insert(asset.get(), relationship);
+        Some(relationship)
+    }
+
     /// Register an image asset and return (rId, name, extension).
     fn image_relationship(
         &mut self,
@@ -1082,23 +1106,7 @@ impl<'a> Writer<'a> {
             });
             Some(manifest)
         };
-        let mut rels = String::from(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
-        );
-        for relationship in &self.relationships {
-            let mode = if relationship.external {
-                " TargetMode=\"External\""
-            } else {
-                ""
-            };
-            rels.push_str(&format!(
-                "<Relationship Id=\"rId{}\" Type=\"{}\" Target=\"{}\"{mode}/>",
-                relationship.id,
-                esc(&relationship.kind),
-                esc(&relationship.target)
-            ));
-        }
-        rels.push_str("</Relationships>");
+        let rels = relationships_xml(&self.relationships);
 
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let mut zip_options = zip::write::SimpleFileOptions::default()
@@ -1139,6 +1147,15 @@ impl<'a> Writer<'a> {
         )?;
         if let (Some(_), Some(xml)) = (numbering_rel, numbering_xml) {
             write_entry(&mut zip, "word/numbering.xml", xml.as_bytes(), zip_options)?;
+            if !self.numbering_relationships.is_empty() {
+                let rels = relationships_xml(&self.numbering_relationships);
+                write_entry(
+                    &mut zip,
+                    "word/_rels/numbering.xml.rels",
+                    rels.as_bytes(),
+                    zip_options,
+                )?;
+            }
         }
         for area in &self.areas {
             write_entry(
@@ -1269,14 +1286,60 @@ impl<'a> Writer<'a> {
         xml
     }
 
-    fn numbering_xml(&self) -> Option<String> {
+    fn numbering_xml(&mut self) -> Option<String> {
         if self.document.styles.numbering.is_empty() {
             return None;
         }
+        let definitions = self.document.styles.numbering.clone();
+        let mut picture_ids: HashMap<u64, u32> = HashMap::new();
+        let mut pictures: Vec<(u32, u32, AssetId)> = Vec::new();
+        for definition in &definitions {
+            for level in definition
+                .levels
+                .iter()
+                .chain(definition.base_levels.iter())
+                .chain(
+                    definition
+                        .overrides
+                        .iter()
+                        .filter_map(|over| over.replacement.as_ref()),
+                )
+            {
+                let Some(asset) = level.picture else {
+                    continue;
+                };
+                if picture_ids.contains_key(&asset.get()) {
+                    continue;
+                }
+                let Some(relationship) = self.picture_bullet_relationship(asset) else {
+                    continue;
+                };
+                let bullet = pictures.len() as u32;
+                picture_ids.insert(asset.get(), bullet);
+                pictures.push((bullet, relationship, asset));
+            }
+        }
         let mut xml = String::from(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\">",
         );
-        for definition in &self.document.styles.numbering {
+        for (bullet, relationship, asset) in &pictures {
+            let (width, height) =
+                self.document
+                    .resources
+                    .image(*asset)
+                    .map_or((6.0, 6.0), |image| {
+                        let (dpi_x, dpi_y) = image.dpi.unwrap_or((96.0, 96.0));
+                        (
+                            f64::from(image.pixel_width) / dpi_x.max(1.0) * 72.0,
+                            f64::from(image.pixel_height) / dpi_y.max(1.0) * 72.0,
+                        )
+                    });
+            xml.push_str(&format!(
+                "<w:numPicBullet w:numPicBulletId=\"{bullet}\"><w:pict><v:shape id=\"_x0000_i{}\" type=\"#_x0000_t75\" style=\"width:{width:.2}pt;height:{height:.2}pt\"><v:imagedata r:id=\"rId{relationship}\" o:title=\"\"/></v:shape></w:pict></w:numPicBullet>",
+                u64::from(*bullet) + 1024,
+            ));
+        }
+        for definition in &definitions {
             xml.push_str(&format!(
                 "<w:abstractNum w:abstractNumId=\"{}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>",
                 definition.id
@@ -1287,15 +1350,20 @@ impl<'a> Writer<'a> {
                 &definition.base_levels
             };
             if levels.is_empty() {
-                push_numbering_level(&mut xml, 0, &ofdbox_folio_ir::ListLevel::default());
+                push_numbering_level(
+                    &mut xml,
+                    0,
+                    &ofdbox_folio_ir::ListLevel::default(),
+                    &picture_ids,
+                );
             } else {
                 for (index, level) in levels.iter().enumerate() {
-                    push_numbering_level(&mut xml, index, level);
+                    push_numbering_level(&mut xml, index, level, &picture_ids);
                 }
             }
             xml.push_str("</w:abstractNum>");
         }
-        for definition in &self.document.styles.numbering {
+        for definition in &definitions {
             xml.push_str(&format!(
                 "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{}\"/>",
                 definition.id, definition.id
@@ -1306,7 +1374,12 @@ impl<'a> Writer<'a> {
                     xml.push_str(&format!("<w:startOverride w:val=\"{start}\"/>"));
                 }
                 if let Some(replacement) = &over.replacement {
-                    push_numbering_level(&mut xml, usize::from(over.level), replacement);
+                    push_numbering_level(
+                        &mut xml,
+                        usize::from(over.level),
+                        replacement,
+                        &picture_ids,
+                    );
                 }
                 xml.push_str("</w:lvlOverride>");
             }
@@ -1705,6 +1778,27 @@ fn tc_margins_xml(margins: &Margins) -> String {
     )
 }
 
+fn relationships_xml(relationships: &[Relationship]) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    for relationship in relationships {
+        let mode = if relationship.external {
+            " TargetMode=\"External\""
+        } else {
+            ""
+        };
+        xml.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"{}\" Target=\"{}\"{mode}/>",
+            relationship.id,
+            esc(&relationship.kind),
+            esc(&relationship.target)
+        ));
+    }
+    xml.push_str("</Relationships>");
+    xml
+}
+
 fn extension_of(format: ImageFormat) -> &'static str {
     match format {
         ImageFormat::Png => "png",
@@ -1772,7 +1866,12 @@ fn collect_table_style_ids(blocks: &[Block], ids: &mut BTreeSet<String>) {
     }
 }
 
-fn push_numbering_level(xml: &mut String, index: usize, level: &ofdbox_folio_ir::ListLevel) {
+fn push_numbering_level(
+    xml: &mut String,
+    index: usize,
+    level: &ofdbox_folio_ir::ListLevel,
+    pictures: &HashMap<u64, u32>,
+) {
     let format = match level.format {
         ListMarkerFormat::Bullet => "bullet",
         ListMarkerFormat::Decimal => "decimal",
@@ -1796,10 +1895,13 @@ fn push_numbering_level(xml: &mut String, index: usize, level: &ofdbox_folio_ir:
             ));
         }
     }
-    xml.push_str(&format!(
-        "<w:lvlText w:val=\"{}\"/><w:lvlJc w:val=\"left\"/>",
-        esc(&level.text)
-    ));
+    xml.push_str(&format!("<w:lvlText w:val=\"{}\"/>", esc(&level.text)));
+    if let Some(asset) = level.picture
+        && let Some(picture) = pictures.get(&asset.get())
+    {
+        xml.push_str(&format!("<w:lvlPicBulletId w:val=\"{picture}\"/>"));
+    }
+    xml.push_str("<w:lvlJc w:val=\"left\"/>");
     if level.left.is_some() || level.hanging.is_some() {
         let left = level.left.map_or(0, |value| value.0);
         let hanging = level.hanging.map_or(0, |value| value.0);

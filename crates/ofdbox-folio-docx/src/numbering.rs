@@ -56,6 +56,8 @@ pub(crate) struct Level {
     pub hanging: Option<i64>,
     /// Marker run properties.
     pub run: Option<crate::props::RawRunProps>,
+    /// Referenced picture-bullet ID (`w:lvlPicBulletId`).
+    pub picture: Option<u32>,
     /// When this level restarts.
     pub restart: RestartRule,
 }
@@ -69,6 +71,10 @@ pub(crate) struct Numbering {
     base_levels: HashMap<u32, HashMap<u8, Level>>,
     /// `numId` → original per-instance level overrides.
     overrides: HashMap<u32, BTreeMap<u8, LevelOverride>>,
+    /// `numPicBulletId` → numbering image relationship ID.
+    picture_relationships: HashMap<u32, String>,
+    /// `numPicBulletId` → resolved image asset.
+    picture_assets: HashMap<u32, ofdbox_folio_ir::AssetId>,
 }
 
 impl Numbering {
@@ -103,7 +109,9 @@ impl Numbering {
                     out.push(
                         levels
                             .get(&level)
-                            .map(|definition| to_list_level(definition, theme))
+                            .map(|definition| {
+                                to_list_level(definition, theme, &self.picture_assets)
+                            })
                             .unwrap_or_default(),
                     );
                 }
@@ -111,7 +119,9 @@ impl Numbering {
                 for level in 0..=max_level {
                     base_out.push(
                         base.and_then(|levels| levels.get(&level))
-                            .map(|definition| to_list_level(definition, theme))
+                            .map(|definition| {
+                                to_list_level(definition, theme, &self.picture_assets)
+                            })
                             .unwrap_or_default(),
                     );
                 }
@@ -124,10 +134,9 @@ impl Numbering {
                             .map(|(level, over)| NumberingLevelOverride {
                                 level: *level,
                                 start: over.start,
-                                replacement: over
-                                    .level
-                                    .as_ref()
-                                    .map(|definition| to_list_level(definition, theme)),
+                                replacement: over.level.as_ref().map(|definition| {
+                                    to_list_level(definition, theme, &self.picture_assets)
+                                }),
                             })
                             .collect()
                     })
@@ -143,7 +152,11 @@ impl Numbering {
     }
 }
 
-fn to_list_level(definition: &Level, theme: &ThemeFonts) -> ListLevel {
+fn to_list_level(
+    definition: &Level,
+    theme: &ThemeFonts,
+    pictures: &HashMap<u32, ofdbox_folio_ir::AssetId>,
+) -> ListLevel {
     ListLevel {
         format: list_format(definition.format),
         text: definition.text.clone(),
@@ -151,6 +164,9 @@ fn to_list_level(definition: &Level, theme: &ThemeFonts) -> ListLevel {
         left: definition.left.map(Twips::new),
         hanging: definition.hanging.map(Twips::new),
         style: definition.run.as_ref().map(|run| run.to_style(theme)),
+        picture: definition
+            .picture
+            .and_then(|picture| pictures.get(&picture).copied()),
         restart: list_restart(definition.restart),
     }
 }
@@ -283,6 +299,7 @@ impl Numbering {
         let mut abstracts: HashMap<u32, HashMap<u8, Level>> = HashMap::new();
         // numId → parsed num definition.
         let mut nums: HashMap<u32, NumDef> = HashMap::new();
+        let mut pictures: HashMap<u32, String> = HashMap::new();
         let mut reader = XmlReader::from_str(text);
         loop {
             match reader.read_event() {
@@ -303,6 +320,15 @@ impl Numbering {
                                 nums.insert(id, definition);
                             }
                         }
+                        "numPicBullet" => {
+                            let Some(id) = attr_u32(&element, "numPicBulletId") else {
+                                let _ = skip_element(&mut reader, &element);
+                                continue;
+                            };
+                            if let Some(relationship) = parse_num_pic_bullet(&mut reader) {
+                                pictures.insert(id, relationship);
+                            }
+                        }
                         _ => {
                             // Top-level containers (such as `w:numbering`) carry no
                             // information themselves, so ignore them; only `abstractNum`
@@ -314,6 +340,7 @@ impl Numbering {
                 _ => {}
             }
         }
+        numbering.picture_relationships = pictures;
         for (num_id, definition) in nums {
             let Some(abstract_id) = definition.abstract_id else {
                 continue;
@@ -352,6 +379,47 @@ impl Numbering {
     pub fn level(&self, num_id: u32, level: u8) -> Option<&Level> {
         self.levels.get(&(num_id, level))
     }
+
+    /// Picture-bullet definitions as `numPicBulletId` → relationship ID.
+    pub(crate) fn picture_relationships(&self) -> &HashMap<u32, String> {
+        &self.picture_relationships
+    }
+
+    /// Attach resolved picture-bullet image resources.
+    pub(crate) fn set_picture_assets(&mut self, assets: HashMap<u32, ofdbox_folio_ir::AssetId>) {
+        self.picture_assets = assets;
+    }
+}
+
+fn parse_num_pic_bullet(reader: &mut XmlReader<'_>) -> Option<String> {
+    let mut relationship = None;
+    let mut depth = 0_usize;
+    loop {
+        match reader.read_event().ok()? {
+            quick_xml::events::Event::Start(element) => {
+                if local_name(&element) == "imagedata" {
+                    relationship = attr(&element, "id");
+                    let _ = skip_element(reader, &element);
+                } else {
+                    depth += 1;
+                }
+            }
+            quick_xml::events::Event::Empty(element) => {
+                if local_name(&element) == "imagedata" {
+                    relationship = attr(&element, "id");
+                }
+            }
+            quick_xml::events::Event::End(_) => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    relationship
 }
 
 /// Map Symbol/Wingdings private-use code points to ordinary characters.
@@ -406,6 +474,7 @@ fn parse_level(reader: &mut XmlReader<'_>) -> Option<Level> {
         left: None,
         hanging: None,
         run: None,
+        picture: None,
         restart: RestartRule::Default,
     };
     loop {
@@ -434,6 +503,7 @@ fn parse_level(reader: &mut XmlReader<'_>) -> Option<Level> {
                         };
                     }
                     "lvlText" => definition.text = attr(&element, "val").unwrap_or_default(),
+                    "lvlPicBulletId" => definition.picture = attr_u32(&element, "val"),
                     "lvlRestart" => {
                         definition.restart = match attr_u32(&element, "val") {
                             Some(0) | None => RestartRule::Never,
