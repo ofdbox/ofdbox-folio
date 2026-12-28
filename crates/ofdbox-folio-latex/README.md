@@ -11,8 +11,9 @@ macros or packages.
   super/subscript;
 - `itemize`/`enumerate` lists (flat), quotes, verbatim and `lstlisting`;
 - simple `tabular` with left/center/right/p-type column specifications;
-- `\includegraphics` with `width`/`height`, captions, footnotes, `\url` and
-  `\href`;
+- `\includegraphics` for local raster images with `width`, `height`, `scale`
+  and `keepaspectratio`, `\graphicspath`, extension probing, captions, footnotes,
+  `\url` and `\href`;
 - `\tableofcontents`, page breaks and the common displayed-math environments;
 - `\newcommand`/`\renewcommand` with required arguments and one optional
   argument default. Expansion is bounded by a depth and output budget.
@@ -33,8 +34,20 @@ let document = read_latex_path("paper.tex", LatexOptions::default())?;
 
 `read_latex` accepts a string, `read_latex_bytes` UTF-8 bytes, and
 `read_latex_path` resolves relative image paths against the file's directory.
-Image options support `width` and `height` in `pt`, `mm`, `cm` or `in`; a single
-dimension keeps the pixel aspect ratio.
+Images may be specified as `width` or `height` in `pt`, `mm`, `cm`, `in`, `pc`,
+`bp`, `em`, `ex` or `px`, as a fraction of `\textwidth`, `\linewidth`,
+`\columnwidth`, `\textheight`, `\paperwidth` or `\paperheight`, or as a
+`scale` factor; a single dimension keeps the pixel aspect ratio, and
+`keepaspectratio` fits both dimensions inside their box. Unscaled raster images
+use 96 DPI as their intrinsic size, matching the layout default.
+`\graphicspath` and extensionless image names (trying common raster extensions)
+are supported.
+`figure` and `table` placement options are stripped, and captions in those
+environments are prefixed with a document-local `Figure N:` or `Table N:`.
+
+Unsupported image options (`angle`, `trim`, `clip`, `viewport`, `page`),
+missing files and unsupported image formats are reported as Flow IR
+diagnostics. Local PDF, EPS and SVG images are not decoded yet.
 
 ## Limits
 
@@ -42,7 +55,8 @@ Unsupported commands and environments are reported through Flow IR diagnostics
 and their readable argument text is kept where possible. Packages, document
 classes, `\input`, TeX programming, labels/cross-references, citations/BibTeX,
 nested lists and floats, column layouts, and equation numbering are outside the
-current scope. Macros in verbatim blocks are not expanded. Formula glyphs come
+current scope. Figure placement options are accepted but floats are laid out in
+reading order. Macros in verbatim blocks are not expanded. Formula glyphs come
 from the bundled KaTeX fonts, so CJK fallback glyphs are skipped.
 
 The crate is licensed under MIT or Apache-2.0. Math dependencies are covered by

@@ -15,6 +15,14 @@ All notable changes to this workspace are recorded here. The format follows
   `\tableofcontents`, page breaks, simple `\newcommand`/`\renewcommand` macros,
   and inline/display math environments. Unsupported commands and environments
   are reported through diagnostics instead of failing the document.
+- **LaTeX image handling**: `ofdbox-folio-latex` now resolves `\graphicspath`
+  and extensionless image names, supports `width`/`height` lengths relative to
+  page text dimensions and `scale`/`keepaspectratio`, centers images from
+  `figure`/`table` environments after stripping placement options, and numbers
+  captions with document-local `Figure N:`/`Table N:` prefixes. Unsupported
+  image options and missing or unsupported image files are reported through
+  diagnostics. Local PDF/EPS/SVG images and angle/trim/clip options remain
+  unsupported.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
