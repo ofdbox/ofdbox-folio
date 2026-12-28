@@ -369,6 +369,8 @@ pub struct ListLevel {
     pub left: Option<Twips>,
     /// Hanging indent in twips.
     pub hanging: Option<Twips>,
+    /// Marker run properties.
+    pub style: Option<TextStyle>,
     /// When this level restarts.
     pub restart: ListRestart,
 }
@@ -393,6 +395,7 @@ impl Default for ListLevel {
             start: 1,
             left: None,
             hanging: None,
+            style: None,
             restart: ListRestart::Default,
         }
     }

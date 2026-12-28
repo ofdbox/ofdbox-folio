@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use ofdbox_folio_ir::{ListLevel, ListMarkerFormat, ListRestart, NumberingDefinition, Twips};
 
+use crate::props::{ThemeFonts, parse_run_props};
 use crate::xml::{XmlReader, attr, attr_i32, attr_u32, is_element, local_name, skip_element};
 
 /// Numbering format.
@@ -51,6 +52,8 @@ pub(crate) struct Level {
     pub left: Option<i64>,
     /// Hanging indent (twip).
     pub hanging: Option<i64>,
+    /// Marker run properties.
+    pub run: Option<crate::props::RawRunProps>,
     /// When this level restarts.
     pub restart: RestartRule,
 }
@@ -68,7 +71,7 @@ impl Numbering {
     /// Levels are grouped by `numId`, ordered from outermost to innermost, and
     /// gaps are filled with default levels so writers can emit a contiguous
     /// `w:lvl` list.
-    pub(crate) fn definitions(&self) -> Vec<NumberingDefinition> {
+    pub(crate) fn definitions(&self, theme: &ThemeFonts) -> Vec<NumberingDefinition> {
         let mut grouped: BTreeMap<u32, BTreeMap<u8, Level>> = BTreeMap::new();
         for ((num_id, level), definition) in &self.levels {
             if *num_id == 0 {
@@ -94,6 +97,7 @@ impl Numbering {
                                 start: definition.start,
                                 left: definition.left.map(Twips::new),
                                 hanging: definition.hanging.map(Twips::new),
+                                style: definition.run.as_ref().map(|run| run.to_style(theme)),
                                 restart: list_restart(definition.restart),
                             })
                             .unwrap_or_default(),
@@ -346,12 +350,14 @@ fn parse_level(reader: &mut XmlReader<'_>) -> Option<Level> {
         start: 1,
         left: None,
         hanging: None,
+        run: None,
         restart: RestartRule::Default,
     };
     loop {
         match reader.read_event().ok()? {
             quick_xml::events::Event::Start(element) => match local_name(&element).as_str() {
                 "pPr" => parse_level_para(reader, &mut definition),
+                "rPr" => definition.run = parse_run_props(reader, &element).ok(),
                 _ => {
                     let _ = skip_element(reader, &element);
                 }

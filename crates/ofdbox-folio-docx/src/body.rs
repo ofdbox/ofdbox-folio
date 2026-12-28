@@ -131,7 +131,7 @@ impl<'a> Builder<'a> {
         let mut doc = FlowDocument::new(metadata);
         doc.sections.clear();
         doc.styles = styles.to_flow_styles();
-        doc.styles.numbering = numbering.definitions();
+        doc.styles.numbering = numbering.definitions(&styles.theme);
 
         Ok(Self {
             package,
@@ -313,9 +313,17 @@ impl<'a> Builder<'a> {
             }
         }
         let heading_level = self.heading_level(&resolved, &props);
+        let marker_run = resolved
+            .numbering
+            .and_then(|(num_id, level)| {
+                self.numbering
+                    .level(num_id, level)
+                    .and_then(|definition| definition.run.clone())
+            })
+            .unwrap_or_default();
         let marker_style = marker.as_ref().map(|_| {
             self.styles
-                .resolve_run(&resolved, &RawRunProps::default())
+                .resolve_run(&resolved, &marker_run)
                 .to_style(&self.styles.theme)
         });
         let numbering_ref = resolved
