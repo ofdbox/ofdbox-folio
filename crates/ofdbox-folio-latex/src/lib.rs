@@ -13,8 +13,9 @@
 //!   selection, `\caption` (numbered inside `figure`/`table`),
 //!   `\footnote`, `\url` and `\href`;
 //! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
-//! - standard document-class presets, common `geometry` options and beamer
-//!   frames as pages;
+//! - standard document-class presets, common `geometry` options, text font
+//!   packages/fontspec families, class-scaled heading sizes and beamer frames
+//!   as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
 //!   `\eqref` resolution;
 //! - recursive `\input`/`\include` files with cycle, depth and size limits;
@@ -33,10 +34,10 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Align, Block, Border, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, FlowDocument,
-    ImageAsset, ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun,
-    Metadata, Note, NoteKind, NoteRef, ParaStyle, Paragraph, Rgba, Row, Severity, Table,
-    TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge, VerticalAlign, detect_image_format,
-    image_dimensions,
+    FontFamily, ImageAsset, ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget,
+    Margins, MathRun, Metadata, Note, NoteKind, NoteRef, ParaStyle, Paragraph, Rgba, Row, Severity,
+    Table, TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge, VerticalAlign,
+    detect_image_format, image_dimensions,
 };
 
 /// Error returned when a LaTeX file cannot be read.
@@ -226,6 +227,8 @@ struct Parser {
     list_depth: usize,
     list_counters: [u32; 6],
     list_specs: [ListSpec; 3],
+    sans_family: Option<String>,
+    sans_default: bool,
     footnote_depth: usize,
     next_note: u32,
     title: Option<String>,
@@ -277,6 +280,8 @@ impl Parser {
                 ListSpec::default(),
                 ListSpec::default(),
             ],
+            sans_family: None,
+            sans_default: false,
             footnote_depth: 0,
             next_note: 1,
             title: None,
@@ -335,10 +340,20 @@ impl Parser {
                     if chars.get(position) == Some(&'*') {
                         position += 1;
                     }
-                    let Some(definition) = parse_macro_definition(&chars, &mut position) else {
+                    let Some((definition_name, macro_definition)) =
+                        parse_macro_definition(&chars, &mut position)
+                    else {
                         continue;
                     };
-                    self.macros.insert(definition.0, definition.1);
+                    if definition_name == "familydefault" {
+                        let body = macro_definition.body.trim();
+                        if body == "\\sfdefault" {
+                            self.sans_default = true;
+                        } else if body == "\\rmdefault" {
+                            self.sans_default = false;
+                        }
+                    }
+                    self.macros.insert(definition_name, macro_definition);
                 }
                 "title" => {
                     if let Some(value) = take_argument(&chars, &mut position) {
@@ -380,17 +395,34 @@ impl Parser {
                     } else {
                         None
                     };
-                    if let Some(packages) = take_argument(&chars, &mut position)
-                        && packages
-                            .split(',')
-                            .any(|package| package.trim() == "geometry")
-                    {
-                        self.apply_geometry(options.as_deref());
+                    if let Some(packages) = take_argument(&chars, &mut position) {
+                        for package in packages.split(',').map(str::trim) {
+                            if package.eq_ignore_ascii_case("geometry") {
+                                self.apply_geometry(options.as_deref());
+                            }
+                            self.apply_font_package(package);
+                        }
                     }
                 }
                 "geometry" => {
                     if let Some(options) = take_argument(&chars, &mut position) {
                         self.apply_geometry(Some(&options));
+                    }
+                }
+                "setmainfont" | "setromanfont" | "setCJKmainfont" => {
+                    if let Some(font) = take_font_spec(&chars, &mut position) {
+                        self.options.body.family = FontFamily::new(font);
+                        self.sync_page_setup();
+                    }
+                }
+                "setsansfont" | "setCJKsansfont" => {
+                    if let Some(font) = take_font_spec(&chars, &mut position) {
+                        self.sans_family = Some(font);
+                    }
+                }
+                "setmonofont" | "setCJKmonofont" => {
+                    if let Some(font) = take_font_spec(&chars, &mut position) {
+                        self.options.code.family = FontFamily::new(font);
                     }
                 }
                 "setlist" => {
@@ -427,6 +459,41 @@ impl Parser {
                     let _ = start;
                 }
             }
+        }
+        if self.sans_default {
+            let family = self
+                .sans_family
+                .clone()
+                .unwrap_or_else(|| "Arial".to_owned());
+            self.options.body.family = FontFamily::new(family);
+            self.sync_page_setup();
+        }
+    }
+
+    fn apply_font_package(&mut self, package: &str) {
+        let package = package.trim().to_ascii_lowercase();
+        if let Some(family) = match package.as_str() {
+            "times" | "mathptmx" | "newtxtext" | "txfonts" => Some("Times New Roman"),
+            "mathpazo" | "newpxtext" | "pxfonts" | "kpfonts" => Some("Palatino Linotype"),
+            "lmodern" => Some("Latin Modern Roman"),
+            "fourier" | "fouriernc" | "utopia" => Some("Utopia"),
+            "libertine" | "libertinus" => Some("Linux Libertine"),
+            "ebgaramond" => Some("EB Garamond"),
+            "charter" => Some("Charter"),
+            "bookman" => Some("Bookman Old Style"),
+            "roboto" => Some("Roboto"),
+            "opensans" => Some("Open Sans"),
+            _ => None,
+        } {
+            self.options.body.family = FontFamily::new(family);
+            self.sync_page_setup();
+        }
+        match package.as_str() {
+            "helvet" => self.sans_family = Some("Arial".to_owned()),
+            "courier" => self.options.code.family = FontFamily::new("Courier New"),
+            "inconsolata" => self.options.code.family = FontFamily::new("Inconsolata"),
+            "sourcecodepro" => self.options.code.family = FontFamily::new("Source Code Pro"),
+            _ => {}
         }
     }
 
@@ -1357,13 +1424,7 @@ impl Parser {
     }
 
     fn emit_heading(&mut self, level: u8, title: &str, number: Option<&str>, in_outline: bool) {
-        let size = match level {
-            1 => 18.0,
-            2 => 15.0,
-            3 => 13.0,
-            4 => 12.0,
-            _ => 11.0,
-        };
+        let size = heading_size_pt(level, self.options.body.size.to_pt(), self.uses_chapters);
         let style = TextStyle {
             size: Twips::from_pt(size),
             bold: true,
@@ -1611,7 +1672,24 @@ impl Parser {
                                 },
                             );
                         }
-                        "textsf" | "textnormal" | "mbox" | "text" => {
+                        "textsf" => {
+                            let family = self
+                                .sans_family
+                                .clone()
+                                .map(FontFamily::new)
+                                .unwrap_or_else(|| self.options.body.family.clone());
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                style,
+                                &mut runs,
+                                &mut buffer,
+                                |s| {
+                                    s.family = family.clone();
+                                },
+                            );
+                        }
+                        "textnormal" | "mbox" | "text" => {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
@@ -4136,6 +4214,62 @@ fn take_argument(chars: &[char], position: &mut usize) -> Option<String> {
             Some(chars[*position - 1].to_string())
         }
     })
+}
+
+fn take_font_spec(chars: &[char], position: &mut usize) -> Option<String> {
+    let saved = *position;
+    let _ = take_optional(chars, position);
+    skip_whitespace(chars, position);
+    if chars.get(*position) != Some(&'{') {
+        *position = saved;
+        return None;
+    }
+    let Some(font) = take_group(chars, position) else {
+        *position = saved;
+        return None;
+    };
+    let font = font.trim();
+    if font.is_empty() || font.contains('\\') {
+        *position = saved;
+        return None;
+    }
+    Some(font.to_owned())
+}
+
+fn heading_size_pt(level: u8, body_size: f64, uses_chapters: bool) -> f64 {
+    let size_class = if body_size <= 10.5 {
+        10
+    } else if body_size <= 11.5 {
+        11
+    } else {
+        12
+    };
+    let large = match size_class {
+        10 | 11 => 12.0,
+        _ => 14.4,
+    };
+    let large_upper = match size_class {
+        10 | 11 => 14.4,
+        _ => 17.28,
+    };
+    let huge = match size_class {
+        10 | 11 => 20.74,
+        _ => 24.88,
+    };
+    if uses_chapters {
+        match level {
+            1 => huge,
+            2 => large_upper,
+            3 => large,
+            _ => body_size,
+        }
+    } else {
+        match level {
+            1 => large_upper,
+            2 => large,
+            _ => body_size,
+        }
+    }
 }
 
 fn take_group(chars: &[char], position: &mut usize) -> Option<String> {

@@ -11,6 +11,10 @@ macros or packages.
   selected article-like aliases), with 10/11/12pt, paper, landscape and
   one/two-column options; `geometry` package margins, text width/height and
   paper options;
+- common text font packages (`times`/`mathptmx`, `mathpazo`, `lmodern`,
+  `fourier`, `libertine`, `ebgaramond`, `charter`, `bookman` and others) plus
+  fontspec `\setmainfont`/`\setsansfont`/`\setmonofont` and CJK variants;
+  heading sizes follow the standard class size tables;
 - beamer `\begin{frame}`/`\frame`, `\frametitle`, `\titlepage` and
   `\tableofcontents`, with each frame starting a slide;
 - section, figure, table and equation numbering, document-local
@@ -97,7 +101,10 @@ options are ignored and label formatting is flattened. Includes read at most
 16 nested levels and 4,000,000 characters, report missing/cyclic/oversized
 files as diagnostics and are skipped; filenames are not macro-expanded,
 `\includeonly` is not evaluated and `\include` does not force page breaks.
-Macros in verbatim blocks are not expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
+Text families come from selected font packages or fontspec family commands;
+per-command size declarations beyond standard headings are not modeled, and
+math fonts remain the bundled KaTeX set. Macros in verbatim blocks are not
+expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
 glyphs are skipped.
 
 The crate is licensed under MIT or Apache-2.0. Math dependencies are covered by

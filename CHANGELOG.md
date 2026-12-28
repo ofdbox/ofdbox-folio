@@ -61,6 +61,13 @@ All notable changes to this workspace are recorded here. The format follows
   Relative images inside included files are resolved against the included
   file's directory. Filenames are not macro-expanded, `\includeonly` is not
   evaluated and `\include` does not add page breaks.
+- **LaTeX text fonts**: map common text font packages (`times`/`mathptmx`,
+  `mathpazo`, `lmodern`, `fourier`, `libertine`, `ebgaramond`, `charter`,
+  `bookman`, `helvet`, `courier` and others) and fontspec
+  `\setmainfont`/`\setsansfont`/`\setmonofont` plus CJK family commands to
+  Flow IR font families; `\textsf` uses the mapped sans family. Heading sizes
+  now follow article/report size tables for 10/11/12pt and scale the chapter
+  level for report/book classes.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
