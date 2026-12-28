@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     Align, Block, Element, Field, FieldKind, FlowDocument, FontError, FontProvider, FontRequest,
     ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, Metadata, NamedStyle, PageSetup,
-    ParaStyle, Paragraph, Size, TextRun, TextStyle, Twips,
+    ParaStyle, Paragraph, ParagraphStyle, Size, TextRun, TextStyle, Twips,
 };
 use ofdbox_folio_layout::{LayoutOptions, layout, layout_with, layout_with_page_callback};
 
@@ -353,19 +353,25 @@ fn inherits_named_paragraph_style_through_based_on() {
             id: "Body".to_owned(),
             name: "Body".to_owned(),
             based_on: None,
-            props: ParaStyle {
-                first_line_indent: Twips::from_pt(24.0),
-                line_spacing: LineSpacing::Multiple(1.5),
-                ..ParaStyle::default()
+            props: ParagraphStyle {
+                para: ParaStyle {
+                    first_line_indent: Twips::from_pt(24.0),
+                    line_spacing: LineSpacing::Multiple(1.5),
+                    ..ParaStyle::default()
+                },
+                run: TextStyle::default(),
             },
         },
         NamedStyle {
             id: "BodyIndent".to_owned(),
             name: "BodyIndent".to_owned(),
             based_on: Some("Body".to_owned()),
-            props: ParaStyle {
-                left_indent: Twips::from_mm(10.0),
-                ..ParaStyle::default()
+            props: ParagraphStyle {
+                para: ParaStyle {
+                    left_indent: Twips::from_mm(10.0),
+                    ..ParaStyle::default()
+                },
+                run: TextStyle::default(),
             },
         },
     ];

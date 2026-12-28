@@ -22,7 +22,7 @@ ofdbox-folio-render  ──► ofdbox-folio-ir
 
 `FlowDocument` 是语义化、可编辑的文档模型：分节、段落与行内 run、标题、原生列表编号、表格、图片、字段、目录、页眉页脚、脚注尾注。它记录的是意图——一个标题、一个居中段落、一个列表层级、一个分页符——而不是位置，也从不携带绝对坐标。
 
-原生列表编号由 `StyleSheet.numbering`（`NumberingDefinition`/`ListLevel`）与 `Paragraph.numbering`（`ParagraphNumbering`）表示；分节起始方式和首页/奇偶页页眉页脚开关位于 `Section` 与 `PageSetup`；表格可携带 `style_id`。把列表标记压入 run 的读取器会把标记记录到 `ParagraphNumbering.marker`，语义化写出器据此删除标记并写出原生编号。
+原生列表编号由 `StyleSheet.numbering`（`NumberingDefinition`/`ListLevel`）与 `Paragraph.numbering`（`ParagraphNumbering`）表示；具名段落样式通过 `ParagraphStyle` 携带解析后的段落与字符属性，样式表保留默认样式 ID；分节起始方式和首页/奇偶页页眉页脚开关位于 `Section` 与 `PageSetup`；表格可携带 `style_id`。把列表标记压入 run 的读取器会把标记记录到 `ParagraphNumbering.marker`，语义化写出器据此删除标记并写出原生编号。
 
 ### Fixed IR
 

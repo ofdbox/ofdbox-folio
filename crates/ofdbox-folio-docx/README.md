@@ -18,7 +18,8 @@ This crate does not touch Fixed IR and does no layout or rendering; DOCX layout 
 
 ## Known Limitations
 
-- Styles are resolved field by field through the OOXML cascade (document defaults → paragraph style chain → character style chain → direct formatting) and then flattened into direct formatting, so the original named style chain is not reconstructed from a read document.
+- Styles are resolved field by field through the OOXML cascade (document defaults → paragraph style chain → character style chain → direct formatting) and exported to Flow IR as resolved property values, while paragraphs and runs retain their style IDs. The writer emits the named paragraph/character styles again, including `based_on`, default-style IDs and paragraph-style character properties; original absent-vs-explicit overrides and unmodelled style metadata such as `next`/`link`/hidden flags are not preserved.
+- Layout applies the paragraph properties of named paragraph styles; character properties carried by a named paragraph style are preserved for DOCX writeback, while readers already flatten those character properties into each run's direct style.
 - Native list numbering round-trips level format, marker template, start value, indent and restart rule, but numbering-level marker run formatting (bullet font, colour and size), picture bullets and the original `w:lvlOverride` structure are flattened. Readers still insert the rendered marker into paragraph runs for layout; the writer strips that prefix when it emits native numbering.
 - Table style IDs round-trip and each referenced ID gets a minimal table style entry in `styles.xml`, but the original conditional table style definitions are flattened into direct formatting.
 - Section start, title-page and even/odd header flags round-trip; advanced section properties such as vertical alignment and page-number formats are not represented.

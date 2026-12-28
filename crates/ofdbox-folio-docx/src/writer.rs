@@ -1343,20 +1343,31 @@ impl<'a> Writer<'a> {
         xml.push_str(&self.doc_default_para(&styles.default_paragraph));
         xml.push_str("</w:pPrDefault></w:docDefaults>");
         for named in &styles.paragraph {
+            let default = if styles.default_paragraph_style.as_deref() == Some(named.id.as_str()) {
+                " w:default=\"1\""
+            } else {
+                ""
+            };
             xml.push_str(&format!(
-                "<w:style w:type=\"paragraph\" w:styleId=\"{}\"><w:name w:val=\"{}\"/>",
+                "<w:style w:type=\"paragraph\" w:styleId=\"{}\"{default}><w:name w:val=\"{}\"/>",
                 esc(&named.id),
                 esc(&named.name)
             ));
             if let Some(based) = &named.based_on {
                 xml.push_str(&format!("<w:basedOn w:val=\"{}\"/>", esc(based)));
             }
-            xml.push_str(&self.paragraph_props(&named.props));
+            xml.push_str(&self.paragraph_props(&named.props.para));
+            xml.push_str(&self.run_props(&named.props.run, None));
             xml.push_str("</w:style>");
         }
         for named in &styles.character {
+            let default = if styles.default_character_style.as_deref() == Some(named.id.as_str()) {
+                " w:default=\"1\""
+            } else {
+                ""
+            };
             xml.push_str(&format!(
-                "<w:style w:type=\"character\" w:styleId=\"{}\"><w:name w:val=\"{}\"/>",
+                "<w:style w:type=\"character\" w:styleId=\"{}\"{default}><w:name w:val=\"{}\"/>",
                 esc(&named.id),
                 esc(&named.name)
             ));

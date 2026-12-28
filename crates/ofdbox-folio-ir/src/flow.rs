@@ -1105,12 +1105,25 @@ pub struct StyleSheet {
     pub default_paragraph: ParaStyle,
     /// Default character style.
     pub default_character: TextStyle,
+    /// ID of the paragraph style marked as default (`w:default="1"`), if any.
+    pub default_paragraph_style: Option<String>,
+    /// ID of the character style marked as default, if any.
+    pub default_character_style: Option<String>,
     /// Named paragraph styles.
-    pub paragraph: Vec<NamedStyle<ParaStyle>>,
+    pub paragraph: Vec<NamedStyle<ParagraphStyle>>,
     /// Named character styles.
     pub character: Vec<NamedStyle<TextStyle>>,
     /// Native list numbering definitions.
     pub numbering: Vec<NumberingDefinition>,
+}
+
+/// Properties of a named paragraph style.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParagraphStyle {
+    /// Paragraph properties.
+    pub para: ParaStyle,
+    /// Character properties that paragraphs using this style inherit.
+    pub run: TextStyle,
 }
 
 /// A named style.

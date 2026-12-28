@@ -8,6 +8,13 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX named-style round-trip**: DOCX readers export named paragraph and
+  character style definitions (names, `based_on`, default-style IDs and resolved
+  paragraph/run properties) into `FlowDocument.styles`, while paragraphs and runs
+  retain their style IDs. The writer emits those definitions again, including
+  `w:default="1"`, paragraph-style run properties and paragraph/run style
+  references. Original absent-vs-explicit overrides and unmodelled style metadata
+  such as `next`/`link`/hidden flags remain flattened or omitted.
 - **DOCX semantic writeback**: Flow IR now carries native list numbering
   (`StyleSheet.numbering`, `Paragraph.numbering`), section start, title-page and
   even/odd header flags, and table style IDs. The DOCX writer emits

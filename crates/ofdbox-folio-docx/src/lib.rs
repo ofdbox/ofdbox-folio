@@ -8,10 +8,10 @@
 //! Implementation notes:
 //!
 //! - Styles are resolved field by field following the OOXML cascade (document
-//!   defaults → paragraph style chain → character style chain → direct formatting) and
-//!   then **flattened** into direct formatting in the Flow IR. This also makes an
-//!   "explicitly written back default" take effect; the IR named style chain is kept
-//!   only for documents constructed in code.
+//!   defaults → paragraph style chain → character style chain → direct formatting)
+//!   and exported to Flow IR as resolved property values while paragraphs and runs
+//!   retain their style IDs. Named paragraph/character style definitions,
+//!   `based_on` links and default-style IDs round-trip through the IR.
 //! - List numbering comes from `numbering.xml`; readers also insert the rendered
 //!   marker into the paragraph's first text run for layout, and the writer removes
 //!   that prefix when it can emit native numbering from the Flow IR definitions.

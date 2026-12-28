@@ -130,6 +130,7 @@ impl<'a> Builder<'a> {
         let anchors = collect_bookmarks(&document_xml);
         let mut doc = FlowDocument::new(metadata);
         doc.sections.clear();
+        doc.styles = styles.to_flow_styles();
         doc.styles.numbering = numbering.definitions();
 
         Ok(Self {
@@ -298,6 +299,7 @@ impl<'a> Builder<'a> {
 
         let resolved = resolved.unwrap_or_else(|| self.styles.resolve_para(&props));
         let mut style = resolved.to_style();
+        style.style_id = props.style_id.clone();
         let mut marker = None;
         if let Some((num_id, level)) = resolved.numbering {
             marker = self.counters.next(&self.numbering, num_id, level);
@@ -547,7 +549,7 @@ impl<'a> Builder<'a> {
                 .styles
                 .resolve_run(para, &props)
                 .to_style(&self.styles.theme);
-            sink.push_text(&style, &text);
+            sink.push_text(&style, &text, props.style_id.as_deref());
         }
         if page_break {
             sink.push_break();
@@ -1446,12 +1448,12 @@ impl InlineSink {
         }
     }
 
-    fn push_text(&mut self, style: &TextStyle, text: &str) {
+    fn push_text(&mut self, style: &TextStyle, text: &str, style_id: Option<&str>) {
         if text.is_empty() {
             return;
         }
         if let Some(runs) = self.target() {
-            push_text_run(runs, style, text);
+            push_text_run(runs, style, text, style_id);
         }
     }
 
@@ -1471,14 +1473,17 @@ impl InlineSink {
 
 /// Append a text run; merge with an adjacent run of the same style to avoid
 /// fragmentation.
-fn push_text_run(runs: &mut Vec<Inline>, style: &TextStyle, text: &str) {
+fn push_text_run(runs: &mut Vec<Inline>, style: &TextStyle, text: &str, style_id: Option<&str>) {
     if let Some(Inline::Text(last)) = runs.last_mut()
         && last.style == *style
+        && last.style_id.as_deref() == style_id
     {
         last.text.push_str(text);
         return;
     }
-    runs.push(Inline::Text(TextRun::new(text, style.clone())));
+    let mut run = TextRun::new(text, style.clone());
+    run.style_id = style_id.map(str::to_owned);
+    runs.push(Inline::Text(run));
 }
 
 /// Field instruction to field kind.
