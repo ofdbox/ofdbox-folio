@@ -23,6 +23,16 @@ All notable changes to this workspace are recorded here. The format follows
   image options and missing or unsupported image files are reported through
   diagnostics. Local PDF/EPS/SVG images and angle/trim/clip options remain
   unsupported.
+- **LaTeX layout and numbering**: `ofdbox-folio-latex` applies standard
+  article/report/book/letter/beamer class presets with 10/11/12pt, paper,
+  landscape and one/two-column options, parses common `geometry` package
+  margins and text dimensions, and turns beamer frames into page breaks with
+  slide titles. Sections, figure/table captions and equation/align rows are
+  numbered; `\label`, `\ref` and `\eqref` resolve forward references, and
+  table-of-contents entries carry section numbers. The layout engine no longer
+  executes page breaks while measuring keep-with-next chains, preventing blank
+  pages before slide frames. Custom classes, beamer themes/overlays, page
+  references and full package semantics remain out of scope.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
