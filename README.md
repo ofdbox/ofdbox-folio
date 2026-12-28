@@ -105,7 +105,7 @@ cargo run -p ofdbox-folio --example docx_to_ofd -- input.docx output.ofd
 
 - One-way: only Flow → Fixed; Fixed IR keeps no back-references to Flow.
 - Format-neutral: OFD/PDF/DOCX types never appear in IR, layout or rendering interfaces.
-- Immutable pages: a `Page` is cacheable and shareable; OFD/PDF documents are not fully built on open (DOCX and PPTX are laid out eagerly).
+- Immutable pages: a `Page` is cacheable and shareable; OFD/PDF documents are not fully built on open (DOCX and PPTX are laid out eagerly). On native targets, the optional `threaded` feature adds `PageLoader`, a worker that owns the `Document` and returns `Arc<Page>` values for cancellable requests and prefetches.
 - Units: Flow uses twips, Fixed uses millimetres, origin top-left, y down.
 - Determinism: no clock, randomness or environment reads; same input + fonts + options + version → identical output.
 - Failures are returned as errors or recorded as diagnostics; parsers do not panic on untrusted input.

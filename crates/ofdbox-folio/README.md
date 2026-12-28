@@ -73,6 +73,26 @@ document.page(0)?;
 - **Independent text layer**: drawing order is not reading order; the text layer stores line boxes, baselines and character mappings, so selection and search do not re-parse the page.
 - **Eager DOCX layout**: DOCX is parsed into Flow IR and fully laid out when opened; page count and layout cost are paid up front, and the page cache then caches laid-out pages. `Document::open_docx_with_page_callback` reports finalized pages during single-pass layout and streams pages during the final pagination pass after multi-pass metadata stabilizes (falling back to reporting after layout if it does not stabilize), allowing first-page-first rendering.
 
+## Background Page Loader
+
+On native targets, the optional `threaded` feature provides `PageLoader`:
+
+```rust
+let mut loader = PageLoader::spawn(|| {
+    Document::open_path("document.pdf", OpenOptions::default())
+})?;
+let request = loader.request(3);
+// Poll try_recv() for PageLoaderEvent::Loaded { request, page, error }.
+let prefetch = loader.prefetch(4);
+loader.cancel(prefetch);
+```
+
+`PageLoader::spawn` opens the document inside the worker, so the source and
+`Document` stay thread-confined; only `Arc<Page>` values, request identifiers
+and errors cross the boundary. `request()` loads a page (damaged pages become
+placeholders carrying the error), `prefetch()` warms the worker's cache, and
+`cancel()` skips queued work and suppresses events that were already queued.
+
 ## Page Snapshot Service
 
 The optional `threaded` feature provides `service::SnapshotService`:
