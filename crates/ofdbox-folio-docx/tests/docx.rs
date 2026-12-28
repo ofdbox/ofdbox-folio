@@ -212,6 +212,7 @@ fn maps_heading_paragraphs_and_run_formatting() {
 
     let heading = paragraphs.first().expect("heading paragraph");
     assert_eq!(heading.heading_level, Some(1));
+    assert_eq!(heading.style.style_id.as_deref(), Some("Heading1"));
     // Heading1 inherits Normal's font, while the size comes from Heading1's own rPr.
     match &heading.runs[0] {
         Inline::Text(run) => {
@@ -222,6 +223,33 @@ fn maps_heading_paragraphs_and_run_formatting() {
         }
         other => panic!("expected text run: {other:?}"),
     }
+
+    assert_eq!(
+        flow.styles.default_paragraph_style.as_deref(),
+        Some("Normal")
+    );
+    assert!(flow.styles.default_character_style.is_none());
+    let normal = flow
+        .styles
+        .paragraph
+        .iter()
+        .find(|style| style.id == "Normal")
+        .expect("Normal style");
+    assert_eq!(normal.name, "Normal");
+    assert_eq!(normal.based_on, None);
+    assert_eq!(normal.props.run.family.name, "SimSun");
+    let heading_style = flow
+        .styles
+        .paragraph
+        .iter()
+        .find(|style| style.id == "Heading1")
+        .expect("Heading1 style");
+    assert_eq!(heading_style.name, "heading 1");
+    assert_eq!(heading_style.based_on.as_deref(), Some("Normal"));
+    assert_eq!(heading_style.props.para.space_before.0, 480);
+    assert!(heading_style.props.run.bold);
+    assert_eq!(heading_style.props.run.size.to_pt(), 14.0);
+    assert_eq!(heading_style.props.run.family.name, "SimSun");
 
     let body = paragraphs.get(1).expect("body paragraph");
     assert_eq!(body.style.align, ofdbox_folio_ir::Align::Justify);

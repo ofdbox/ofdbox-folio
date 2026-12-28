@@ -6,10 +6,10 @@ use ofdbox_folio_docx::{DocxReadOptions, DocxWriteOptions, read_flow, write_flow
 use ofdbox_folio_ir::{
     Align, Block, Cell, Column, ColumnWidth, Field, FieldKind, FloatingObject, FlowDocument,
     FontFamily, HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, Link,
-    LinkTarget, ListLevel, ListMarkerFormat, Margins, Metadata, Note, NoteKind, NoteRef,
-    NumberingDefinition, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, Point, Row, Section,
-    SectionStart, TabAlign, TabLeader, TabStop, Table, TableBorders, TextRun, TextStyle, TocBlock,
-    Twips, WrapMode,
+    LinkTarget, ListLevel, ListMarkerFormat, Margins, Metadata, NamedStyle, Note, NoteKind,
+    NoteRef, NumberingDefinition, PageSetup, ParaStyle, Paragraph, ParagraphNumbering,
+    ParagraphStyle, Point, Row, Section, SectionStart, TabAlign, TabLeader, TabStop, Table,
+    TableBorders, TextRun, TextStyle, TocBlock, Twips, WrapMode,
 };
 
 /// A 1×1 RGBA PNG.
@@ -701,6 +701,129 @@ fn round_trips_section_start_and_header_modes() {
     assert!(back.sections[0].headers.first.is_some());
     assert!(back.sections[0].headers.even.is_some());
     assert_eq!(back.sections[1].start, SectionStart::Continuous);
+}
+
+#[test]
+fn round_trips_named_styles_and_style_ids() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.styles.default_paragraph_style = Some("Normal".to_owned());
+    flow.styles.default_character_style = Some("DefaultParagraphFont".to_owned());
+    flow.styles.paragraph = vec![
+        NamedStyle {
+            id: "Normal".to_owned(),
+            name: "Normal".to_owned(),
+            based_on: None,
+            props: ParagraphStyle {
+                para: ParaStyle {
+                    space_after: Twips::from_pt(6.0),
+                    ..ParaStyle::default()
+                },
+                run: TextStyle {
+                    family: FontFamily::new("SimSun"),
+                    ..TextStyle::default()
+                },
+            },
+        },
+        NamedStyle {
+            id: "Body".to_owned(),
+            name: "Body Text".to_owned(),
+            based_on: Some("Normal".to_owned()),
+            props: ParagraphStyle {
+                para: ParaStyle {
+                    left_indent: Twips::from_mm(4.0),
+                    ..ParaStyle::default()
+                },
+                run: TextStyle {
+                    family: FontFamily::new("SimSun"),
+                    ..TextStyle::default()
+                },
+            },
+        },
+    ];
+    flow.styles.character = vec![
+        NamedStyle {
+            id: "DefaultParagraphFont".to_owned(),
+            name: "Default Paragraph Font".to_owned(),
+            based_on: None,
+            props: TextStyle::default(),
+        },
+        NamedStyle {
+            id: "Emphasis".to_owned(),
+            name: "Emphasis".to_owned(),
+            based_on: None,
+            props: TextStyle {
+                italic: true,
+                ..TextStyle::default()
+            },
+        },
+    ];
+
+    let mut paragraph = Paragraph::new(ParaStyle {
+        style_id: Some("Body".to_owned()),
+        ..ParaStyle::default()
+    });
+    let mut run = TextRun::new("Styled text", style(11.0, false));
+    run.style_id = Some("Emphasis".to_owned());
+    paragraph.runs.push(Inline::Text(run));
+    flow.push(Block::Paragraph(paragraph));
+
+    let styles = read_part(&flow, "word/styles.xml");
+    assert!(
+        styles.contains("<w:style w:type=\"paragraph\" w:styleId=\"Normal\" w:default=\"1\">"),
+        "styles: {styles}"
+    );
+    assert!(
+        styles.contains(
+            "<w:style w:type=\"character\" w:styleId=\"DefaultParagraphFont\" w:default=\"1\">"
+        ),
+        "styles: {styles}"
+    );
+    assert!(styles.contains("<w:basedOn w:val=\"Normal\"/>"));
+    let document = read_part(&flow, "word/document.xml");
+    assert!(document.contains("<w:pStyle w:val=\"Body\"/>"));
+    assert!(document.contains("<w:rStyle w:val=\"Emphasis\"/>"));
+
+    let back = read_back(&flow);
+    assert_eq!(
+        back.styles.default_paragraph_style.as_deref(),
+        Some("Normal")
+    );
+    assert_eq!(
+        back.styles.default_character_style.as_deref(),
+        Some("DefaultParagraphFont")
+    );
+    let body = back
+        .styles
+        .paragraph
+        .iter()
+        .find(|style| style.id == "Body")
+        .expect("Body style");
+    assert_eq!(body.name, "Body Text");
+    assert_eq!(body.based_on.as_deref(), Some("Normal"));
+    assert_eq!(body.props.para.left_indent, Twips::from_mm(4.0));
+    assert_eq!(body.props.run.family.name, "SimSun");
+    let emphasis = back
+        .styles
+        .character
+        .iter()
+        .find(|style| style.id == "Emphasis")
+        .expect("Emphasis style");
+    assert_eq!(emphasis.name, "Emphasis");
+    assert!(emphasis.props.italic);
+
+    let paragraph = back.sections[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        })
+        .expect("paragraph");
+    assert_eq!(paragraph.style.style_id.as_deref(), Some("Body"));
+    match &paragraph.runs[0] {
+        Inline::Text(run) => assert_eq!(run.style_id.as_deref(), Some("Emphasis")),
+        other => panic!("expected text run: {other:?}"),
+    }
 }
 
 #[test]

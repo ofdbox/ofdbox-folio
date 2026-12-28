@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use ofdbox_folio_ir::Rgba;
+use ofdbox_folio_ir::{NamedStyle, ParagraphStyle, Rgba, StyleSheet};
 
 use crate::DocxError;
 use crate::props::{
@@ -25,6 +25,8 @@ struct ParaStyleDef {
 /// A named character style.
 #[derive(Clone, Debug, Default)]
 struct RunStyleDef {
+    /// Display name.
+    name: String,
     /// Parent style ID.
     based_on: Option<String>,
     /// Properties.
@@ -161,6 +163,77 @@ impl Styles {
     /// whose spacing equals this inherited the values and did not set them.
     pub fn inherited_para_style(&self) -> ofdbox_folio_ir::ParaStyle {
         self.default_para.to_style()
+    }
+
+    /// Export the parsed style sheet as Flow IR style definitions.
+    ///
+    /// Each named style stores its resolved properties so that a writer can emit
+    /// the complete style without re-running the Word cascade. The `based_on`
+    /// links and default-style IDs remain available for semantic round-trips.
+    pub fn to_flow_styles(&self) -> StyleSheet {
+        let mut sheet = StyleSheet {
+            default_paragraph: self.default_para.to_style(),
+            default_character: self.default_run.to_style(&self.theme),
+            default_paragraph_style: self.default_para_id.clone(),
+            default_character_style: self.default_run_id.clone(),
+            ..StyleSheet::default()
+        };
+        let mut paragraph: Vec<_> = self
+            .paragraph
+            .iter()
+            .map(|(id, definition)| {
+                let direct = RawParaProps {
+                    style_id: Some(id.clone()),
+                    ..RawParaProps::default()
+                };
+                let resolved = self.resolve_para(&direct);
+                let run = self
+                    .resolve_run(&resolved, &RawRunProps::default())
+                    .to_style(&self.theme);
+                NamedStyle {
+                    id: id.clone(),
+                    name: if definition.name.trim().is_empty() {
+                        id.clone()
+                    } else {
+                        definition.name.clone()
+                    },
+                    based_on: definition.based_on.clone(),
+                    props: ParagraphStyle {
+                        para: resolved.to_style(),
+                        run,
+                    },
+                }
+            })
+            .collect();
+        paragraph.sort_by(|left, right| left.id.cmp(&right.id));
+        sheet.paragraph = paragraph;
+
+        let mut character: Vec<_> = self
+            .character
+            .iter()
+            .map(|(id, definition)| {
+                let direct = RawRunProps {
+                    style_id: Some(id.clone()),
+                    ..RawRunProps::default()
+                };
+                let run = self
+                    .resolve_run(&RawParaProps::default(), &direct)
+                    .to_style(&self.theme);
+                NamedStyle {
+                    id: id.clone(),
+                    name: if definition.name.trim().is_empty() {
+                        id.clone()
+                    } else {
+                        definition.name.clone()
+                    },
+                    based_on: definition.based_on.clone(),
+                    props: run,
+                }
+            })
+            .collect();
+        character.sort_by(|left, right| left.id.cmp(&right.id));
+        sheet.character = character;
+        sheet
     }
 
     /// Character style of a paragraph mark. An empty paragraph still occupies a line whose
@@ -327,6 +400,7 @@ fn parse_style(
             styles.character.insert(
                 id,
                 RunStyleDef {
+                    name,
                     based_on,
                     props: run,
                 },

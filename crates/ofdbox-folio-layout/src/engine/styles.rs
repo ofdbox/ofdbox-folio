@@ -44,7 +44,7 @@ impl<'a> Engine<'a> {
         // parent.
         let mut resolved = self.document.styles.default_paragraph.clone();
         for named in chain.into_iter().rev() {
-            apply_paragraph_direct(&mut resolved, &named.props);
+            apply_paragraph_direct(&mut resolved, &named.props.para);
         }
         Some(resolved)
     }
