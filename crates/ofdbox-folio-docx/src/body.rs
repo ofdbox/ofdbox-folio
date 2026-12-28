@@ -1012,6 +1012,7 @@ impl<'a> Builder<'a> {
         table.indent = resolved.indent.unwrap_or_default();
         table.width = resolved.width.unwrap_or(TableWidth::Auto);
         table.autofit = resolved.autofit.unwrap_or(false);
+        table.look = resolved.look();
         table.style_id = resolved.style_id.clone();
         Ok(table)
     }

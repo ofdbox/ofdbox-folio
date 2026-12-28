@@ -17,7 +17,8 @@ use ofdbox_folio_ir::{
     Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageFormat, Inline, LineSpacing,
     LinkTarget, ListMarkerFormat, ListRestart, Margins, Metadata, NoteKind, PageSetup, ParaStyle,
     Paragraph, ParagraphNumbering, PositionFrom, Report, Row, SectionStart, TabAlign, TabLeader,
-    TableBorders, TableWidth, TextStyle, TocBlock, Twips, VerticalAlign, WrapMode,
+    TableBorders, TableLook, TableStyle, TableStyleRegion, TableWidth, TextStyle, TocBlock, Twips,
+    VerticalAlign, WrapMode,
 };
 
 use crate::DocxError;
@@ -642,11 +643,6 @@ impl<'a> Writer<'a> {
             out.push_str(&format!("<w:tblStyle w:val=\"{}\"/>", esc(style_id)));
         }
         out.push_str(&width_xml);
-        if table.autofit {
-            out.push_str("<w:tblLayout w:type=\"autofit\"/>");
-        }
-        out.push_str(&table_borders_xml(&table.borders));
-        out.push_str(&margins_xml(&table.cell_padding));
         if table.alignment != Align::Left {
             let value = match table.alignment {
                 Align::Center => "center",
@@ -662,6 +658,12 @@ impl<'a> Writer<'a> {
                 table.indent.0
             ));
         }
+        out.push_str(&table_borders_xml(&table.borders));
+        if table.autofit {
+            out.push_str("<w:tblLayout w:type=\"autofit\"/>");
+        }
+        out.push_str(&margins_xml(&table.cell_padding));
+        out.push_str(&table_look_xml(&table.look));
         out.push_str("</w:tblPr><w:tblGrid>");
         for width in &widths {
             out.push_str(&format!("<w:gridCol w:w=\"{width}\"/>"));
@@ -1377,7 +1379,15 @@ impl<'a> Writer<'a> {
             xml.push_str(&self.run_props(&named.props, None));
             xml.push_str("</w:style>");
         }
+        for named in &styles.table {
+            xml.push_str(&self.table_style_xml(named));
+        }
+        let defined_style_ids: BTreeSet<&str> =
+            styles.table.iter().map(|named| named.id.as_str()).collect();
         for id in &table_styles {
+            if defined_style_ids.contains(id.as_str()) {
+                continue;
+            }
             xml.push_str(&format!(
                 "<w:style w:type=\"table\" w:styleId=\"{}\"><w:name w:val=\"{}\"/></w:style>",
                 esc(id),
@@ -1385,6 +1395,37 @@ impl<'a> Writer<'a> {
             ));
         }
         xml.push_str("</w:styles>");
+        xml
+    }
+
+    fn table_style_xml(&mut self, named: &ofdbox_folio_ir::NamedStyle<TableStyle>) -> String {
+        let mut xml = format!(
+            "<w:style w:type=\"table\" w:styleId=\"{}\"><w:name w:val=\"{}\"/>",
+            esc(&named.id),
+            esc(&named.name)
+        );
+        if let Some(based) = &named.based_on {
+            xml.push_str(&format!("<w:basedOn w:val=\"{}\"/>", esc(based)));
+        }
+        xml.push_str(&self.paragraph_props(&named.props.paragraph));
+        xml.push_str(&table_style_props_xml(&named.props));
+        for conditional in &named.props.conditional {
+            xml.push_str(&format!(
+                "<w:tblStylePr w:type=\"{}\">",
+                table_region_name(conditional.region)
+            ));
+            if let Some(paragraph) = &conditional.paragraph {
+                xml.push_str(&self.paragraph_props(paragraph));
+            }
+            if let Some(fill) = &conditional.fill {
+                xml.push_str(&format!(
+                    "<w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{:02X}{:02X}{:02X}\"/></w:tcPr>",
+                    fill.r, fill.g, fill.b
+                ));
+            }
+            xml.push_str("</w:tblStylePr>");
+        }
+        xml.push_str("</w:style>");
         xml
     }
 
@@ -1480,6 +1521,84 @@ fn font_xml(family: &FontFamily) -> String {
         esc(&ascii),
         esc(&east_asia)
     )
+}
+
+fn table_region_name(region: TableStyleRegion) -> &'static str {
+    match region {
+        TableStyleRegion::WholeTable => "wholeTable",
+        TableStyleRegion::FirstRow => "firstRow",
+        TableStyleRegion::LastRow => "lastRow",
+        TableStyleRegion::FirstColumn => "firstCol",
+        TableStyleRegion::LastColumn => "lastCol",
+        TableStyleRegion::Band1Horizontal => "band1Horz",
+        TableStyleRegion::Band2Horizontal => "band2Horz",
+        TableStyleRegion::Band1Vertical => "band1Vert",
+        TableStyleRegion::Band2Vertical => "band2Vert",
+        TableStyleRegion::NorthEastCell => "neCell",
+        TableStyleRegion::NorthWestCell => "nwCell",
+        TableStyleRegion::SouthEastCell => "seCell",
+        TableStyleRegion::SouthWestCell => "swCell",
+    }
+}
+
+fn table_look_xml(look: &TableLook) -> String {
+    let mut attrs = String::new();
+    let mut push = |name: &str, value: Option<bool>| {
+        if let Some(value) = value {
+            attrs.push_str(&format!(" w:{name}=\"{}\"", if value { "1" } else { "0" }));
+        }
+    };
+    push("firstRow", look.first_row);
+    push("lastRow", look.last_row);
+    push("firstColumn", look.first_column);
+    push("lastColumn", look.last_column);
+    push("noHBand", look.band_rows.map(|enabled| !enabled));
+    push("noVBand", look.band_columns.map(|enabled| !enabled));
+    if attrs.is_empty() {
+        String::new()
+    } else {
+        format!("<w:tblLook{attrs}/>")
+    }
+}
+
+fn table_style_props_xml(style: &TableStyle) -> String {
+    let mut inner = String::new();
+    match style.width {
+        TableWidth::Percent(percent) => inner.push_str(&format!(
+            "<w:tblW w:type=\"pct\" w:w=\"{}\"/>",
+            (percent * 50.0).round() as i64
+        )),
+        TableWidth::Twips(width) => {
+            inner.push_str(&format!("<w:tblW w:type=\"dxa\" w:w=\"{}\"/>", width.0))
+        }
+        _ => {}
+    }
+    if style.alignment != Align::Left {
+        let value = match style.alignment {
+            Align::Center => "center",
+            Align::Right => "right",
+            Align::Justify => "both",
+            _ => "left",
+        };
+        inner.push_str(&format!("<w:tblJc w:val=\"{value}\"/>"));
+    }
+    if style.indent != Twips::default() {
+        inner.push_str(&format!(
+            "<w:tblInd w:w=\"{}\" w:type=\"dxa\"/>",
+            style.indent.0
+        ));
+    }
+    inner.push_str(&table_borders_xml(&style.borders));
+    if style.autofit {
+        inner.push_str("<w:tblLayout w:type=\"autofit\"/>");
+    }
+    inner.push_str(&margins_xml(&style.cell_padding));
+    inner.push_str(&table_look_xml(&style.look));
+    if inner.is_empty() {
+        String::new()
+    } else {
+        format!("<w:tblPr>{inner}</w:tblPr>")
+    }
 }
 
 fn table_borders_xml(borders: &TableBorders) -> String {

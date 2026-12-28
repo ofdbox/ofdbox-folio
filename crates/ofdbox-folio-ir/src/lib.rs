@@ -45,8 +45,9 @@ pub use flow::{
     Inline, InlineImage, LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat, ListRestart,
     Margins, NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, PageSetup, ParaStyle,
     Paragraph, ParagraphNumbering, ParagraphStyle, PositionFrom, Row, RowHeightRule, Section,
-    SectionStart, StyleSheet, TabAlign, TabLeader, TabStop, Table, TableBorders, TableWidth,
-    TextOutline, TextRun, TextStyle, TocBlock, TocStyle, VMerge, VerticalAlign, WrapMode,
+    SectionStart, StyleSheet, TabAlign, TabLeader, TabStop, Table, TableBorders, TableLook,
+    TableStyle, TableStyleConditional, TableStyleRegion, TableWidth, TextOutline, TextRun,
+    TextStyle, TocBlock, TocStyle, VMerge, VerticalAlign, WrapMode,
 };
 pub use font::{FontError, FontProvider, FontRequest, extract_truetype_face, subset_truetype};
 pub use geometry::{Matrix, Point, Rect, Rotation, Size};

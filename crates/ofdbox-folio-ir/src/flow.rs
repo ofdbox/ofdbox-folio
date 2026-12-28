@@ -887,6 +887,8 @@ pub struct Table {
     pub width: TableWidth,
     /// Whether column widths should be derived from cell content.
     pub autofit: bool,
+    /// Table look flags.
+    pub look: TableLook,
     /// Optional Word table style ID (`w:tblStyle`).
     pub style_id: Option<String>,
 }
@@ -904,6 +906,7 @@ impl Table {
             indent: Twips::default(),
             width: TableWidth::Auto,
             autofit: false,
+            look: TableLook::default(),
             style_id: None,
         }
     }
@@ -1113,6 +1116,8 @@ pub struct StyleSheet {
     pub paragraph: Vec<NamedStyle<ParagraphStyle>>,
     /// Named character styles.
     pub character: Vec<NamedStyle<TextStyle>>,
+    /// Named table styles.
+    pub table: Vec<NamedStyle<TableStyle>>,
     /// Native list numbering definitions.
     pub numbering: Vec<NumberingDefinition>,
 }
@@ -1124,6 +1129,89 @@ pub struct ParagraphStyle {
     pub para: ParaStyle,
     /// Character properties that paragraphs using this style inherit.
     pub run: TextStyle,
+}
+
+/// Conditional formatting region of a table style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TableStyleRegion {
+    /// The whole table.
+    #[default]
+    WholeTable,
+    /// Header row.
+    FirstRow,
+    /// Last row.
+    LastRow,
+    /// First column.
+    FirstColumn,
+    /// Last column.
+    LastColumn,
+    /// Odd horizontal band.
+    Band1Horizontal,
+    /// Even horizontal band.
+    Band2Horizontal,
+    /// Odd vertical band.
+    Band1Vertical,
+    /// Even vertical band.
+    Band2Vertical,
+    /// North-east corner cell.
+    NorthEastCell,
+    /// North-west corner cell.
+    NorthWestCell,
+    /// South-east corner cell.
+    SouthEastCell,
+    /// South-west corner cell.
+    SouthWestCell,
+}
+
+/// Conditional table-style formatting for one region.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableStyleConditional {
+    /// Region the formatting applies to.
+    pub region: TableStyleRegion,
+    /// Cell shading fill.
+    pub fill: Option<Rgba>,
+    /// Paragraph properties for cell paragraphs.
+    pub paragraph: Option<ParaStyle>,
+}
+
+/// Table-style look flags (`w:tblLook`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableLook {
+    /// First-row conditional formatting is enabled.
+    pub first_row: Option<bool>,
+    /// Last-row conditional formatting is enabled.
+    pub last_row: Option<bool>,
+    /// First-column conditional formatting is enabled.
+    pub first_column: Option<bool>,
+    /// Last-column conditional formatting is enabled.
+    pub last_column: Option<bool>,
+    /// Odd/even horizontal banding is enabled.
+    pub band_rows: Option<bool>,
+    /// Odd/even vertical banding is enabled.
+    pub band_columns: Option<bool>,
+}
+
+/// Properties of a named table style.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TableStyle {
+    /// Table borders.
+    pub borders: TableBorders,
+    /// Cell padding.
+    pub cell_padding: Margins,
+    /// Horizontal alignment within the text block.
+    pub alignment: Align,
+    /// Left indent from the text block edge.
+    pub indent: Twips,
+    /// Declared table width.
+    pub width: TableWidth,
+    /// Whether column widths are content-driven.
+    pub autofit: bool,
+    /// Table look flags.
+    pub look: TableLook,
+    /// Paragraph properties for cell paragraphs.
+    pub paragraph: ParaStyle,
+    /// Conditional formats in declaration order.
+    pub conditional: Vec<TableStyleConditional>,
 }
 
 /// A named style.

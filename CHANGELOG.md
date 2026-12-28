@@ -8,6 +8,13 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX table style definitions**: Flow IR now carries named table styles with
+  borders, cell padding, alignment, width, table look flags, cell paragraph
+  properties and conditional shading/paragraph formats. Readers export table
+  style definitions and table look flags; the writer emits complete `w:style`
+  table definitions with `w:tblPr`, `w:pPr`, `w:tblLook` and `w:tblStylePr`.
+  Conditional border/run properties and other unmodelled table-style metadata
+  remain flattened or omitted.
 - **DOCX named-style round-trip**: DOCX readers export named paragraph and
   character style definitions (names, `based_on`, default-style IDs and resolved
   paragraph/run properties) into `FlowDocument.styles`, while paragraphs and runs
