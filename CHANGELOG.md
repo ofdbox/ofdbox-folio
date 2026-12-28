@@ -96,6 +96,13 @@ All notable changes to this workspace are recorded here. The format follows
   does not fail the gate. The Release workflow publishes the new math and LaTeX
   crates before the crates that depend on them.
 
+### Fixed
+
+- **LaTeX UTF-8 byte-order marks**: a leading U+FEFF in the main LaTeX source
+  or an included file is now stripped before parsing, so BOM-prefixed files do
+  not break environment detection or consume the first character of
+  `\item` content.
+
 ## [0.6.0] - 2026-12-28
 
 ### Fixed
