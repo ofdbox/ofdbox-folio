@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Block, ComposedItem, Element, FixedDocument, FontAsset, GlyphRun, GradientExtend, GradientStop,
-    Group, ImageAsset, ImageElement, ImageFormat, Inline, LinearGradient, Matrix, Page, PageInfo,
-    Paint, Path, PathElement, Point, Rect, Scene, Size, StrokePaint, StrokeStyle, TextElement,
+    Group, ImageAsset, ImageElement, ImageFormat, Inline, LinearGradient, LinkArea, LinkTarget,
+    Matrix, Page, PageInfo, Paint, Path, PathElement, Point, Rect, Scene, Size, StrokePaint,
+    StrokeStyle, TextElement,
 };
 use ofdbox_folio_pptx::{
     PptxReadOptions, PptxWriteOptions, read, write_fixed, write_fixed_with_report,
@@ -225,6 +226,67 @@ fn two_pages_produce_two_slides() {
     let opened = read(&bytes, &PptxReadOptions::default()).expect("read");
     assert_eq!(opened.pages.len(), 2);
     assert_eq!(opened.pages[1].label.as_deref(), Some("2"));
+}
+
+#[test]
+fn writes_uri_and_slide_links() {
+    let mut document = document();
+    document.pages[0].links.push(LinkArea {
+        rect: Rect::new(2.0, 3.0, 20.0, 10.0),
+        target: LinkTarget::Uri("https://example.com/docs".to_owned()),
+    });
+    document.pages[0].links.push(LinkArea {
+        rect: Rect::new(30.0, 3.0, 10.0, 10.0),
+        target: LinkTarget::Page(1),
+    });
+    let size = Size::new(100.0, 60.0);
+    document.pages.push(Page::new(
+        PageInfo {
+            media_box: Rect::new(0.0, 0.0, size.width, size.height),
+            crop_box: Rect::new(0.0, 0.0, size.width, size.height),
+            ..PageInfo::default()
+        },
+        Scene {
+            size,
+            root: Group::default(),
+            diagnostics: Vec::new(),
+        },
+    ));
+
+    let (bytes, report) =
+        write_fixed_with_report(&document, &PptxWriteOptions::default()).expect("write");
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("page link")),
+        "links should be written: {:?}",
+        report.diagnostics
+    );
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+    let mut slide = String::new();
+    std::io::Read::read_to_string(
+        &mut archive.by_name("ppt/slides/slide1.xml").expect("slide"),
+        &mut slide,
+    )
+    .expect("read slide");
+    let mut rels = String::new();
+    std::io::Read::read_to_string(
+        &mut archive
+            .by_name("ppt/slides/_rels/slide1.xml.rels")
+            .expect("slide rels"),
+        &mut rels,
+    )
+    .expect("read rels");
+    assert!(slide.contains("<a:hlinkClick"), "slide: {slide}");
+    assert!(
+        slide.contains("action=\"ppaction://hlinksldjump\""),
+        "slide: {slide}"
+    );
+    assert!(rels.contains("https://example.com/docs"), "rels: {rels}");
+    assert!(rels.contains("TargetMode=\"External\""), "rels: {rels}");
+    assert!(rels.contains("slide2.xml"), "rels: {rels}");
+    read(&bytes, &PptxReadOptions::default()).expect("read back");
 }
 
 #[test]

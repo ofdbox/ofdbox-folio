@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PPTX writeback links**: `Page.links` are written as transparent DrawingML
+  shapes carrying hyperlink actions. External URIs become external hyperlink
+  relationships, internal page targets become slide-jump relationships, and each
+  link shape uses the link rectangle. Anchor targets and out-of-range page
+  targets remain unsupported and are counted in the downgrade report.
 - **DOCX numbering marker formatting**: `ListLevel.style` carries marker run
   properties (font, size, bold/italic, colour and the other Flow text-style
   fields) from `w:lvl/w:rPr`. Readers merge those properties into the marker
