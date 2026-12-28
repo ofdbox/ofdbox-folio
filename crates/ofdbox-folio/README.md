@@ -63,7 +63,7 @@ document.page(0)?;
 - **Immutable pages**: a `Page` can be cached and shared across threads; OFD/PDF never build all pages at once, while DOCX pages already exist after layout.
 - **Shared resources**: fonts and images belong to the document, not to a page, so loading another page does not reload them.
 - **Local damage**: a page that fails to load shows a placeholder and keeps its diagnostics; the rest of the document stays readable.
-- **Untrusted input**: every format parser returns errors instead of panicking, bounded by limits on page count, decompression, image pixels and recursion depth.
+- **Untrusted input**: every format parser returns errors instead of panicking, bounded by limits on page count, decompression, image pixels and recursion depth; deterministic mutations of OFD/PDF fixtures and arbitrary bytes are exercised by the facade smoke tests.
 
 ## Performance Model
 
