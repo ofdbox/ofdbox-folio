@@ -371,6 +371,8 @@ pub struct ListLevel {
     pub hanging: Option<Twips>,
     /// Marker run properties.
     pub style: Option<TextStyle>,
+    /// Picture-bullet image resource, when this level uses an image bullet.
+    pub picture: Option<AssetId>,
     /// When this level restarts.
     pub restart: ListRestart,
 }
@@ -396,6 +398,7 @@ impl Default for ListLevel {
             left: None,
             hanging: None,
             style: None,
+            picture: None,
             restart: ListRestart::Default,
         }
     }

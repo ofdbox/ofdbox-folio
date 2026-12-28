@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX picture bullets**: list levels now retain a picture-bullet image asset
+  and the reader resolves `w:numPicBullet` relationships; the writer emits
+  `<w:numPicBullet>` VML definitions, numbering part image relationships,
+  `<w:lvlPicBulletId>` references and the media files. The layout stage still
+  renders picture-bullet markers as a text fallback.
 - **DOCX numbering level overrides**: numbering definitions now retain the base
   `abstractNum` levels separately from resolved per-instance levels and keep
   `w:lvlOverride` entries (`w:startOverride` and replacement `w:lvl`). The writer

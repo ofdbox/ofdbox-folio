@@ -984,6 +984,7 @@ fn round_trips_numbering_level_overrides() {
         left: None,
         hanging: None,
         style: None,
+        picture: None,
         restart: ofdbox_folio_ir::ListRestart::Default,
     };
     let base1 = ListLevel {
@@ -993,6 +994,7 @@ fn round_trips_numbering_level_overrides() {
         left: None,
         hanging: None,
         style: None,
+        picture: None,
         restart: ofdbox_folio_ir::ListRestart::Default,
     };
     let resolved0 = ListLevel {
@@ -1059,6 +1061,60 @@ fn round_trips_numbering_level_overrides() {
 }
 
 #[test]
+fn round_trips_picture_bullets() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    let image =
+        flow.resources
+            .add_image(ImageAsset::new(ImageFormat::Png, Arc::from(TINY_PNG), 1, 1));
+    flow.styles.numbering.push(NumberingDefinition {
+        id: 3,
+        levels: vec![ListLevel {
+            format: ListMarkerFormat::Bullet,
+            text: String::new(),
+            start: 1,
+            left: None,
+            hanging: None,
+            style: None,
+            picture: Some(image),
+            restart: ofdbox_folio_ir::ListRestart::Default,
+        }],
+        base_levels: Vec::new(),
+        overrides: Vec::new(),
+    });
+
+    let numbering = read_part(&flow, "word/numbering.xml");
+    assert!(
+        numbering.contains(
+            "<w:numPicBullet w:numPicBulletId=\"0\"><w:pict><v:shape id=\"_x0000_i1024\""
+        ),
+        "{numbering}"
+    );
+    assert!(
+        numbering.contains("<w:lvlPicBulletId w:val=\"0\"/>"),
+        "{numbering}"
+    );
+
+    let bytes = write_flow(&flow, &DocxWriteOptions::default()).expect("write");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+    let mut rels = String::new();
+    std::io::Read::read_to_string(
+        &mut archive
+            .by_name("word/_rels/numbering.xml.rels")
+            .expect("numbering rels"),
+        &mut rels,
+    )
+    .expect("read numbering rels");
+    assert!(rels.contains("Target=\"media/image1.png\""), "{rels}");
+
+    let back = read_back(&flow);
+    let picture = back.styles.numbering[0].levels[0]
+        .picture
+        .expect("picture bullet asset");
+    let asset = back.resources.image(picture).expect("image asset");
+    assert_eq!(&asset.encoded[..], TINY_PNG);
+}
+
+#[test]
 fn round_trips_native_list_numbering() {
     let mut flow = FlowDocument::new(Metadata::default());
     flow.styles.numbering.push(NumberingDefinition {
@@ -1076,6 +1132,7 @@ fn round_trips_native_list_numbering() {
                 color: ofdbox_folio_ir::Rgba::from_rgb(0x11, 0x22, 0x33),
                 ..TextStyle::default()
             }),
+            picture: None,
             restart: ofdbox_folio_ir::ListRestart::At(0),
         }],
         base_levels: Vec::new(),
