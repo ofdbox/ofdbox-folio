@@ -574,41 +574,7 @@ impl<'a> Writer<'a> {
     }
 
     fn run_props(&mut self, style: &TextStyle, style_id: Option<&str>) -> String {
-        let mut props = String::new();
-        if let Some(id) = style_id {
-            props.push_str(&format!("<w:rStyle w:val=\"{}\"/>", esc(id)));
-        }
-        props.push_str(&font_xml(&style.family));
-        if style.bold {
-            props.push_str("<w:b/>");
-        }
-        if style.italic {
-            props.push_str("<w:i/>");
-        }
-        if style.underline {
-            props.push_str("<w:u w:val=\"single\"/>");
-        }
-        if style.strike {
-            props.push_str("<w:strike/>");
-        }
-        if style.color != ofdbox_folio_ir::Rgba::BLACK {
-            props.push_str(&format!(
-                "<w:color w:val=\"{:02X}{:02X}{:02X}\"/>",
-                style.color.r, style.color.g, style.color.b
-            ));
-        }
-        let half_points = (style.size.to_pt() * 2.0).round() as i64;
-        props.push_str(&format!("<w:sz w:val=\"{half_points}\"/>"));
-        if style.superscript {
-            props.push_str("<w:vertAlign w:val=\"superscript\"/>");
-        } else if style.subscript {
-            props.push_str("<w:vertAlign w:val=\"subscript\"/>");
-        }
-        if props.is_empty() {
-            String::new()
-        } else {
-            format!("<w:rPr>{props}</w:rPr>")
-        }
+        run_props_xml(style, style_id)
     }
 
     fn anchor_name(&mut self, anchor: ofdbox_folio_ir::AnchorId) -> String {
@@ -1523,6 +1489,44 @@ fn font_xml(family: &FontFamily) -> String {
     )
 }
 
+fn run_props_xml(style: &TextStyle, style_id: Option<&str>) -> String {
+    let mut props = String::new();
+    if let Some(id) = style_id {
+        props.push_str(&format!("<w:rStyle w:val=\"{}\"/>", esc(id)));
+    }
+    props.push_str(&font_xml(&style.family));
+    if style.bold {
+        props.push_str("<w:b/>");
+    }
+    if style.italic {
+        props.push_str("<w:i/>");
+    }
+    if style.underline {
+        props.push_str("<w:u w:val=\"single\"/>");
+    }
+    if style.strike {
+        props.push_str("<w:strike/>");
+    }
+    if style.color != ofdbox_folio_ir::Rgba::BLACK {
+        props.push_str(&format!(
+            "<w:color w:val=\"{:02X}{:02X}{:02X}\"/>",
+            style.color.r, style.color.g, style.color.b
+        ));
+    }
+    let half_points = (style.size.to_pt() * 2.0).round() as i64;
+    props.push_str(&format!("<w:sz w:val=\"{half_points}\"/>"));
+    if style.superscript {
+        props.push_str("<w:vertAlign w:val=\"superscript\"/>");
+    } else if style.subscript {
+        props.push_str("<w:vertAlign w:val=\"subscript\"/>");
+    }
+    if props.is_empty() {
+        String::new()
+    } else {
+        format!("<w:rPr>{props}</w:rPr>")
+    }
+}
+
 fn table_region_name(region: TableStyleRegion) -> &'static str {
     match region {
         TableStyleRegion::WholeTable => "wholeTable",
@@ -1786,6 +1790,9 @@ fn push_numbering_level(xml: &mut String, index: usize, level: &ofdbox_folio_ir:
         xml.push_str(&format!(
             "<w:pPr><w:ind w:left=\"{left}\" w:hanging=\"{hanging}\"/></w:pPr>"
         ));
+    }
+    if let Some(style) = &level.style {
+        xml.push_str(&run_props_xml(style, None));
     }
     xml.push_str("</w:lvl>");
 }

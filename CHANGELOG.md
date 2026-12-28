@@ -8,6 +8,12 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX numbering marker formatting**: `ListLevel.style` carries marker run
+  properties (font, size, bold/italic, colour and the other Flow text-style
+  fields) from `w:lvl/w:rPr`. Readers merge those properties into the marker
+  inserted into list paragraphs for layout, and the writer emits them as
+  `w:lvl/w:rPr` in `numbering.xml`. Picture bullets and the original
+  `w:lvlOverride` structure remain flattened.
 - **DOCX table style definitions**: Flow IR now carries named table styles with
   borders, cell padding, alignment, width, table look flags, cell paragraph
   properties and conditional shading/paragraph formats. Readers export table

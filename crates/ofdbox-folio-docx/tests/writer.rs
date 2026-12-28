@@ -985,6 +985,13 @@ fn round_trips_native_list_numbering() {
             start: 1,
             left: Some(Twips::from_mm(6.0)),
             hanging: Some(Twips::from_mm(6.0)),
+            style: Some(TextStyle {
+                family: FontFamily::new("Arial"),
+                size: Twips::from_pt(12.0),
+                bold: true,
+                color: ofdbox_folio_ir::Rgba::from_rgb(0x11, 0x22, 0x33),
+                ..TextStyle::default()
+            }),
             restart: ofdbox_folio_ir::ListRestart::At(0),
         }],
     });
@@ -1008,6 +1015,8 @@ fn round_trips_native_list_numbering() {
     assert!(numbering.contains("<w:abstractNum w:abstractNumId=\"2\">"));
     assert!(numbering.contains("<w:numFmt w:val=\"decimal\"/>"));
     assert!(numbering.contains("<w:lvlText w:val=\"%1.\"/>"));
+    assert!(numbering.contains("<w:rPr>"));
+    assert!(numbering.contains("<w:b/>"));
 
     let back = read_back(&flow);
     assert_eq!(back.styles.numbering.len(), 1);
@@ -1019,6 +1028,16 @@ fn round_trips_native_list_numbering() {
     assert_eq!(
         back.styles.numbering[0].levels[0].restart,
         ofdbox_folio_ir::ListRestart::At(0)
+    );
+    let marker_style = back.styles.numbering[0].levels[0]
+        .style
+        .as_ref()
+        .expect("marker style");
+    assert!(marker_style.bold);
+    assert_eq!(marker_style.size, Twips::from_pt(12.0));
+    assert_eq!(
+        marker_style.color,
+        ofdbox_folio_ir::Rgba::from_rgb(0x11, 0x22, 0x33)
     );
     let paragraph = back.sections[0]
         .blocks
@@ -1039,6 +1058,13 @@ fn round_trips_native_list_numbering() {
         }
     }
     assert_eq!(text, "1. first item");
+    match &paragraph.runs[0] {
+        Inline::Text(run) => {
+            assert!(run.style.bold);
+            assert_eq!(run.style.size, Twips::from_pt(12.0));
+        }
+        other => panic!("expected marker run: {other:?}"),
+    }
 }
 
 #[test]
