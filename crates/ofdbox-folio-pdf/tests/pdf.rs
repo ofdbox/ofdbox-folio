@@ -3496,6 +3496,53 @@ fn writes_acroform_appearances_for_choice_and_button_fields() {
 }
 
 #[test]
+fn writes_multiline_password_and_winansi_form_appearances() {
+    let mut document = fixed(scene());
+    document.form_fields.push(FormFieldInfo {
+        name: "notes".to_owned(),
+        kind: Some("Tx".to_owned()),
+        value: Some("Line one\nLine two".to_owned()),
+        flags: 1 << 12,
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(10.0, 10.0, 80.0, 20.0),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    document.form_fields.push(FormFieldInfo {
+        name: "secret".to_owned(),
+        kind: Some("Tx".to_owned()),
+        value: Some("swordfish".to_owned()),
+        flags: 1 << 13,
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(10.0, 40.0, 80.0, 12.0),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    document.form_fields.push(FormFieldInfo {
+        name: "latin".to_owned(),
+        kind: Some("Tx".to_owned()),
+        value: Some("José".to_owned()),
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(10.0, 70.0, 80.0, 12.0),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/NeedAppearances true"), "{text}");
+    assert!(text.contains("(Line one)"), "{text}");
+    assert!(text.contains("(Line two)"), "{text}");
+    assert!(text.contains("(*********)"), "{text}");
+    assert!(text.contains("Jos\\351"), "{text}");
+}
+
+#[test]
 fn keeps_need_appearances_when_text_cannot_be_encoded() {
     let mut document = fixed(scene());
     document.form_fields.push(FormFieldInfo {

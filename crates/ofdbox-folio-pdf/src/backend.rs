@@ -4762,6 +4762,25 @@ fn pdf_text_string(value: &str) -> String {
     }
 }
 
+fn pdf_byte_string(bytes: &[u8]) -> String {
+    let mut text = String::from("(");
+    for &byte in bytes {
+        match byte {
+            b'(' | b')' | b'\\' => {
+                text.push('\\');
+                text.push(byte as char);
+            }
+            b'\n' => text.push_str("\\n"),
+            b'\r' => text.push_str("\\r"),
+            b'\t' => text.push_str("\\t"),
+            0x20..=0x7e => text.push(byte as char),
+            _ => text.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    text.push(')');
+    text
+}
+
 fn pdf_date(value: DateTime) -> String {
     let offset = value.utc_offset_minutes;
     let sign = if offset < 0 { '-' } else { '+' };
@@ -4856,36 +4875,82 @@ fn form_appearance_frame(widget: &FormFieldWidgetInfo, width: f64, height: f64) 
     content
 }
 
+#[allow(clippy::too_many_arguments)]
 fn form_text_appearance(
     writer: &mut PdfWriter,
     widget: &FormFieldWidgetInfo,
     width: f64,
     height: f64,
     text: &str,
+    flags: i64,
     quadding: Option<i64>,
     font: &mut Option<u32>,
 ) -> Option<u32> {
-    if !text.is_ascii() {
-        return None;
-    }
-    let text = text.replace(['\r', '\n'], " ");
-    let font_id = form_helvetica_font(writer, font);
-    let font_size = (height * 0.6).clamp(4.0, 12.0);
-    let estimated = text.chars().count() as f64 * font_size * 0.5;
-    let x = match quadding {
-        Some(1) => ((width - estimated) / 2.0).max(2.0),
-        Some(2) => (width - estimated - 2.0).max(2.0),
-        _ => 2.0,
+    let password = flags & (1 << 13) != 0;
+    let multiline = flags & (1 << 12) != 0;
+    let source = if password {
+        "*".repeat(text.chars().count())
+    } else if multiline {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.replace(['\r', '\n'], " ")
     };
-    let y = ((height - font_size) / 2.0).max(1.0);
+    let margin = 2.0;
+    let mut font_size = (height * 0.6).clamp(4.0, 12.0);
+    let mut lines = if multiline {
+        Vec::new()
+    } else {
+        vec![source.clone()]
+    };
+    if multiline {
+        for _ in 0..8 {
+            let max_chars = (((width - 2.0 * margin).max(font_size * 0.5) / (font_size * 0.5))
+                .floor()
+                .max(1.0)) as usize;
+            lines.clear();
+            for raw in source.split('\n') {
+                lines.extend(wrap_form_line(raw, max_chars));
+            }
+            if lines.len() as f64 * font_size * 1.2 <= height - 2.0 * margin || font_size <= 4.0 {
+                break;
+            }
+            font_size = (font_size * 0.85).max(4.0);
+        }
+    }
+    let encoded = lines
+        .iter()
+        .map(|line| encode_winansi_checked(line))
+        .collect::<Option<Vec<_>>>()?;
+    let font_id = form_helvetica_font(writer, font);
+    let line_height = font_size * 1.2;
+    let base_y = if lines.len() == 1 {
+        ((height - font_size) / 2.0).max(1.0)
+    } else {
+        height - margin - font_size * 0.8
+    };
     let mut content = form_appearance_frame(widget, width, height);
-    content.push_str(&format!(
-        "BT /Helv {} Tf 0 g {} {} Td {} Tj ET\n",
-        number(font_size),
-        number(x),
-        number(y),
-        pdf_text_string(&text)
-    ));
+    for (index, (line, bytes)) in lines.iter().zip(encoded.iter()).enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let estimated = line.chars().count() as f64 * font_size * 0.5;
+        let x = match quadding {
+            Some(1) => ((width - estimated) / 2.0).max(margin),
+            Some(2) => (width - estimated - margin).max(margin),
+            _ => margin,
+        };
+        let y = base_y - index as f64 * line_height;
+        if lines.len() > 1 && y < -font_size {
+            break;
+        }
+        content.push_str(&format!(
+            "BT /Helv {} Tf 0 g {} {} Td {} Tj ET\n",
+            number(font_size),
+            number(x),
+            number(y),
+            pdf_byte_string(bytes)
+        ));
+    }
     Some(form_appearance_stream(
         writer,
         width,
@@ -4893,6 +4958,39 @@ fn form_text_appearance(
         &content,
         Some(font_id),
     ))
+}
+
+fn wrap_form_line(line: &str, max_chars: usize) -> Vec<String> {
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for character in line.chars() {
+        if current.chars().count() >= max_chars {
+            lines.push(std::mem::take(&mut current));
+        }
+        current.push(character);
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn encode_winansi_checked(text: &str) -> Option<Vec<u8>> {
+    use crate::glyph_names::{BaseEncoding, name_to_unicode};
+    let mut bytes = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        let code = (0..=255_u8).find(|code| {
+            BaseEncoding::WinAnsi
+                .glyph_name(*code)
+                .and_then(name_to_unicode)
+                == Some(character)
+        })?;
+        bytes.push(code);
+    }
+    Some(bytes)
 }
 
 fn form_button_appearance(
@@ -4951,8 +5049,16 @@ fn form_widget_appearance(
                 .as_deref()
                 .or(field.default_value.as_deref())
                 .unwrap_or_default();
-            let stream =
-                form_text_appearance(writer, widget, width, height, value, field.quadding, font)?;
+            let stream = form_text_appearance(
+                writer,
+                widget,
+                width,
+                height,
+                value,
+                field.flags,
+                field.quadding,
+                font,
+            )?;
             Some(FormWidgetAppearance {
                 dict: format!("/AP << /N {stream} 0 R >>"),
                 state: None,
@@ -4990,8 +5096,16 @@ fn form_widget_appearance(
                 }
             }
             let text = selected.join(", ");
-            let stream =
-                form_text_appearance(writer, widget, width, height, &text, field.quadding, font)?;
+            let stream = form_text_appearance(
+                writer,
+                widget,
+                width,
+                height,
+                &text,
+                field.flags,
+                field.quadding,
+                font,
+            )?;
             Some(FormWidgetAppearance {
                 dict: format!("/AP << /N {stream} 0 R >>"),
                 state: None,
@@ -5004,8 +5118,16 @@ fn form_widget_appearance(
                     .as_deref()
                     .or(field.value.as_deref())
                     .unwrap_or_default();
-                let stream =
-                    form_text_appearance(writer, widget, width, height, caption, Some(1), font)?;
+                let stream = form_text_appearance(
+                    writer,
+                    widget,
+                    width,
+                    height,
+                    caption,
+                    field.flags,
+                    Some(1),
+                    font,
+                )?;
                 return Some(FormWidgetAppearance {
                     dict: format!("/AP << /N {stream} 0 R >>"),
                     state: None,
