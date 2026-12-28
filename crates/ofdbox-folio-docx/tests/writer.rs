@@ -5,12 +5,13 @@ use std::sync::Arc;
 use ofdbox_folio_docx::{DocxReadOptions, DocxWriteOptions, read_flow, write_flow};
 use ofdbox_folio_ir::{
     Align, Block, Cell, Column, ColumnWidth, Field, FieldKind, FloatingObject, FlowDocument,
-    FontFamily, HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, Link,
-    LinkTarget, ListLevel, ListMarkerFormat, Margins, Metadata, NamedStyle, Note, NoteKind,
-    NoteRef, NumberingDefinition, NumberingLevelOverride, PageSetup, ParaStyle, Paragraph,
-    ParagraphNumbering, ParagraphStyle, Point, Row, Section, SectionStart, TabAlign, TabLeader,
-    TabStop, Table, TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion,
-    TableWidth, TextRun, TextStyle, TocBlock, Twips, WrapMode,
+    FontFamily, HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline, LineNumberRestart,
+    LineNumbering, LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat, Margins, Metadata,
+    NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, NumberingLevelOverride,
+    PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, ParagraphStyle, Point,
+    Row, Section, SectionStart, SectionVerticalAlignment, TabAlign, TabLeader, TabStop, Table,
+    TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion, TableWidth,
+    TextRun, TextStyle, TocBlock, Twips, WrapMode,
 };
 
 /// A 1×1 RGBA PNG.
@@ -434,6 +435,52 @@ fn round_trips_sections_headers_footers_and_fields() {
         })
         .collect();
     assert_eq!(kinds, vec![FieldKind::PageNumber]);
+}
+
+#[test]
+fn round_trips_advanced_section_properties() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.sections[0].setup.page_number_format = PageNumberFormat::UpperRoman;
+    flow.sections[0].setup.page_number_start = Some(4);
+    flow.sections[0].setup.vertical_alignment = SectionVerticalAlignment::Center;
+    flow.sections[0].setup.line_numbering = Some(LineNumbering {
+        start: 3,
+        increment: 2,
+        distance: Some(Twips::from_pt(6.0)),
+        restart: LineNumberRestart::NewPage,
+    });
+    flow.push(Block::Paragraph(paragraph("Body")));
+
+    let document_xml = read_part(&flow, "word/document.xml");
+    assert!(
+        document_xml.contains(
+            "<w:lnNumType w:start=\"3\" w:countBy=\"2\" w:distance=\"120\" w:restart=\"newPage\"/>"
+        ),
+        "{document_xml}"
+    );
+    assert!(
+        document_xml.contains("<w:pgNumType w:fmt=\"upperRoman\" w:start=\"4\"/>"),
+        "{document_xml}"
+    );
+    assert!(
+        document_xml.contains("<w:vAlign w:val=\"center\"/>"),
+        "{document_xml}"
+    );
+
+    let back = read_back(&flow);
+    let setup = back.sections[0].setup;
+    assert_eq!(setup.page_number_format, PageNumberFormat::UpperRoman);
+    assert_eq!(setup.page_number_start, Some(4));
+    assert_eq!(setup.vertical_alignment, SectionVerticalAlignment::Center);
+    assert_eq!(
+        setup.line_numbering,
+        Some(LineNumbering {
+            start: 3,
+            increment: 2,
+            distance: Some(Twips::from_pt(6.0)),
+            restart: LineNumberRestart::NewPage,
+        })
+    );
 }
 
 fn block_text(block: &Block) -> String {

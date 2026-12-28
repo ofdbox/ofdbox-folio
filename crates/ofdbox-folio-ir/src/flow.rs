@@ -115,6 +115,192 @@ impl Default for Section {
     }
 }
 
+/// Page-number format of a section (`w:pgNumType/@w:fmt`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PageNumberFormat {
+    /// Decimal numerals.
+    #[default]
+    Decimal,
+    /// Uppercase Roman numerals.
+    UpperRoman,
+    /// Lowercase Roman numerals.
+    LowerRoman,
+    /// Uppercase letters.
+    UpperLetter,
+    /// Lowercase letters.
+    LowerLetter,
+    /// Ordinal numerals (`1st`, `2nd`).
+    Ordinal,
+    /// Cardinal words.
+    CardinalText,
+    /// Ordinal words.
+    OrdinalText,
+    /// Hexadecimal.
+    Hex,
+    /// Chicago-style numerals.
+    Chicago,
+    /// Decimal numerals padded to two digits.
+    DecimalZero,
+    /// Ideographs with Arabic digits.
+    IdeographDigital,
+    /// Japanese counting.
+    JapaneseCounting,
+    /// Aiueo syllabary.
+    Aiueo,
+    /// Iroha syllabary.
+    Iroha,
+    /// Full-width decimal numerals.
+    DecimalFullWidth,
+    /// Half-width decimal numerals.
+    DecimalHalfWidth,
+}
+
+impl PageNumberFormat {
+    /// OOXML `w:fmt` spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decimal => "decimal",
+            Self::UpperRoman => "upperRoman",
+            Self::LowerRoman => "lowerRoman",
+            Self::UpperLetter => "upperLetter",
+            Self::LowerLetter => "lowerLetter",
+            Self::Ordinal => "ordinal",
+            Self::CardinalText => "cardinalText",
+            Self::OrdinalText => "ordinalText",
+            Self::Hex => "hex",
+            Self::Chicago => "chicago",
+            Self::DecimalZero => "decimalZero",
+            Self::IdeographDigital => "ideographDigital",
+            Self::JapaneseCounting => "japaneseCounting",
+            Self::Aiueo => "aiueo",
+            Self::Iroha => "iroha",
+            Self::DecimalFullWidth => "decimalFullWidth",
+            Self::DecimalHalfWidth => "decimalHalfWidth",
+        }
+    }
+
+    /// Parse an OOXML `w:fmt` spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "decimal" => Self::Decimal,
+            "upperRoman" => Self::UpperRoman,
+            "lowerRoman" => Self::LowerRoman,
+            "upperLetter" => Self::UpperLetter,
+            "lowerLetter" => Self::LowerLetter,
+            "ordinal" => Self::Ordinal,
+            "cardinalText" => Self::CardinalText,
+            "ordinalText" => Self::OrdinalText,
+            "hex" => Self::Hex,
+            "chicago" => Self::Chicago,
+            "decimalZero" => Self::DecimalZero,
+            "ideographDigital" => Self::IdeographDigital,
+            "japaneseCounting" => Self::JapaneseCounting,
+            "aiueo" => Self::Aiueo,
+            "iroha" => Self::Iroha,
+            "decimalFullWidth" => Self::DecimalFullWidth,
+            "decimalHalfWidth" => Self::DecimalHalfWidth,
+            _ => return None,
+        })
+    }
+}
+
+/// Vertical alignment of the section body (`w:vAlign`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SectionVerticalAlignment {
+    /// Top of the page.
+    #[default]
+    Top,
+    /// Center of the page.
+    Center,
+    /// Bottom of the page.
+    Bottom,
+    /// Justified between top and bottom.
+    Both,
+}
+
+impl SectionVerticalAlignment {
+    /// OOXML `w:val` spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Center => "center",
+            Self::Bottom => "bottom",
+            Self::Both => "both",
+        }
+    }
+
+    /// Parse an OOXML `w:val` spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "top" => Self::Top,
+            "center" => Self::Center,
+            "bottom" => Self::Bottom,
+            "both" => Self::Both,
+            _ => return None,
+        })
+    }
+}
+
+/// When line numbering restarts (`w:lnNumType/@w:restart`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LineNumberRestart {
+    /// Restart every page.
+    NewPage,
+    /// Restart every section.
+    NewSection,
+    /// Continuous numbering.
+    #[default]
+    Continuous,
+}
+
+impl LineNumberRestart {
+    /// OOXML `w:restart` spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NewPage => "newPage",
+            Self::NewSection => "newSection",
+            Self::Continuous => "continuous",
+        }
+    }
+
+    /// Parse an OOXML `w:restart` spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "newPage" => Self::NewPage,
+            "newSection" => Self::NewSection,
+            "continuous" => Self::Continuous,
+            _ => return None,
+        })
+    }
+}
+
+/// Line-numbering settings (`w:lnNumType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LineNumbering {
+    /// First line number.
+    pub start: u32,
+    /// Number every N lines.
+    pub increment: u32,
+    /// Distance from the text; `None` omits `w:distance`.
+    pub distance: Option<Twips>,
+    /// Restart rule.
+    pub restart: LineNumberRestart,
+}
+
+impl Default for LineNumbering {
+    fn default() -> Self {
+        Self {
+            start: 1,
+            increment: 1,
+            distance: None,
+            restart: LineNumberRestart::Continuous,
+        }
+    }
+}
+
 /// Page setup, in twips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageSetup {
@@ -136,6 +322,14 @@ pub struct PageSetup {
     pub title_page: bool,
     /// Whether odd/even page headers and footers are distinct (`w:evenAndOddHeaders`).
     pub even_and_odd_headers: bool,
+    /// Page-number format (`w:pgNumType/@w:fmt`).
+    pub page_number_format: PageNumberFormat,
+    /// Page-number start (`w:pgNumType/@w:start`).
+    pub page_number_start: Option<u32>,
+    /// Vertical alignment of the section body (`w:vAlign`).
+    pub vertical_alignment: SectionVerticalAlignment,
+    /// Line-numbering settings (`w:lnNumType`).
+    pub line_numbering: Option<LineNumbering>,
 }
 
 impl PageSetup {
@@ -151,6 +345,10 @@ impl PageSetup {
             column_gap: Twips::from_mm(8.0),
             title_page: false,
             even_and_odd_headers: false,
+            page_number_format: PageNumberFormat::Decimal,
+            page_number_start: None,
+            vertical_alignment: SectionVerticalAlignment::Top,
+            line_numbering: None,
         }
     }
 }

@@ -532,6 +532,7 @@ impl Builder<'_, '_> {
                 column_gap: Twips::ZERO,
                 title_page: false,
                 even_and_odd_headers: false,
+                ..PageSetup::default()
             };
             section.blocks = blocks.to_vec();
         }
