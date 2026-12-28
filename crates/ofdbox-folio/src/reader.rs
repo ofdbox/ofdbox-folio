@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-#[cfg(all(any(feature = "docx", feature = "pptx"), feature = "layout"))]
+#[cfg(all(
+    any(feature = "docx", feature = "pptx", feature = "latex"),
+    feature = "layout"
+))]
 use ofdbox_folio_ir::{FontError, FontRequest};
 
 use ofdbox_folio_ir::{
@@ -1158,10 +1161,16 @@ fn detect_format(bytes: &[u8]) -> Result<SourceFormat, Error> {
 }
 
 /// Font provider used when the caller does not supply one.
-#[cfg(all(any(feature = "docx", feature = "pptx"), feature = "layout"))]
+#[cfg(all(
+    any(feature = "docx", feature = "pptx", feature = "latex"),
+    feature = "layout"
+))]
 struct NoFonts;
 
-#[cfg(all(any(feature = "docx", feature = "pptx"), feature = "layout"))]
+#[cfg(all(
+    any(feature = "docx", feature = "pptx", feature = "latex"),
+    feature = "layout"
+))]
 impl FontProvider for NoFonts {
     fn load(&mut self, _request: &FontRequest<'_>) -> Result<Option<Arc<[u8]>>, FontError> {
         Ok(None)
