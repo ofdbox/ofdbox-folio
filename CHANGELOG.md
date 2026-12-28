@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PPTX image colour effects**: image `a:blip` effects now round-trip
+  (`duotone`, `lum`, `grayscl`, `biLevel`). The writer emits them in order with
+  the same threshold/brightness/contrast scaling the reader interprets, and
+  image masks remain the documented raster-only residual.
 - **PPTX writeback links**: `Page.links` are written as transparent DrawingML
   shapes carrying hyperlink actions. External URIs become external hyperlink
   relationships, internal page targets become slide-jump relationships, and each
