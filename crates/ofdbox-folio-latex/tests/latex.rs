@@ -395,6 +395,59 @@ A & B \\
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+#[cfg(feature = "image-options")]
+fn write_large_png(path: &std::path::Path, width: u32, height: u32) {
+    let file = std::fs::File::create(path).expect("create png");
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().expect("png header");
+    writer
+        .write_image_data(&vec![255_u8; (width * height * 4) as usize])
+        .expect("png data");
+}
+
+#[cfg(feature = "image-options")]
+#[test]
+fn applies_image_angle_trim_and_viewport_options() {
+    let directory = image_test_dir("transforms");
+    std::fs::write(directory.join("tiny.png"), TINY_PNG).expect("write tiny image");
+    write_large_png(&directory.join("large.png"), 100, 50);
+    let options = LatexOptions::default().with_base_dir(&directory);
+
+    let rotated = read_latex(
+        r#"\begin{document}\includegraphics[width=4cm,angle=90]{large.png}\end{document}"#,
+        &options,
+    );
+    let (width, height) = first_image_size(&rotated).expect("rotated size");
+    assert_eq!(width.to_mm().round() as i64, 40);
+    assert_eq!(height.to_mm().round() as i64, 80);
+    assert!(
+        rotated
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("angle"))
+    );
+
+    let trimmed = read_latex(
+        r#"\begin{document}\includegraphics[width=4cm,trim=1cm 0 0 0,clip]{large.png}\end{document}"#,
+        &options,
+    );
+    let (width, height) = first_image_size(&trimmed).expect("trimmed size");
+    assert_eq!(width.to_mm().round() as i64, 40);
+    assert_eq!(height.to_mm().round() as i64, 32);
+
+    let viewport = read_latex(
+        r#"\begin{document}\includegraphics[width=4cm,viewport=0 0 60 50]{large.png}\end{document}"#,
+        &options,
+    );
+    let (width, height) = first_image_size(&viewport).expect("viewport size");
+    assert_eq!(width.to_mm().round() as i64, 40);
+    assert_eq!(height.to_mm().round() as i64, 25);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn warns_for_unsupported_image_options_and_missing_images() {
     let directory = image_test_dir("diagnostics");
@@ -403,7 +456,7 @@ fn warns_for_unsupported_image_options_and_missing_images() {
     let document = read_latex(
         r#"
 \begin{document}
-\includegraphics[width=4cm,angle=90]{image.png}
+\includegraphics[width=4cm,angle=45]{image.png}
 \includegraphics{missing-image}
 \end{document}
 "#,
@@ -418,7 +471,7 @@ fn warns_for_unsupported_image_options_and_missing_images() {
     assert!(
         messages
             .iter()
-            .any(|message| message.contains("angle") && message.contains("not supported")),
+            .any(|message| message.contains("angle") && message.contains("multiple of 90")),
         "{messages:?}"
     );
     assert!(
@@ -426,6 +479,86 @@ fn warns_for_unsupported_image_options_and_missing_images() {
             .iter()
             .any(|message| message.contains("image not found: missing-image")),
         "{messages:?}"
+    );
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_text.contains("[image unavailable: missing-image]"),
+        "{all_text}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(feature = "pdf-images")]
+fn tiny_pdf() -> Vec<u8> {
+    let content = "0 1 0 rg 10 10 30 30 re f\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 50] /Contents 4 0 R /Resources << >> >>"
+            .to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}endstream",
+            content.len()
+        ),
+    ];
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[cfg(feature = "pdf-images")]
+#[test]
+fn renders_pdf_images_and_honors_page_option() {
+    let directory = image_test_dir("pdf");
+    std::fs::write(directory.join("image.pdf"), tiny_pdf()).expect("write pdf");
+    let options = LatexOptions::default().with_base_dir(&directory);
+
+    let document = read_latex(
+        r#"\begin{document}\includegraphics[width=4cm,page=1]{image.pdf}\end{document}"#,
+        &options,
+    );
+    let (width, height) = first_image_size(&document).expect("PDF image size");
+    assert_eq!(width.to_mm().round() as i64, 40);
+    assert_eq!(height.to_mm().round() as i64, 20);
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("PDF image"))
+    );
+
+    let missing_page = read_latex(
+        r#"\begin{document}\includegraphics[page=2]{image.pdf}\end{document}"#,
+        &options,
+    );
+    assert!(
+        missing_page
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("PDF image"))
     );
     let _ = std::fs::remove_dir_all(&directory);
 }

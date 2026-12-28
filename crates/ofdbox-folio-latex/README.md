@@ -45,21 +45,30 @@ let document = read_latex_path("paper.tex", LatexOptions::default())?;
 ```
 
 `read_latex` accepts a string, `read_latex_bytes` UTF-8 bytes, and
-`read_latex_path` resolves relative image paths against the file's directory.
-Images may be specified as `width` or `height` in `pt`, `mm`, `cm`, `in`, `pc`,
-`bp`, `em`, `ex` or `px`, as a fraction of `\textwidth`, `\linewidth`,
-`\columnwidth`, `\textheight`, `\paperwidth` or `\paperheight`, or as a
-`scale` factor; a single dimension keeps the pixel aspect ratio, and
-`keepaspectratio` fits both dimensions inside their box. Unscaled raster images
-use 96 DPI as their intrinsic size, matching the layout default.
-`\graphicspath` and extensionless image names (trying common raster extensions)
-are supported.
+`read_latex_path` resolves relative image paths against the file's directory;
+the facade's `Document::open_path` does the same for `.tex` paths. Images may be
+specified as `width` or `height` in `pt`, `mm`, `cm`, `in`, `pc`, `bp`, `em`,
+`ex` or `px`, as a fraction of `\textwidth`, `\linewidth`, `\columnwidth`,
+`\textheight`, `\paperwidth` or `\paperheight`, or as a `scale` factor; a single
+dimension keeps the pixel aspect ratio, and `keepaspectratio` fits both
+dimensions inside their box. Unscaled raster images use 96 DPI as their
+intrinsic size, matching the layout default. `\graphicspath` and extensionless
+image names (trying common raster extensions) are supported.
 `figure` and `table` placement options are stripped, and captions in those
 environments are prefixed with a document-local `Figure N:` or `Table N:`.
 
-Unsupported image options (`angle`, `trim`, `clip`, `viewport`, `page`),
-missing files and unsupported image formats are reported as Flow IR
-diagnostics. Local PDF, EPS and SVG images are not decoded yet.
+Local PDF files are rasterized page by page through the existing PDF/CPU
+renderer stack; `page=N` selects a 1-based page, and the default is page 1.
+Embedded font programs that the PDF reader cannot decode fall back to the
+bundled KaTeX Main faces, so Type 1 text remains visible. The
+`pdf-images` and `image-options` crate features are enabled by default.
+
+For raster images, `angle` supports multiples of 90 degrees (positive values
+rotate counter-clockwise), `trim` and `viewport` crop the image before scaling,
+and `clip` is accepted. Missing, unreadable, remote or unsupported images are
+reported as Flow IR diagnostics and leave an `[image unavailable: ...]`
+placeholder in the text. Local EPS and SVG images are not decoded yet, and
+arbitrary rotation angles are reported and ignored.
 
 ## Limits
 
@@ -71,9 +80,11 @@ the current scope; unknown classes produce a diagnostic and keep only generic
 paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
 centering are approximated. Figure placement options are accepted but floats
-are laid out in reading order. Macros in verbatim blocks are not expanded.
-Formula glyphs come from the bundled KaTeX fonts, so CJK fallback glyphs are
-skipped.
+are laid out in reading order. Local EPS/SVG images and arbitrary-angle
+rotations are not decoded; `trim`/`viewport` crop raster images rather than
+reproducing every graphicx clipping edge case. Macros in verbatim blocks are
+not expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
+glyphs are skipped.
 
 The crate is licensed under MIT or Apache-2.0. Math dependencies are covered by
 the repository's `THIRD_PARTY_NOTICES.md`.

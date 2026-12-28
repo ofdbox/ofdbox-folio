@@ -11,8 +11,26 @@ description = "Restricted LaTeX document reader for OFDBox Folio."
 keywords = ["latex", "tex", "document", "ofd"]
 categories = ["text-processing"]
 
+[features]
+default = ["pdf-images", "image-options"]
+# Rasterize the first/selected page of local PDF images with the existing PDF
+# and CPU renderer stack instead of treating PDF as an unsupported image.
+pdf-images = [
+    "dep:ofdbox-folio-pdf",
+    "dep:ofdbox-folio-render",
+    "dep:png",
+    "dep:ratex-katex-fonts",
+]
+# Apply LaTeX angle/trim/viewport/clip options to local raster images.
+image-options = ["dep:image", "dep:png"]
+
 [dependencies]
 ofdbox-folio-ir.workspace = true
+ofdbox-folio-pdf = { workspace = true, features = ["hayro-syntax"], optional = true }
+ofdbox-folio-render = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+ratex-katex-fonts = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [lints]
