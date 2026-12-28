@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     AnnotationAction, AnnotationActionValue, AnnotationElement, AnnotationInfo, Attachment,
-    AttachmentId, AttachmentInfo, BlendMode, CcittImage, Clip, ColorSource, DateTime,
-    DocumentSource, Element, FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo,
+    AttachmentId, AttachmentInfo, BlendMode, CcittImage, Clip, ColorSource, ColorSourceSpace,
+    DateTime, DocumentSource, Element, FillRule, FixedDocument, FormFieldInfo, FormFieldWidgetInfo,
     GradientExtend, GradientStop, Group, ImageAsset, ImageColorSpace, ImageEffect, ImageElement,
     ImageFormat, LinearGradient, LinkArea, LinkTarget, Matrix, MeshFill, MeshPoint, Metadata,
     NativeFill, OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue,
     OutputIntentInfo, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point,
-    RadialGradient, RadialShading, RawImage, Rect, ResourceStore, Rgba, Rotation, Scene, Size,
-    SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder, TilingElement,
+    RadialGradient, RadialShading, RawImage, Rect, ResourceStore, Rgba, Rotation, SampledTint,
+    Scene, Size, SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder, TilingElement,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -2241,6 +2241,94 @@ fn writes_device_source_colors_in_annotations_gradients_and_meshes() {
         "mesh shading should use DeviceCMYK: {text}"
     );
     assert!(text.contains("/C0 [0.2 0.4 0.6 0.1]"), "{text}");
+}
+
+#[test]
+fn writes_icc_and_spot_source_colors_in_gradients_and_meshes() {
+    let icc = ColorSourceSpace::Icc {
+        profile: vec![0_u8; 32],
+        components: 3,
+    };
+    let icc_color = |values: [f32; 3]| {
+        Rgba::from_rgb(183, 137, 91).with_source(ColorSource::ColorSpace {
+            values: values.to_vec(),
+            space: icc.clone(),
+        })
+    };
+    let mut path = Path::new();
+    path.move_to(Point::new(10.0, 10.0));
+    path.line_to(Point::new(90.0, 10.0));
+    path.line_to(Point::new(90.0, 90.0));
+    path.close();
+    let mut gradient_scene = scene();
+    gradient_scene
+        .root
+        .children
+        .push(Element::Path(PathElement {
+            path: Arc::new(path),
+            transform: Matrix::IDENTITY,
+            fill: Some(Paint::LinearGradient(LinearGradient {
+                start: Point::new(10.0, 50.0),
+                end: Point::new(90.0, 50.0),
+                stops: vec![
+                    GradientStop {
+                        offset: 0.0,
+                        color: icc_color([0.2, 0.4, 0.6]),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: icc_color([0.1, 0.2, 0.3]),
+                    },
+                ],
+                extend: GradientExtend::Pad,
+                extend_start: true,
+                extend_end: true,
+            })),
+            stroke: None,
+            rule: FillRule::NonZero,
+        }));
+    let pdf = write_fixed(&fixed(gradient_scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ColorSpace [/ICCBased"), "{text}");
+    assert!(text.contains("/C0 [0.2 0.4 0.6]"), "{text}");
+
+    let separation = ColorSourceSpace::Separation {
+        name: "Spot".to_owned(),
+        alternate: Box::new(ColorSourceSpace::Cmyk),
+        tint: SampledTint {
+            grid: vec![2],
+            outputs: 4,
+            samples: vec![0, 0, 0, 0, 65535, 65535, 65535, 65535],
+        },
+    };
+    let spot_color = |value: f32| {
+        Rgba::from_rgb(255, 0, 0).with_source(ColorSource::ColorSpace {
+            values: vec![value],
+            space: separation.clone(),
+        })
+    };
+    let mesh = test_mesh(
+        vec![
+            mesh_point(0.0, 0.0, spot_color(0.0)),
+            mesh_point(100.0, 0.0, spot_color(0.5)),
+            mesh_point(0.0, 100.0, spot_color(1.0)),
+        ],
+        None,
+        None,
+        false,
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(native_mesh_group(mesh, 1.0, Rgba::from_rgb(255, 0, 255)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(
+        text.contains("/ColorSpace [/Separation /Spot /DeviceCMYK"),
+        "{text}"
+    );
+    assert!(text.contains("/ShadingType 4"), "{text}");
 }
 
 #[test]

@@ -129,10 +129,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   exposed through `DocumentInfo.output_intents`, can be copied into `FixedDocument`,
   and are written back as `/OutputIntents`; device gray/RGB/CMYK paint colors retain
   their source and write back for solid paints, gradient stops, mesh vertices and
-  annotation colors. Solid path and text paints also retain ICCBased profiles and
+  annotation colors. Solid path and text paints, gradient stops and mesh vertices also retain ICCBased profiles and
   Separation/DeviceN colour spaces with sampled tint transforms through Rgba and
-  PDF writeback; ICC/spot colours in gradients, meshes, annotations and image
-  color spaces still normalize to sRGB. Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
+  PDF writeback; annotation `/C` arrays still normalize to sRGB.
+  Lab, CalGray/CalRGB, Indexed, Pattern fill colour spaces and
   multi-component DeviceN with Type 0 sampled or Type 4 PostScript tint transforms and
   single-component DeviceN with Type 0/2/3/4 tint transforms are supported;
   separation tints resolve through their alternate space, while DeviceN `/Attributes`
