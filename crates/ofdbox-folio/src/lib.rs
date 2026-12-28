@@ -17,7 +17,7 @@ mod loader;
 mod reader;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "threaded"))]
-pub use loader::{PageLoader, PageLoaderEvent};
+pub use loader::{PageLoader, PageLoaderEvent, PageLoaderOptions};
 
 #[cfg(all(feature = "threaded", target_arch = "wasm32"))]
 compile_error!("the `threaded` feature is not available on wasm32");

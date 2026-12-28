@@ -7,14 +7,15 @@
 //! without blocking on format parsing.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use ofdbox_folio_ir::{DocumentInfo, Page};
+use ofdbox_folio_ir::{DocumentInfo, Page, SourceFormat};
 
 use crate::error::Error;
-use crate::reader::Document;
+use crate::reader::{CacheOptions, Document, OpenOptions};
 
 enum Command {
     Load { request: u64, page: usize },
@@ -59,6 +60,28 @@ impl PageLoaderEvent {
             Self::Loaded { request, .. }
             | Self::Prefetched { request, .. }
             | Self::Failed { request, .. } => *request,
+        }
+    }
+}
+
+/// Options for the convenience [`PageLoader`] constructors.
+#[derive(Clone, Debug, Default)]
+pub struct PageLoaderOptions {
+    /// Explicit source format; auto-detected when `None`.
+    pub format: Option<SourceFormat>,
+    /// Reader page cache budget.
+    pub cache: CacheOptions,
+    /// Password for an encrypted document.
+    pub password: Option<String>,
+}
+
+impl PageLoaderOptions {
+    fn into_open_options(self) -> OpenOptions {
+        OpenOptions {
+            format: self.format,
+            cache: self.cache,
+            font_provider: None,
+            password: self.password,
         }
     }
 }
@@ -173,9 +196,33 @@ impl PageLoader {
         }
     }
 
+    /// Opens a document from a path inside the worker using default options.
+    pub fn open_path(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_path_with(path, PageLoaderOptions::default())
+    }
+
+    /// Opens a document from a path inside the worker.
+    pub fn open_path_with(
+        path: impl AsRef<Path>,
+        options: PageLoaderOptions,
+    ) -> Result<Self, Error> {
+        let path = path.as_ref().to_path_buf();
+        Self::spawn(move || Document::open_path(path, options.into_open_options()))
+    }
+
+    /// Opens a document from bytes inside the worker.
+    pub fn open_bytes(bytes: Vec<u8>, options: PageLoaderOptions) -> Result<Self, Error> {
+        Self::spawn(move || Document::open_bytes(bytes, options.into_open_options()))
+    }
+
     /// Document information captured when the worker opened the document.
     pub fn info(&self) -> &DocumentInfo {
         &self.info
+    }
+
+    /// Number of pages in the opened document.
+    pub fn page_count(&self) -> usize {
+        self.info.page_count
     }
 
     /// Queues a page load and returns its request identifier.
@@ -192,6 +239,19 @@ impl PageLoader {
         self.next += 1;
         let _ = self.commands.send(Command::Prefetch { request, page });
         request
+    }
+
+    /// Queues prefetches for pages around `page` within `radius`.
+    ///
+    /// Returns the request identifiers in ascending page order.
+    pub fn prefetch_around(&mut self, page: usize, radius: usize) -> Vec<u64> {
+        let count = self.info().page_count;
+        if count == 0 {
+            return Vec::new();
+        }
+        let start = page.saturating_sub(radius).min(count - 1);
+        let end = page.saturating_add(radius).min(count - 1);
+        (start..=end).map(|page| self.prefetch(page)).collect()
     }
 
     /// Cancels a queued load or prefetch. The worker skips it if it has not
@@ -299,6 +359,43 @@ mod tests {
                 assert_eq!(page.info.media_box, Rect::new(0.0, 0.0, 100.0, 100.0));
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn convenience_open_and_prefetch_around() {
+        assert!(
+            PageLoader::open_bytes(Vec::new(), PageLoaderOptions::default()).is_err(),
+            "empty bytes must fail during worker open"
+        );
+
+        let document = fixed(3);
+        let mut loader = PageLoader::spawn(move || {
+            Ok(Document::from_fixed(
+                document,
+                SourceFormat::Pdf,
+                ReaderOptions::default(),
+            ))
+        })
+        .expect("spawn");
+        assert_eq!(loader.page_count(), 3);
+        let requests = loader.prefetch_around(1, 1);
+        assert_eq!(requests.len(), 3);
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.len() < requests.len() {
+            if let Some(event) = loader.try_recv() {
+                assert!(matches!(event, PageLoaderEvent::Prefetched { .. }));
+                seen.push(event.request());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for prefetch-around events"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        for request in requests {
+            assert!(seen.contains(&request));
         }
     }
 

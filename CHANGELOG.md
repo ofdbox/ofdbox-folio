@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PageLoader convenience APIs**: `PageLoader::open_path`,
+  `open_path_with`, `open_bytes`, `page_count` and `prefetch_around` wrap the
+  spawn/request workflow, with `PageLoaderOptions` for explicit format, cache
+  budget and encrypted-document password. The worker still owns the `Document`
+  and returns `Arc<Page>` values.
 - **PPTX image-mask baking**: masked image elements are decoded with their masks
   applied and embedded as alpha PNGs instead of dropping the mask; colour-effect
   XML is still written on the picture. Failed mask composition keeps the

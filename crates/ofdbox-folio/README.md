@@ -78,20 +78,22 @@ document.page(0)?;
 On native targets, the optional `threaded` feature provides `PageLoader`:
 
 ```rust
-let mut loader = PageLoader::spawn(|| {
-    Document::open_path("document.pdf", OpenOptions::default())
-})?;
+let mut loader = PageLoader::open_path("document.pdf")?;
 let request = loader.request(3);
 // Poll try_recv() for PageLoaderEvent::Loaded { request, page, error }.
 let prefetch = loader.prefetch(4);
 loader.cancel(prefetch);
+let away = loader.prefetch_around(3, 2);
 ```
 
 `PageLoader::spawn` opens the document inside the worker, so the source and
 `Document` stay thread-confined; only `Arc<Page>` values, request identifiers
 and errors cross the boundary. `request()` loads a page (damaged pages become
-placeholders carrying the error), `prefetch()` warms the worker's cache, and
-`cancel()` skips queued work and suppresses events that were already queued.
+placeholders carrying the error), `prefetch()` warms the worker's cache,
+`prefetch_around()` queues a range, and `cancel()` skips queued work and
+suppresses events that were already queued. `open_path`, `open_path_with` and
+`open_bytes` take a `PageLoaderOptions` with an optional format hint, cache
+budget and document password.
 
 ## Page Snapshot Service
 
