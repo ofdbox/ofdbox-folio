@@ -1281,10 +1281,15 @@ impl<'a> Writer<'a> {
                 "<w:abstractNum w:abstractNumId=\"{}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>",
                 definition.id
             ));
-            if definition.levels.is_empty() {
+            let levels = if definition.base_levels.is_empty() {
+                &definition.levels
+            } else {
+                &definition.base_levels
+            };
+            if levels.is_empty() {
                 push_numbering_level(&mut xml, 0, &ofdbox_folio_ir::ListLevel::default());
             } else {
-                for (index, level) in definition.levels.iter().enumerate() {
+                for (index, level) in levels.iter().enumerate() {
                     push_numbering_level(&mut xml, index, level);
                 }
             }
@@ -1292,9 +1297,20 @@ impl<'a> Writer<'a> {
         }
         for definition in &self.document.styles.numbering {
             xml.push_str(&format!(
-                "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{}\"/></w:num>",
+                "<w:num w:numId=\"{}\"><w:abstractNumId w:val=\"{}\"/>",
                 definition.id, definition.id
             ));
+            for over in &definition.overrides {
+                xml.push_str(&format!("<w:lvlOverride w:ilvl=\"{}\">", over.level));
+                if let Some(start) = over.start {
+                    xml.push_str(&format!("<w:startOverride w:val=\"{start}\"/>"));
+                }
+                if let Some(replacement) = &over.replacement {
+                    push_numbering_level(&mut xml, usize::from(over.level), replacement);
+                }
+                xml.push_str("</w:lvlOverride>");
+            }
+            xml.push_str("</w:num>");
         }
         xml.push_str("</w:numbering>");
         Some(xml)
