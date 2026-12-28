@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Block, ComposedItem, Element, FixedDocument, FontAsset, GlyphRun, GradientExtend, GradientStop,
-    Group, ImageAsset, ImageElement, ImageFormat, Inline, LinearGradient, LinkArea, LinkTarget,
-    Matrix, Page, PageInfo, Paint, Path, PathElement, Point, Rect, Scene, Size, StrokePaint,
-    StrokeStyle, TextElement,
+    Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, Inline, LinearGradient, LinkArea,
+    LinkTarget, Matrix, Page, PageInfo, Paint, Path, PathElement, Point, Rect, Scene, Size,
+    StrokePaint, StrokeStyle, TextElement,
 };
 use ofdbox_folio_pptx::{
     PptxReadOptions, PptxWriteOptions, read, write_fixed, write_fixed_with_report,
@@ -286,6 +286,63 @@ fn writes_uri_and_slide_links() {
     assert!(rels.contains("https://example.com/docs"), "rels: {rels}");
     assert!(rels.contains("TargetMode=\"External\""), "rels: {rels}");
     assert!(rels.contains("slide2.xml"), "rels: {rels}");
+    read(&bytes, &PptxReadOptions::default()).expect("read back");
+}
+
+#[test]
+fn writes_image_color_effects() {
+    let mut document = document();
+    let base = match &document.pages[0].content.root.children[2] {
+        Element::Image(image) => Arc::clone(&image.image),
+        other => panic!("expected image, got {other:?}"),
+    };
+    let mut asset = ImageAsset::new(ImageFormat::Png, Arc::clone(&base.encoded), 1, 1);
+    asset.effects = vec![
+        ImageEffect::Duotone {
+            dark: ofdbox_folio_ir::Rgba::from_rgb(0x10, 0x20, 0x30),
+            light: ofdbox_folio_ir::Rgba::from_rgb(0xE0, 0xD0, 0xC0),
+        },
+        ImageEffect::Luminance {
+            brightness: 0.5,
+            contrast: -0.25,
+        },
+        ImageEffect::Grayscale,
+        ImageEffect::Threshold { threshold: 0.4 },
+    ];
+    document.pages[0].content.root.children[2] = Element::Image(ImageElement {
+        image: Arc::new(asset),
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        transform: Matrix::translate(60.0, 20.0),
+        alpha: 0.75,
+    });
+
+    let (bytes, report) =
+        write_fixed_with_report(&document, &PptxWriteOptions::default()).expect("write");
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("colour-effect")),
+        "image effects should be written: {:?}",
+        report.diagnostics
+    );
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+    let mut slide = String::new();
+    std::io::Read::read_to_string(
+        &mut archive.by_name("ppt/slides/slide1.xml").expect("slide"),
+        &mut slide,
+    )
+    .expect("read slide");
+    assert!(slide.contains("<a:duotone>"), "slide: {slide}");
+    assert!(
+        slide.contains("<a:lum bright=\"50000\" contrast=\"-25000\"/>"),
+        "slide: {slide}"
+    );
+    assert!(slide.contains("<a:grayscl/>"), "slide: {slide}");
+    assert!(
+        slide.contains("<a:biLevel thresh=\"40000\"/>"),
+        "slide: {slide}"
+    );
     read(&bytes, &PptxReadOptions::default()).expect("read back");
 }
 

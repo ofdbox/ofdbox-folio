@@ -1,11 +1,11 @@
 //! Writing Fixed IR out as a PPTX (OPC) package.
 //!
 //! Each Fixed IR page becomes one slide. Paths are written as DrawingML custom
-//! geometry, text as text boxes, images as embedded media, and page links as
-//! transparent hyperlink shapes. Transforms, fills, strokes and image alpha are
-//! preserved; group clips, masks, blend modes, shadows, image masks/effects and
-//! annotation appearances are approximated or omitted and reported as downgrade
-//! diagnostics, while anchor links are skipped.
+//! geometry, text as text boxes, images as embedded media with their colour
+//! effects, and page links as transparent hyperlink shapes. Transforms, fills,
+//! strokes and image alpha are preserved; group clips, masks, blend modes,
+//! shadows, image masks and annotation appearances are approximated or omitted
+//! and reported as downgrade diagnostics, while anchor links are skipped.
 //!
 //! The output uses fixed ZIP timestamps when [`PptxWriteOptions::deterministic`]
 //! is set, so identical input produces identical bytes.
@@ -18,8 +18,9 @@ use std::sync::Arc;
 use kurbo::Vec2;
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, Element, FillRule, FixedDocument, GradientStop, Group,
-    ImageAsset, ImageFormat, LineCap, LineJoin, LinearGradient, LinkTarget, Matrix, Paint,
-    PathSegment, Point, RadialGradient, Rect, Report, Rgba, Size, StrokePaint, detect_image_format,
+    ImageAsset, ImageEffect, ImageFormat, LineCap, LineJoin, LinearGradient, LinkTarget, Matrix,
+    Paint, PathSegment, Point, RadialGradient, Rect, Report, Rgba, Size, StrokePaint,
+    detect_image_format,
 };
 
 use crate::{PptxError, mm_to_emu};
@@ -126,7 +127,6 @@ struct Counts {
     unsupported_elements: usize,
     unsupported_images: usize,
     image_masks: usize,
-    image_effects: usize,
     degenerate_paths: usize,
     links: usize,
     attachments: usize,
@@ -535,9 +535,6 @@ impl<'a> Writer<'a> {
         if image.image.mask.is_some() {
             self.counts.image_masks += 1;
         }
-        if !image.image.effects.is_empty() {
-            self.counts.image_effects += 1;
-        }
         let Some(rel) = self.image_relationship(slide, &image.image) else {
             return;
         };
@@ -553,10 +550,11 @@ impl<'a> Writer<'a> {
         } else {
             String::new()
         };
-        let blip = if alpha_attr.is_empty() {
+        let effects = image_effects_xml(&image.image.effects);
+        let blip = if alpha_attr.is_empty() && effects.is_empty() {
             format!("<a:blip r:embed=\"rId{rel}\"/>")
         } else {
-            format!("<a:blip r:embed=\"rId{rel}\">{alpha_attr}</a:blip>")
+            format!("<a:blip r:embed=\"rId{rel}\">{alpha_attr}{effects}</a:blip>")
         };
         let mut xml = String::new();
         let _ = write!(
@@ -1038,14 +1036,6 @@ impl<'a> Writer<'a> {
             ),
         );
         push(
-            counts.image_effects,
-            DiagnosticCode::Image,
-            format!(
-                "{} image colour-effect list(s) were not written",
-                counts.image_effects
-            ),
-        );
-        push(
             counts.degenerate_paths,
             DiagnosticCode::Geometry,
             format!(
@@ -1477,6 +1467,37 @@ fn color_xml(color: &Rgba, factor: f32) -> String {
         );
     }
     xml.push_str("</a:srgbClr>");
+    xml
+}
+
+fn image_effects_xml(effects: &[ImageEffect]) -> String {
+    let mut xml = String::new();
+    for effect in effects {
+        match effect {
+            ImageEffect::Duotone { dark, light } => {
+                xml.push_str("<a:duotone>");
+                xml.push_str(&color_xml(dark, 1.0));
+                xml.push_str(&color_xml(light, 1.0));
+                xml.push_str("</a:duotone>");
+            }
+            ImageEffect::Luminance {
+                brightness,
+                contrast,
+            } => {
+                let brightness = (brightness.clamp(-1.0, 1.0) * 100_000.0).round() as i64;
+                let contrast = (contrast.clamp(-1.0, 1.0) * 100_000.0).round() as i64;
+                let _ = write!(
+                    xml,
+                    "<a:lum bright=\"{brightness}\" contrast=\"{contrast}\"/>"
+                );
+            }
+            ImageEffect::Grayscale => xml.push_str("<a:grayscl/>"),
+            ImageEffect::Threshold { threshold } => {
+                let threshold = (threshold.clamp(0.0, 1.0) * 100_000.0).round() as u32;
+                let _ = write!(xml, "<a:biLevel thresh=\"{threshold}\"/>");
+            }
+        }
+    }
     xml
 }
 
