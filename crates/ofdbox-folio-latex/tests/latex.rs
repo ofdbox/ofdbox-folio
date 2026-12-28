@@ -658,6 +658,93 @@ C1 & C2 \\
 }
 
 #[test]
+fn parses_nested_lists_with_depth_styles() {
+    let source = r#"\documentclass{article}
+\begin{document}
+\begin{enumerate}[label=(\Alph*)]
+\item First
+\begin{itemize}
+\item Nested
+\begin{enumerate}[label=(\arabic*)]
+\item Deep
+\end{enumerate}
+\end{itemize}
+\item Second
+\end{enumerate}
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let texts = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec!["(A) First", "– Nested", "(1) Deep", "(B) Second"]
+    );
+}
+
+#[test]
+fn parses_same_environment_nested_lists() {
+    let source = r#"\documentclass{article}
+\begin{document}
+\begin{itemize}
+\item Outer
+\begin{itemize}
+\item Inner
+\end{itemize}
+\item Next
+\end{itemize}
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let texts = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["• Outer", "– Inner", "• Next"]);
+}
+
+#[test]
+fn parses_enumitem_labels_resume_and_descriptions() {
+    let source = r#"\documentclass{article}
+\setlist[enumerate]{label=(\roman*)}
+\begin{document}
+\begin{enumerate}[start=3]
+\item Three
+\item Four
+\end{enumerate}
+\begin{enumerate}[resume]
+\item Five
+\end{enumerate}
+\begin{enumerate}[(a)]
+\item Legacy A
+\item[Custom] Override
+\end{enumerate}
+\begin{description}
+\item[Term] Body
+\end{description}
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let texts = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec![
+            "(iii) Three",
+            "(iv) Four",
+            "(v) Five",
+            "(a) Legacy A",
+            "Custom Override",
+            "Term Body"
+        ]
+    );
+}
+
+#[test]
 fn applies_document_class_geometry_and_font_size() {
     let landscape = read_latex(
         r#"\documentclass[11pt,landscape]{article}\begin{document}x\end{document}"#,

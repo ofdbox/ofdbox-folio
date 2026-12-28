@@ -18,7 +18,9 @@ macros or packages.
   table-of-contents entries;
 - paragraphs, line breaks, inline emphasis, monospace, underline and
   super/subscript;
-- `itemize`/`enumerate` lists (flat), quotes, verbatim and `lstlisting`;
+- nested `itemize`, `enumerate` and `description` lists with optional item
+  labels, enumitem-style `label`/`start`/`resume` options and preamble
+  `\setlist`; quotes, verbatim and `lstlisting`;
 - `tabular`, `tabular*`, `tabularx` and `longtable` with `l`/`c`/`r`/`X`
   and `p`/`m`/`b` column specifications, column widths, horizontal rules
   (`\hline`, `\toprule`, `\midrule`, `\bottomrule`), `\multicolumn` and
@@ -79,7 +81,7 @@ arbitrary rotation angles are reported and ignored.
 Unsupported commands and environments are reported through Flow IR diagnostics
 and their readable argument text is kept where possible. Package loading, TeX
 programming, `\input`, citations/BibTeX, custom document classes, nested
-lists/floats, mixed column layouts, subfigures, and page references are outside
+floats, mixed column layouts, subfigures, and page references are outside
 the current scope; unknown classes produce a diagnostic and keep only generic
 paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
@@ -87,7 +89,10 @@ centering are approximated. Figure placement options are accepted but floats
 are laid out in reading order. Tables cover common column widths, horizontal
 rules, `\multicolumn` and `\multirow`; nested tables, partial `\cline` rules,
 full `tabularx` width distribution details and complete vertical-rule placement
-are approximated. Macros in verbatim blocks are not expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
+are approximated. Nested lists, optional item labels, enumitem-style
+`label`/`start`/`resume` and preamble `\setlist` are handled; other enumitem
+options are ignored and label formatting is flattened. Macros in verbatim
+blocks are not expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
 glyphs are skipped.
 
 The crate is licensed under MIT or Apache-2.0. Math dependencies are covered by

@@ -4,8 +4,10 @@
 //! subset of article-like LaTeX and maps it to Flow IR:
 //!
 //! - sections and headings, paragraphs, emphasis, inline and display math;
-//! - itemize/enumerate lists, quotes, verbatim blocks and tables with column
-//!   widths, rules, `\multicolumn`/`\multirow`, `tabularx` and `longtable`;
+//! - nested itemize/enumerate/description lists with optional labels and
+//!   enumitem-style label/start/resume defaults, quotes, verbatim blocks and
+//!   tables with column widths, rules, `\multicolumn`/`\multirow`, `tabularx`
+//!   and `longtable`;
 //! - local raster and PDF `\includegraphics` with `width`/`height`/`scale`,
 //!   `keepaspectratio`, `\graphicspath`, `angle`/`trim`/`viewport`, PDF page
 //!   selection, `\caption` (numbered inside `figure`/`table`),
@@ -147,6 +149,53 @@ enum ClassProfile {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListKind {
+    Itemize,
+    Enumerate,
+    Description,
+}
+
+impl ListKind {
+    fn index(self) -> usize {
+        match self {
+            Self::Itemize => 0,
+            Self::Enumerate => 1,
+            Self::Description => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ListSpec {
+    label: Option<String>,
+    legacy_label: Option<String>,
+    start: Option<u32>,
+    resume: bool,
+}
+
+struct ListItem {
+    label: Option<String>,
+    content: String,
+}
+
+enum ListSegment {
+    Text(String),
+    Environment {
+        environment: String,
+        content: String,
+    },
+}
+
+fn list_kind(name: &str) -> Option<ListKind> {
+    match name.trim() {
+        "itemize" => Some(ListKind::Itemize),
+        "enumerate" => Some(ListKind::Enumerate),
+        "description" => Some(ListKind::Description),
+        _ => None,
+    }
+}
+
 struct ParsedHeading {
     level: u8,
     title: String,
@@ -162,6 +211,8 @@ struct Parser {
     lines: Vec<String>,
     index: usize,
     list_depth: usize,
+    list_counters: [u32; 6],
+    list_specs: [ListSpec; 3],
     footnote_depth: usize,
     next_note: u32,
     title: Option<String>,
@@ -207,6 +258,12 @@ impl Parser {
             lines: Vec::new(),
             index: 0,
             list_depth: 0,
+            list_counters: [0; 6],
+            list_specs: [
+                ListSpec::default(),
+                ListSpec::default(),
+                ListSpec::default(),
+            ],
             footnote_depth: 0,
             next_note: 1,
             title: None,
@@ -321,6 +378,34 @@ impl Parser {
                 "geometry" => {
                     if let Some(options) = take_argument(&chars, &mut position) {
                         self.apply_geometry(Some(&options));
+                    }
+                }
+                "setlist" => {
+                    if chars.get(position) == Some(&'*') {
+                        position += 1;
+                    }
+                    let environments = if chars.get(position) == Some(&'[') {
+                        take_optional(&chars, &mut position).map(|value| {
+                            split_list_option_parts(&value)
+                                .into_iter()
+                                .filter_map(|name| list_kind(&name))
+                                .collect::<Vec<_>>()
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(options) = take_argument(&chars, &mut position) {
+                        let kinds = environments.unwrap_or_else(|| {
+                            vec![
+                                ListKind::Itemize,
+                                ListKind::Enumerate,
+                                ListKind::Description,
+                            ]
+                        });
+                        for kind in kinds {
+                            let spec = parse_list_spec(&options, kind);
+                            merge_list_spec(&mut self.list_specs[kind.index()], &spec);
+                        }
                     }
                 }
                 _ => {
@@ -674,22 +759,24 @@ impl Parser {
     }
 
     fn collect_environment(&mut self, environment: &str, rest: &str) -> String {
-        let end = format!("\\end{{{environment}}}");
+        let start_token = format!("\\begin{{{environment}}}");
+        let end_token = format!("\\end{{{environment}}}");
         let mut content = String::new();
-        if !rest.trim().is_empty() {
-            content.push_str(rest);
+        let mut depth = 1usize;
+        if !rest.is_empty()
+            && scan_environment_segment(rest, &start_token, &end_token, &mut depth, &mut content)
+        {
+            return content;
         }
         while self.index < self.lines.len() {
             let line = self.lines[self.index].clone();
             self.index += 1;
-            if let Some(position) = line.find(&end) {
-                content.push_str(&line[..position]);
-                return content;
-            }
             if !content.is_empty() && !content.ends_with('\n') {
                 content.push('\n');
             }
-            content.push_str(&line);
+            if scan_environment_segment(&line, &start_token, &end_token, &mut depth, &mut content) {
+                return content;
+            }
         }
         self.warn(
             DiagnosticCode::Other,
@@ -700,8 +787,9 @@ impl Parser {
 
     fn handle_environment(&mut self, environment: &str, content: &str) {
         match environment {
-            "itemize" => self.parse_list(content, false),
-            "enumerate" => self.parse_list(content, true),
+            "itemize" => self.parse_list(content, ListKind::Itemize),
+            "enumerate" => self.parse_list(content, ListKind::Enumerate),
+            "description" => self.parse_list(content, ListKind::Description),
             "quote" | "quotation" => {
                 let text = content.split_whitespace().collect::<Vec<_>>().join(" ");
                 let style = self.paragraph_style();
@@ -886,36 +974,146 @@ impl Parser {
         self.document.push(Block::Paragraph(paragraph));
     }
 
-    fn parse_list(&mut self, content: &str, ordered: bool) {
-        let parts = split_items(content);
+    fn parse_list(&mut self, content: &str, kind: ListKind) {
         let depth = self.list_depth;
+        let counter_depth = depth.min(self.list_counters.len() - 1);
+        let (local_spec, body) = split_list_options(content, kind);
+        let mut spec = self.list_specs[kind.index()].clone();
+        if local_spec.label.is_some() {
+            spec.label = local_spec.label;
+            spec.legacy_label = None;
+        } else if local_spec.legacy_label.is_some() {
+            spec.legacy_label = local_spec.legacy_label;
+            spec.label = None;
+        }
+        if local_spec.start.is_some() {
+            spec.start = local_spec.start;
+        }
+        spec.resume |= local_spec.resume;
+        let items = split_items(&body);
         let item_style = self.paragraph_style();
-        self.list_depth += 1;
-        for (index, item) in parts.into_iter().enumerate() {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
+        self.list_depth = depth + 1;
+        let mut counter = if kind == ListKind::Enumerate {
+            spec.start
+                .or_else(|| {
+                    (spec.resume && self.list_counters[counter_depth] > 0)
+                        .then_some(self.list_counters[counter_depth])
+                })
+                .unwrap_or(1)
+                .max(1)
+        } else {
+            1
+        };
+        for item in items {
+            let value = if kind == ListKind::Enumerate {
+                let value = counter;
+                counter += 1;
+                value
+            } else {
+                0
+            };
+            let marker = if let Some(label) = item.label.as_deref() {
+                normalize_list_marker(&format_list_label(label, value as usize))
+            } else {
+                match kind {
+                    ListKind::Itemize | ListKind::Enumerate => normalize_list_marker(
+                        &format_list_label(&list_pattern(&spec, kind, depth), value as usize),
+                    ),
+                    ListKind::Description => String::new(),
+                }
+            };
+            self.emit_list_item(
+                &item.content,
+                depth,
+                &marker,
+                &item_style,
+                kind == ListKind::Description,
+            );
+        }
+        if kind == ListKind::Enumerate {
+            self.list_counters[counter_depth] = counter;
+        }
+        self.list_depth = depth;
+    }
+
+    fn emit_list_item(
+        &mut self,
+        content: &str,
+        depth: usize,
+        marker: &str,
+        item_style: &ParaStyle,
+        marker_bold: bool,
+    ) {
+        let segments = split_list_body(content);
+        let marker_style = if marker_bold {
+            TextStyle {
+                bold: true,
+                ..self.options.body.clone()
             }
+        } else {
+            self.options.body.clone()
+        };
+        let mut pending_marker = Some(marker.to_owned());
+        for segment in segments {
+            match segment {
+                ListSegment::Text(text) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let pending = pending_marker.take();
+                    let has_marker = pending.as_deref().is_some_and(|marker| !marker.is_empty());
+                    let mut style = item_style.clone();
+                    style.left_indent = Twips::from_mm(6.0 + depth as f64 * 6.0);
+                    style.first_line_indent = if has_marker {
+                        Twips::from_mm(-4.0)
+                    } else {
+                        Twips::ZERO
+                    };
+                    style.space_after = Twips::from_pt(2.0);
+                    let mut paragraph = Paragraph::new(style);
+                    if let Some(marker) = pending.filter(|marker| !marker.is_empty()) {
+                        paragraph
+                            .runs
+                            .push(Inline::Text(TextRun::new(marker, marker_style.clone())));
+                    }
+                    paragraph
+                        .runs
+                        .extend(self.parse_inlines(text.trim(), &self.options.body.clone()));
+                    if !paragraph.runs.is_empty() {
+                        self.document.push(Block::Paragraph(paragraph));
+                    }
+                }
+                ListSegment::Environment {
+                    environment,
+                    content,
+                } => {
+                    if let Some(marker) = pending_marker.take().filter(|marker| !marker.is_empty())
+                    {
+                        let mut style = item_style.clone();
+                        style.left_indent = Twips::from_mm(6.0 + depth as f64 * 6.0);
+                        style.first_line_indent = Twips::from_mm(-4.0);
+                        style.space_after = Twips::from_pt(2.0);
+                        let mut paragraph = Paragraph::new(style);
+                        paragraph
+                            .runs
+                            .push(Inline::Text(TextRun::new(marker, marker_style.clone())));
+                        self.document.push(Block::Paragraph(paragraph));
+                    }
+                    self.handle_environment(&environment, &content);
+                }
+            }
+        }
+        if let Some(marker) = pending_marker.filter(|marker| !marker.is_empty()) {
             let mut style = item_style.clone();
             style.left_indent = Twips::from_mm(6.0 + depth as f64 * 6.0);
             style.first_line_indent = Twips::from_mm(-4.0);
             style.space_after = Twips::from_pt(2.0);
-            let marker = if ordered {
-                format!("{}. ", index + 1)
-            } else {
-                "• ".to_owned()
-            };
             let mut paragraph = Paragraph::new(style);
-            paragraph.runs.push(Inline::Text(TextRun::new(
-                marker,
-                self.options.body.clone(),
-            )));
             paragraph
                 .runs
-                .extend(self.parse_inlines(item, &self.options.body.clone()));
+                .push(Inline::Text(TextRun::new(marker, marker_style.clone())));
             self.document.push(Block::Paragraph(paragraph));
         }
-        self.list_depth = depth;
     }
 
     fn parse_tabular(&mut self, content: &str, environment: &str) {
@@ -2618,35 +2816,437 @@ fn leading_command(line: &str) -> Option<(String, usize)> {
     (!name.is_empty()).then_some((name, position))
 }
 
-fn split_items(content: &str) -> Vec<String> {
+fn scan_environment_segment(
+    segment: &str,
+    start: &str,
+    end: &str,
+    depth: &mut usize,
+    output: &mut String,
+) -> bool {
+    let mut cursor = 0usize;
+    while cursor < segment.len() {
+        let start_position = segment[cursor..]
+            .find(start)
+            .map(|relative| cursor + relative);
+        let end_position = segment[cursor..]
+            .find(end)
+            .map(|relative| cursor + relative);
+        match (start_position, end_position) {
+            (Some(start_position), Some(end_position)) if start_position < end_position => {
+                output.push_str(&segment[cursor..start_position]);
+                output.push_str(start);
+                *depth += 1;
+                cursor = start_position + start.len();
+            }
+            (_, Some(end_position)) => {
+                output.push_str(&segment[cursor..end_position]);
+                if *depth == 1 {
+                    return true;
+                }
+                output.push_str(end);
+                *depth -= 1;
+                cursor = end_position + end.len();
+            }
+            (Some(start_position), None) => {
+                output.push_str(&segment[cursor..start_position]);
+                output.push_str(start);
+                *depth += 1;
+                cursor = start_position + start.len();
+            }
+            (None, None) => {
+                output.push_str(&segment[cursor..]);
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn split_items(content: &str) -> Vec<ListItem> {
     let chars: Vec<char> = content.chars().collect();
     let mut items = Vec::new();
     let mut current = String::new();
+    let mut label = None;
+    let mut environment_depth = 0usize;
     let mut index = 0usize;
     while index < chars.len() {
         if chars[index] == '\\' {
             let mut position = index + 1;
             let name = parse_command_name(&chars, &mut position);
-            if name == "item" {
-                if !current.trim().is_empty() {
-                    items.push(std::mem::take(&mut current));
+            if name == "begin" {
+                environment_depth += 1;
+            } else if name == "end" {
+                environment_depth = environment_depth.saturating_sub(1);
+            } else if name == "item" && environment_depth == 0 {
+                if !current.trim().is_empty() || label.is_some() {
+                    items.push(ListItem {
+                        label: label.take(),
+                        content: std::mem::take(&mut current),
+                    });
                 } else {
                     current.clear();
                 }
-                index = position;
-                if chars.get(index) == Some(&'[') {
-                    let _ = take_optional(&chars, &mut index);
+                let mut probe = position;
+                skip_whitespace(&chars, &mut probe);
+                let mut after = position;
+                if chars.get(probe) == Some(&'[')
+                    && let Some(value) = take_optional(&chars, &mut probe)
+                {
+                    label = Some(value);
+                    after = probe;
                 }
+                index = after;
                 continue;
             }
         }
         current.push(chars[index]);
         index += 1;
     }
-    if !current.trim().is_empty() {
-        items.push(current);
+    if !current.trim().is_empty() || label.is_some() {
+        items.push(ListItem {
+            label,
+            content: current,
+        });
     }
     items
+}
+
+fn find_next_list_environment(text: &str, from: usize) -> Option<(usize, String)> {
+    let mut best: Option<(usize, String)> = None;
+    for environment in ["itemize", "enumerate", "description"] {
+        let token = format!("\\begin{{{environment}}}");
+        if let Some(relative) = text[from..].find(&token) {
+            let position = from + relative;
+            if best
+                .as_ref()
+                .is_none_or(|(best_position, _)| position < *best_position)
+            {
+                best = Some((position, environment.to_owned()));
+            }
+        }
+    }
+    best
+}
+
+fn extract_list_environment(
+    text: &str,
+    start: usize,
+    environment: &str,
+) -> Option<(String, usize)> {
+    let begin_token = format!("\\begin{{{environment}}}");
+    let end_token = format!("\\end{{{environment}}}");
+    let content_start = start + begin_token.len();
+    let mut depth = 1usize;
+    let mut cursor = content_start;
+    loop {
+        let begin = text[cursor..]
+            .find(&begin_token)
+            .map(|relative| cursor + relative);
+        let end = text[cursor..]
+            .find(&end_token)
+            .map(|relative| cursor + relative);
+        match (begin, end) {
+            (Some(begin), Some(end)) if begin < end => {
+                depth += 1;
+                cursor = begin + begin_token.len();
+            }
+            (_, Some(end)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((text[content_start..end].to_owned(), end + end_token.len()));
+                }
+                cursor = end + end_token.len();
+            }
+            (Some(begin), None) => {
+                depth += 1;
+                cursor = begin + begin_token.len();
+            }
+            (None, None) => return None,
+        }
+    }
+}
+
+fn split_list_body(content: &str) -> Vec<ListSegment> {
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+    while let Some((start, environment)) = find_next_list_environment(content, cursor) {
+        let Some((inner, end)) = extract_list_environment(content, start, &environment) else {
+            break;
+        };
+        if start > cursor {
+            segments.push(ListSegment::Text(content[cursor..start].to_owned()));
+        }
+        segments.push(ListSegment::Environment {
+            environment,
+            content: inner,
+        });
+        cursor = end;
+    }
+    if cursor < content.len() {
+        segments.push(ListSegment::Text(content[cursor..].to_owned()));
+    }
+    segments
+}
+
+fn split_list_options(content: &str, kind: ListKind) -> (ListSpec, String) {
+    let chars: Vec<char> = content.chars().collect();
+    let mut position = 0usize;
+    skip_whitespace(&chars, &mut position);
+    let mut spec = ListSpec::default();
+    if chars.get(position) == Some(&'[')
+        && let Some(options) = take_optional(&chars, &mut position)
+    {
+        spec = parse_list_spec(&options, kind);
+    }
+    (spec, chars[position..].iter().collect())
+}
+
+fn split_list_option_parts(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for character in text.chars() {
+        match character {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' if brace_depth == 0 && bracket_depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(character);
+    }
+    if !current.trim().is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+fn parse_list_spec(options: &str, _kind: ListKind) -> ListSpec {
+    let mut spec = ListSpec::default();
+    for part in split_list_option_parts(options) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = split_list_option(part) {
+            let key = key.trim().to_ascii_lowercase();
+            let value = strip_option_braces(value);
+            match key.as_str() {
+                "label" => spec.label = Some(value.to_owned()),
+                "start" => spec.start = value.parse().ok(),
+                "resume" if value != "false" => spec.resume = true,
+                _ => {}
+            }
+            continue;
+        }
+        let key = part.to_ascii_lowercase();
+        match key.as_str() {
+            "resume" | "resume*" => spec.resume = true,
+            "nosep" | "noitemsep" | "nolistsep" | "parsep" | "partopsep" | "topsep" | "itemsep"
+            | "leftmargin" | "left" | "align" | "wide" => {}
+            _ => {
+                if spec.legacy_label.is_none() {
+                    spec.legacy_label = Some(part.to_owned());
+                }
+            }
+        }
+    }
+    spec
+}
+
+fn split_list_option(part: &str) -> Option<(&str, &str)> {
+    let mut brace_depth = 0usize;
+    for (index, character) in part.char_indices() {
+        match character {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '=' if brace_depth == 0 => return Some((&part[..index], &part[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn merge_list_spec(target: &mut ListSpec, source: &ListSpec) {
+    if source.label.is_some() {
+        target.label = source.label.clone();
+        target.legacy_label = None;
+    } else if source.legacy_label.is_some() {
+        target.legacy_label = source.legacy_label.clone();
+        target.label = None;
+    }
+    if source.start.is_some() {
+        target.start = source.start;
+    }
+    target.resume |= source.resume;
+}
+
+fn list_pattern(spec: &ListSpec, kind: ListKind, depth: usize) -> String {
+    match kind {
+        ListKind::Itemize => spec
+            .label
+            .clone()
+            .or_else(|| spec.legacy_label.clone())
+            .unwrap_or_else(|| default_itemize_bullet(depth).to_owned()),
+        ListKind::Enumerate => {
+            if let Some(label) = spec.label.as_deref() {
+                label.to_owned()
+            } else if let Some(label) = spec.legacy_label.as_deref() {
+                legacy_enumerate_pattern(label)
+            } else {
+                default_enumerate_pattern(depth).to_owned()
+            }
+        }
+        ListKind::Description => String::new(),
+    }
+}
+
+fn legacy_enumerate_pattern(label: &str) -> String {
+    let label = label.trim();
+    if label.contains('\\') {
+        return label.to_owned();
+    }
+    for (index, character) in label.char_indices() {
+        let replacement = match character {
+            'A' => "\\Alph*",
+            'a' => "\\alph*",
+            'I' => "\\Roman*",
+            'i' => "\\roman*",
+            '1' => "\\arabic*",
+            _ => continue,
+        };
+        let mut pattern = String::new();
+        pattern.push_str(&label[..index]);
+        pattern.push_str(replacement);
+        pattern.push_str(&label[index + character.len_utf8()..]);
+        return pattern;
+    }
+    label.to_owned()
+}
+
+fn default_itemize_bullet(depth: usize) -> &'static str {
+    match depth % 4 {
+        0 => "•",
+        1 => "–",
+        2 => "*",
+        _ => "·",
+    }
+}
+
+fn default_enumerate_pattern(depth: usize) -> &'static str {
+    match depth {
+        0 => "\\arabic*.",
+        1 => "(\\alph*)",
+        2 => "\\roman*.",
+        3 => "\\Alph*.",
+        _ => "\\arabic*.",
+    }
+}
+
+fn format_list_label(pattern: &str, counter: usize) -> String {
+    let value = counter.to_string();
+    let mut output = pattern
+        .replace("\\Alph*", &format_alpha(counter, true))
+        .replace("\\alph*", &format_alpha(counter, false))
+        .replace("\\Roman*", &format_roman(counter, true))
+        .replace("\\roman*", &format_roman(counter, false))
+        .replace("\\arabic*", &value);
+    let chars: Vec<char> = output.chars().collect();
+    output.clear();
+    let mut position = 0usize;
+    while position < chars.len() {
+        if chars[position] == '\\' {
+            let mut command_position = position + 1;
+            let name = parse_command_name(&chars, &mut command_position);
+            if let Some(symbol) = match name.as_str() {
+                "textbullet" => Some("•"),
+                "textendash" => Some("–"),
+                "textemdash" => Some("—"),
+                "textasteriskcentered" => Some("*"),
+                "textperiodcentered" => Some("·"),
+                "textellipsis" => Some("…"),
+                _ => None,
+            } {
+                output.push_str(symbol);
+            }
+            position = command_position;
+            continue;
+        }
+        if chars[position] != '{' && chars[position] != '}' {
+            output.push(chars[position]);
+        }
+        position += 1;
+    }
+    output.trim().to_owned()
+}
+
+fn format_alpha(counter: usize, uppercase: bool) -> String {
+    if counter == 0 {
+        return String::new();
+    }
+    let mut remaining = counter;
+    let mut letters = Vec::new();
+    while remaining > 0 {
+        remaining -= 1;
+        letters.push((b'a' + (remaining % 26) as u8) as char);
+        remaining /= 26;
+    }
+    letters.reverse();
+    let text: String = letters.into_iter().collect();
+    if uppercase {
+        text.to_ascii_uppercase()
+    } else {
+        text
+    }
+}
+
+fn format_roman(counter: usize, uppercase: bool) -> String {
+    if counter == 0 || counter > 3999 {
+        return counter.to_string();
+    }
+    let mut remaining = counter;
+    let mut output = String::new();
+    for (value, symbol) in [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ] {
+        while remaining >= value {
+            output.push_str(symbol);
+            remaining -= value;
+        }
+    }
+    if uppercase {
+        output.to_ascii_uppercase()
+    } else {
+        output
+    }
+}
+
+fn normalize_list_marker(marker: &str) -> String {
+    if marker.is_empty() {
+        return String::new();
+    }
+    if marker.chars().last().is_some_and(char::is_whitespace) {
+        marker.to_owned()
+    } else {
+        format!("{marker} ")
+    }
 }
 
 fn extract_labels(text: &str) -> (String, Vec<String>) {
