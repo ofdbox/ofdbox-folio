@@ -3672,6 +3672,52 @@ fn writes_acroform_appearances_for_choice_and_button_fields() {
 }
 
 #[test]
+fn writes_list_box_multi_select_and_comb_form_appearances() {
+    let mut document = fixed(scene());
+    document.form_fields.push(FormFieldInfo {
+        name: "tags".to_owned(),
+        kind: Some("Ch".to_owned()),
+        flags: 1 << 21,
+        value: Some("a,c".to_owned()),
+        options: vec!["Alpha".to_owned(), "Beta".to_owned(), "Gamma".to_owned()],
+        option_exports: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+        selected_indices: vec![0, 2],
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(10.0, 10.0, 80.0, 30.0),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    document.form_fields.push(FormFieldInfo {
+        name: "code".to_owned(),
+        kind: Some("Tx".to_owned()),
+        flags: 1 << 24,
+        value: Some("AB".to_owned()),
+        max_length: Some(4),
+        widgets: vec![FormFieldWidgetInfo {
+            page: Some(0),
+            rect: Rect::new(10.0, 50.0, 80.0, 12.0),
+            ..FormFieldWidgetInfo::default()
+        }],
+        ..FormFieldInfo::default()
+    });
+    let pdf = write_fixed(&document, &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(!text.contains("/NeedAppearances true"), "{text}");
+    assert!(text.contains("(Alpha)"), "{text}");
+    assert!(text.contains("(Beta)"), "{text}");
+    assert!(text.contains("(Gamma)"), "{text}");
+    assert!(text.contains("(A)"), "{text}");
+    assert!(text.contains("(B)"), "{text}");
+    assert_eq!(
+        text.matches("0.72 0.82 1 rg").count(),
+        2,
+        "both selected list-box rows should be highlighted: {text}"
+    );
+}
+
+#[test]
 fn writes_multiline_password_and_winansi_form_appearances() {
     let mut document = fixed(scene());
     document.form_fields.push(FormFieldInfo {

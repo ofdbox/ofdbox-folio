@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF list-box, multi-select and comb appearances**: generated `/AP`
+  appearance streams now draw choice list boxes with all visible options and
+  selected-row highlights, multi-select selections, and `Comb` text fields as
+  divided character cells. Combo boxes keep the selected text appearance.
+  Non-WinAnsi values still fall back to `/NeedAppearances`.
 - **DOCX picture bullets**: list levels now retain a picture-bullet image asset
   and the reader resolves `w:numPicBullet` relationships; the writer emits
   `<w:numPicBullet>` VML definitions, numbering part image relationships,
