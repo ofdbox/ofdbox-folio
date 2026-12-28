@@ -19,10 +19,17 @@ All notable changes to this workspace are recorded here. The format follows
   and extensionless image names, supports `width`/`height` lengths relative to
   page text dimensions and `scale`/`keepaspectratio`, centers images from
   `figure`/`table` environments after stripping placement options, and numbers
-  captions with document-local `Figure N:`/`Table N:` prefixes. Unsupported
-  image options and missing or unsupported image files are reported through
-  diagnostics. Local PDF/EPS/SVG images and angle/trim/clip options remain
-  unsupported.
+  captions with document-local `Figure N:`/`Table N:` prefixes. Missing or
+  unsupported image files are reported through diagnostics.
+- **LaTeX PDF images and raster transforms**: local PDF images are rasterized
+  page by page through the existing PDF/CPU renderer, with `page=N` selection
+  and a KaTeX Main fallback for embedded Type 1 fonts. Raster images support
+  counter-clockwise 90-degree `angle` multiples plus `trim`/`viewport` cropping;
+  `clip` is accepted. Facade path opening now resolves relative LaTeX images
+  against the `.tex` directory, and failed images leave an
+  `[image unavailable: ...]` placeholder. The `pdf-images` and `image-options`
+  features are enabled by default; EPS/SVG images, arbitrary rotation angles
+  and full graphicx clipping semantics remain unsupported.
 - **LaTeX layout and numbering**: `ofdbox-folio-latex` applies standard
   article/report/book/letter/beamer class presets with 10/11/12pt, paper,
   landscape and one/two-column options, parses common `geometry` package

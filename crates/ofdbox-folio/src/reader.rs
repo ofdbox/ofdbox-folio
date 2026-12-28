@@ -718,14 +718,44 @@ impl Document {
         })
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), feature = "latex", feature = "layout"))]
+    fn open_latex_path(path: &Path, options: OpenOptions) -> Result<Self, Error> {
+        let OpenOptions {
+            cache,
+            font_provider,
+            ..
+        } = options;
+        let flow =
+            ofdbox_folio_latex::read_latex_path(path, ofdbox_folio_latex::LatexOptions::default())?;
+        let mut fonts = font_provider.unwrap_or_else(|| Box::new(NoFonts));
+        let fixed = ofdbox_folio_layout::layout_with(
+            &flow,
+            fonts.as_mut(),
+            ofdbox_folio_layout::LayoutOptions::default(),
+        )?;
+        Ok(Self::from_fixed(
+            fixed,
+            SourceFormat::Latex,
+            ReaderOptions { cache },
+        ))
+    }
+
     /// Opens a document from a file.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, Error> {
+        let path = path.as_ref();
+        #[cfg(all(feature = "latex", feature = "layout"))]
+        if options
+            .format
+            .or_else(|| format_from_path(path))
+            .is_some_and(|format| format == SourceFormat::Latex)
+        {
+            return Self::open_latex_path(path, options);
+        }
         #[cfg(all(feature = "pdf", feature = "hayro-syntax"))]
         {
             use std::io::Read;
 
-            let path = path.as_ref();
             let OpenOptions {
                 format,
                 cache,
@@ -766,7 +796,6 @@ impl Document {
         }
         #[cfg(not(all(feature = "pdf", feature = "hayro-syntax")))]
         {
-            let path = path.as_ref();
             let options = if options.format.is_none() {
                 OpenOptions {
                     format: format_from_path(path),

@@ -5,9 +5,10 @@
 //!
 //! - sections and headings, paragraphs, emphasis, inline and display math;
 //! - itemize/enumerate lists, quotes, verbatim blocks and basic `tabular`;
-//! - local raster `\includegraphics` with `width`/`height`/`scale` and
-//!   `keepaspectratio`, `\graphicspath`, `\caption` (numbered inside
-//!   `figure`/`table`) and `\footnote`, plus `\url` and `\href`;
+//! - local raster and PDF `\includegraphics` with `width`/`height`/`scale`,
+//!   `keepaspectratio`, `\graphicspath`, `angle`/`trim`/`viewport`, PDF page
+//!   selection, `\caption` (numbered inside `figure`/`table`),
+//!   `\footnote`, `\url` and `\href`;
 //! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
 //! - standard document-class presets, common `geometry` options and beamer
 //!   frames as pages;
@@ -1572,11 +1573,11 @@ impl Parser {
                 DiagnosticCode::Image,
                 format!("remote image is not fetched: {src}"),
             );
-            return None;
+            return Some(self.missing_image(src, style));
         }
         let Some(path) = self.resolve_image_path(src) else {
             self.warn(DiagnosticCode::Image, format!("image not found: {src}"));
-            return None;
+            return Some(self.missing_image(src, style));
         };
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -1585,22 +1586,103 @@ impl Parser {
                     DiagnosticCode::Image,
                     format!("image could not be read {}: {error}", path.display()),
                 );
-                return None;
+                return Some(self.missing_image(src, style));
             }
         };
-        let Some(format) = detect_image_format(&bytes) else {
-            self.warn(
-                DiagnosticCode::Image,
-                format!("unsupported image format: {}", path.display()),
-            );
-            return None;
+        let page = match parse_image_page(options) {
+            Ok(page) => page,
+            Err(message) => {
+                self.warn(DiagnosticCode::Image, message);
+                return Some(self.missing_image(src, style));
+            }
         };
-        let Some((pixel_width, pixel_height)) = image_dimensions(&bytes) else {
-            self.warn(
-                DiagnosticCode::Image,
-                format!("image dimensions are unknown: {}", path.display()),
-            );
-            return None;
+        let is_pdf = bytes.starts_with(b"%PDF-");
+        let (format, bytes, pixel_width, pixel_height) = if is_pdf {
+            #[cfg(feature = "pdf-images")]
+            {
+                let page = page.unwrap_or(0);
+                let (png, width, height) = match render_pdf_image(bytes, page) {
+                    Ok(rendered) => rendered,
+                    Err(message) => {
+                        self.warn(
+                            DiagnosticCode::Image,
+                            format!(
+                                "PDF image could not be rendered {}: {message}",
+                                path.display()
+                            ),
+                        );
+                        return Some(self.missing_image(src, style));
+                    }
+                };
+                (ofdbox_folio_ir::ImageFormat::Png, png, width, height)
+            }
+            #[cfg(not(feature = "pdf-images"))]
+            {
+                let _ = page;
+                self.warn(
+                    DiagnosticCode::Image,
+                    format!(
+                        "PDF images are not supported in this build: {}",
+                        path.display()
+                    ),
+                );
+                return Some(self.missing_image(src, style));
+            }
+        } else {
+            if page.is_some() {
+                self.warn(
+                    DiagnosticCode::Image,
+                    format!(
+                        "image option page is only supported for PDF images: {}",
+                        path.display()
+                    ),
+                );
+            }
+            let Some(format) = detect_image_format(&bytes) else {
+                self.warn(
+                    DiagnosticCode::Image,
+                    format!("unsupported image format: {}", path.display()),
+                );
+                return Some(self.missing_image(src, style));
+            };
+            let Some((pixel_width, pixel_height)) = image_dimensions(&bytes) else {
+                self.warn(
+                    DiagnosticCode::Image,
+                    format!("image dimensions are unknown: {}", path.display()),
+                );
+                return Some(self.missing_image(src, style));
+            };
+            (format, bytes, pixel_width, pixel_height)
+        };
+        let context = self.image_context(style);
+        let (transform, transform_warnings) = parse_image_transform(options, &context);
+        for warning in transform_warnings {
+            self.warn(DiagnosticCode::Image, warning);
+        }
+        let (format, bytes, pixel_width, pixel_height) = if transform.is_empty() {
+            (format, bytes, pixel_width, pixel_height)
+        } else {
+            #[cfg(feature = "image-options")]
+            match apply_image_transform(&bytes, transform) {
+                Ok((bytes, width, height)) => {
+                    (ofdbox_folio_ir::ImageFormat::Png, bytes, width, height)
+                }
+                Err(message) => {
+                    self.warn(
+                        DiagnosticCode::Image,
+                        format!("image transform could not be applied: {message}"),
+                    );
+                    (format, bytes, pixel_width, pixel_height)
+                }
+            }
+            #[cfg(not(feature = "image-options"))]
+            {
+                self.warn(
+                    DiagnosticCode::Image,
+                    "image transform options require the image-options feature",
+                );
+                (format, bytes, pixel_width, pixel_height)
+            }
         };
         let asset = ImageAsset::new(
             format,
@@ -1609,7 +1691,6 @@ impl Parser {
             pixel_height,
         );
         let id = self.document.resources.add_image(asset);
-        let context = self.image_context(style);
         let (size, warnings) = parse_image_size(options, pixel_width, pixel_height, &context);
         for warning in warnings {
             self.warn(DiagnosticCode::Image, warning);
@@ -1619,6 +1700,14 @@ impl Parser {
             size,
             alt: None,
         }))
+    }
+
+    fn missing_image(&self, src: &str, style: &TextStyle) -> Inline {
+        let style = TextStyle {
+            italic: true,
+            ..style.clone()
+        };
+        Inline::Text(TextRun::new(format!("[image unavailable: {src}]"), style))
     }
 
     fn image_context(&self, style: &TextStyle) -> ImageContext {
@@ -1704,6 +1793,299 @@ struct ImageContext {
     em: Twips,
 }
 
+fn parse_image_page(options: Option<&str>) -> Result<Option<usize>, String> {
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    let mut page = None;
+    for option in split_image_options(options) {
+        let (key, value) = match option.split_once('=') {
+            Some((key, value)) => (key.trim(), Some(value.trim())),
+            None => (option.trim(), None),
+        };
+        if !key.eq_ignore_ascii_case("page") {
+            continue;
+        }
+        let Some(value) = value else {
+            return Err("image option page requires a value".to_owned());
+        };
+        let number: usize = value
+            .parse()
+            .map_err(|_| format!("image option page is invalid: {value}"))?;
+        if number == 0 {
+            return Err("image option page must be at least 1".to_owned());
+        }
+        page = Some(number - 1);
+    }
+    Ok(page)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ImageTransform {
+    angle: Option<i32>,
+    crop: Option<ImageCrop>,
+}
+
+impl ImageTransform {
+    fn is_empty(self) -> bool {
+        self.angle.is_none() && self.crop.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ImageCrop {
+    Trim {
+        left: Twips,
+        bottom: Twips,
+        right: Twips,
+        top: Twips,
+    },
+    Viewport {
+        left: f64,
+        bottom: f64,
+        right: f64,
+        top: f64,
+    },
+}
+
+fn parse_image_transform(
+    options: Option<&str>,
+    context: &ImageContext,
+) -> (ImageTransform, Vec<String>) {
+    let mut transform = ImageTransform::default();
+    let mut warnings = Vec::new();
+    let Some(options) = options else {
+        return (transform, warnings);
+    };
+    for part in split_image_options(options) {
+        let (key, value) = match part.split_once('=') {
+            Some((key, value)) => (key.trim(), Some(value.trim())),
+            None => (part.trim(), None),
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "angle" => {
+                let parsed = value.and_then(|value| value.parse::<f64>().ok());
+                match parsed {
+                    Some(angle) if angle.is_finite() => {
+                        let normalized = angle.rem_euclid(360.0).round() as i32;
+                        if normalized.rem_euclid(90) == 0 {
+                            transform.angle = Some(normalized);
+                        } else {
+                            warnings.push(format!(
+                                "image option angle must be a multiple of 90 degrees: {}",
+                                value.unwrap_or_default()
+                            ));
+                        }
+                    }
+                    _ => warnings.push(format!(
+                        "image option angle is invalid: {}",
+                        value.unwrap_or_default()
+                    )),
+                }
+            }
+            "trim" => match value.and_then(|value| parse_trim(value, context)) {
+                Some((left, bottom, right, top)) => {
+                    transform.crop = Some(ImageCrop::Trim {
+                        left,
+                        bottom,
+                        right,
+                        top,
+                    });
+                }
+                None => warnings.push(format!(
+                    "image option trim is invalid: {}",
+                    value.unwrap_or_default()
+                )),
+            },
+            "viewport" => match value.and_then(parse_viewport) {
+                Some((left, bottom, right, top)) => {
+                    transform.crop = Some(ImageCrop::Viewport {
+                        left,
+                        bottom,
+                        right,
+                        top,
+                    });
+                }
+                None => warnings.push(format!(
+                    "image option viewport is invalid: {}",
+                    value.unwrap_or_default()
+                )),
+            },
+            "clip" => match value.map(str::to_ascii_lowercase).as_deref() {
+                None | Some("true") | Some("yes") | Some("false") | Some("no") => {}
+                _ => warnings.push(format!(
+                    "image option clip is invalid: {}",
+                    value.unwrap_or_default()
+                )),
+            },
+            _ => {}
+        }
+    }
+    (transform, warnings)
+}
+
+fn strip_option_braces(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .unwrap_or(value)
+        .trim()
+}
+
+fn parse_trim(value: &str, context: &ImageContext) -> Option<(Twips, Twips, Twips, Twips)> {
+    let parts = strip_option_braces(value)
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    if parts.len() != 4 {
+        return None;
+    }
+    let parse = |part: &str| {
+        if part == "0" {
+            Some(Twips::ZERO)
+        } else {
+            parse_length(part, context)
+        }
+    };
+    Some((
+        parse(parts[0])?,
+        parse(parts[1])?,
+        parse(parts[2])?,
+        parse(parts[3])?,
+    ))
+}
+
+fn parse_viewport(value: &str) -> Option<(f64, f64, f64, f64)> {
+    let parts = strip_option_braces(value)
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    if parts.len() != 4 {
+        return None;
+    }
+    let left = parts[0].parse().ok()?;
+    let bottom = parts[1].parse().ok()?;
+    let right = parts[2].parse().ok()?;
+    let top = parts[3].parse().ok()?;
+    Some((left, bottom, right, top))
+}
+
+#[cfg(feature = "image-options")]
+fn pixel_rect(width: u32, height: u32, crop: ImageCrop) -> Option<(u32, u32, u32, u32)> {
+    let (left, top, right, bottom) = match crop {
+        ImageCrop::Trim {
+            left,
+            bottom,
+            right,
+            top,
+        } => (
+            left.0 as f64 / 15.0,
+            top.0 as f64 / 15.0,
+            width as f64 - right.0 as f64 / 15.0,
+            height as f64 - bottom.0 as f64 / 15.0,
+        ),
+        ImageCrop::Viewport {
+            left,
+            bottom,
+            right,
+            top,
+        } => {
+            let scale = 96.0 / 72.0;
+            (
+                left * scale,
+                height as f64 - top * scale,
+                right * scale,
+                height as f64 - bottom * scale,
+            )
+        }
+    };
+    let x0 = left.round().clamp(0.0, width as f64) as u32;
+    let y0 = top.round().clamp(0.0, height as f64) as u32;
+    let x1 = right.round().clamp(0.0, width as f64) as u32;
+    let y1 = bottom.round().clamp(0.0, height as f64) as u32;
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+#[cfg(any(feature = "pdf-images", feature = "image-options"))]
+fn encode_rgba_png(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+        writer
+            .write_image_data(data)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(png)
+}
+
+#[cfg(feature = "image-options")]
+fn apply_image_transform(
+    bytes: &[u8],
+    transform: ImageTransform,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
+    if let Some(crop) = transform.crop {
+        let (x0, y0, x1, y1) = pixel_rect(image.width(), image.height(), crop)
+            .ok_or_else(|| "image crop would produce an empty image".to_owned())?;
+        image = image.crop_imm(x0, y0, x1 - x0, y1 - y0);
+    }
+    if let Some(angle) = transform.angle {
+        image = match angle {
+            90 => image.rotate270(),
+            180 => image.rotate180(),
+            270 => image.rotate90(),
+            _ => image,
+        };
+    }
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let png = encode_rgba_png(rgba.as_raw(), width, height)?;
+    Ok((png, width, height))
+}
+
+#[cfg(feature = "pdf-images")]
+fn render_pdf_image(bytes: Vec<u8>, page: usize) -> Result<(Vec<u8>, u32, u32), String> {
+    use ofdbox_folio_ir::{DocumentSource, FontError, FontProvider, FontRequest};
+    use ofdbox_folio_render::{CpuRenderer, RasterTarget, RenderOptions};
+
+    struct PdfImageFonts;
+
+    impl FontProvider for PdfImageFonts {
+        fn load(&mut self, request: &FontRequest<'_>) -> Result<Option<Arc<[u8]>>, FontError> {
+            let filename = match (request.bold, request.italic) {
+                (true, true) => "KaTeX_Main-BoldItalic.ttf",
+                (true, false) => "KaTeX_Main-Bold.ttf",
+                (false, true) => "KaTeX_Main-Italic.ttf",
+                (false, false) => "KaTeX_Main-Regular.ttf",
+            };
+            Ok(ratex_katex_fonts::ttf_bytes(filename).map(|bytes| Arc::from(bytes.as_ref())))
+        }
+    }
+
+    let mut document = ofdbox_folio_pdf::hayro::HayroPdfDocument::open_bytes_with_fonts(
+        bytes,
+        Some(Box::new(PdfImageFonts)),
+    )
+    .map_err(|error| error.to_string())?;
+    let page = document
+        .load_page(page)
+        .map_err(|error| error.to_string())?;
+    let mut target =
+        RasterTarget::from_size(page.content.size, 96.0).map_err(|error| error.to_string())?;
+    let mut renderer = CpuRenderer::new(RenderOptions::default());
+    renderer
+        .render_page(&page, &mut target)
+        .map_err(|error| error.to_string())?;
+    let png = encode_rgba_png(
+        target.data(),
+        u32::from(target.width()),
+        u32::from(target.height()),
+    )?;
+    Ok((png, u32::from(target.width()), u32::from(target.height())))
+}
+
 fn parse_image_size(
     options: Option<&str>,
     pixel_width: u32,
@@ -1755,9 +2137,7 @@ fn parse_image_size(
                         value.unwrap_or_default()
                     )),
                 },
-                "angle" | "trim" | "clip" | "viewport" | "page" => {
-                    warnings.push(format!("image option {key} is not supported; ignored"))
-                }
+                "angle" | "trim" | "clip" | "viewport" => {}
                 other => warnings.push(format!("unsupported image option: {other}")),
             }
         }

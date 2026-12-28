@@ -24,6 +24,18 @@ fn count_paths(element: &Element) -> usize {
     }
 }
 
+fn count_images(element: &Element) -> usize {
+    match element {
+        Element::Image(_) => 1,
+        Element::Group(group) => group.children.iter().map(count_images).sum(),
+        Element::Annotation(annotation) => {
+            count_images(&Element::Group(annotation.appearance.clone()))
+        }
+        Element::OptionalContent(optional) => optional.children.iter().map(count_images).sum(),
+        _ => 0,
+    }
+}
+
 fn source() -> Vec<u8> {
     r#"
 \documentclass{article}
@@ -88,4 +100,41 @@ fn open_path_detects_tex_extension() {
     let document = document.expect("open tex path");
     assert_eq!(document.format(), SourceFormat::Latex);
     assert!(document.page_count() > 0);
+}
+
+#[test]
+fn open_path_resolves_relative_images() {
+    let directory =
+        std::env::temp_dir().join(format!("ofdbox-folio-latex-images-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("create directory");
+    let image = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(directory.join("image.png"), image).expect("write image");
+    let path = directory.join("paper.tex");
+    std::fs::write(
+        &path,
+        r#"\documentclass{article}
+\begin{document}
+\includegraphics[width=4cm]{image.png}
+\end{document}"#,
+    )
+    .expect("write tex");
+    let mut document = Document::open_path(&path, OpenOptions::default()).expect("open tex path");
+    let fixed = document.load_fixed_document().expect("load fixed");
+    let images: usize = fixed
+        .pages
+        .iter()
+        .flat_map(|page| page.content.root.children.iter())
+        .map(count_images)
+        .sum();
+    assert!(
+        images > 0,
+        "relative image should resolve from the .tex directory"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
 }
