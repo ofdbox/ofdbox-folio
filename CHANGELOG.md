@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF ICC/spot shading colors**: gradient stops and mesh vertices whose
+  `ColorSource::ColorSpace` entries share an ICCBased, Separation or DeviceN
+  space now write that space into the shading dictionary instead of collapsing
+  to sRGB. Mixed or device source colors keep the existing DeviceGray/RGB/CMYK
+  selection. Annotation `/C` metadata arrays remain device colors.
 - **PDF masked image pass-through**: pass-through JPEG, JPEG 2000, JBIG2, CCITT
   and raw-sample images now write their mask as a separate `/SMask` image
   instead of forcing the base image to decode to RGB. Raw images therefore keep
