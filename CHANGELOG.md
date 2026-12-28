@@ -6,6 +6,14 @@ All notable changes to this workspace are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **PDF CMS detached signatures**: signed attributes are now checked against
+  the byte-range digest through the `messageDigest` attribute; a valid
+  signature over signed attributes with a mismatched or missing detached
+  content digest no longer reports as valid. Attached CMS verification is
+  unchanged.
+
 ### Added
 
 - **PageLoader convenience APIs**: `PageLoader::open_path`,
