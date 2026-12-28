@@ -7,6 +7,15 @@ macros or packages.
 ## Supported subset
 
 - title, author, date and `\maketitle`; sectioning headings;
+- standard `article`/`report`/`book`/`letter`/`beamer` class presets (plus
+  selected article-like aliases), with 10/11/12pt, paper, landscape and
+  one/two-column options; `geometry` package margins, text width/height and
+  paper options;
+- beamer `\begin{frame}`/`\frame`, `\frametitle`, `\titlepage` and
+  `\tableofcontents`, with each frame starting a slide;
+- section, figure, table and equation numbering, document-local
+  `\label`/`\ref`/`\eqref` (including forward references), and numbered
+  table-of-contents entries;
 - paragraphs, line breaks, inline emphasis, monospace, underline and
   super/subscript;
 - `itemize`/`enumerate` lists (flat), quotes, verbatim and `lstlisting`;
@@ -21,8 +30,11 @@ macros or packages.
 Inline math (`$...$`, `\(...\)`), display math (`$$...$$`, `\[...\]` and the
 `equation`/`align`/`gather`/`multline` environments) become
 `ofdbox_folio_ir::Inline::Math` with the LaTeX math source, display flag and
-current text style. The math crate parses and lays out that source; malformed
-formulas fall back to source text with a diagnostic.
+current text style. Display math in `equation`, `align`, `gather` and `multline` is numbered by the
+reader; `\tag`/`\notag` remain in the retained math source, and labels bind to
+the equation (or to the last numbered row of a multi-row alignment). The math
+crate parses and lays out that source; malformed formulas fall back to source
+text with a diagnostic.
 
 ## API
 
@@ -52,12 +64,16 @@ diagnostics. Local PDF, EPS and SVG images are not decoded yet.
 ## Limits
 
 Unsupported commands and environments are reported through Flow IR diagnostics
-and their readable argument text is kept where possible. Packages, document
-classes, `\input`, TeX programming, labels/cross-references, citations/BibTeX,
-nested lists and floats, column layouts, and equation numbering are outside the
-current scope. Figure placement options are accepted but floats are laid out in
-reading order. Macros in verbatim blocks are not expanded. Formula glyphs come
-from the bundled KaTeX fonts, so CJK fallback glyphs are skipped.
+and their readable argument text is kept where possible. Package loading, TeX
+programming, `\input`, citations/BibTeX, custom document classes, nested
+lists/floats, mixed column layouts, subfigures, and page references are outside
+the current scope; unknown classes produce a diagnostic and keep only generic
+paper/font options. Class and `geometry` handling covers common options rather
+than full package semantics, and beamer themes, overlays, columns and vertical
+centering are approximated. Figure placement options are accepted but floats
+are laid out in reading order. Macros in verbatim blocks are not expanded.
+Formula glyphs come from the bundled KaTeX fonts, so CJK fallback glyphs are
+skipped.
 
 The crate is licensed under MIT or Apache-2.0. Math dependencies are covered by
 the repository's `THIRD_PARTY_NOTICES.md`.

@@ -9,6 +9,10 @@
 //!   `keepaspectratio`, `\graphicspath`, `\caption` (numbered inside
 //!   `figure`/`table`) and `\footnote`, plus `\url` and `\href`;
 //! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
+//! - standard document-class presets, common `geometry` options and beamer
+//!   frames as pages;
+//! - section/figure/table/equation numbering with local `\label`/`\ref`/
+//!   `\eqref` resolution;
 //! - simple `\newcommand`/`\renewcommand` definitions with required arguments
 //!   and an optional default, expanded before parsing with a bounded budget.
 //!
@@ -25,7 +29,7 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     Align, Block, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, FlowDocument, ImageAsset,
     ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata,
-    Note, NoteKind, NoteRef, ParaStyle, Paragraph, Row, Severity, Table, TableWidth, TextRun,
+    Note, NoteKind, NoteRef, ParaStyle, Paragraph, Rgba, Row, Severity, Table, TableWidth, TextRun,
     TextStyle, TocBlock, Twips, detect_image_format, image_dimensions,
 };
 
@@ -86,7 +90,13 @@ impl LatexOptions {
 /// Parse LaTeX from a string.
 pub fn read_latex(text: &str, options: &LatexOptions) -> FlowDocument {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    Parser::new(options).parse(&normalized)
+    let (document, labels, unresolved) = Parser::new(options).parse(&normalized);
+    if unresolved && !labels.is_empty() {
+        let (document, _, _) = Parser::with_labels(options, &labels).parse(&normalized);
+        document
+    } else {
+        document
+    }
 }
 
 /// Parse LaTeX from UTF-8 bytes.
@@ -124,8 +134,25 @@ enum CaptionKind {
     Table,
 }
 
-struct Parser<'a> {
-    options: &'a LatexOptions,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClassProfile {
+    Article,
+    Report,
+    Book,
+    Letter,
+    Beamer,
+    Unknown,
+}
+
+struct ParsedHeading {
+    level: u8,
+    title: String,
+    starred: bool,
+    labels: Vec<String>,
+}
+
+struct Parser {
+    options: LatexOptions,
     document: FlowDocument,
     macros: HashMap<String, Macro>,
     graphics_paths: Vec<PathBuf>,
@@ -140,13 +167,35 @@ struct Parser<'a> {
     caption_kind: Option<CaptionKind>,
     figure_count: u32,
     table_count: u32,
+    paper_size: (Twips, Twips),
+    landscape: bool,
+    is_beamer: bool,
+    frame_count: u32,
+    pending_beamer_headings: Vec<(u8, String, Option<String>)>,
+    labels: HashMap<String, String>,
+    unresolved_references: bool,
+    last_label_target: Option<String>,
+    section_counters: [u32; 6],
+    equation_count: u32,
+    uses_chapters: bool,
 }
 
-impl<'a> Parser<'a> {
-    fn new(options: &'a LatexOptions) -> Self {
+impl Parser {
+    fn new(options: &LatexOptions) -> Self {
+        Self::with_labels(options, &HashMap::new())
+    }
+
+    fn with_labels(options: &LatexOptions, labels: &HashMap<String, String>) -> Self {
+        let options = options.clone();
         let mut document = FlowDocument::new(Metadata::default());
         document.sections[0].setup = options.page_setup;
         document.styles.default_character = options.body.clone();
+        let landscape = options.page_setup.width.0 > options.page_setup.height.0;
+        let paper_size = if landscape {
+            (options.page_setup.height, options.page_setup.width)
+        } else {
+            (options.page_setup.width, options.page_setup.height)
+        };
         Self {
             options,
             document,
@@ -163,10 +212,21 @@ impl<'a> Parser<'a> {
             caption_kind: None,
             figure_count: 0,
             table_count: 0,
+            paper_size,
+            landscape,
+            is_beamer: false,
+            frame_count: 0,
+            pending_beamer_headings: Vec::new(),
+            labels: labels.clone(),
+            unresolved_references: false,
+            last_label_target: None,
+            section_counters: [0; 6],
+            equation_count: 0,
+            uses_chapters: false,
         }
     }
 
-    fn parse(mut self, text: &str) -> FlowDocument {
+    fn parse(mut self, text: &str) -> (FlowDocument, HashMap<String, String>, bool) {
         let uncommented = strip_comments(text);
         let (preamble, body) = split_document(&uncommented);
         self.parse_preamble(preamble);
@@ -180,7 +240,7 @@ impl<'a> Parser<'a> {
         self.lines = expanded.lines().map(str::to_owned).collect();
         self.index = 0;
         self.parse_block_lines();
-        self.document
+        (self.document, self.labels, self.unresolved_references)
     }
 
     fn parse_preamble(&mut self, preamble: &str) {
@@ -231,6 +291,35 @@ impl<'a> Parser<'a> {
                             .extend(parse_graphics_paths(&value).into_iter().map(PathBuf::from));
                     }
                 }
+                "documentclass" => {
+                    let options = if chars.get(position) == Some(&'[') {
+                        take_optional(&chars, &mut position)
+                    } else {
+                        None
+                    };
+                    if let Some(class) = take_argument(&chars, &mut position) {
+                        self.apply_document_class(&class, options.as_deref());
+                    }
+                }
+                "usepackage" | "RequirePackage" => {
+                    let options = if chars.get(position) == Some(&'[') {
+                        take_optional(&chars, &mut position)
+                    } else {
+                        None
+                    };
+                    if let Some(packages) = take_argument(&chars, &mut position)
+                        && packages
+                            .split(',')
+                            .any(|package| package.trim() == "geometry")
+                    {
+                        self.apply_geometry(options.as_deref());
+                    }
+                }
+                "geometry" => {
+                    if let Some(options) = take_argument(&chars, &mut position) {
+                        self.apply_geometry(Some(&options));
+                    }
+                }
                 _ => {
                     // Skip the command name; arguments are left for the loop so
                     // that definitions nested in a preamble command still work.
@@ -238,6 +327,204 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    fn apply_document_class(&mut self, class: &str, options: Option<&str>) {
+        let class_name = class.trim().to_ascii_lowercase();
+        let profile = document_class_profile(&class_name);
+        let values = option_values(options);
+        let font_size = values.iter().find_map(|value| match value.as_str() {
+            "10pt" => Some(10.0),
+            "11pt" => Some(11.0),
+            "12pt" => Some(12.0),
+            _ => None,
+        });
+        let paper = values
+            .iter()
+            .find_map(|value| paper_dimensions(value).map(|size| (value, size)));
+        let landscape = if values.iter().any(|value| value == "landscape") {
+            Some(true)
+        } else if values.iter().any(|value| value == "portrait") {
+            Some(false)
+        } else {
+            None
+        };
+        let columns =
+            profile != ClassProfile::Beamer && values.iter().any(|value| value == "twocolumn");
+
+        if profile == ClassProfile::Unknown {
+            if let Some((_, size)) = paper {
+                self.paper_size = size;
+            }
+            if let Some(landscape) = landscape {
+                self.landscape = landscape;
+            }
+            if let Some(size) = font_size {
+                self.options.body.size = Twips::from_pt(size);
+            }
+            self.is_beamer = false;
+            self.uses_chapters = false;
+            self.options.page_setup.columns = if columns { 2 } else { 1 };
+            self.options.page_setup.column_gap = Twips::from_pt(10.0);
+            self.apply_page_dimensions();
+            self.sync_page_setup();
+            self.warn(
+                DiagnosticCode::Unsupported,
+                format!("unsupported LaTeX document class: {}", class.trim()),
+            );
+            return;
+        }
+
+        self.is_beamer = profile == ClassProfile::Beamer;
+        self.uses_chapters = matches!(profile, ClassProfile::Report | ClassProfile::Book);
+        let default_font_size = if self.is_beamer { 11.0 } else { 10.0 };
+        let font_size = font_size.unwrap_or(default_font_size);
+        self.options.body.size = Twips::from_pt(font_size);
+        self.options.page_setup.columns = if columns { 2 } else { 1 };
+        self.options.page_setup.column_gap = Twips::from_pt(10.0);
+
+        let default_paper = if self.is_beamer {
+            beamer_paper_size(&values)
+        } else if profile == ClassProfile::Letter {
+            paper_dimensions("letterpaper").expect("US letter paper dimensions")
+        } else {
+            paper_dimensions("a4paper").expect("A4 paper dimensions")
+        };
+        self.paper_size = paper.map(|(_, size)| size).unwrap_or(default_paper);
+        self.landscape = landscape.unwrap_or(self.is_beamer);
+        self.apply_page_dimensions();
+        self.apply_class_margins(profile, font_size, columns);
+        self.sync_page_setup();
+    }
+
+    fn apply_geometry(&mut self, options: Option<&str>) {
+        let Some(options) = options else {
+            return;
+        };
+        let values = option_values(Some(options));
+        for value in &values {
+            if let Some(size) = paper_dimensions(value) {
+                self.paper_size = size;
+            }
+            match value.as_str() {
+                "landscape" => self.landscape = true,
+                "portrait" => self.landscape = false,
+                _ => {}
+            }
+        }
+        self.apply_page_dimensions();
+        let style = self.options.body.clone();
+        let context = self.image_context(&style);
+        for value in values {
+            let (key, value) = match value.split_once('=') {
+                Some((key, value)) => (key.trim(), Some(value.trim())),
+                None => (value.as_str(), None),
+            };
+            match key {
+                "margin" => {
+                    if let Some(length) = value.and_then(|value| parse_length(value, &context)) {
+                        self.options.page_setup.margins = Margins::uniform(length);
+                    }
+                }
+                "hmargin" => {
+                    if let Some(length) = value.and_then(|value| parse_length(value, &context)) {
+                        self.options.page_setup.margins.left = length;
+                        self.options.page_setup.margins.right = length;
+                    }
+                }
+                "vmargin" => {
+                    if let Some(length) = value.and_then(|value| parse_length(value, &context)) {
+                        self.options.page_setup.margins.top = length;
+                        self.options.page_setup.margins.bottom = length;
+                    }
+                }
+                "left" => {
+                    if let Some(length) = value.and_then(|value| parse_length(value, &context)) {
+                        self.options.page_setup.margins.left = length;
+                    }
+                }
+                "right" => {
+                    if let Some(length) = value.and_then(|value| parse_length(value, &context)) {
+                        self.options.page_setup.margins.right = length;
+                    }
+                }
+                "top" => {
+                    if let Some(length) = value.and_then(|value| parse_length(value, &context)) {
+                        self.options.page_setup.margins.top = length;
+                    }
+                }
+                "bottom" => {
+                    if let Some(length) = value.and_then(|value| parse_length(value, &context)) {
+                        self.options.page_setup.margins.bottom = length;
+                    }
+                }
+                "textwidth" => {
+                    if let Some(width) = value.and_then(|value| parse_length(value, &context)) {
+                        let remaining = (self.options.page_setup.width.0 - width.0).max(0);
+                        self.options.page_setup.margins.left = Twips(remaining / 2);
+                        self.options.page_setup.margins.right = Twips(remaining - remaining / 2);
+                    }
+                }
+                "textheight" => {
+                    if let Some(height) = value.and_then(|value| parse_length(value, &context)) {
+                        let remaining = (self.options.page_setup.height.0 - height.0).max(0);
+                        self.options.page_setup.margins.top = Twips(remaining / 2);
+                        self.options.page_setup.margins.bottom = Twips(remaining - remaining / 2);
+                    }
+                }
+                "twocolumn" => self.options.page_setup.columns = 2,
+                "onecolumn" => self.options.page_setup.columns = 1,
+                _ => {}
+            }
+        }
+        self.sync_page_setup();
+    }
+
+    fn apply_class_margins(&mut self, profile: ClassProfile, font_size: f64, columns: bool) {
+        let page_width = self.paper_size.0;
+        let margin = match profile {
+            ClassProfile::Article | ClassProfile::Report | ClassProfile::Book => {
+                let text_width = class_text_width(page_width, font_size, columns);
+                if profile == ClassProfile::Book {
+                    let left = Twips::from_mm(35.0);
+                    let right = (page_width - left - text_width).max(Twips::from_mm(15.0));
+                    Margins {
+                        top: Twips::from_mm(44.0),
+                        right,
+                        bottom: Twips::from_mm(44.0),
+                        left,
+                    }
+                } else {
+                    let side = ((page_width.0 - text_width.0).max(0) / 2).max(0);
+                    Margins {
+                        top: Twips::from_mm(44.0),
+                        right: Twips((page_width.0 - text_width.0).max(0) - side),
+                        bottom: Twips::from_mm(44.0),
+                        left: Twips(side),
+                    }
+                }
+            }
+            ClassProfile::Letter => Margins::uniform(Twips(1440)),
+            ClassProfile::Beamer => Margins::uniform(Twips::from_mm(10.0)),
+            ClassProfile::Unknown => return,
+        };
+        self.options.page_setup.margins = margin;
+    }
+
+    fn apply_page_dimensions(&mut self) {
+        let (width, height) = self.paper_size;
+        if self.landscape {
+            self.options.page_setup.width = height;
+            self.options.page_setup.height = width;
+        } else {
+            self.options.page_setup.width = width;
+            self.options.page_setup.height = height;
+        }
+    }
+
+    fn sync_page_setup(&mut self) {
+        self.document.sections[0].setup = self.options.page_setup;
+        self.document.styles.default_character = self.options.body.clone();
     }
 
     fn parse_block_lines(&mut self) {
@@ -259,9 +546,31 @@ impl<'a> Parser<'a> {
                 self.flush_paragraph(&mut paragraph);
                 continue;
             }
-            if let Some((level, title)) = parse_heading_line(&line) {
+            if let Some(heading) = parse_heading_line(&line, self.uses_chapters) {
                 self.flush_paragraph(&mut paragraph);
-                self.emit_heading(level, &title);
+                let number = if heading.starred {
+                    None
+                } else {
+                    Some(self.next_heading_number(heading.level))
+                };
+                self.last_label_target = number.clone();
+                self.register_labels(&heading.labels);
+                if self.is_beamer {
+                    if let Some(number) = number {
+                        self.pending_beamer_headings.push((
+                            heading.level,
+                            format!("{number} {}", heading.title),
+                            Some(number),
+                        ));
+                    }
+                } else {
+                    self.emit_heading(
+                        heading.level,
+                        &heading.title,
+                        number.as_deref(),
+                        !heading.starred,
+                    );
+                }
                 continue;
             }
             if let Some(content) = line.strip_prefix("\\caption") {
@@ -273,6 +582,10 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(text) = take_argument(&chars, &mut position) {
                     self.emit_caption(&text);
+                    let trailing: String = chars[position..].iter().collect();
+                    if !trailing.trim().is_empty() {
+                        let _ = self.parse_inlines(&trailing, &self.options.body.clone());
+                    }
                 }
                 continue;
             }
@@ -299,6 +612,43 @@ impl<'a> Parser<'a> {
                     "tableofcontents" => {
                         self.flush_paragraph(&mut paragraph);
                         self.document.push(Block::Toc(TocBlock::default()));
+                        continue;
+                    }
+                    "frame" if self.is_beamer => {
+                        self.flush_paragraph(&mut paragraph);
+                        let rest = line.chars().skip(position).collect::<String>();
+                        let Some(content) = self.collect_first_brace_group(&rest) else {
+                            self.warn(
+                                DiagnosticCode::Other,
+                                "frame command has no matching argument",
+                            );
+                            continue;
+                        };
+                        self.start_frame(&content);
+                        continue;
+                    }
+                    "frametitle" => {
+                        self.flush_paragraph(&mut paragraph);
+                        let chars: Vec<char> = line.chars().collect();
+                        let mut position = position;
+                        let _ = take_optional(&chars, &mut position);
+                        if let Some(title) = take_argument(&chars, &mut position) {
+                            self.emit_frame_title(&title);
+                        }
+                        continue;
+                    }
+                    "framesubtitle" => {
+                        self.flush_paragraph(&mut paragraph);
+                        let chars: Vec<char> = line.chars().collect();
+                        let mut position = position;
+                        if let Some(subtitle) = take_argument(&chars, &mut position) {
+                            self.emit_frame_subtitle(&subtitle);
+                        }
+                        continue;
+                    }
+                    "titlepage" => {
+                        self.flush_paragraph(&mut paragraph);
+                        self.emit_title();
                         continue;
                     }
                     "newpage" | "clearpage" | "pagebreak" => {
@@ -378,13 +728,14 @@ impl<'a> Parser<'a> {
                 self.document.push(Block::Paragraph(paragraph));
             }
             "verbatim" | "lstlisting" => self.emit_verbatim(content),
-            "equation" | "equation*" | "displaymath" | "math" => {
+            "equation" | "equation*" => {
+                self.emit_equation_environment(content, environment);
+            }
+            "displaymath" | "math" => {
                 self.emit_display_math(content.trim());
             }
             "align" | "align*" | "gather" | "gather*" | "multline" | "multline*" => {
-                let star = environment.trim_end_matches('*');
-                let source = format!("\\begin{{{star}*}}{}\\end{{{star}*}}", content.trim());
-                self.emit_display_math(&source);
+                self.emit_equation_environment(content, environment);
             }
             "figure" | "figure*" => {
                 let content = strip_placement(content);
@@ -398,6 +749,7 @@ impl<'a> Parser<'a> {
                 self.parse_fragment(content);
                 self.caption_kind = previous;
             }
+            "frame" if self.is_beamer => self.start_frame(content),
             "abstract" | "document" => self.parse_fragment(content),
             "tabular" => self.parse_tabular(content),
             other => {
@@ -419,6 +771,114 @@ impl<'a> Parser<'a> {
         self.parse_block_lines();
         self.lines = saved_lines;
         self.index = saved_index;
+    }
+
+    fn start_frame(&mut self, content: &str) {
+        let (title, body) = split_frame_header(content);
+        if self.frame_count > 0 {
+            self.document.push(Block::PageBreak);
+        }
+        self.frame_count += 1;
+        self.flush_beamer_headings();
+        if let Some(title) = title {
+            self.emit_frame_title(&title);
+        }
+        self.parse_fragment(&body);
+    }
+
+    fn flush_beamer_headings(&mut self) {
+        for (level, title, target) in std::mem::take(&mut self.pending_beamer_headings) {
+            let style = TextStyle {
+                size: Twips::from_pt(1.0),
+                color: Rgba {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 0,
+                    source: None,
+                },
+                ..self.options.body.clone()
+            };
+            let mut paragraph_style = self.paragraph_style();
+            paragraph_style.space_before = Twips::ZERO;
+            paragraph_style.space_after = Twips::ZERO;
+            paragraph_style.line_spacing = LineSpacing::Single;
+            let mut paragraph = Paragraph::new(paragraph_style);
+            paragraph.heading_level = Some(level);
+            paragraph.style.keep_with_next = false;
+            self.last_label_target = target;
+            paragraph.runs = self.parse_inlines(&title, &style);
+            self.document.push(Block::Paragraph(paragraph));
+        }
+    }
+
+    fn next_heading_number(&mut self, level: u8) -> String {
+        let index = usize::from(level.saturating_sub(1)).min(self.section_counters.len() - 1);
+        self.section_counters[index] += 1;
+        for counter in &mut self.section_counters[index + 1..] {
+            *counter = 0;
+        }
+        self.section_counters[..=index]
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    fn register_labels(&mut self, labels: &[String]) {
+        let Some(target) = self.last_label_target.clone() else {
+            for label in labels {
+                self.warn(
+                    DiagnosticCode::Other,
+                    format!("label has no preceding numbered element: {label}"),
+                );
+            }
+            return;
+        };
+        for label in labels {
+            self.labels.insert(label.clone(), target.clone());
+        }
+    }
+
+    fn collect_first_brace_group(&mut self, initial: &str) -> Option<String> {
+        let mut text = initial.to_owned();
+        loop {
+            if let Some((content, _)) = extract_first_group(&text) {
+                return Some(content);
+            }
+            if self.index >= self.lines.len() {
+                return None;
+            }
+            text.push('\n');
+            text.push_str(&self.lines[self.index]);
+            self.index += 1;
+        }
+    }
+
+    fn emit_frame_title(&mut self, title: &str) {
+        let style = TextStyle {
+            size: Twips::from_pt(14.4),
+            bold: true,
+            ..self.options.body.clone()
+        };
+        let mut paragraph_style = self.paragraph_style();
+        paragraph_style.space_after = Twips::from_pt(10.0);
+        let mut paragraph = Paragraph::new(paragraph_style);
+        paragraph.runs = self.parse_inlines(title, &style);
+        self.document.push(Block::Paragraph(paragraph));
+    }
+
+    fn emit_frame_subtitle(&mut self, subtitle: &str) {
+        let style = TextStyle {
+            size: Twips::from_pt(12.0),
+            italic: true,
+            ..self.options.body.clone()
+        };
+        let mut paragraph_style = self.paragraph_style();
+        paragraph_style.space_after = Twips::from_pt(8.0);
+        let mut paragraph = Paragraph::new(paragraph_style);
+        paragraph.runs = self.parse_inlines(subtitle, &style);
+        self.document.push(Block::Paragraph(paragraph));
     }
 
     fn parse_list(&mut self, content: &str, ordered: bool) {
@@ -541,7 +1001,46 @@ impl<'a> Parser<'a> {
         self.document.push(Block::Paragraph(paragraph));
     }
 
-    fn emit_heading(&mut self, level: u8, title: &str) {
+    fn emit_equation_environment(&mut self, content: &str, environment: &str) {
+        let starred = environment.ends_with('*');
+        let base = environment.trim_end_matches('*');
+        let (clean, labels) = extract_labels(content);
+        let clean = clean.trim();
+        let mut last_number = None;
+        let source = if base == "equation" {
+            let suppressed = clean.contains("\\notag") || clean.contains("\\nonumber");
+            let explicit_tag = clean.contains("\\tag");
+            if !starred && !suppressed && !explicit_tag {
+                self.equation_count += 1;
+                let number = self.equation_count.to_string();
+                last_number = Some(number.clone());
+                format!("\\begin{{equation*}}{clean}\\tag{{{number}}}\\end{{equation*}}")
+            } else {
+                format!("\\begin{{equation*}}{clean}\\end{{equation*}}")
+            }
+        } else {
+            let mut rows = Vec::new();
+            for row in split_math_rows(clean) {
+                let row = row.trim();
+                let suppressed =
+                    row.contains("\\notag") || row.contains("\\nonumber") || row.contains("\\tag");
+                if !starred && !suppressed {
+                    self.equation_count += 1;
+                    let number = self.equation_count.to_string();
+                    last_number = Some(number.clone());
+                    rows.push(format!("{row}\\tag{{{number}}}"));
+                } else {
+                    rows.push(row.to_owned());
+                }
+            }
+            format!("\\begin{{{base}*}}{}\\end{{{base}*}}", rows.join("\\\\"))
+        };
+        self.last_label_target = last_number;
+        self.register_labels(&labels);
+        self.emit_display_math(&source);
+    }
+
+    fn emit_heading(&mut self, level: u8, title: &str, number: Option<&str>, in_outline: bool) {
         let size = match level {
             1 => 18.0,
             2 => 15.0,
@@ -554,12 +1053,17 @@ impl<'a> Parser<'a> {
             bold: true,
             ..self.options.body.clone()
         };
+        let display_title = match number {
+            Some(number) => format!("{number} {title}"),
+            None => title.to_owned(),
+        };
         let mut paragraph = Paragraph::new(self.paragraph_style());
-        paragraph.heading_level = Some(level);
-        paragraph.style.keep_with_next = true;
+        paragraph.heading_level = in_outline.then_some(level);
+        paragraph.style.keep_with_next = !self.is_beamer;
         paragraph.style.space_before = Twips::from_pt(if level == 1 { 12.0 } else { 8.0 });
         paragraph.style.space_after = Twips::from_pt(4.0);
-        paragraph.runs = self.parse_inlines(title, &style);
+        self.last_label_target = number.map(str::to_owned);
+        paragraph.runs = self.parse_inlines(&display_title, &style);
         if self.document.metadata.title.is_none() {
             self.document.metadata.title = Some(plain_text(&paragraph.runs));
         }
@@ -586,6 +1090,11 @@ impl<'a> Parser<'a> {
                 format!("Table {}: ", self.table_count)
             }
             None => String::new(),
+        };
+        self.last_label_target = match self.caption_kind {
+            Some(CaptionKind::Figure) => Some(self.figure_count.to_string()),
+            Some(CaptionKind::Table) => Some(self.table_count.to_string()),
+            None => None,
         };
         if !prefix.is_empty() {
             paragraph
@@ -761,6 +1270,7 @@ impl<'a> Parser<'a> {
                             );
                         }
                         "texttt" => {
+                            let family = self.options.code.family.clone();
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
@@ -768,11 +1278,12 @@ impl<'a> Parser<'a> {
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
-                                    s.family = self.options.code.family.clone();
+                                    s.family = family.clone();
                                 },
                             );
                         }
                         "textrm" => {
+                            let family = self.options.body.family.clone();
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
@@ -780,7 +1291,7 @@ impl<'a> Parser<'a> {
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
-                                    s.family = self.options.body.family.clone();
+                                    s.family = family.clone();
                                 },
                             );
                         }
@@ -882,11 +1393,48 @@ impl<'a> Parser<'a> {
                         "%" | "$" | "&" | "#" | "_" | "{" | "}" => {
                             buffer.push(command.chars().next().unwrap())
                         }
-                        "label" | "ref" | "cite" | "bibliography" | "bibliographystyle"
-                        | "vspace" | "hspace" | "pagebreak" | "begin" | "end" | "item"
-                        | "caption" => {
+                        "label" => {
+                            if let Some(label) = take_argument(chars, &mut index) {
+                                self.register_labels(&[label]);
+                            }
+                        }
+                        "ref" | "eqref" => {
+                            if let Some(label) = take_argument(chars, &mut index) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                let resolved = self.labels.get(&label).cloned();
+                                let text = match resolved {
+                                    Some(value) if command == "eqref" => format!("({value})"),
+                                    Some(value) => value,
+                                    None => {
+                                        self.unresolved_references = true;
+                                        self.warn(
+                                            DiagnosticCode::Unsupported,
+                                            format!("unresolved LaTeX reference: {label}"),
+                                        );
+                                        "??".to_owned()
+                                    }
+                                };
+                                runs.push(Inline::Text(TextRun::new(text, style.clone())));
+                            }
+                        }
+                        "pageref" => {
+                            if let Some(label) = take_argument(chars, &mut index) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                self.unresolved_references = true;
+                                self.warn(
+                                    DiagnosticCode::Unsupported,
+                                    format!("page references are not resolved: {label}"),
+                                );
+                                runs.push(Inline::Text(TextRun::new("??", style.clone())));
+                            }
+                        }
+                        "cite" | "bibliography" | "bibliographystyle" | "vspace" | "hspace"
+                        | "pagebreak" | "begin" | "end" | "item" | "caption" => {
                             let _ = take_argument(chars, &mut index);
-                            if matches!(command.as_str(), "label" | "ref" | "cite") {
+                            if matches!(
+                                command.as_str(),
+                                "cite" | "bibliography" | "bibliographystyle"
+                            ) {
                                 self.warn(
                                     DiagnosticCode::Unsupported,
                                     format!("LaTeX {command} is not resolved yet"),
@@ -1248,6 +1796,73 @@ fn parse_image_size(
     (size, warnings)
 }
 
+fn option_values(options: Option<&str>) -> Vec<String> {
+    options
+        .map(|options| {
+            split_image_options(options)
+                .into_iter()
+                .map(|option| option.trim().to_ascii_lowercase())
+                .filter(|option| !option.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn document_class_profile(class: &str) -> ClassProfile {
+    match class {
+        "article" | "scrartcl" | "extarticle" | "llncs" | "ieeetran" | "revtex4" | "exam"
+        | "amsart" | "amsproc" | "elsarticle" | "acmart" => ClassProfile::Article,
+        "report" | "scrreprt" | "extreport" => ClassProfile::Report,
+        "book" | "scrbook" | "extbook" | "memoir" => ClassProfile::Book,
+        "letter" | "brownletter" => ClassProfile::Letter,
+        "beamer" => ClassProfile::Beamer,
+        _ => ClassProfile::Unknown,
+    }
+}
+
+fn paper_dimensions(paper: &str) -> Option<(Twips, Twips)> {
+    match paper.trim().to_ascii_lowercase().as_str() {
+        "a4paper" => Some((Twips::from_mm(210.0), Twips::from_mm(297.0))),
+        "a5paper" => Some((Twips::from_mm(148.0), Twips::from_mm(210.0))),
+        "b5paper" => Some((Twips::from_mm(176.0), Twips::from_mm(250.0))),
+        "letterpaper" => Some((Twips::from_mm(215.9), Twips::from_mm(279.4))),
+        "legalpaper" => Some((Twips::from_mm(215.9), Twips::from_mm(355.6))),
+        "executivepaper" => Some((Twips::from_mm(184.15), Twips::from_mm(266.7))),
+        _ => None,
+    }
+}
+
+fn beamer_paper_size(options: &[String]) -> (Twips, Twips) {
+    let (width, height) = options
+        .iter()
+        .find_map(|option| match option.as_str() {
+            "aspectratio=169" => Some((160.0, 90.0)),
+            "aspectratio=1610" => Some((160.0, 100.0)),
+            "aspectratio=43" => Some((128.0, 96.0)),
+            _ => None,
+        })
+        .unwrap_or((128.0, 96.0));
+    (Twips::from_mm(height), Twips::from_mm(width))
+}
+
+fn tex_pt_to_twips(pt: f64) -> Twips {
+    Twips::from_mm(pt * 25.4 / 72.27)
+}
+
+fn class_text_width(page_width: Twips, font_size: f64, two_column: bool) -> Twips {
+    if two_column {
+        return (page_width - Twips::from_mm(50.8)).max(Twips::from_mm(50.0));
+    }
+    let width = if font_size <= 10.5 {
+        345.0
+    } else if font_size <= 11.5 {
+        360.0
+    } else {
+        390.0
+    };
+    tex_pt_to_twips(width)
+}
+
 fn split_image_options(options: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -1388,6 +2003,68 @@ fn strip_placement(content: &str) -> &str {
     rest[end + 1..].trim_start()
 }
 
+fn extract_first_group(text: &str) -> Option<(String, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = None;
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (index, character) in chars.iter().copied().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        match character {
+            '{' => {
+                if start.is_none() {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            '}' if start.is_some() => {
+                depth -= 1;
+                if depth == 0 {
+                    let start = start.expect("group start");
+                    let content = chars[start + 1..index].iter().collect();
+                    let rest = chars[index + 1..].iter().collect();
+                    return Some((content, rest));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_frame_header(content: &str) -> (Option<String>, String) {
+    let mut rest = content.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix('<')
+            && let Some(end) = after.find('>')
+        {
+            rest = after[end + 1..].trim_start();
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('[')
+            && let Some(end) = after.find(']')
+        {
+            rest = after[end + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    if rest.starts_with('{')
+        && let Some((title, after)) = extract_first_group(rest)
+        && (after.trim().is_empty() || after.starts_with(char::is_whitespace))
+    {
+        return (Some(title), after.trim_start().to_owned());
+    }
+    (None, rest.to_owned())
+}
+
 fn parse_environment_start(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("\\begin{")?;
     let end = rest.find('}')?;
@@ -1397,26 +2074,54 @@ fn parse_environment_start(line: &str) -> Option<(String, String)> {
     ))
 }
 
-fn parse_heading_line(line: &str) -> Option<(u8, String)> {
+fn parse_heading_line(line: &str, uses_chapters: bool) -> Option<ParsedHeading> {
     let (name, mut position) = leading_command(line)?;
     let level = match name.as_str() {
-        "chapter" | "section" => 1,
-        "subsection" => 2,
-        "subsubsection" => 3,
-        "paragraph" => 4,
-        "subparagraph" => 5,
+        "chapter" => 1,
+        "section" => 1 + u8::from(uses_chapters),
+        "subsection" => 2 + u8::from(uses_chapters),
+        "subsubsection" => 3 + u8::from(uses_chapters),
+        "paragraph" => 4 + u8::from(uses_chapters),
+        "subparagraph" => 5 + u8::from(uses_chapters),
         _ => return None,
     };
     let chars: Vec<char> = line.chars().collect();
-    if chars.get(position) == Some(&'*') {
+    let starred = chars.get(position) == Some(&'*');
+    if starred {
         position += 1;
     }
     let _ = take_optional(&chars, &mut position);
     let title = take_argument(&chars, &mut position)?;
-    if chars[position..].iter().any(|ch| !ch.is_whitespace()) {
-        return None;
+    let trailing: String = chars[position..].iter().collect();
+    let labels = parse_label_arguments(&trailing)?;
+    Some(ParsedHeading {
+        level,
+        title,
+        starred,
+        labels,
+    })
+}
+
+fn parse_label_arguments(text: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut position = 0usize;
+    let mut labels = Vec::new();
+    while position < chars.len() {
+        skip_whitespace(&chars, &mut position);
+        if position >= chars.len() {
+            break;
+        }
+        if chars[position] != '\\' {
+            return None;
+        }
+        position += 1;
+        let command = parse_command_name(&chars, &mut position);
+        if command != "label" {
+            return None;
+        }
+        labels.push(take_argument(&chars, &mut position)?);
     }
-    Some((level, title))
+    Some(labels)
 }
 
 fn leading_command(line: &str) -> Option<(String, usize)> {
@@ -1458,6 +2163,78 @@ fn split_items(content: &str) -> Vec<String> {
         items.push(current);
     }
     items
+}
+
+fn extract_labels(text: &str) -> (String, Vec<String>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut content = String::new();
+    let mut labels = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            let mut position = index + 1;
+            let command = parse_command_name(&chars, &mut position);
+            if command == "label"
+                && let Some(label) = take_group(&chars, &mut position)
+            {
+                labels.push(label);
+                index = position;
+                continue;
+            }
+        }
+        content.push(chars[index]);
+        index += 1;
+    }
+    (content, labels)
+}
+
+fn split_math_rows(content: &str) -> Vec<String> {
+    let chars: Vec<char> = content.chars().collect();
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0usize;
+    let mut environment_depth = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        match character {
+            '{' => {
+                brace_depth += 1;
+                current.push(character);
+                index += 1;
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                current.push(character);
+                index += 1;
+            }
+            '\\' if chars.get(index + 1) == Some(&'\\')
+                && brace_depth == 0
+                && environment_depth == 0 =>
+            {
+                rows.push(std::mem::take(&mut current));
+                index += 2;
+            }
+            '\\' => {
+                let mut position = index + 1;
+                let command = parse_command_name(&chars, &mut position);
+                if command == "begin" {
+                    environment_depth += 1;
+                } else if command == "end" {
+                    environment_depth = environment_depth.saturating_sub(1);
+                }
+                current.push('\\');
+                current.push_str(&command);
+                index = position;
+            }
+            _ => {
+                current.push(character);
+                index += 1;
+            }
+        }
+    }
+    rows.push(current);
+    rows
 }
 
 fn split_table_rows(content: &str) -> Vec<String> {

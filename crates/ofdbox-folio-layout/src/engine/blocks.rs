@@ -91,6 +91,9 @@ impl<'a> Engine<'a> {
     /// the header plus first row for a table, the whole block otherwise.
     pub(crate) fn block_leading_height(&mut self, block: &Block, width: f64) -> f64 {
         match block {
+            // Measuring a break must not execute it: finishing the current page
+            // while probing a keep-with-next chain would emit an extra page.
+            Block::PageBreak => 0.0,
             Block::Paragraph(paragraph) => {
                 let laid = self.lay_out_paragraph(paragraph, self.total_pages);
                 let Some(line) = laid.lines.first() else {

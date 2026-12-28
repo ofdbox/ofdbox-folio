@@ -135,9 +135,10 @@ C & D \\
     assert!(all_text.contains("First item"), "{all_text}");
     assert!(all_text.contains("Second item with emphasis"), "{all_text}");
     assert!(
-        all_text.contains("$\\mathbf{x} + \\mathbb{R}^n$"),
+        all_text.contains("\\mathbf{x} + \\mathbb{R}^n"),
         "{all_text}"
     );
+    assert!(all_text.contains("\\tag{1}"), "{all_text}");
     assert!(all_text.contains("A footnote here[1]"), "{all_text}");
     assert!(all_text.contains("link"), "{all_text}");
     assert_eq!(document.notes.len(), 1);
@@ -427,6 +428,191 @@ fn warns_for_unsupported_image_options_and_missing_images() {
         "{messages:?}"
     );
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn applies_document_class_geometry_and_font_size() {
+    let landscape = read_latex(
+        r#"\documentclass[11pt,landscape]{article}\begin{document}x\end{document}"#,
+        &LatexOptions::default(),
+    );
+    let setup = landscape.sections[0].setup;
+    assert_eq!(setup.width, Twips::from_mm(297.0));
+    assert_eq!(setup.height, Twips::from_mm(210.0));
+    assert_eq!(setup.margins.top, Twips::from_mm(44.0));
+    assert_eq!(
+        landscape.styles.default_character.size,
+        Twips::from_pt(11.0)
+    );
+
+    let geometry = read_latex(
+        r#"\documentclass{article}
+\usepackage[margin=2cm]{geometry}
+\begin{document}x\end{document}"#,
+        &LatexOptions::default(),
+    );
+    let setup = geometry.sections[0].setup;
+    assert_eq!(
+        setup.margins,
+        ofdbox_folio_ir::Margins::uniform(Twips::from_mm(20.0))
+    );
+    assert_eq!(geometry.styles.default_character.size, Twips::from_pt(10.0));
+
+    let columns = read_latex(
+        r#"\documentclass[twocolumn]{article}\begin{document}x\end{document}"#,
+        &LatexOptions::default(),
+    );
+    let setup = columns.sections[0].setup;
+    assert_eq!(setup.columns, 2);
+    assert_eq!(setup.margins.left.to_mm().round() as i64, 25);
+
+    let beamer = read_latex(
+        r#"\documentclass{beamer}\begin{document}\begin{frame}x\end{frame}\end{document}"#,
+        &LatexOptions::default(),
+    );
+    let setup = beamer.sections[0].setup;
+    assert_eq!(setup.width, Twips::from_mm(128.0));
+    assert_eq!(setup.height, Twips::from_mm(96.0));
+    assert_eq!(
+        setup.margins,
+        ofdbox_folio_ir::Margins::uniform(Twips::from_mm(10.0))
+    );
+
+    let wide = read_latex(
+        r#"\documentclass[aspectratio=169]{beamer}\begin{document}\begin{frame}x\end{frame}\end{document}"#,
+        &LatexOptions::default(),
+    );
+    let setup = wide.sections[0].setup;
+    assert_eq!(setup.width, Twips::from_mm(160.0));
+    assert_eq!(setup.height, Twips::from_mm(90.0));
+}
+
+#[test]
+fn beamer_frames_become_page_breaks_and_titles() {
+    let document = read_latex(
+        r#"\documentclass{beamer}
+\title{Deck}
+\begin{document}
+\begin{frame}
+\titlepage
+\end{frame}
+\begin{frame}{First}
+Alpha
+\end{frame}
+\section{Second}
+\frame{
+\frametitle{Inner title}
+Beta
+}
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    let blocks = &document.sections[0].blocks;
+    let breaks = blocks
+        .iter()
+        .filter(|block| matches!(block, Block::PageBreak))
+        .count();
+    assert_eq!(breaks, 2);
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert!(all_text.iter().any(|value| value == "Deck"), "{all_text:?}");
+    assert!(
+        all_text.iter().any(|value| value == "First"),
+        "{all_text:?}"
+    );
+    assert!(
+        all_text.iter().any(|value| value == "Alpha"),
+        "{all_text:?}"
+    );
+    assert!(
+        all_text.iter().any(|value| value == "1 Second"),
+        "{all_text:?}"
+    );
+    assert!(
+        all_text.iter().any(|value| value == "Inner title"),
+        "{all_text:?}"
+    );
+    assert!(all_text.iter().any(|value| value == "Beta"), "{all_text:?}");
+}
+
+#[test]
+fn numbers_book_chapters_sections_and_subsections() {
+    let document = read_latex(
+        r#"\documentclass{book}
+\begin{document}
+\chapter{One}\label{chap:one}
+\section{Two}
+\subsection{Three}
+Chapter is \ref{chap:one}.
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("1 One"), "{all_text}");
+    assert!(all_text.contains("1.1 Two"), "{all_text}");
+    assert!(all_text.contains("1.1.1 Three"), "{all_text}");
+    assert!(all_text.contains("Chapter is 1."), "{all_text}");
+    let levels = paragraphs(&document)
+        .iter()
+        .filter_map(|paragraph| paragraph.heading_level)
+        .collect::<Vec<_>>();
+    assert_eq!(levels, vec![1, 2, 3]);
+}
+
+#[test]
+fn numbers_sections_equations_and_resolves_forward_references() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\section{Intro}\label{sec:intro}
+See \ref{sec:intro} and \eqref{eq:one}.
+\begin{equation}\label{eq:one}
+x^2 + y^2 = 1
+\end{equation}
+\begin{align}\label{eq:align}
+a &= b \\
+c &= d
+\end{align}
+Back \ref{eq:one} and \ref{eq:align}.
+\begin{figure}[h]
+\caption{A figure}\label{fig:one}
+\end{figure}
+Figure is \ref{fig:one}.
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("1 Intro"), "{all_text}");
+    assert!(all_text.contains("See 1 and (1)."), "{all_text}");
+    assert!(all_text.contains("Back 1 and 3."), "{all_text}");
+    assert!(all_text.contains("Figure is 1."), "{all_text}");
+    let math = paragraphs(&document)
+        .iter()
+        .flat_map(|paragraph| paragraph.runs.iter())
+        .filter_map(|inline| match inline {
+            Inline::Math(math) => Some(math.source.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        math.iter().any(|source| source.contains("\\tag{1}")),
+        "{math:?}"
+    );
+    assert!(
+        math.iter()
+            .any(|source| source.contains("\\tag{2}") && source.contains("\\tag{3}")),
+        "{math:?}"
+    );
 }
 
 #[test]
