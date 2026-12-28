@@ -52,7 +52,10 @@ use std::path::Path;
 use ofdbox_folio_ir::ComposedDocument;
 
 pub use presentation::{emu_to_mm, mm_to_emu};
-pub use writer::{PptxWriteOptions, write_fixed, write_fixed_path, write_fixed_with_report};
+pub use writer::{
+    PptxUnsupportedGroupPolicy, PptxWriteOptions, write_fixed, write_fixed_path,
+    write_fixed_with_report,
+};
 
 /// PPTX read options.
 #[derive(Clone, Debug)]
@@ -91,6 +94,9 @@ pub enum PptxError {
     /// File I/O failed.
     #[error("PPTX I/O failed: {0}")]
     Io(String),
+    /// Image encoding or rasterization failed.
+    #[error("PPTX image failed: {0}")]
+    Image(String),
 }
 
 /// Whether the bytes look like a PPTX (a ZIP containing `ppt/presentation.xml`).

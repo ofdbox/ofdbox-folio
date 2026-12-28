@@ -8,6 +8,12 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PPTX rasterization fallback**: `PptxWriteOptions::unsupported_group_policy`
+  now accepts `Rasterize { dpi }`. Pages containing clips, masks, blend modes,
+  isolation, knockout, tiling/native fills, group shadows or image masks are
+  rendered through the CPU renderer and embedded as one full-page PNG; pages
+  with annotations stay on the approximation path. `PptxUnsupportedGroupPolicy`
+  is exported from the crate.
 - **PPTX image colour effects**: image `a:blip` effects now round-trip
   (`duotone`, `lum`, `grayscl`, `biLevel`). The writer emits them in order with
   the same threshold/brightness/contrast scaling the reader interprets, and

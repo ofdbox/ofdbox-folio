@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Block, ComposedItem, Element, FixedDocument, FontAsset, GlyphRun, GradientExtend, GradientStop,
-    Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, Inline, LinearGradient, LinkArea,
-    LinkTarget, Matrix, Page, PageInfo, Paint, Path, PathElement, Point, Rect, Scene, Size,
-    StrokePaint, StrokeStyle, TextElement,
+    BlendMode, Block, ComposedItem, Element, FixedDocument, FontAsset, GlyphRun, GradientExtend,
+    GradientStop, Group, ImageAsset, ImageEffect, ImageElement, ImageFormat, Inline,
+    LinearGradient, LinkArea, LinkTarget, Matrix, Page, PageInfo, Paint, Path, PathElement, Point,
+    Rect, Scene, Size, StrokePaint, StrokeStyle, TextElement,
 };
 use ofdbox_folio_pptx::{
-    PptxReadOptions, PptxWriteOptions, read, write_fixed, write_fixed_with_report,
+    PptxReadOptions, PptxUnsupportedGroupPolicy, PptxWriteOptions, read, write_fixed,
+    write_fixed_with_report,
 };
 
 fn rectangle(fill: Paint) -> Element {
@@ -344,6 +345,38 @@ fn writes_image_color_effects() {
         "slide: {slide}"
     );
     read(&bytes, &PptxReadOptions::default()).expect("read back");
+}
+
+#[test]
+fn rasterizes_unsupported_group_effects_when_requested() {
+    let mut document = document();
+    document.pages[0].content.root.blend = BlendMode::Multiply;
+    let options = PptxWriteOptions {
+        unsupported_group_policy: PptxUnsupportedGroupPolicy::Rasterize { dpi: 96.0 },
+        ..PptxWriteOptions::default()
+    };
+    let (bytes, report) = write_fixed_with_report(&document, &options).expect("write");
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("group blend")),
+        "rasterized page should not report the blend approximation: {:?}",
+        report.diagnostics
+    );
+    let opened = read(&bytes, &PptxReadOptions::default()).expect("read");
+    assert_eq!(
+        opened.pages[0].items.len(),
+        1,
+        "rasterized slide should contain only the page image"
+    );
+    assert!(matches!(opened.pages[0].items[0], ComposedItem::Image(_)));
+
+    let invalid = PptxWriteOptions {
+        unsupported_group_policy: PptxUnsupportedGroupPolicy::Rasterize { dpi: 0.0 },
+        ..PptxWriteOptions::default()
+    };
+    assert!(write_fixed(&document, &invalid).is_err());
 }
 
 #[test]

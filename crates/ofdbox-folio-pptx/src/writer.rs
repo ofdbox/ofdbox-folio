@@ -6,6 +6,8 @@
 //! strokes and image alpha are preserved; group clips, masks, blend modes,
 //! shadows, image masks and annotation appearances are approximated or omitted
 //! and reported as downgrade diagnostics, while anchor links are skipped.
+//! Pages containing unsupported group/image state can instead be rasterized
+//! through [`PptxUnsupportedGroupPolicy::Rasterize`].
 //!
 //! The output uses fixed ZIP timestamps when [`PptxWriteOptions::deterministic`]
 //! is set, so identical input produces identical bytes.
@@ -17,11 +19,12 @@ use std::sync::Arc;
 
 use kurbo::Vec2;
 use ofdbox_folio_ir::{
-    BlendMode, Diagnostic, DiagnosticCode, Element, FillRule, FixedDocument, GradientStop, Group,
-    ImageAsset, ImageEffect, ImageFormat, LineCap, LineJoin, LinearGradient, LinkTarget, Matrix,
-    Paint, PathSegment, Point, RadialGradient, Rect, Report, Rgba, Size, StrokePaint,
+    AssetId, BlendMode, Diagnostic, DiagnosticCode, Element, FillRule, FixedDocument, GradientStop,
+    Group, ImageAsset, ImageEffect, ImageFormat, LineCap, LineJoin, LinearGradient, LinkTarget,
+    Matrix, Paint, PathSegment, Point, RadialGradient, Rect, Report, Rgba, Size, StrokePaint,
     detect_image_format,
 };
+use ofdbox_folio_render::{CpuRenderer, RasterTarget};
 
 use crate::{PptxError, mm_to_emu};
 
@@ -66,6 +69,23 @@ pub struct PptxWriteOptions {
     pub creator: String,
     /// Use a fixed ZIP timestamp so identical input produces identical bytes.
     pub deterministic: bool,
+    /// How pages containing group effects PowerPoint cannot represent are written.
+    pub unsupported_group_policy: PptxUnsupportedGroupPolicy,
+}
+
+/// Handling of group or image effects PPTX cannot represent directly.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PptxUnsupportedGroupPolicy {
+    /// Flatten, approximate or omit unsupported state and report diagnostics.
+    #[default]
+    Approximate,
+    /// Rasterize an affected page through the CPU renderer at the given DPI and
+    /// write it as one image. Pages containing annotations stay on the
+    /// approximation path so their metadata is not baked into pixels.
+    Rasterize {
+        /// Rendering resolution in pixels per inch.
+        dpi: f64,
+    },
 }
 
 impl Default for PptxWriteOptions {
@@ -73,6 +93,7 @@ impl Default for PptxWriteOptions {
         Self {
             creator: "OFDBox Folio".to_owned(),
             deterministic: true,
+            unsupported_group_policy: PptxUnsupportedGroupPolicy::default(),
         }
     }
 }
@@ -94,6 +115,19 @@ pub fn write_fixed_with_report(
     document: &FixedDocument,
     options: &PptxWriteOptions,
 ) -> Result<(Vec<u8>, Report), PptxError> {
+    let rasterized;
+    let document = match options.unsupported_group_policy {
+        PptxUnsupportedGroupPolicy::Rasterize { dpi } => {
+            if !(dpi.is_finite() && dpi > 0.0) {
+                return Err(PptxError::Structure(
+                    "rasterization DPI must be positive and finite".to_owned(),
+                ));
+            }
+            rasterized = rasterize_unsupported_pages(document, dpi)?;
+            &rasterized
+        }
+        PptxUnsupportedGroupPolicy::Approximate => document,
+    };
     Writer::new(document, options).run()
 }
 
@@ -1468,6 +1502,113 @@ fn color_xml(color: &Rgba, factor: f32) -> String {
     }
     xml.push_str("</a:srgbClr>");
     xml
+}
+
+fn rasterize_unsupported_pages(
+    document: &FixedDocument,
+    dpi: f64,
+) -> Result<FixedDocument, PptxError> {
+    let mut document = document.clone();
+    for (index, page) in document.pages.iter_mut().enumerate() {
+        let composed = page.composed_scene();
+        if !group_has_unsupported_effects(&composed.root) || group_has_annotations(&composed.root) {
+            continue;
+        }
+        let mut target = RasterTarget::from_size(composed.size, dpi)
+            .map_err(|error| PptxError::Image(format!("rasterization failed: {error}")))?;
+        let mut renderer = CpuRenderer::with_defaults();
+        renderer
+            .render_scene(&composed, &mut target)
+            .map_err(|error| PptxError::Image(format!("rasterization failed: {error}")))?;
+        let width = u32::from(target.width());
+        let height = u32::from(target.height());
+        let png = encode_png(width, height, target.data())
+            .ok_or_else(|| PptxError::Image("rasterization PNG encoding failed".to_owned()))?;
+        let image = Arc::new(
+            ImageAsset::new(ImageFormat::Png, Arc::from(png), width, height)
+                .with_id(AssetId::new((1u64 << 62) | index as u64)),
+        );
+        page.content = ofdbox_folio_ir::Scene {
+            size: composed.size,
+            root: Group {
+                children: vec![Element::Image(ofdbox_folio_ir::ImageElement {
+                    image,
+                    rect: Rect::new(0.0, 0.0, composed.size.width, composed.size.height),
+                    transform: Matrix::IDENTITY,
+                    alpha: 1.0,
+                })],
+                ..Group::default()
+            },
+            diagnostics: Vec::new(),
+        };
+        page.templates.clear();
+        page.text = Default::default();
+    }
+    Ok(document)
+}
+
+fn group_has_unsupported_effects(group: &Group) -> bool {
+    group.clip.is_some()
+        || group.mask.is_some()
+        || group.blend != BlendMode::Normal
+        || group.isolated
+        || group.knockout
+        || group.tiling.is_some()
+        || group.native_fill.is_some()
+        || group.shadow.is_some()
+        || group.children.iter().any(element_has_unsupported_effects)
+}
+
+fn element_has_unsupported_effects(element: &Element) -> bool {
+    match element {
+        Element::Group(group) => group_has_unsupported_effects(group),
+        Element::Image(image) => image.image.mask.is_some(),
+        Element::OptionalContent(optional) => optional
+            .children
+            .iter()
+            .any(element_has_unsupported_effects),
+        _ => false,
+    }
+}
+
+fn group_has_annotations(group: &Group) -> bool {
+    group.children.iter().any(element_has_annotations)
+}
+
+fn element_has_annotations(element: &Element) -> bool {
+    match element {
+        Element::Annotation(_) => true,
+        Element::Group(group) => group_has_annotations(group),
+        Element::OptionalContent(optional) => optional.children.iter().any(element_has_annotations),
+        _ => false,
+    }
+}
+
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255);
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(if opaque {
+            png::ColorType::Rgb
+        } else {
+            png::ColorType::Rgba
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        if opaque {
+            let rgb = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect::<Vec<u8>>();
+            writer.write_image_data(&rgb).ok()?;
+        } else {
+            writer.write_image_data(rgba).ok()?;
+        }
+    }
+    Some(png)
 }
 
 fn image_effects_xml(effects: &[ImageEffect]) -> String {
