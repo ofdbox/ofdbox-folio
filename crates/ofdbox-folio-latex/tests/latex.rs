@@ -1,6 +1,8 @@
 //! End-to-end tests for the restricted LaTeX reader.
 
-use ofdbox_folio_ir::{Align, Block, Inline, MathRun, Paragraph, Table, Twips};
+use ofdbox_folio_ir::{
+    Align, Block, ColumnWidth, Inline, MathRun, Paragraph, Table, TableWidth, Twips, VMerge,
+};
 use ofdbox_folio_latex::{LatexOptions, read_latex};
 
 const TINY_PNG: &[u8] = &[
@@ -561,6 +563,98 @@ fn renders_pdf_images_and_honors_page_option() {
             .any(|diagnostic| diagnostic.message.contains("PDF image"))
     );
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn parses_table_alignment_rules_spans_and_multirow() {
+    let source = r#"\documentclass{article}
+\begin{document}
+\begin{tabular}{@{}l r p{2.5cm}@{}}
+\toprule
+\multicolumn{2}{c}{Header} & Notes \\
+\midrule
+\multirow{2}{*}{A} & 1 & First \\
+ & 2 & Second \\
+\bottomrule
+\end{tabular}
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let table = tables(&document).into_iter().next().expect("table");
+    assert_eq!(table.columns.len(), 3);
+    assert_eq!(
+        table.columns[2].width,
+        ColumnWidth::Twips(Twips::from_mm(25.0))
+    );
+    assert_eq!(table.header_rows, 1);
+    assert_eq!(table.rows.len(), 3);
+    assert!(table.rows[0].is_header);
+    assert!(
+        table.rows[0]
+            .cells
+            .iter()
+            .all(|cell| cell.borders.top.is_some())
+    );
+    assert!(
+        table.rows[1]
+            .cells
+            .iter()
+            .all(|cell| cell.borders.top.is_some())
+    );
+    assert!(
+        table.rows[2]
+            .cells
+            .iter()
+            .all(|cell| cell.borders.bottom.is_some())
+    );
+    assert_eq!(table.rows[0].cells[0].span, 2);
+    let header = table.rows[0].cells[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        })
+        .expect("header paragraph");
+    assert_eq!(header.style.align, Align::Center);
+    let right = table.rows[1].cells[1]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        })
+        .expect("right paragraph");
+    assert_eq!(right.style.align, Align::Right);
+    assert_eq!(table.rows[1].cells[0].v_merge, VMerge::Restart);
+    assert_eq!(table.rows[2].cells[0].v_merge, VMerge::Continue);
+    assert!(table.rows[2].cells[0].blocks.is_empty());
+}
+
+#[test]
+fn parses_tabularx_and_longtable_environments() {
+    let source = r#"\documentclass{article}
+\begin{document}
+\begin{tabularx}{\textwidth}{lX}
+A & B \\
+\end{tabularx}
+\begin{longtable}{lc}
+\toprule
+H1 & H2 \\
+\midrule
+C1 & C2 \\
+\bottomrule
+\end{longtable}
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let tables = tables(&document);
+    assert_eq!(tables.len(), 2);
+    assert!(matches!(tables[0].width, TableWidth::Twips(_)));
+    assert_eq!(tables[0].columns.len(), 2);
+    assert_eq!(tables[1].columns.len(), 2);
+    assert_eq!(tables[1].header_rows, 1);
+    assert_eq!(tables[1].rows.len(), 2);
 }
 
 #[test]

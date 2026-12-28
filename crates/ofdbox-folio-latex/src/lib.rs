@@ -4,7 +4,8 @@
 //! subset of article-like LaTeX and maps it to Flow IR:
 //!
 //! - sections and headings, paragraphs, emphasis, inline and display math;
-//! - itemize/enumerate lists, quotes, verbatim blocks and basic `tabular`;
+//! - itemize/enumerate lists, quotes, verbatim blocks and tables with column
+//!   widths, rules, `\multicolumn`/`\multirow`, `tabularx` and `longtable`;
 //! - local raster and PDF `\includegraphics` with `width`/`height`/`scale`,
 //!   `keepaspectratio`, `\graphicspath`, `angle`/`trim`/`viewport`, PDF page
 //!   selection, `\caption` (numbered inside `figure`/`table`),
@@ -28,10 +29,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Align, Block, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, FlowDocument, ImageAsset,
-    ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata,
-    Note, NoteKind, NoteRef, ParaStyle, Paragraph, Rgba, Row, Severity, Table, TableWidth, TextRun,
-    TextStyle, TocBlock, Twips, detect_image_format, image_dimensions,
+    Align, Block, Border, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, FlowDocument,
+    ImageAsset, ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun,
+    Metadata, Note, NoteKind, NoteRef, ParaStyle, Paragraph, Rgba, Row, Severity, Table,
+    TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge, VerticalAlign, detect_image_format,
+    image_dimensions,
 };
 
 /// Error returned when a LaTeX file cannot be read.
@@ -752,7 +754,9 @@ impl Parser {
             }
             "frame" if self.is_beamer => self.start_frame(content),
             "abstract" | "document" => self.parse_fragment(content),
-            "tabular" => self.parse_tabular(content),
+            "tabular" | "tabular*" | "tabularx" | "longtable" => {
+                self.parse_tabular(content, environment);
+            }
             other => {
                 self.warn(
                     DiagnosticCode::Unsupported,
@@ -914,59 +918,159 @@ impl Parser {
         self.list_depth = depth;
     }
 
-    fn parse_tabular(&mut self, content: &str) {
+    fn parse_tabular(&mut self, content: &str, environment: &str) {
         let chars: Vec<char> = content.trim_start().chars().collect();
         let mut position = 0usize;
         if chars.first() == Some(&'[') {
             let _ = take_optional(&chars, &mut position);
         }
+        let style = self.options.body.clone();
+        let context = self.image_context(&style);
+        let mut table_width = TableWidth::Percent(100.0);
+        if matches!(environment, "tabular*" | "tabularx")
+            && let Some(width) = take_argument(&chars, &mut position)
+            && let Some(width) = parse_length(width.trim(), &context)
+        {
+            table_width = TableWidth::Twips(width);
+        }
         let Some(spec) = take_argument(&chars, &mut position) else {
             self.warn(DiagnosticCode::Other, "tabular has no column specification");
             return;
         };
-        let columns = count_table_columns(&spec).max(1);
+        let (mut column_specs, vertical_rules) = parse_table_columns(&spec, &context);
+        if column_specs.is_empty() {
+            column_specs.push(TableColumnSpec {
+                width: ColumnWidth::Weight(1),
+                align: Align::Left,
+                vertical: VerticalAlign::Top,
+            });
+        }
+        let columns = column_specs.len();
         let body = chars[position..].iter().collect::<String>();
-        let rows = split_table_rows(&body);
+        let table_data = parse_table_data(&body);
         let mut table = Table::new(
-            (0..columns)
-                .map(|_| Column {
-                    width: ColumnWidth::Weight(1),
-                })
+            column_specs
+                .iter()
+                .map(|spec| Column { width: spec.width })
                 .collect(),
         );
-        table.width = TableWidth::Percent(100.0);
+        table.width = table_width;
         table.alignment = Align::Center;
         table.cell_padding = Margins::uniform(Twips::from_mm(1.5));
-        for row in rows {
-            let cells = split_table_cells(&row)
+        table.header_rows = table_data.header_rows;
+        if vertical_rules {
+            table.borders.vertical = Some(Border::default());
+        }
+
+        let mut active_multirow = vec![0usize; columns];
+        let total_rows = table_data.rows.len();
+        for (row_index, raw_row) in table_data.rows.iter().enumerate() {
+            let raw_cells = split_table_cells(raw_row)
                 .into_iter()
-                .map(|cell| {
-                    cell.replace("\\hline", "")
-                        .replace("\\toprule", "")
-                        .replace("\\midrule", "")
-                        .replace("\\bottomrule", "")
-                })
+                .map(|cell| parse_raw_table_cell(&cell))
                 .collect::<Vec<_>>();
-            if cells.iter().all(|cell| cell.trim().is_empty()) {
-                continue;
+            let mut cells = Vec::new();
+            let mut column = 0usize;
+            for raw in raw_cells {
+                if column >= columns {
+                    break;
+                }
+                if raw.multirow > 0 {
+                    let spec = &column_specs[column];
+                    cells.push(self.make_table_cell(
+                        &raw.text,
+                        raw.align.unwrap_or(spec.align),
+                        spec.vertical,
+                        1,
+                        VMerge::Restart,
+                    ));
+                    active_multirow[column] = active_multirow[column].max(raw.multirow - 1);
+                    column += 1;
+                } else if active_multirow[column] > 0 {
+                    let span = raw.span.min(columns - column).max(1);
+                    let mut cell = Cell::new(Vec::new())
+                        .with_span(span as u32)
+                        .with_v_merge(VMerge::Continue);
+                    cell.vertical_align = column_specs[column].vertical;
+                    cells.push(cell);
+                    for active in &mut active_multirow[column..column + span] {
+                        *active = active.saturating_sub(1);
+                    }
+                    column += span;
+                } else {
+                    let span = raw.span.min(columns - column).max(1);
+                    let spec = &column_specs[column];
+                    cells.push(self.make_table_cell(
+                        &raw.text,
+                        raw.align.unwrap_or(spec.align),
+                        spec.vertical,
+                        span,
+                        VMerge::None,
+                    ));
+                    column += span;
+                }
             }
-            let mut cells_ir = Vec::new();
-            for column in 0..columns {
-                let text = cells.get(column).map(String::as_str).unwrap_or("");
-                let mut style = self.paragraph_style();
-                style.line_spacing = LineSpacing::Single;
-                style.space_after = Twips::ZERO;
-                let mut paragraph = Paragraph::new(style);
-                paragraph
-                    .runs
-                    .extend(self.parse_inlines(text.trim(), &self.options.body.clone()));
-                cells_ir.push(Cell::new(vec![Block::Paragraph(paragraph)]));
+            while column < columns {
+                let spec = &column_specs[column];
+                if active_multirow[column] > 0 {
+                    let mut cell = Cell::new(Vec::new()).with_v_merge(VMerge::Continue);
+                    cell.vertical_align = spec.vertical;
+                    cells.push(cell);
+                    active_multirow[column] -= 1;
+                } else {
+                    cells.push(self.make_table_cell(
+                        "",
+                        spec.align,
+                        spec.vertical,
+                        1,
+                        VMerge::None,
+                    ));
+                }
+                column += 1;
             }
-            table.rows.push(Row::new(cells_ir));
+            let mut row = Row::new(cells);
+            row.is_header = row_index < table_data.header_rows as usize;
+            let top_border = (row_index == 0 && table_data.has_top)
+                || table_data.horizontal_rule_rows.contains(&row_index);
+            let bottom_border = row_index + 1 == total_rows && table_data.has_bottom;
+            if top_border || bottom_border {
+                for cell in &mut row.cells {
+                    if top_border {
+                        cell.borders.top = Some(Border::default());
+                    }
+                    if bottom_border {
+                        cell.borders.bottom = Some(Border::default());
+                    }
+                }
+            }
+            table.rows.push(row);
         }
         if !table.rows.is_empty() {
             self.document.push(Block::Table(table));
         }
+    }
+
+    fn make_table_cell(
+        &mut self,
+        text: &str,
+        align: Align,
+        vertical: VerticalAlign,
+        span: usize,
+        v_merge: VMerge,
+    ) -> Cell {
+        let mut style = self.paragraph_style();
+        style.align = align;
+        style.line_spacing = LineSpacing::Single;
+        style.space_after = Twips::ZERO;
+        let mut paragraph = Paragraph::new(style);
+        paragraph
+            .runs
+            .extend(self.parse_inlines(text.trim(), &self.options.body.clone()));
+        let mut cell = Cell::new(vec![Block::Paragraph(paragraph)])
+            .with_span(span as u32)
+            .with_v_merge(v_merge);
+        cell.vertical_align = vertical;
+        cell
     }
 
     fn emit_verbatim(&mut self, content: &str) {
@@ -2639,6 +2743,12 @@ fn split_table_rows(content: &str) -> Vec<String> {
             '\\' if depth == 0 && chars.get(index + 1) == Some(&'\\') => {
                 rows.push(std::mem::take(&mut current));
                 index += 2;
+                if chars.get(index) == Some(&'*') {
+                    index += 1;
+                }
+                if chars.get(index) == Some(&'[') {
+                    let _ = take_optional(&chars, &mut index);
+                }
             }
             '\\' => {
                 let mut position = index + 1;
@@ -2698,35 +2808,344 @@ fn split_table_cells(row: &str) -> Vec<String> {
     cells
 }
 
-fn count_table_columns(spec: &str) -> usize {
+#[derive(Clone, Copy, Debug)]
+struct TableColumnSpec {
+    width: ColumnWidth,
+    align: Align,
+    vertical: VerticalAlign,
+}
+
+struct TableRawCell {
+    text: String,
+    span: usize,
+    multirow: usize,
+    align: Option<Align>,
+}
+
+struct TableData {
+    rows: Vec<String>,
+    header_rows: u32,
+    has_top: bool,
+    has_bottom: bool,
+    horizontal_rule_rows: Vec<usize>,
+}
+
+fn parse_table_columns(spec: &str, context: &ImageContext) -> (Vec<TableColumnSpec>, bool) {
     let chars: Vec<char> = spec.chars().collect();
-    let mut count = 0usize;
-    let mut index = 0usize;
-    while index < chars.len() {
-        match chars[index] {
+    let mut position = 0usize;
+    let mut columns = Vec::new();
+    let mut vertical_rules = false;
+    parse_table_columns_chars(
+        &chars,
+        &mut position,
+        context,
+        &mut columns,
+        &mut vertical_rules,
+    );
+    (columns, vertical_rules)
+}
+
+fn parse_table_columns_chars(
+    chars: &[char],
+    position: &mut usize,
+    context: &ImageContext,
+    columns: &mut Vec<TableColumnSpec>,
+    vertical_rules: &mut bool,
+) {
+    while *position < chars.len() {
+        let width = ColumnWidth::Weight(1);
+        match chars[*position] {
             'l' | 'c' | 'r' | 'X' => {
-                count += 1;
-                index += 1;
+                let align = match chars[*position] {
+                    'c' => Align::Center,
+                    'r' => Align::Right,
+                    _ => Align::Left,
+                };
+                columns.push(TableColumnSpec {
+                    width,
+                    align,
+                    vertical: VerticalAlign::Top,
+                });
+                *position += 1;
             }
             'p' | 'm' | 'b' => {
-                count += 1;
-                index += 1;
-                skip_whitespace(&chars, &mut index);
-                if chars.get(index) == Some(&'{') {
-                    let _ = take_group(&chars, &mut index);
+                let vertical = match chars[*position] {
+                    'm' => VerticalAlign::Center,
+                    'b' => VerticalAlign::Bottom,
+                    _ => VerticalAlign::Top,
+                };
+                *position += 1;
+                skip_whitespace(chars, position);
+                let width = if chars.get(*position) == Some(&'{') {
+                    take_group(chars, position)
+                        .and_then(|value| parse_length(value.trim(), context))
+                        .map(ColumnWidth::Twips)
+                        .unwrap_or(width)
+                } else {
+                    width
+                };
+                columns.push(TableColumnSpec {
+                    width,
+                    align: Align::Left,
+                    vertical,
+                });
+            }
+            '|' => {
+                *vertical_rules = true;
+                *position += 1;
+            }
+            '@' | '!' | '>' | '<' => {
+                *position += 1;
+                skip_whitespace(chars, position);
+                if chars.get(*position) == Some(&'{') {
+                    let _ = take_group(chars, position);
                 }
             }
-            '@' | '!' => {
-                index += 1;
-                skip_whitespace(&chars, &mut index);
-                if chars.get(index) == Some(&'{') {
-                    let _ = take_group(&chars, &mut index);
+            '*' => {
+                *position += 1;
+                skip_whitespace(chars, position);
+                let count = take_group(chars, position)
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .min(256);
+                skip_whitespace(chars, position);
+                if let Some(inner) = take_group(chars, position) {
+                    let inner: Vec<char> = inner.chars().collect();
+                    for _ in 0..count {
+                        let mut inner_position = 0usize;
+                        parse_table_columns_chars(
+                            &inner,
+                            &mut inner_position,
+                            context,
+                            columns,
+                            vertical_rules,
+                        );
+                    }
                 }
             }
-            _ => index += 1,
+            _ => *position += 1,
         }
     }
-    count
+}
+
+fn parse_table_alignment(spec: &str) -> Align {
+    for character in spec.chars() {
+        match character {
+            'c' => return Align::Center,
+            'r' => return Align::Right,
+            'l' | 'p' | 'm' | 'b' | 'X' => return Align::Left,
+            _ => {}
+        }
+    }
+    Align::Left
+}
+
+fn is_table_rule_command(name: &str) -> bool {
+    matches!(
+        name,
+        "hline"
+            | "toprule"
+            | "midrule"
+            | "bottomrule"
+            | "cline"
+            | "cmidrule"
+            | "addlinespace"
+            | "morecmidrules"
+            | "endhead"
+            | "endfirsthead"
+            | "endfoot"
+            | "endlastfoot"
+    )
+}
+
+fn consume_table_rule_arguments(chars: &[char], position: &mut usize, name: &str) {
+    loop {
+        skip_whitespace(chars, position);
+        if chars.get(*position) == Some(&'(')
+            && let Some(end) = chars[*position + 1..].iter().position(|ch| *ch == ')')
+        {
+            *position += end + 2;
+            continue;
+        }
+        if chars.get(*position) == Some(&'[') {
+            let _ = take_optional(chars, position);
+            continue;
+        }
+        break;
+    }
+    if matches!(name, "cline" | "cmidrule") && chars.get(*position) == Some(&'{') {
+        let _ = take_group(chars, position);
+    }
+}
+
+fn strip_leading_table_rules(text: &str) -> (Vec<String>, String) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut position = 0usize;
+    let mut rules = Vec::new();
+    loop {
+        skip_whitespace(&chars, &mut position);
+        if chars.get(position) != Some(&'\\') {
+            break;
+        }
+        let mut command_position = position + 1;
+        let name = parse_command_name(&chars, &mut command_position);
+        if !is_table_rule_command(&name) {
+            break;
+        }
+        rules.push(name.clone());
+        position = command_position;
+        consume_table_rule_arguments(&chars, &mut position, &name);
+    }
+    (rules, chars[position..].iter().collect())
+}
+
+fn strip_table_commands(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut output = String::new();
+    let mut position = 0usize;
+    while position < chars.len() {
+        if chars[position] == '\\' {
+            let mut command_position = position + 1;
+            let name = parse_command_name(&chars, &mut command_position);
+            if is_table_rule_command(&name) {
+                position = command_position;
+                consume_table_rule_arguments(&chars, &mut position, &name);
+                continue;
+            }
+            output.push('\\');
+            output.push_str(&name);
+            position = command_position;
+            continue;
+        }
+        output.push(chars[position]);
+        position += 1;
+    }
+    output
+}
+
+fn parse_table_data(content: &str) -> TableData {
+    let mut rows = Vec::new();
+    let mut first_rules = Vec::new();
+    let mut between_rules = Vec::new();
+    let mut pending_rules = Vec::new();
+    for raw_row in split_table_rows(content) {
+        let (rules, rest) = strip_leading_table_rules(&raw_row);
+        pending_rules.extend(rules);
+        if rest.trim().is_empty() {
+            continue;
+        }
+        let rules_before = std::mem::take(&mut pending_rules);
+        if rows.is_empty() {
+            first_rules = rules_before;
+        } else {
+            between_rules.push((rows.len(), rules_before));
+        }
+        rows.push(rest);
+    }
+    let trailing_rules = pending_rules;
+    let has_outer_boundary = |rules: &[String]| {
+        rules
+            .iter()
+            .any(|name| matches!(name.as_str(), "hline" | "toprule" | "bottomrule"))
+    };
+    let has_top =
+        has_outer_boundary(&first_rules) || (!rows.is_empty() && content.contains("\\toprule"));
+    let has_bottom = has_outer_boundary(&trailing_rules)
+        || (!rows.is_empty() && content.contains("\\bottomrule"));
+    let horizontal_rule_rows = between_rules
+        .iter()
+        .filter_map(|(before, rules)| {
+            rules
+                .iter()
+                .any(|name| matches!(name.as_str(), "hline" | "midrule" | "cmidrule" | "cline"))
+                .then_some(*before)
+        })
+        .collect();
+    let header_rows = between_rules
+        .iter()
+        .find_map(|(before, rules)| {
+            rules
+                .iter()
+                .any(|name| matches!(name.as_str(), "midrule" | "endhead" | "endfirsthead"))
+                .then_some(*before as u32)
+        })
+        .unwrap_or(0);
+    TableData {
+        rows,
+        header_rows,
+        has_top,
+        has_bottom,
+        horizontal_rule_rows,
+    }
+}
+
+fn parse_raw_table_cell(text: &str) -> TableRawCell {
+    if let Some(arguments) = parse_table_command(text, "multicolumn", 3) {
+        let span = arguments[0]
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|span| *span > 0)
+            .unwrap_or(1);
+        return TableRawCell {
+            text: strip_table_commands(&arguments[2]),
+            span,
+            multirow: 0,
+            align: Some(parse_table_alignment(&arguments[1])),
+        };
+    }
+    if let Some(arguments) = parse_table_command(text, "multirow", 3) {
+        let multirow = arguments[0]
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .map(i32::unsigned_abs)
+            .filter(|rows| *rows > 0)
+            .unwrap_or(1) as usize;
+        return TableRawCell {
+            text: strip_table_commands(&arguments[2]),
+            span: 1,
+            multirow,
+            align: None,
+        };
+    }
+    TableRawCell {
+        text: strip_table_commands(text),
+        span: 1,
+        multirow: 0,
+        align: None,
+    }
+}
+
+fn parse_table_command(text: &str, desired: &str, arguments: usize) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut position = 0usize;
+    skip_whitespace(&chars, &mut position);
+    if chars.get(position) != Some(&'\\') {
+        return None;
+    }
+    position += 1;
+    let name = parse_command_name(&chars, &mut position);
+    if name != desired {
+        return None;
+    }
+    let mut values = Vec::with_capacity(arguments);
+    for _ in 0..arguments {
+        loop {
+            skip_whitespace(&chars, &mut position);
+            if chars.get(position) == Some(&'[') {
+                let _ = take_optional(&chars, &mut position);
+            } else {
+                break;
+            }
+        }
+        skip_whitespace(&chars, &mut position);
+        if chars.get(position) != Some(&'{') {
+            return None;
+        }
+        values.push(take_group(&chars, &mut position)?);
+    }
+    Some(values)
 }
 
 fn split_document(text: &str) -> (&str, &str) {
