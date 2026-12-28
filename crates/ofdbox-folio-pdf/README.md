@@ -172,7 +172,7 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   or ECDSA P-256 signatures (SHA-1/224/256/384/512) over `signedAttrs` (or, when absent,
   over the detached `/ByteRange` content)
   are verified against the matched certificate public key (from CMS or `/DSS /Certs`)
-  and exposed as `cms_signature_valid`; RSA and ECDSA P-256 certificate chains using CMS
+  and exposed as `cms_signature_valid`; detached CMS signatures additionally require the signed-attributes `messageDigest` to match the PDF byte-range digest; RSA and ECDSA P-256 certificate chains using CMS
   certificates plus `/DSS /Certs` are verified to a
   self-signed root and checked against the CMS `signingTime` or PDF `/M` when available,
   exposed as `signer_chain_valid`, with `signer_chain_subjects` listing chain

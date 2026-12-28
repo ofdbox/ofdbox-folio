@@ -11580,6 +11580,23 @@ fn cms_signature_valid_with_key(
         return None;
     }
     let digest = if let Some(signed_attributes) = signed_attributes {
+        if let Some(byte_range) = byte_range {
+            let (attribute_algorithm, expected_content_digest) = match cms_message_digest(contents)
+            {
+                Some(value) => value,
+                None => return Some(false),
+            };
+            if attribute_algorithm != algorithm {
+                return Some(false);
+            }
+            let Some((first, second)) = signature_byte_ranges(raw, Some(byte_range)) else {
+                return Some(false);
+            };
+            let actual_content_digest = digest_byte_ranges_with(algorithm, raw, first, second);
+            if actual_content_digest != expected_content_digest {
+                return Some(false);
+            }
+        }
         let signed_attributes = der_encode(0x31, signed_attributes);
         digest_bytes(algorithm, &signed_attributes)
     } else {
@@ -13136,6 +13153,17 @@ mod signature_digest_tests {
                 &exponent
             ),
             Some(true)
+        );
+        assert_eq!(
+            cms_signature_valid(
+                &signature.contents,
+                b"abdXXdefg",
+                signature.byte_range,
+                &modulus,
+                &exponent
+            ),
+            Some(false),
+            "signedAttrs messageDigest must cover the PDF byte ranges"
         );
         let unsigned_contents = test_cms(&digest, false, false, b"abcdefg", true, true);
         assert_eq!(
