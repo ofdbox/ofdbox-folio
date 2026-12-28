@@ -4,6 +4,37 @@ All notable changes to this workspace are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Restricted LaTeX reader**: `ofdbox-folio-latex` reads an article-like
+  LaTeX subset into Flow IR — title/author/date and `\maketitle`, headings,
+  paragraphs and inline formatting, itemize/enumerate lists, quotes, verbatim,
+  simple `tabular`, images with size options, captions, footnotes, URLs,
+  `\tableofcontents`, page breaks, simple `\newcommand`/`\renewcommand` macros,
+  and inline/display math environments. Unsupported commands and environments
+  are reported through diagnostics instead of failing the document.
+- **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
+  mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
+  lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
+  vector paths plus width, height and depth; layout uses those metrics for
+  baseline alignment and line height. Invalid formulas fall back to `$...$`
+  source text with a diagnostic.
+- **Facade support**: `Document::from_latex`, the `SourceFormat::Latex` hint,
+  `.tex`/`.latex` path detection, the `latex` and `math` features (both in the
+  default set), and Markdown output that preserves `$...$`/`$$...$$` source.
+  DOCX writes formula source as text with a diagnostic because native OMML is
+  not implemented.
+
+### Changed
+
+- **CI package gate**: the package job now checks that every workspace package
+  at the current version exists on crates.io before running
+  `cargo package --workspace`, so a new crate that has not been released yet
+  does not fail the gate. The Release workflow publishes the new math and LaTeX
+  crates before the crates that depend on them.
+
 ## [0.6.0] - 2026-12-28
 
 ### Fixed

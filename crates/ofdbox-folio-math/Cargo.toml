@@ -1,0 +1,25 @@
+[package]
+name = "ofdbox-folio-math"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+license.workspace = true
+description = "RaTeX-backed math layout for OFDBox Folio."
+keywords = ["latex", "math", "layout", "ofd"]
+categories = ["text-processing", "graphics"]
+
+[dependencies]
+ofdbox-folio-ir.workspace = true
+ratex-font.workspace = true
+ratex-katex-fonts.workspace = true
+ratex-layout.workspace = true
+ratex-parser.workspace = true
+ratex-types.workspace = true
+thiserror.workspace = true
+ttf-parser.workspace = true
+
+[lints]
+workspace = true

@@ -1131,6 +1131,8 @@ fn inline_markdown(inline: &Inline, document: &FlowDocument) -> String {
                 None => alt.to_owned(),
             }
         }
+        Inline::Math(math) if math.display => format!("$${}$$", math.source),
+        Inline::Math(math) => format!("${}$", math.source),
         Inline::Note(note) => format!("[^{}]", note.id),
         Inline::Field(field) => match field.kind {
             ofdbox_folio_ir::FieldKind::PageNumber => "{{PAGE}}".to_owned(),
@@ -1145,6 +1147,7 @@ fn plain_inline(inline: &Inline) -> String {
         Inline::Text(run) => escape_markdown(&run.text),
         Inline::Link(link) => link.runs.iter().map(plain_inline).collect(),
         Inline::Image(image) => image.alt.clone().unwrap_or_default(),
+        Inline::Math(math) => math.source.clone(),
         _ => String::new(),
     }
 }
@@ -1205,6 +1208,7 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ofdbox_folio_ir::MathRun;
 
     fn parse(text: &str) -> FlowDocument {
         read_markdown(text, &MarkdownOptions::default())
@@ -1341,6 +1345,28 @@ mod tests {
         assert!(markdown.contains("# Title"), "{markdown}");
         assert!(markdown.contains("**bold**"));
         assert!(markdown.contains("[link](https://example.com)"));
+    }
+
+    #[test]
+    fn writes_math_sources_as_dollar_delimited_text() {
+        let mut flow = FlowDocument::new(Metadata::default());
+        let mut paragraph = Paragraph::plain("Inline ", TextStyle::default());
+        paragraph.runs.push(Inline::Math(MathRun::new(
+            "x_i + \\frac{1}{2}",
+            TextStyle::default(),
+        )));
+        paragraph
+            .runs
+            .push(Inline::Text(TextRun::new(" and ", TextStyle::default())));
+        paragraph.runs.push(Inline::Math(
+            MathRun::new("y^2", TextStyle::default()).display(),
+        ));
+        flow.push(Block::Paragraph(paragraph));
+        let markdown = write_markdown(&flow);
+        assert!(
+            markdown.contains("Inline $x_i + \\frac{1}{2}$ and $$y^2$$"),
+            "{markdown}"
+        );
     }
 
     #[test]

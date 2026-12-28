@@ -13,6 +13,7 @@ categories = ["text-processing", "graphics"]
 
 [dependencies]
 ofdbox-folio-ir.workspace = true
+ofdbox-folio-math.workspace = true
 thiserror.workspace = true
 ttf-parser.workspace = true
 

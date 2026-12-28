@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
-use ofdbox_folio_docx::{DocxReadOptions, DocxWriteOptions, read_flow, write_flow};
+use ofdbox_folio_docx::{
+    DocxReadOptions, DocxWriteOptions, read_flow, write_flow, write_flow_with_report,
+};
 use ofdbox_folio_ir::{
     Align, Block, Cell, Column, ColumnWidth, Field, FieldKind, FloatingObject, FlowDocument,
     FontFamily, HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline, LineNumberRestart,
-    LineNumbering, LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat, Margins, Metadata,
-    NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, NumberingLevelOverride,
+    LineNumbering, LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat, Margins, MathRun,
+    Metadata, NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, NumberingLevelOverride,
     PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, ParagraphStyle, Point,
     Row, Section, SectionStart, SectionVerticalAlignment, TabAlign, TabLeader, TabStop, Table,
     TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion, TableWidth,
@@ -480,6 +482,35 @@ fn round_trips_advanced_section_properties() {
             distance: Some(Twips::from_pt(6.0)),
             restart: LineNumberRestart::NewPage,
         })
+    );
+}
+
+#[test]
+fn writes_math_source_as_a_text_fallback() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    let mut paragraph = paragraph("Value ");
+    paragraph.runs.push(Inline::Math(MathRun::new(
+        "x_i + \\frac{1}{2}",
+        style(11.0, false),
+    )));
+    flow.push(Block::Paragraph(paragraph));
+    let (bytes, report) =
+        write_flow_with_report(&flow, &DocxWriteOptions::default()).expect("write");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+    let mut document = String::new();
+    std::io::Read::read_to_string(
+        &mut archive.by_name("word/document.xml").expect("document"),
+        &mut document,
+    )
+    .expect("read document");
+    assert!(document.contains("$x_i + \\frac{1}{2}$"), "{document}");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("formula")),
+        "{:?}",
+        report.diagnostics
     );
 }
 

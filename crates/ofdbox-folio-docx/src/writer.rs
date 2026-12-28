@@ -556,6 +556,25 @@ impl<'a> Writer<'a> {
                 let run = self.drawing_xml(image.image, image.size, image.alt.as_deref(), None);
                 out.push_str(&run);
             }
+            Inline::Math(math) => {
+                // DOCX has no vector fallback for Flow math in this version;
+                // keep the source visible and report the downgrade.
+                let text = if math.display {
+                    format!("$${}$$", math.source)
+                } else {
+                    format!("${}$", math.source)
+                };
+                let mut pieces = String::from("<w:r>");
+                pieces.push_str(&self.run_props(&math.style, None));
+                pieces.push_str("<w:t xml:space=\"preserve\">");
+                pieces.push_str(&esc(&text));
+                pieces.push_str("</w:t></w:r>");
+                out.push_str(&pieces);
+                self.report.push(Diagnostic::warning(
+                    DiagnosticCode::Unsupported,
+                    "cannot represent the formula as native DOCX math; wrote its LaTeX source text",
+                ));
+            }
             Inline::Link(link) => {
                 let mut body = String::new();
                 for inner in &link.runs {

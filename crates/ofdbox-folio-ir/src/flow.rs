@@ -770,12 +770,46 @@ pub enum Inline {
     Text(TextRun),
     /// An inline image.
     Image(InlineImage),
+    /// A mathematical formula.
+    Math(MathRun),
     /// A field.
     Field(Field),
     /// A hyperlink.
     Link(Link),
     /// A footnote or endnote reference.
     Note(NoteRef),
+}
+
+/// A mathematical formula.
+///
+/// The source is a LaTeX math fragment without surrounding delimiters. The
+/// layout stage parses and lays it out with the math backend; the source is
+/// retained for semantic round-trips and diagnostics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MathRun {
+    /// LaTeX math source.
+    pub source: String,
+    /// Whether this is a display-style formula.
+    pub display: bool,
+    /// Character style used for sizing and colour.
+    pub style: TextStyle,
+}
+
+impl MathRun {
+    /// Create an inline math run.
+    pub fn new(source: impl Into<String>, style: TextStyle) -> Self {
+        Self {
+            source: source.into(),
+            display: false,
+            style,
+        }
+    }
+
+    /// Make this a display-style formula.
+    pub fn display(mut self) -> Self {
+        self.display = true;
+        self
+    }
 }
 
 /// A run of styled text.

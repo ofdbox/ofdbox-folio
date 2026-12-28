@@ -12,6 +12,9 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 ├─ ofdbox-folio-pdf        PDF 读取/写出         → hayro-syntax（lopdf 可选）
 ├─ ofdbox-folio-docx       DOCX 读取/写出        → zip + quick-xml
 ├─ ofdbox-folio-pptx       PPTX 读写 → zip + quick-xml
+├─ ofdbox-folio-markdown   Markdown → Flow IR
+├─ ofdbox-folio-latex      受限 LaTeX → Flow IR
+├─ ofdbox-folio-math       RaTeX 数学排版 → Fixed IR 路径
 ├─ ofdbox-folio-layout     Flow → Fixed 排版、Composed → Fixed 组版转换
 ├─ ofdbox-folio-render     Fixed → 位图，CPU/GPU 渲染与缓存
 └─ ofdbox-folio-ir         Flow IR、Composed IR、Fixed IR、几何、资源、文本层、Reader 契约
@@ -28,7 +31,10 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 | `ofdbox-folio-pdf` | `HayroPdfDocument`（`DocumentSource`）、`PdfDocument`（`lopdf-pdf`）、`write_fixed()` | 对外不暴露 `hayro-syntax` 或 `lopdf` 类型 |
 | `ofdbox-folio-docx` | `read_flow()`/`read_flow_path()` → Flow、`write_flow()` → DOCX、`probe()` | 不接触 Fixed IR |
 | `ofdbox-folio-pptx` | `read()`/`read_path()` → Composed，`write_fixed()`/`write_fixed_path()` → PPTX、`probe()` | 不暴露读取器解析类型，不依赖 Flow IR |
-| `ofdbox-folio` | `Document::open_bytes()`/`open_path()`、`from_fixed()`/`from_flow()`、创建 API、便捷转换 | 统一错误、缓存与格式分发（DOCX → Flow → 排版，PPTX → Composed → 排版） |
+| `ofdbox-folio-markdown` | `read_markdown()`/`read_markdown_path()` → Flow、`write_markdown()` | 文本适配器；不排版、不接触 Fixed IR |
+| `ofdbox-folio-latex` | `read_latex()`/`read_latex_path()` → Flow、`LatexOptions` | 受限文档适配器，不是 TeX 引擎 |
+| `ofdbox-folio-math` | `layout_math()` → `MathBox`（矢量元素、宽、高、深度） | RaTeX 解析/排版与内置 KaTeX 字体 |
+| `ofdbox-folio` | `Document::open_bytes()`/`open_path()`、`from_fixed()`/`from_flow()`/`from_latex()`、创建 API、便捷转换 | 统一错误、缓存与格式分发（DOCX/LaTeX → Flow → 排版，PPTX → Composed → 排版） |
 
 ## 工作原理
 
@@ -37,8 +43,8 @@ ofdbox-folio                门面：格式探测、Reader、创建 API、便捷
 ```text
 创建 API ───┐
             ├──► Flow IR ──────► DOCX 写出
-DOCX 读取 ──┘        │
-                     │ layout（单向，可能增页）
+DOCX 读取 ──┤        │
+Markdown/LaTeX ┘      │ layout（单向，可能增页）
                      ▼
                 Fixed IR ──────┬──► 位图渲染
                      ▲         ├──► OFD 写出
@@ -55,7 +61,7 @@ OFD / PDF 读取 ──────┘
 - OFD/PDF 读取直接产出 Fixed IR，不经过 Flow IR 和布局。
 - Fixed IR 是位图渲染、OFD 写出、PDF 写出与 PPTX 写出的共同入口。
 - 打开文档时只解析元数据、页面表、大纲和资源索引；`DocumentSource::load_page()` 按需解析单页，Reader 使用带字节预算的 LRU 缓存。单页损坏只影响该页：阅读器显示占位内容并保留诊断。页面缓存、选择与搜索的实现见 [crates/ofdbox-folio/README.zh-CN.md](../crates/ofdbox-folio/README.zh-CN.md)。
-- 同一个 Reader 也会分发 DOCX：把包读成 Flow IR，用调用方提供的 `FontProvider` 立即排版，再把 `FixedDocument` 包成 `FixedDocumentSource`，因此 DOCX 页面复用同一套缓存、选择与搜索 API。`Document::from_fixed`/`from_flow` 也以同样方式包装排版结果。
+- 同一个 Reader 也会分发 DOCX：把包读成 Flow IR，用调用方提供的 `FontProvider` 立即排版，再把 `FixedDocument` 包成 `FixedDocumentSource`，因此 DOCX 页面复用同一套缓存、选择与搜索 API。`Document::from_fixed`/`from_flow` 也以同样方式包装排版结果。Markdown 与受限 LaTeX 子集进入同一条 Flow IR 路径；LaTeX 公式以 `Inline::Math` 源码保留，由基于 RaTeX 的 `ofdbox-folio-math` 排版为矢量路径。
 - PPTX 走中间的阶梯：适配器把每张幻灯片组版（包、主题、母版、版式、形状、图片、文字）成 Composed IR，`layout_composed` 在页数不变的前提下排版，Reader 再像包装 DOCX 一样包装结果。两种「立即排版」的格式都在打开时支付排版成本。Fixed IR 页面也可通过 `write_fixed()` 写回 PPTX 包。
 
 ### 三级 IR

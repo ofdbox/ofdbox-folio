@@ -1442,11 +1442,11 @@ impl<'a> Engine<'a> {
         line: &LineSpan,
     ) -> LineBox {
         let size = self.max_size(pieces, line);
-        let image_height = line_image_height(pieces, line, images);
+        let (image_height, image_depth) = line_image_metrics(pieces, line, images);
         let (ascent_em, _) = self.font_metrics(pieces, line);
         let height = self
             .line_height(style, pieces, line)
-            .max(image_height + 0.2 * size);
+            .max(image_height + image_depth + 0.2 * size);
         // Baseline: text is shifted down by the font ascent, and sits on the image
         // bottom when the line contains an image. Multiple line spacing scales
         // the baseline offset together with the line height, so percentage
@@ -1585,6 +1585,8 @@ impl<'a> Engine<'a> {
                                 asset: image.image,
                                 width,
                                 height,
+                                depth: 0.0,
+                                content: None,
                             });
                             pieces.push(Piece::object(width, index, images.len() - 1));
                         }
@@ -1593,6 +1595,40 @@ impl<'a> Engine<'a> {
                                 DiagnosticCode::Image,
                                 "inline image has no resource; skipped",
                             );
+                        }
+                    }
+                }
+                Inline::Math(math) => {
+                    let style = self.resolve_char_style(&math.style, None);
+                    let index = self.intern_style(&style);
+                    match ofdbox_folio_math::layout_math(
+                        &math.source,
+                        math.display,
+                        style.size.to_mm(),
+                        style.color.clone(),
+                    ) {
+                        Ok(layout) => {
+                            images.push(MeasuredImage {
+                                asset: ofdbox_folio_ir::AssetId::UNASSIGNED,
+                                width: layout.width,
+                                height: layout.height,
+                                depth: layout.depth,
+                                content: Some(Arc::new(layout.elements)),
+                            });
+                            pieces.push(Piece::object(layout.width, index, images.len() - 1));
+                        }
+                        Err(error) => {
+                            self.diagnostic(
+                                DiagnosticCode::Unsupported,
+                                format!("math formula could not be laid out: {error}"),
+                            );
+                            // Keep the source visible in text-only fallback output.
+                            let fallback = if math.display {
+                                format!("$${}$$", math.source)
+                            } else {
+                                format!("${}$", math.source)
+                            };
+                            self.push_text(&fallback, &style, index, pieces);
                         }
                     }
                 }
@@ -2232,8 +2268,15 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// Place an inline image: its bottom edge sits on the baseline.
+    /// Place an inline image or math box: its baseline sits on the line
+    /// baseline.
     pub(crate) fn place_image(&mut self, image: &MeasuredImage, x: f64, baseline: f64, width: f64) {
+        if let Some(content) = &image.content {
+            let mut group = Group::new(Matrix::translate(x, baseline - image.height));
+            group.children = (**content).clone();
+            self.page.scene.children.push(Element::Group(group));
+            return;
+        }
         let Some(stored) = self.register_image(image.asset) else {
             return;
         };

@@ -2,11 +2,11 @@
 
 # ofdbox-folio
 
-`ofdbox-folio` 是 [OFDBox Folio](../../README.zh-CN.md) 的门面 crate：用同一个阅读器打开 OFD、PDF 与 DOCX，并在 Fixed IR 之上统一页面缓存、选择、搜索与命中测试。
+`ofdbox-folio` 是 [OFDBox Folio](../../README.zh-CN.md) 的门面 crate：用同一个阅读器打开 OFD、PDF、DOCX、PPTX、Markdown 与受限 LaTeX，并在 Fixed IR 之上统一页面缓存、选择、搜索与命中测试。
 
 ## 快速开始
 
-OFD、PDF 与 DOCX 使用同一套 `Document` API 打开；除非 `OpenOptions::format` 显式指定，格式由文件内容探测。OFD 与 PDF 保持惰性加载，DOCX 则读入 Flow IR 后立即排版，因此打开后所有页面都已存在：
+OFD、PDF、DOCX 与受限 LaTeX 使用同一套 `Document` API 打开；除非 `OpenOptions::format` 显式指定，格式由文件内容探测（`.tex`/`.latex` 扩展名选择 LaTeX 读取器）。OFD 与 PDF 保持惰性加载，DOCX 则读入 Flow IR 后立即排版，因此打开后所有页面都已存在：
 
 ```rust
 use ofdbox_folio::{Document, OpenOptions};
@@ -21,6 +21,10 @@ let page = document.page(0)?;
 
 // DOCX：打开时读入 Flow IR 并立即完成排版，因此所有页面都已存在。
 let mut document = Document::open_path("input.docx", OpenOptions::default())?;
+let page = document.page(0)?;
+
+// LaTeX：.tex 扩展名选择受限文档读取器。
+let mut document = Document::open_path("paper.tex", OpenOptions::default())?;
 let page = document.page(0)?;
 ```
 
@@ -37,6 +41,7 @@ cargo run -p ofdbox-folio --example ofd_search -- input.ofd query
 
 - **`Document`** — 用 `open_path` / `open_bytes` 打开，再用 `info`、`metadata`、`page_count`、`outline`、`attachments`、`page_info`、`page`、`page_text`、`text_position`、`prefetch`、`prefetch_around`、`cache_stats` 与 `clear_cache`。
 - **`DocumentSource`** — 每个格式实现的契约：`info`、`page_info`、`load_page`、`load_attachment`，以及可选的 `font_names` 与 `clear_caches`。`FixedDocumentSource` 把排版后的 `FixedDocument` 适配到同一契约。
+- **`LaTeX`** — `Document::from_latex(bytes, fonts, &LatexOptions, ReaderOptions)` 读取受限 LaTeX 子集并排版；`OpenOptions { format: Some(SourceFormat::Latex), .. }` 与 `.tex`/`.latex` 路径走同一路径。
 - **排版结果也是 Source** — `Document::from_fixed` 直接包装 `FixedDocument`；`Document::from_flow` 先排版 `FlowDocument`（需要 `layout` feature）。两者都接收 `ReaderOptions`，复用缓存、选择、搜索与命中测试。
 - **缓存** — 每个文档一份 `CacheOptions`，通过 `OpenOptions::cache` 或 `ReaderOptions::cache` 设置；见[阅读器缓存](#阅读器缓存)。
 - **搜索、选择与命中测试** — `search` / `search_all`、`selection_text`、`selection_rects` 与 `hit_test` 读取文本层并返回页面空间几何；见[跨页选择与搜索](#跨页选择与搜索)。
@@ -57,6 +62,7 @@ document.page(0)?;
 
 - **元数据先行（OFD/PDF）**：打开原生文档只解析元数据、页表、大纲和资源索引；`DocumentSource::load_page()` 按需解析单页。
 - **DOCX 立即排版**：打开 DOCX 时解析 `word/document.xml` 为 Flow IR，用调用方提供的 `FontProvider` 排版，再把 `FixedDocument` 包成 `FixedDocumentSource`；打开后所有页面都已存在。
+- **LaTeX 立即排版**：`.tex`/`.latex` 路径（或 `SourceFormat::Latex` 格式提示、`Document::from_latex`）读取受限子集到 Flow IR 后立即排版。行内与行间公式以 `MathRun` 源码保留，由 RaTeX 数学子系统排版为矢量路径；无法解析的公式回退为文本并报告诊断；不支持的文档命令与环境通过 Flow IR 诊断报告。
 - **排版结果也是 Source**：`Document::from_fixed` 与 `Document::from_flow` 让排版结果复用缓存、选择、搜索与命中测试 API。
 - **页面不可变**：`Page` 可以缓存并跨线程共享；OFD/PDF 不会一次性构建所有页面，DOCX 在排版后页面已全部存在。
 - **资源共享**：字体和图片属于文档而不是某一页，加载其他页不会重新读取它们。

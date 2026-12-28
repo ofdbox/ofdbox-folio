@@ -12,6 +12,9 @@ ofdbox-folio                façade: format probing, Reader, creation API, conve
 ├─ ofdbox-folio-pdf        PDF read/write        → hayro-syntax (lopdf opt-in)
 ├─ ofdbox-folio-docx       DOCX read/write       → zip + quick-xml
 ├─ ofdbox-folio-pptx       PPTX read/write       → zip + quick-xml
+├─ ofdbox-folio-markdown   Markdown → Flow IR
+├─ ofdbox-folio-latex      restricted LaTeX → Flow IR
+├─ ofdbox-folio-math       RaTeX-backed math layout → Fixed IR paths
 ├─ ofdbox-folio-layout     Flow → Fixed layout, Composed → Fixed typesetting
 ├─ ofdbox-folio-render     Fixed → bitmap, CPU/GPU rendering and caching
 └─ ofdbox-folio-ir         Flow IR, Composed IR, Fixed IR, geometry, resources, text layer, Reader contracts
@@ -28,7 +31,10 @@ The dependency direction is fixed: the format adapters, layout and rendering all
 | `ofdbox-folio-pdf` | `HayroPdfDocument` (`DocumentSource`), `PdfDocument` (`lopdf-pdf`), `write_fixed()` | Does not expose `hayro-syntax` or `lopdf` types publicly |
 | `ofdbox-folio-docx` | `read_flow()`/`read_flow_path()` → Flow, `write_flow()` → DOCX, `probe()` | Does not touch Fixed IR |
 | `ofdbox-folio-pptx` | `read()`/`read_path()` → Composed, `write_fixed()`/`write_fixed_path()` → PPTX, `probe()` | Does not expose reader parser types or depend on Flow IR |
-| `ofdbox-folio` | `Document::open_bytes()`/`open_path()`, `from_fixed()`/`from_flow()`, creation API, convenience conversions | Unified errors, caching and format dispatch (DOCX → Flow → layout, PPTX → Composed → layout) |
+| `ofdbox-folio-markdown` | `read_markdown()`/`read_markdown_path()` → Flow, `write_markdown()` | Text adapter; no layout or Fixed IR |
+| `ofdbox-folio-latex` | `read_latex()`/`read_latex_path()` → Flow, `LatexOptions` | Restricted document adapter, not a TeX engine |
+| `ofdbox-folio-math` | `layout_math()` → `MathBox` (vector elements, width, height, depth) | RaTeX parser/layout and bundled KaTeX fonts |
+| `ofdbox-folio` | `Document::open_bytes()`/`open_path()`, `from_fixed()`/`from_flow()`/`from_latex()`, creation API, convenience conversions | Unified errors, caching and format dispatch (DOCX/LaTeX → Flow → layout, PPTX → Composed → layout) |
 
 ## How It Works
 
@@ -37,8 +43,8 @@ The dependency direction is fixed: the format adapters, layout and rendering all
 ```text
 Creation API ───┐
                 ├──► Flow IR ──────► DOCX write
-DOCX read ──────┘       │
-                        │ layout (one-way, may add pages)
+DOCX read ──────┤        │
+Markdown/LaTeX ─┘        │ layout (one-way, may add pages)
                         ▼
                     Fixed IR ─────┬──► bitmap rendering
                         ▲         ├──► OFD write
@@ -56,7 +62,7 @@ presentation read ──► Composed IR ──typeset (page count preserved)─�
 - OFD/PDF reading produces Fixed IR directly, bypassing Flow IR and layout.
 - Fixed IR is the common entry point for bitmap rendering, OFD writing, PDF writing and PPTX writing.
 - Opening a document parses only metadata, the page table, outlines and resource indexes; `DocumentSource::load_page()` parses one page on demand, and the Reader keeps a byte-budgeted LRU cache. Damage to a single page affects only that page: the reader shows a placeholder and keeps the diagnostics. See [crates/ofdbox-folio/README.md](../crates/ofdbox-folio/README.md) for page caching, selection and search.
-- The same Reader dispatches DOCX: it reads the package into Flow IR, lays it out eagerly with the supplied `FontProvider`, and wraps the resulting `FixedDocument` in `FixedDocumentSource`, so DOCX pages use the same cache, selection and search APIs. `Document::from_fixed`/`from_flow` wrap layout output the same way.
+- The same Reader dispatches DOCX: it reads the package into Flow IR, lays it out eagerly with the supplied `FontProvider`, and wraps the resulting `FixedDocument` in `FixedDocumentSource`, so DOCX pages use the same cache, selection and search APIs. `Document::from_fixed`/`from_flow` wrap layout output the same way. Markdown and the restricted LaTeX subset enter the same Flow IR path; LaTeX formulas are retained as `Inline::Math` source and laid out by `ofdbox-folio-math` on top of RaTeX into vector paths.
 - PPTX takes the middle rung: the adapter composes each slide (package, theme, master, layout, shapes, pictures, text) into Composed IR, `layout_composed` typesets it without changing the page count, and the reader wraps the result exactly as it wraps DOCX. Both eager formats pay their layout cost on open. Fixed IR pages can also be written back as a PPTX package through `write_fixed()`.
 
 ### The IR Ladder

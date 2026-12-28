@@ -915,6 +915,9 @@ fn scale_paragraph(paragraph: &mut Paragraph, scale_x: f64, scale_y: f64) {
                 .size
                 .map(|(width, height)| (scale_twips(width, scale_x), scale_twips(height, scale_y)));
         }
+        if let Inline::Math(math) = inline {
+            math.style.size = scale_twips(math.style.size, scale_y);
+        }
     }
 }
 
