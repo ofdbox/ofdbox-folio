@@ -12,8 +12,8 @@ use ofdbox_folio_ir::{
     NativeFill, OptionalContentConfigurationInfo, OptionalContentElement, OptionalContentGroupInfo,
     OptionalContentProperties, OptionalContentUsageInfo, OptionalContentUsageValue,
     OutputIntentInfo, Page, PageInfo, Paint, Path, PathElement, PatternFill, PatternReflect, Point,
-    RadialGradient, RadialShading, Rect, ResourceStore, Rgba, Rotation, Scene, Size, SoftMask,
-    SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder, TilingElement,
+    RadialGradient, RadialShading, RawImage, Rect, ResourceStore, Rgba, Rotation, Scene, Size,
+    SoftMask, SoftMaskMode, TemplateId, TemplateLayer, TemplateZOrder, TilingElement,
 };
 #[cfg(windows)]
 use ofdbox_folio_ir::{Cluster, FontAsset, Glyph, GlyphRun, TextElement};
@@ -1524,7 +1524,7 @@ fn writes_mask_as_soft_mask() {
 }
 
 #[test]
-fn masked_jpeg_is_not_passed_through() {
+fn masked_jpeg_is_passed_through_with_a_soft_mask() {
     let jpeg = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/stamp.jpg"
@@ -1548,8 +1548,8 @@ fn masked_jpeg_is_not_passed_through() {
     let text = pdf_text(&write_fixed(&fixed(content), &PdfOptions::default()).expect("pdf"));
     assert!(text.contains("/SMask"), "a masked JPEG must write an SMask");
     assert!(
-        !text.contains("/DCTDecode"),
-        "a masked JPEG must not be passed through"
+        text.contains("/DCTDecode"),
+        "a masked JPEG should keep its DCTDecode data"
     );
 
     let image = plain_image(ImageAsset::new(ImageFormat::Jpeg, Arc::from(jpeg), 8, 8));
@@ -1564,6 +1564,44 @@ fn masked_jpeg_is_not_passed_through() {
         "a JPEG without a mask should still be passed through"
     );
     assert!(!text.contains("/SMask"));
+}
+
+#[test]
+fn keeps_raw_color_space_with_an_image_mask() {
+    let image = masked_image(
+        ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(solid_png(2, 2, [0, 0, 0, 255])),
+            2,
+            2,
+        )
+        .with_color_space(ImageColorSpace::Cmyk)
+        .with_raw_image(RawImage {
+            samples: Arc::from(vec![0_u8; 2 * 2 * 4]),
+            color_space: ImageColorSpace::Cmyk,
+            bits_per_component: 8,
+            decode: None,
+        }),
+        ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(solid_png(2, 2, [255, 255, 255, 255])),
+            2,
+            2,
+        ),
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Image(image_element(image)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/ColorSpace /DeviceCMYK"), "{text}");
+    assert!(text.contains("/SMask"), "{text}");
+    assert!(
+        !text.contains("/ColorSpace /DeviceRGB"),
+        "a masked raw image should not be converted to RGB: {text}"
+    );
 }
 
 #[test]

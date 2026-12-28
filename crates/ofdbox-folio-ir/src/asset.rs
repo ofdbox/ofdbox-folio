@@ -392,7 +392,7 @@ pub struct ImageAsset {
     pub ccitt: Option<CcittImage>,
     /// Original image colour space retained for pass-through writeback.
     pub color_space: Option<ImageColorSpace>,
-    /// Decoded samples retained for raw writeback when no mask or effects apply.
+    /// Decoded samples retained for raw writeback when no effects apply.
     pub raw: Option<RawImage>,
 }
 

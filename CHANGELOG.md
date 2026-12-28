@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF masked image pass-through**: pass-through JPEG, JPEG 2000, JBIG2, CCITT
+  and raw-sample images now write their mask as a separate `/SMask` image
+  instead of forcing the base image to decode to RGB. Raw images therefore keep
+  device, ICCBased, Separation/DeviceN, Indexed, Lab, CalGray and CalRGB color
+  spaces even when masked.
 - **PDF JBIG2 pass-through**: unmasked JBIG2 image XObjects are written back
   with their original page data and `/Filter /JBIG2Decode`, `/ColorSpace
   /DeviceGray` (or the retained colour space) and `/BitsPerComponent 1` instead
