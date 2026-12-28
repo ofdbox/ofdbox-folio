@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF AcroForm appearance coverage**: generated text and choice field
+  appearances now encode WinAnsi characters, wrap Multiline fields into
+  multiple lines that shrink to fit, and mask Password fields with asterisks
+  instead of falling back to `/NeedAppearances`. Unsupported characters still
+  retain `/NeedAppearances` so the viewer can regenerate the appearance.
 - **PDF CMYK JPEG pass-through**: Adobe APP14 CMYK/YCCK JPEGs are now
   embedded directly with `/Filter /DCTDecode`, `/ColorSpace /DeviceCMYK` and
   `/Decode [1 0 1 0 1 0 1 0]`, preserving the original JPEG bytes instead of
