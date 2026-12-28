@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PPTX image-mask baking**: masked image elements are decoded with their masks
+  applied and embedded as alpha PNGs instead of dropping the mask; colour-effect
+  XML is still written on the picture. Failed mask composition keeps the
+  unmasked image with a diagnostic. Pages with only image masks no longer
+  trigger the rasterization fallback.
 - **DOCX advanced section properties**: `PageSetup` now round-trips
   `w:pgNumType` page-number format/start, `w:vAlign` section vertical
   alignment and `w:lnNumType` line-numbering settings through the DOCX reader

@@ -2,12 +2,12 @@
 //!
 //! Each Fixed IR page becomes one slide. Paths are written as DrawingML custom
 //! geometry, text as text boxes, images as embedded media with their colour
-//! effects, and page links as transparent hyperlink shapes. Transforms, fills,
-//! strokes and image alpha are preserved; group clips, masks, blend modes,
-//! shadows, image masks and annotation appearances are approximated or omitted
-//! and reported as downgrade diagnostics, while anchor links are skipped.
-//! Pages containing unsupported group/image state can instead be rasterized
-//! through [`PptxUnsupportedGroupPolicy::Rasterize`].
+//! effects and masks baked into alpha PNGs, and page links as transparent
+//! hyperlink shapes. Transforms, fills, strokes and image alpha are preserved;
+//! group clips, masks, blend modes, shadows and annotation appearances are
+//! approximated or omitted and reported as downgrade diagnostics, while anchor
+//! links are skipped. Pages containing unsupported group state can instead be
+//! rasterized through [`PptxUnsupportedGroupPolicy::Rasterize`].
 //!
 //! The output uses fixed ZIP timestamps when [`PptxWriteOptions::deterministic`]
 //! is set, so identical input produces identical bytes.
@@ -24,7 +24,7 @@ use ofdbox_folio_ir::{
     Matrix, Paint, PathSegment, Point, RadialGradient, Rect, Report, Rgba, Size, StrokePaint,
     detect_image_format,
 };
-use ofdbox_folio_render::{CpuRenderer, RasterTarget};
+use ofdbox_folio_render::{CpuRenderer, RasterTarget, decode_image};
 
 use crate::{PptxError, mm_to_emu};
 
@@ -566,9 +566,6 @@ impl<'a> Writer<'a> {
             self.counts.degenerate_paths += 1;
             return;
         }
-        if image.image.mask.is_some() {
-            self.counts.image_masks += 1;
-        }
         let Some(rel) = self.image_relationship(slide, &image.image) else {
             return;
         };
@@ -610,24 +607,35 @@ impl<'a> Writer<'a> {
         if let Some(id) = slide.image_rels.get(&key) {
             return Some(*id);
         }
-        let format = if asset.format == ImageFormat::Unknown {
-            detect_image_format(&asset.encoded).unwrap_or(ImageFormat::Unknown)
-        } else {
-            asset.format
-        };
-        let Some((extension, _)) = image_extension(format) else {
-            self.counts.unsupported_images += 1;
-            return None;
-        };
         let file = if let Some(file) = self.media_by_key.get(&key) {
             file.clone()
         } else {
+            let original_format = if asset.format == ImageFormat::Unknown {
+                detect_image_format(&asset.encoded).unwrap_or(ImageFormat::Unknown)
+            } else {
+                asset.format
+            };
+            let (format, bytes) = if asset.mask.is_some() {
+                match compose_masked_png(asset) {
+                    Some(bytes) => (ImageFormat::Png, Arc::from(bytes)),
+                    None => {
+                        self.counts.image_masks += 1;
+                        (original_format, Arc::clone(&asset.encoded))
+                    }
+                }
+            } else {
+                (original_format, Arc::clone(&asset.encoded))
+            };
+            let Some((extension, _)) = image_extension(format) else {
+                self.counts.unsupported_images += 1;
+                return None;
+            };
             let file = format!("image{}.{}", self.next_media + 1, extension);
             self.next_media += 1;
             self.media_by_key.insert(key, file.clone());
             self.media.push(MediaPart {
                 file: file.clone(),
-                bytes: Arc::clone(&asset.encoded),
+                bytes,
             });
             file
         };
@@ -1065,7 +1073,7 @@ impl<'a> Writer<'a> {
             counts.image_masks,
             DiagnosticCode::Image,
             format!(
-                "{} image mask(s) were not written; the unmasked image was embedded",
+                "{} image mask(s) could not be composed and were not written; the unmasked image was embedded",
                 counts.image_masks
             ),
         );
@@ -1504,6 +1512,25 @@ fn color_xml(color: &Rgba, factor: f32) -> String {
     xml
 }
 
+fn compose_masked_png(asset: &ImageAsset) -> Option<Vec<u8>> {
+    const MAX_DECODED_IMAGE_PIXELS: u64 = 100_000_000;
+    let mask = asset.mask.as_ref()?;
+    let format = if asset.format == ImageFormat::Unknown {
+        detect_image_format(&asset.encoded)?
+    } else {
+        asset.format
+    };
+    let mask_format = if mask.format == ImageFormat::Unknown {
+        detect_image_format(&mask.encoded)?
+    } else {
+        mask.format
+    };
+    let mut image = decode_image(format, &asset.encoded, MAX_DECODED_IMAGE_PIXELS).ok()?;
+    let mask = decode_image(mask_format, &mask.encoded, MAX_DECODED_IMAGE_PIXELS).ok()?;
+    image.apply_mask(&mask).ok()?;
+    encode_png(image.width, image.height, &image.rgba)
+}
+
 fn rasterize_unsupported_pages(
     document: &FixedDocument,
     dpi: f64,
@@ -1562,7 +1589,6 @@ fn group_has_unsupported_effects(group: &Group) -> bool {
 fn element_has_unsupported_effects(element: &Element) -> bool {
     match element {
         Element::Group(group) => group_has_unsupported_effects(group),
-        Element::Image(image) => image.image.mask.is_some(),
         Element::OptionalContent(optional) => optional
             .children
             .iter()

@@ -13,6 +13,18 @@ use ofdbox_folio_pptx::{
     write_fixed_with_report,
 };
 
+fn png_pixel(rgba: [u8; 4]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(&rgba).expect("png data");
+    }
+    bytes
+}
+
 fn rectangle(fill: Paint) -> Element {
     let mut path = Path::new();
     path.move_to(Point::new(0.0, 0.0));
@@ -377,6 +389,46 @@ fn rasterizes_unsupported_group_effects_when_requested() {
         ..PptxWriteOptions::default()
     };
     assert!(write_fixed(&document, &invalid).is_err());
+}
+
+#[test]
+fn bakes_image_masks_into_a_png() {
+    let mut document = document();
+    let base = ImageAsset::new(
+        ImageFormat::Png,
+        Arc::from(png_pixel([255, 0, 0, 255])),
+        1,
+        1,
+    );
+    let mask = ImageAsset::new(ImageFormat::Png, Arc::from(png_pixel([0, 0, 0, 255])), 1, 1);
+    document.pages[0].content.root.children[2] = Element::Image(ImageElement {
+        image: Arc::new(base.with_mask(Arc::new(mask))),
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        transform: Matrix::translate(60.0, 20.0),
+        alpha: 0.75,
+    });
+    let (bytes, report) =
+        write_fixed_with_report(&document, &PptxWriteOptions::default()).expect("write");
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("image mask")),
+        "baked masks should not be reported: {:?}",
+        report.diagnostics
+    );
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+    let mut media = Vec::new();
+    std::io::Read::read_to_end(
+        &mut archive
+            .by_name("ppt/media/image1.png")
+            .expect("masked PNG media"),
+        &mut media,
+    )
+    .expect("read media");
+    let decoded =
+        ofdbox_folio_render::decode_image(ImageFormat::Png, &media, 1_000_000).expect("decode");
+    assert_eq!(decoded.rgba[3], 0, "the black mask should clear alpha");
 }
 
 #[test]
