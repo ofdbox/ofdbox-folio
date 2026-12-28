@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use ofdbox_folio_ir::{NamedStyle, ParagraphStyle, Rgba, StyleSheet};
+use ofdbox_folio_ir::{
+    Align, NamedStyle, ParagraphStyle, Rgba, StyleSheet, TableStyle, TableStyleConditional,
+    TableStyleRegion, TableWidth,
+};
 
 use crate::DocxError;
 use crate::props::{
@@ -55,6 +58,8 @@ pub(crate) struct Styles {
     character: HashMap<String, RunStyleDef>,
     /// Named table styles.
     table: HashMap<String, RawTableProps>,
+    /// Display names of named table styles.
+    table_name: HashMap<String, String>,
     /// Paragraph properties declared by a table style itself (`w:style/w:pPr`). Word applies
     /// them to the paragraphs of every cell unless the paragraph sets its own spacing.
     table_para: HashMap<String, RawParaProps>,
@@ -233,6 +238,98 @@ impl Styles {
             .collect();
         character.sort_by(|left, right| left.id.cmp(&right.id));
         sheet.character = character;
+
+        let mut table_ids: Vec<&String> = self.table.keys().collect();
+        table_ids.sort();
+        let mut tables = Vec::new();
+        for id in table_ids {
+            let mut chain: Vec<(&str, &RawTableProps)> = Vec::new();
+            let mut current_id = Some(id.as_str());
+            while let Some(current) = current_id {
+                let Some(definition) = self.table.get(current) else {
+                    break;
+                };
+                if chain.len() >= 8 || chain.iter().any(|(seen, _)| *seen == current) {
+                    break;
+                }
+                chain.push((current, definition));
+                current_id = definition.style_id.as_deref();
+            }
+            let based_on = self
+                .table
+                .get(id)
+                .and_then(|definition| definition.style_id.clone());
+            let mut resolved = RawTableProps::default();
+            for (_, definition) in chain.iter().rev() {
+                resolved.merge(definition);
+            }
+            resolved.style_id = None;
+
+            let mut paragraph_raw = self.default_para.clone();
+            for (style_id, _) in chain.iter().rev() {
+                if let Some(paragraph) = self.table_para.get(*style_id) {
+                    paragraph_raw.merge(paragraph);
+                }
+            }
+
+            let mut conditional_map: HashMap<String, CellConditional> = HashMap::new();
+            for (style_id, _) in chain.iter().rev() {
+                let Some(conditions) = self.table_conditional.get(*style_id) else {
+                    continue;
+                };
+                for (kind, condition) in conditions {
+                    let entry = conditional_map.entry(kind.clone()).or_default();
+                    if let Some(shading) = &condition.shading {
+                        entry.shading = Some(shading.clone());
+                    }
+                    if let Some(paragraph) = &condition.para {
+                        match &mut entry.para {
+                            Some(base) => base.merge(paragraph),
+                            None => entry.para = Some(paragraph.clone()),
+                        }
+                    }
+                }
+            }
+            let mut conditional: Vec<TableStyleConditional> = conditional_map
+                .into_iter()
+                .filter_map(|(kind, condition)| {
+                    let region = table_region(&kind)?;
+                    Some(TableStyleConditional {
+                        region,
+                        fill: condition.shading,
+                        paragraph: condition.para.map(|paragraph| paragraph.to_style()),
+                    })
+                })
+                .collect();
+            conditional.sort_by_key(|condition| condition.region as u8);
+
+            let name = self
+                .table_name
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.clone());
+            tables.push(NamedStyle {
+                id: id.clone(),
+                name: if name.trim().is_empty() {
+                    id.clone()
+                } else {
+                    name
+                },
+                based_on,
+                props: TableStyle {
+                    borders: resolved.borders(),
+                    cell_padding: resolved.cell_margins.unwrap_or_default(),
+                    alignment: resolved.alignment.unwrap_or(Align::Left),
+                    indent: resolved.indent.unwrap_or_default(),
+                    width: resolved.width.unwrap_or(TableWidth::Auto),
+                    autofit: resolved.autofit.unwrap_or(false),
+                    look: resolved.look(),
+                    paragraph: paragraph_raw.to_style(),
+                    conditional,
+                },
+            });
+        }
+        sheet.table = tables;
         sheet
     }
 
@@ -296,6 +393,26 @@ fn parse_doc_defaults(reader: &mut XmlReader<'_>, styles: &mut Styles) -> Result
         }
     }
     Ok(())
+}
+
+/// Map an OOXML `w:tblStylePr/@w:type` value to an IR region.
+fn table_region(kind: &str) -> Option<TableStyleRegion> {
+    match kind {
+        "wholeTable" => Some(TableStyleRegion::WholeTable),
+        "firstRow" => Some(TableStyleRegion::FirstRow),
+        "lastRow" => Some(TableStyleRegion::LastRow),
+        "firstCol" => Some(TableStyleRegion::FirstColumn),
+        "lastCol" => Some(TableStyleRegion::LastColumn),
+        "band1Horz" => Some(TableStyleRegion::Band1Horizontal),
+        "band2Horz" => Some(TableStyleRegion::Band2Horizontal),
+        "band1Vert" => Some(TableStyleRegion::Band1Vertical),
+        "band2Vert" => Some(TableStyleRegion::Band2Vertical),
+        "neCell" => Some(TableStyleRegion::NorthEastCell),
+        "nwCell" => Some(TableStyleRegion::NorthWestCell),
+        "seCell" => Some(TableStyleRegion::SouthEastCell),
+        "swCell" => Some(TableStyleRegion::SouthWestCell),
+        _ => None,
+    }
 }
 
 fn parse_default_run(reader: &mut XmlReader<'_>) -> Result<RawRunProps, DocxError> {
@@ -408,6 +525,14 @@ fn parse_style(
         }
         "table" => {
             table.style_id = based_on;
+            styles.table_name.insert(
+                id.clone(),
+                if name.trim().is_empty() {
+                    id.clone()
+                } else {
+                    name
+                },
+            );
             styles.table.insert(id.clone(), table);
             if has_para {
                 styles.table_para.insert(id.clone(), para);

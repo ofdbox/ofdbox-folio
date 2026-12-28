@@ -56,7 +56,7 @@ fn sample() -> Vec<u8> {
     </w:p>
     <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>列表项</w:t></w:r></w:p>
     <w:tbl>
-      <w:tblPr><w:tblStyle w:val="TableGrid"/></w:tblPr>
+      <w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblLook w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/></w:tblPr>
       <w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>
       <w:tr><w:trPr><w:tblHeader/></w:trPr>
         <w:tc><w:p><w:r><w:t>表头一</w:t></w:r></w:p></w:tc>
@@ -122,6 +122,10 @@ fn sample() -> Vec<u8> {
       </w:tblBorders>
       <w:tblCellMar><w:left w:w="108" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar>
     </w:tblPr>
+    <w:tblStylePr w:type="firstRow">
+      <w:pPr><w:jc w:val="center"/></w:pPr>
+      <w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="DDEEFF"/></w:tcPr>
+    </w:tblStylePr>
   </w:style>
 </w:styles>"#
     );
@@ -320,7 +324,41 @@ fn reads_tables_with_header_rows_and_borders() {
     assert!(table.borders.outer.is_some());
     assert!(table.borders.horizontal.is_some());
     assert!(table.cell_padding.left.0 > 0);
+    assert_eq!(table.style_id.as_deref(), Some("TableGrid"));
+    assert_eq!(table.look.first_row, Some(true));
+    assert_eq!(table.look.last_row, Some(false));
+    assert_eq!(table.look.first_column, Some(false));
+    assert_eq!(table.look.last_column, Some(false));
+    assert_eq!(table.look.band_rows, Some(true));
+    assert_eq!(table.look.band_columns, Some(false));
     assert_eq!(table.rows[1].cells.len(), 2);
+
+    let style = flow
+        .styles
+        .table
+        .iter()
+        .find(|style| style.id == "TableGrid")
+        .expect("TableGrid style");
+    assert_eq!(style.name, "Table Grid");
+    assert!(style.props.borders.outer.is_some());
+    assert!(style.props.cell_padding.left.0 > 0);
+    let conditional = style
+        .props
+        .conditional
+        .iter()
+        .find(|conditional| conditional.region == ofdbox_folio_ir::TableStyleRegion::FirstRow)
+        .expect("first-row conditional");
+    assert_eq!(
+        conditional.fill,
+        Some(ofdbox_folio_ir::Rgba::from_rgb(0xDD, 0xEE, 0xFF))
+    );
+    assert_eq!(
+        conditional
+            .paragraph
+            .as_ref()
+            .map(|paragraph| paragraph.align),
+        Some(ofdbox_folio_ir::Align::Center)
+    );
 }
 
 #[test]

@@ -15,7 +15,7 @@
 
 use ofdbox_folio_ir::flow::{
     Border, BorderStyle, Cell, Column, ColumnWidth, Margins, Row, RowHeightRule, Table,
-    TableBorders, TableWidth, VMerge, VerticalAlign,
+    TableBorders, TableLook, TableWidth, VMerge, VerticalAlign,
 };
 use ofdbox_folio_ir::{
     Block, ComposedGroup, ComposedItem, ComposedTable, DiagnosticCode, Inline, Matrix, Rgba, Size,
@@ -365,6 +365,7 @@ fn parse_table(reader: &mut XmlReader<'_>, ctx: &mut ParseCtx) -> Result<Table, 
         indent: Twips::ZERO,
         width: TableWidth::Twips(width),
         autofit: false,
+        look: TableLook::default(),
         style_id: None,
     };
     apply_table_style(

@@ -10,7 +10,8 @@
 
 use ofdbox_folio_ir::{
     Align, Border, BorderStyle, FontFamily, LineSpacing, Margins, PageSetup, ParaStyle, Rgba,
-    SectionStart, TabAlign, TabLeader, TabStop, TableBorders, TableWidth, TextStyle, Twips,
+    SectionStart, TabAlign, TabLeader, TabStop, TableBorders, TableLook, TableWidth, TextStyle,
+    Twips,
 };
 
 use crate::DocxError;
@@ -475,6 +476,8 @@ pub(crate) struct RawTableProps {
     pub first_row: Option<bool>,
     /// Whether horizontal row banding is enabled.
     pub band_rows: Option<bool>,
+    /// Whether vertical column banding is enabled.
+    pub band_cols: Option<bool>,
     /// Whether the last-row conditional format is enabled.
     pub last_row: Option<bool>,
     /// Whether the first-column conditional format is enabled.
@@ -518,6 +521,9 @@ impl RawTableProps {
         if over.band_rows.is_some() {
             self.band_rows = over.band_rows;
         }
+        if over.band_cols.is_some() {
+            self.band_cols = over.band_cols;
+        }
         if over.last_row.is_some() {
             self.last_row = over.last_row;
         }
@@ -538,6 +544,18 @@ impl RawTableProps {
             outer: self.outer.clone(),
             horizontal: self.horizontal.clone(),
             vertical: self.vertical.clone(),
+        }
+    }
+
+    /// Build the table look flags.
+    pub fn look(&self) -> TableLook {
+        TableLook {
+            first_row: self.first_row,
+            last_row: self.last_row,
+            first_column: self.first_col,
+            last_column: self.last_col,
+            band_rows: self.band_rows,
+            band_columns: self.band_cols,
         }
     }
 }
@@ -782,6 +800,7 @@ pub(crate) fn parse_table_props(
                     props.last_row = on(attr(&element, "lastRow"));
                     props.first_col = on(attr(&element, "firstColumn"));
                     props.last_col = on(attr(&element, "lastColumn"));
+                    props.band_cols = on(attr(&element, "noVBand")).map(|no_band| !no_band);
                 }
             }
             quick_xml::events::Event::End(_) => break,

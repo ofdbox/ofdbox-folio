@@ -9,7 +9,8 @@ use ofdbox_folio_ir::{
     LinkTarget, ListLevel, ListMarkerFormat, Margins, Metadata, NamedStyle, Note, NoteKind,
     NoteRef, NumberingDefinition, PageSetup, ParaStyle, Paragraph, ParagraphNumbering,
     ParagraphStyle, Point, Row, Section, SectionStart, TabAlign, TabLeader, TabStop, Table,
-    TableBorders, TextRun, TextStyle, TocBlock, Twips, WrapMode,
+    TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion, TableWidth,
+    TextRun, TextStyle, TocBlock, Twips, WrapMode,
 };
 
 /// A 1×1 RGBA PNG.
@@ -824,6 +825,153 @@ fn round_trips_named_styles_and_style_ids() {
         Inline::Text(run) => assert_eq!(run.style_id.as_deref(), Some("Emphasis")),
         other => panic!("expected text run: {other:?}"),
     }
+}
+
+#[test]
+fn round_trips_table_style_definitions() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.styles.table = vec![
+        NamedStyle {
+            id: "TableGrid".to_owned(),
+            name: "Table Grid".to_owned(),
+            based_on: None,
+            props: TableStyle {
+                borders: TableBorders {
+                    outer: Some(ofdbox_folio_ir::Border::default()),
+                    horizontal: Some(ofdbox_folio_ir::Border::default()),
+                    vertical: Some(ofdbox_folio_ir::Border::default()),
+                },
+                ..TableStyle::default()
+            },
+        },
+        NamedStyle {
+            id: "CustomTable".to_owned(),
+            name: "Custom Table".to_owned(),
+            based_on: Some("TableGrid".to_owned()),
+            props: TableStyle {
+                alignment: Align::Center,
+                width: TableWidth::Percent(80.0),
+                cell_padding: Margins {
+                    left: Twips::from_mm(2.0),
+                    ..Margins::default()
+                },
+                look: TableLook {
+                    first_row: Some(true),
+                    band_rows: Some(true),
+                    band_columns: Some(false),
+                    ..TableLook::default()
+                },
+                paragraph: ParaStyle {
+                    space_before: Twips::from_pt(3.0),
+                    ..ParaStyle::default()
+                },
+                conditional: vec![
+                    TableStyleConditional {
+                        region: TableStyleRegion::FirstRow,
+                        fill: Some(ofdbox_folio_ir::Rgba::from_rgb(0xDD, 0xEE, 0xFF)),
+                        paragraph: Some(ParaStyle {
+                            align: Align::Center,
+                            ..ParaStyle::default()
+                        }),
+                    },
+                    TableStyleConditional {
+                        region: TableStyleRegion::Band1Horizontal,
+                        fill: Some(ofdbox_folio_ir::Rgba::from_rgb(0xF0, 0xF0, 0xF0)),
+                        paragraph: None,
+                    },
+                ],
+                ..TableStyle::default()
+            },
+        },
+    ];
+
+    let mut table = Table::new(vec![Column {
+        width: ColumnWidth::Twips(Twips::from_mm(60.0)),
+    }]);
+    table.style_id = Some("CustomTable".to_owned());
+    table.look = TableLook {
+        first_row: Some(true),
+        band_rows: Some(true),
+        band_columns: Some(false),
+        ..TableLook::default()
+    };
+    table.rows = vec![Row::new(vec![cell("Styled table")])];
+    flow.push(Block::Table(table));
+
+    let styles = read_part(&flow, "word/styles.xml");
+    assert!(
+        styles.contains("w:type=\"table\" w:styleId=\"TableGrid\""),
+        "styles: {styles}"
+    );
+    assert!(styles.contains("w:type=\"table\" w:styleId=\"CustomTable\""));
+    assert!(styles.contains("<w:basedOn w:val=\"TableGrid\"/>"));
+    assert!(styles.contains("<w:tblStylePr w:type=\"firstRow\">"));
+    assert!(styles.contains("w:fill=\"DDEEFF\""));
+    assert!(styles.contains("<w:tblStylePr w:type=\"band1Horz\">"));
+    let document = read_part(&flow, "word/document.xml");
+    assert!(document.contains("<w:tblStyle w:val=\"CustomTable\"/>"));
+    assert!(document.contains("w:firstRow=\"1\""));
+    assert!(document.contains("w:noVBand=\"1\""));
+
+    let back = read_back(&flow);
+    let table = back.sections[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Table(table) => Some(table),
+            _ => None,
+        })
+        .expect("table");
+    assert_eq!(table.style_id.as_deref(), Some("CustomTable"));
+    assert_eq!(table.look.first_row, Some(true));
+    assert_eq!(table.look.band_rows, Some(true));
+    assert_eq!(table.look.band_columns, Some(false));
+
+    let table_grid = back
+        .styles
+        .table
+        .iter()
+        .find(|style| style.id == "TableGrid")
+        .expect("TableGrid style");
+    assert_eq!(table_grid.name, "Table Grid");
+    assert!(table_grid.props.borders.outer.is_some());
+    let custom = back
+        .styles
+        .table
+        .iter()
+        .find(|style| style.id == "CustomTable")
+        .expect("CustomTable style");
+    assert_eq!(custom.name, "Custom Table");
+    assert_eq!(custom.based_on.as_deref(), Some("TableGrid"));
+    assert_eq!(custom.props.alignment, Align::Center);
+    assert_eq!(custom.props.width, TableWidth::Percent(80.0));
+    assert_eq!(custom.props.cell_padding.left, Twips::from_mm(2.0));
+    assert_eq!(custom.props.paragraph.space_before, Twips::from_pt(3.0));
+    assert_eq!(custom.props.look.band_columns, Some(false));
+    let first_row = custom
+        .props
+        .conditional
+        .iter()
+        .find(|conditional| conditional.region == TableStyleRegion::FirstRow)
+        .expect("first-row conditional");
+    assert_eq!(
+        first_row.fill,
+        Some(ofdbox_folio_ir::Rgba::from_rgb(0xDD, 0xEE, 0xFF))
+    );
+    assert_eq!(
+        first_row
+            .paragraph
+            .as_ref()
+            .map(|paragraph| paragraph.align),
+        Some(Align::Center)
+    );
+    assert!(
+        custom
+            .props
+            .conditional
+            .iter()
+            .any(|conditional| conditional.region == TableStyleRegion::Band1Horizontal)
+    );
 }
 
 #[test]
