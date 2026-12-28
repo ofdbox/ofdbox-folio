@@ -1,10 +1,11 @@
 //! Writing Fixed IR out as a PPTX (OPC) package.
 //!
 //! Each Fixed IR page becomes one slide. Paths are written as DrawingML custom
-//! geometry, text as text boxes, and images as embedded media. Transforms, fills,
-//! strokes and image alpha are preserved; group clips, masks, blend modes,
-//! shadows, image masks/effects and annotation appearances are approximated or
-//! omitted and reported as downgrade diagnostics.
+//! geometry, text as text boxes, images as embedded media, and page links as
+//! transparent hyperlink shapes. Transforms, fills, strokes and image alpha are
+//! preserved; group clips, masks, blend modes, shadows, image masks/effects and
+//! annotation appearances are approximated or omitted and reported as downgrade
+//! diagnostics, while anchor links are skipped.
 //!
 //! The output uses fixed ZIP timestamps when [`PptxWriteOptions::deterministic`]
 //! is set, so identical input produces identical bytes.
@@ -17,8 +18,8 @@ use std::sync::Arc;
 use kurbo::Vec2;
 use ofdbox_folio_ir::{
     BlendMode, Diagnostic, DiagnosticCode, Element, FillRule, FixedDocument, GradientStop, Group,
-    ImageAsset, ImageFormat, LineCap, LineJoin, LinearGradient, Matrix, Paint, PathSegment, Point,
-    RadialGradient, Rect, Report, Rgba, Size, StrokePaint, detect_image_format,
+    ImageAsset, ImageFormat, LineCap, LineJoin, LinearGradient, LinkTarget, Matrix, Paint,
+    PathSegment, Point, RadialGradient, Rect, Report, Rgba, Size, StrokePaint, detect_image_format,
 };
 
 use crate::{PptxError, mm_to_emu};
@@ -32,6 +33,8 @@ const REL_OFFICE_DOCUMENT: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
 const REL_SLIDE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
 const REL_IMAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+const REL_HYPERLINK: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 const REL_SLIDE_LAYOUT: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout";
 const REL_SLIDE_MASTER: &str =
@@ -139,6 +142,7 @@ struct Relationship {
     id: u32,
     kind: &'static str,
     target: String,
+    external: bool,
 }
 
 struct SlidePart {
@@ -175,7 +179,24 @@ impl SlideBuild {
     fn add_relation(&mut self, kind: &'static str, target: String) -> u32 {
         let id = self.next_rel;
         self.next_rel += 1;
-        self.relations.push(Relationship { id, kind, target });
+        self.relations.push(Relationship {
+            id,
+            kind,
+            target,
+            external: false,
+        });
+        id
+    }
+
+    fn add_external_relation(&mut self, kind: &'static str, target: String) -> u32 {
+        let id = self.next_rel;
+        self.next_rel += 1;
+        self.relations.push(Relationship {
+            id,
+            kind,
+            target,
+            external: true,
+        });
         id
     }
 }
@@ -219,7 +240,6 @@ impl<'a> Writer<'a> {
             if !same_size(page.content.size, requested) {
                 self.counts.page_size_mismatch += 1;
             }
-            self.counts.links += page.links.len();
             let scene = page.composed_scene();
             let mut slide = SlideBuild::new();
             slide.add_relation(
@@ -240,6 +260,7 @@ impl<'a> Writer<'a> {
                 root_alpha,
                 0,
             );
+            self.draw_links(&mut slide, page);
             slide.xml.push_str(
                 "</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>",
             );
@@ -284,6 +305,56 @@ impl<'a> Writer<'a> {
         }
         if group.shadow.is_some() {
             self.counts.group_shadows += 1;
+        }
+    }
+
+    fn draw_links(&mut self, slide: &mut SlideBuild, page: &ofdbox_folio_ir::Page) {
+        for link in &page.links {
+            let rect = &link.rect;
+            if !rect.width.is_finite()
+                || !rect.height.is_finite()
+                || !rect.x.is_finite()
+                || !rect.y.is_finite()
+                || rect.width <= 0.0
+                || rect.height <= 0.0
+            {
+                self.counts.links += 1;
+                continue;
+            }
+            let (relation, action) = match &link.target {
+                LinkTarget::Uri(uri) if !uri.trim().is_empty() => (
+                    slide.add_external_relation(REL_HYPERLINK, uri.clone()),
+                    None,
+                ),
+                LinkTarget::Uri(_) => {
+                    self.counts.links += 1;
+                    continue;
+                }
+                LinkTarget::Page(target) if *target < self.document.pages.len() => (
+                    slide.add_relation(REL_SLIDE, format!("slide{}.xml", target + 1)),
+                    Some("ppaction://hlinksldjump"),
+                ),
+                _ => {
+                    self.counts.links += 1;
+                    continue;
+                }
+            };
+            let id = slide.next_id();
+            let action = action
+                .map(|action| format!(" action=\"{action}\""))
+                .unwrap_or_default();
+            let _ = write!(
+                slide.xml,
+                "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"Link {id}\">\
+                 <a:hlinkClick r:id=\"rId{relation}\"{action}/></p:cNvPr><p:cNvSpPr/><p:nvPr/>\
+                 </p:nvSpPr><p:spPr><a:xfrm><a:off x=\"{}\" y=\"{}\"/>\
+                 <a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/>\
+                 </a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr></p:sp>",
+                mm_to_emu(rect.x),
+                mm_to_emu(rect.y),
+                mm_to_emu(rect.width),
+                mm_to_emu(rect.height),
+            );
         }
     }
 
@@ -744,6 +815,7 @@ impl<'a> Writer<'a> {
             1,
             REL_SLIDE_MASTER,
             "slideMasters/slideMaster1.xml",
+            false,
         );
         for index in 0..self.slides.len() {
             push_relationship(
@@ -751,6 +823,7 @@ impl<'a> Writer<'a> {
                 (index as u32) + 2,
                 REL_SLIDE,
                 &format!("slides/slide{}.xml", index + 1),
+                false,
             );
         }
         let next = self.slides.len() as u32 + 2;
@@ -763,7 +836,7 @@ impl<'a> Writer<'a> {
         .into_iter()
         .enumerate()
         {
-            push_relationship(&mut relations, next + offset as u32, kind, target);
+            push_relationship(&mut relations, next + offset as u32, kind, target, false);
         }
         relationships_document(&relations)
     }
@@ -1023,15 +1096,26 @@ fn relationships_document(body: &str) -> String {
 fn relationships_body(relations: &[Relationship]) -> String {
     let mut body = String::new();
     for relation in relations {
-        push_relationship(&mut body, relation.id, relation.kind, &relation.target);
+        push_relationship(
+            &mut body,
+            relation.id,
+            relation.kind,
+            &relation.target,
+            relation.external,
+        );
     }
     body
 }
 
-fn push_relationship(out: &mut String, id: u32, kind: &str, target: &str) {
+fn push_relationship(out: &mut String, id: u32, kind: &str, target: &str, external: bool) {
+    let mode = if external {
+        " TargetMode=\"External\""
+    } else {
+        ""
+    };
     let _ = write!(
         out,
-        "<Relationship Id=\"rId{id}\" Type=\"{}\" Target=\"{}\"/>",
+        "<Relationship Id=\"rId{id}\" Type=\"{}\" Target=\"{}\"{mode}/>",
         escape(kind),
         escape(target)
     );
