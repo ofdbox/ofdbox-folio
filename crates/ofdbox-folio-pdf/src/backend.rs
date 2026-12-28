@@ -2033,12 +2033,8 @@ impl Writer {
         {
             return self.embed_raw_image(image, raw, colorspace, name);
         }
-        // A JPEG with a mask cannot take the DCTDecode passthrough or the mask would be lost; decode it and write an SMask instead. CMYK JPEGs are also decoded here because not every PDF consumer applies Adobe's inverted CMYK convention consistently.
-        if format == ImageFormat::Jpeg
-            && image.mask.is_none()
-            && image.effects.is_empty()
-            && jpeg_components(&image.encoded) != Some(4)
-        {
+        // A JPEG with a mask cannot take the DCTDecode passthrough because the mask would be lost; decode it and write an SMask instead. CMYK JPEGs are passed through like other JPEGs, with an inverting Decode array for Adobe APP14 streams.
+        if format == ImageFormat::Jpeg && image.mask.is_none() && image.effects.is_empty() {
             return self.embed_jpeg(image, name);
         }
         if format == ImageFormat::Jpeg2000 && image.mask.is_none() && image.effects.is_empty() {
@@ -2151,14 +2147,15 @@ impl Writer {
                 _ => "/DeviceRGB".to_owned(),
             },
         };
-        let object = self.writer.stream(
-            &format!(
-                "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /DCTDecode",
-                image.pixel_width.max(1),
-                image.pixel_height.max(1)
-            ),
-            &image.encoded,
+        let mut dict = format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /DCTDecode",
+            image.pixel_width.max(1),
+            image.pixel_height.max(1)
         );
+        if components == 4 && jpeg_has_adobe_app14(&image.encoded) {
+            dict.push_str(" /Decode [1 0 1 0 1 0 1 0]");
+        }
+        let object = self.writer.stream(&dict, &image.encoded);
         Ok(ImageResource {
             name,
             object,
@@ -2511,6 +2508,39 @@ fn jpeg_components(data: &[u8]) -> Option<u8> {
         index += 2 + length;
     }
     None
+}
+
+fn jpeg_has_adobe_app14(data: &[u8]) -> bool {
+    let mut index = 2;
+    if data.get(..2) != Some(&[0xFF, 0xD8][..]) {
+        return false;
+    }
+    while index + 4 <= data.len() {
+        if data[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        let marker = data[index + 1];
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            index += 2;
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            return false;
+        }
+        let length = usize::from(u16::from_be_bytes([data[index + 2], data[index + 3]]));
+        if length < 2 {
+            return false;
+        }
+        if marker == 0xEE
+            && let Some(payload) = data.get(index + 4..index + 2 + length)
+            && payload.starts_with(b"Adobe")
+        {
+            return true;
+        }
+        index += 2 + length;
+    }
+    false
 }
 
 fn jpeg_precision(data: &[u8]) -> Option<u32> {

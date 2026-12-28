@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF CMYK JPEG pass-through**: Adobe APP14 CMYK/YCCK JPEGs are now
+  embedded directly with `/Filter /DCTDecode`, `/ColorSpace /DeviceCMYK` and
+  `/Decode [1 0 1 0 1 0 1 0]`, preserving the original JPEG bytes instead of
+  decoding to RGB. Non-Adobe four-component JPEGs keep their direct byte stream
+  without that Decode array.
 - **PPTX rasterization fallback**: `PptxWriteOptions::unsupported_group_policy`
   now accepts `Rasterize { dpi }`. Pages containing clips, masks, blend modes,
   isolation, knockout, tiling/native fills, group shadows or image masks are

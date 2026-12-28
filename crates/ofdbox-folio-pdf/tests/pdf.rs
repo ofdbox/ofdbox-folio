@@ -1612,6 +1612,44 @@ fn embeds_jpeg_with_icc_color_space() {
 }
 
 #[test]
+fn passes_through_adobe_cmyk_jpeg() {
+    let jpeg = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/cmyk8.jpg"
+    ))
+    .expect("jpeg fixture");
+    let image = plain_image(
+        ImageAsset::new(ImageFormat::Jpeg, Arc::from(jpeg.clone()), 8, 8)
+            .with_color_space(ImageColorSpace::Cmyk),
+    );
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Image(image_element(image)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Filter /DCTDecode"), "{text}");
+    assert!(text.contains("/ColorSpace /DeviceCMYK"), "{text}");
+    assert!(
+        text.contains("/Decode [1 0 1 0 1 0 1 0]"),
+        "Adobe-inverted CMYK JPEGs need an inverting Decode array: {text}"
+    );
+    assert!(!text.contains("/SMask"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let element = Element::Group(page.content.root);
+        let image = find_image(&element).expect("image");
+        assert_eq!(image.image.format, ImageFormat::Jpeg);
+        assert_eq!(image.image.color_space, Some(ImageColorSpace::Cmyk));
+        assert_eq!(&image.image.encoded[..], &jpeg[..]);
+    }
+}
+
+#[test]
 fn embeds_raw_ccitt_images_with_decode_parameters() {
     let raw = [
         0x26_u8, 0xa0, 0xbf, 0x2f, 0xff, 0xff, 0x1e, 0x00, 0x20, 0x02,
