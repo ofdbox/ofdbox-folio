@@ -6,12 +6,18 @@
 //!
 //! - [`ir`]: Flow IR, Fixed IR and reader contracts;
 //! - [`Document`]: on-demand reader with a byte-budget cache;
+//! - `PageLoader` (native `threaded` feature): optional background page loading;
 //! - `layout`: one-way layout from Flow to Fixed;
 //! - `render`: bitmap rendering of Fixed IR;
 //! - `ofd` / `pdf` / `docx`: format adapters.
 
 mod error;
+#[cfg(all(not(target_arch = "wasm32"), feature = "threaded"))]
+mod loader;
 mod reader;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "threaded"))]
+pub use loader::{PageLoader, PageLoaderEvent};
 
 #[cfg(all(feature = "threaded", target_arch = "wasm32"))]
 compile_error!("the `threaded` feature is not available on wasm32");

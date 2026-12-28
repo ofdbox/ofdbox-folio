@@ -60,7 +60,9 @@ Non-goals for the first pass:
   renderer's lazy device warm-up with one hidden tiny render while the UI is still
   opening, and keeps its session footprint bounded (a 30-page run measured a flat
   working set, with the shared decoded-image budget plateauing instead of growing).
-  folio's background `PageLoader` (one worker owns the document source) remains.
+  On native targets, `PageLoader` (behind the `threaded` feature) now moves the
+  document source and parsing onto a worker thread and returns immutable
+  `Arc<Page>` values for cancellable requests and prefetches.
 
 ## Phase 0: Feature matrix and contract correctness
 

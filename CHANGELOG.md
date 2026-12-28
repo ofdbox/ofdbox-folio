@@ -8,6 +8,12 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **Background page loader**: the native `threaded` feature now exposes
+  `PageLoader` / `PageLoaderEvent`. A worker owns the `Document` and returns
+  immutable `Arc<Page>` values for requests and prefetches; queued requests can
+  be cancelled and damaged pages arrive as placeholders with their error.
+  `PageLoader::spawn` opens the document inside the worker, so `Document` does
+  not need to be `Send`.
 - **PDF AcroForm appearance coverage**: generated text and choice field
   appearances now encode WinAnsi characters, wrap Multiline fields into
   multiple lines that shrink to fit, and mask Password fields with asterisks
