@@ -5133,6 +5133,145 @@ fn encode_winansi_checked(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn form_comb_appearance(
+    writer: &mut PdfWriter,
+    widget: &FormFieldWidgetInfo,
+    width: f64,
+    height: f64,
+    text: &str,
+    flags: i64,
+    max_length: i64,
+    font: &mut Option<u32>,
+) -> Option<u32> {
+    if max_length <= 0 {
+        return None;
+    }
+    let cells = max_length as usize;
+    let password = flags & (1 << 13) != 0;
+    let source = if password {
+        "*".repeat(text.chars().count())
+    } else {
+        text.replace(['\r', '\n'], " ")
+    };
+    let characters: Vec<char> = source.chars().take(cells).collect();
+    let bytes = characters
+        .iter()
+        .map(|character| encode_winansi_checked(&character.to_string()))
+        .collect::<Option<Vec<_>>>()?;
+    let margin = 1.0;
+    let cell_width = (width - 2.0 * margin) / cells as f64;
+    if cell_width <= 0.0 {
+        return None;
+    }
+    let font_size = (height * 0.55).min(cell_width * 1.2).clamp(4.0, 12.0);
+    let font_id = form_helvetica_font(writer, font);
+    let mut content = form_appearance_frame(widget, width, height);
+    if cells > 1 {
+        let (red, green, blue) = widget.border_color.as_ref().map_or_else(
+            || ("0.7".to_owned(), "0.7".to_owned(), "0.7".to_owned()),
+            |color| {
+                (
+                    rgb_number(color.r),
+                    rgb_number(color.g),
+                    rgb_number(color.b),
+                )
+            },
+        );
+        for cell in 1..cells {
+            let x = margin + cell_width * cell as f64;
+            content.push_str(&format!(
+                "q {red} {green} {blue} RG 0.5 w {} {} m {} {} l S Q\n",
+                number(x),
+                number(margin),
+                number(x),
+                number(height - margin)
+            ));
+        }
+    }
+    for (index, bytes) in bytes.iter().enumerate() {
+        if bytes.is_empty() {
+            continue;
+        }
+        let x =
+            margin + cell_width * index as f64 + ((cell_width - font_size * 0.5) / 2.0).max(0.0);
+        let y = ((height - font_size) / 2.0).max(1.0);
+        content.push_str(&format!(
+            "BT /Helv {} Tf 0 g {} {} Td {} Tj ET\n",
+            number(font_size),
+            number(x),
+            number(y),
+            pdf_byte_string(bytes)
+        ));
+    }
+    Some(form_appearance_stream(
+        writer,
+        width,
+        height,
+        &content,
+        Some(font_id),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn form_list_appearance(
+    writer: &mut PdfWriter,
+    widget: &FormFieldWidgetInfo,
+    width: f64,
+    height: f64,
+    options: &[String],
+    selected: &[usize],
+    font: &mut Option<u32>,
+) -> Option<u32> {
+    if options.is_empty() {
+        return None;
+    }
+    let margin = 2.0;
+    let available = (height - 2.0 * margin).max(1.0);
+    let max_rows = (available / (4.0 * 1.2)).floor().max(1.0) as usize;
+    let shown = options.len().min(max_rows);
+    let offset = selected
+        .first()
+        .copied()
+        .unwrap_or(0)
+        .min(options.len().saturating_sub(shown));
+    let row_height = available / shown as f64;
+    let font_size = (row_height * 0.7).clamp(4.0, 12.0);
+    let encoded = (offset..offset + shown)
+        .map(|index| encode_winansi_checked(&options[index]))
+        .collect::<Option<Vec<_>>>()?;
+    let font_id = form_helvetica_font(writer, font);
+    let mut content = form_appearance_frame(widget, width, height);
+    for (row, bytes) in encoded.iter().enumerate() {
+        let index = offset + row;
+        let top = height - margin - row as f64 * row_height;
+        if selected.contains(&index) {
+            content.push_str(&format!(
+                "q 0.72 0.82 1 rg {} {} {} {} re f Q\n",
+                number(1.0),
+                number(top - row_height),
+                number((width - 2.0).max(0.0)),
+                number(row_height)
+            ));
+        }
+        let y = top - row_height + (row_height - font_size) / 2.0 + font_size * 0.2;
+        content.push_str(&format!(
+            "BT /Helv {} Tf 0 g {} {} Td {} Tj ET\n",
+            number(font_size),
+            number(margin),
+            number(y),
+            pdf_byte_string(bytes)
+        ));
+    }
+    Some(form_appearance_stream(
+        writer,
+        width,
+        height,
+        &content,
+        Some(font_id),
+    ))
+}
+
 fn form_button_appearance(
     writer: &mut PdfWriter,
     widget: &FormFieldWidgetInfo,
@@ -5170,6 +5309,30 @@ fn form_button_appearance(
     form_appearance_stream(writer, width, height, &content, None)
 }
 
+fn form_choice_selected_indices(field: &FormFieldInfo) -> Vec<usize> {
+    let mut selected = field
+        .selected_indices
+        .iter()
+        .filter_map(|index| usize::try_from(*index).ok())
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        let value = field
+            .value
+            .as_deref()
+            .or(field.default_value.as_deref())
+            .unwrap_or_default();
+        if let Some(index) = field
+            .option_exports
+            .iter()
+            .position(|export| export == value)
+            .or_else(|| field.options.iter().position(|option| option == value))
+        {
+            selected.push(index);
+        }
+    }
+    selected
+}
+
 fn form_widget_appearance(
     writer: &mut PdfWriter,
     field: &FormFieldInfo,
@@ -5189,6 +5352,25 @@ fn form_widget_appearance(
                 .as_deref()
                 .or(field.default_value.as_deref())
                 .unwrap_or_default();
+            if field.flags & (1 << 24) != 0
+                && field.flags & (1 << 12) == 0
+                && let Some(max_length) = field.max_length.filter(|length| *length > 0)
+                && let Some(stream) = form_comb_appearance(
+                    writer,
+                    widget,
+                    width,
+                    height,
+                    value,
+                    field.flags,
+                    max_length,
+                    font,
+                )
+            {
+                return Some(FormWidgetAppearance {
+                    dict: format!("/AP << /N {stream} 0 R >>"),
+                    state: None,
+                });
+            }
             let stream = form_text_appearance(
                 writer,
                 widget,
@@ -5205,6 +5387,26 @@ fn form_widget_appearance(
             })
         }
         "Ch" => {
+            let selected_indices = form_choice_selected_indices(field);
+            let multi_select = field.flags & (1 << 21) != 0;
+            let list_box = field.flags & (1 << 17) == 0 || multi_select;
+            if list_box
+                && !field.options.is_empty()
+                && let Some(stream) = form_list_appearance(
+                    writer,
+                    widget,
+                    width,
+                    height,
+                    &field.options,
+                    &selected_indices,
+                    font,
+                )
+            {
+                return Some(FormWidgetAppearance {
+                    dict: format!("/AP << /N {stream} 0 R >>"),
+                    state: None,
+                });
+            }
             let mut selected = Vec::new();
             for index in &field.selected_indices {
                 let Ok(index) = usize::try_from(*index) else {
