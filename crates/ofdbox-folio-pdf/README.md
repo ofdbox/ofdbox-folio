@@ -238,8 +238,10 @@ Paths, clipping, images, gradients, transparency groups, text (embedding subsett
   masks or colour effects still decode and re-encode. The reader also retains decoded sample bytes
   and their source colour space for generic images without masks or effects, so the writer can
   emit device, ICCBased, Separation/DeviceN, Indexed, Lab, CalGray and CalRGB images as raw
-  Flate images instead of re-encoding sRGB pixels. JBIG2/JPEG 2000 images, 16-bit grayscale
-  JPEGs, masked or effect-bearing images, and CMYK JPEG writeback still normalize to sRGB. The
+  Flate images instead of re-encoding sRGB pixels. JPEG is passed through with `DCTDecode`;
+  Adobe APP14 CMYK/YCCK JPEGs use `/DeviceCMYK` plus `/Decode [1 0 1 0 1 0 1 0]`, while
+  non-Adobe four-component JPEGs keep their bytes without that Decode array. JBIG2 images, 16-bit
+  grayscale JPEGs, masked or effect-bearing images still normalize to sRGB. The
   lopdf reader still decodes CCITT to PNG without retaining the raw stream. TIFF resources are
   decoded and embedded as Flate images.
 - An `/Encrypt` inlined directly in the trailer is first rewritten as an indirect object
