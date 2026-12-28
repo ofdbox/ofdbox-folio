@@ -53,6 +53,14 @@ All notable changes to this workspace are recorded here. The format follows
   legacy enumerate labels such as `[(a)]`/`[i]`, and preamble `\setlist`
   defaults are supported; list counters resume per depth. Other enumitem
   options are ignored and label formatting is flattened.
+- **LaTeX file includes**: `\input` (braced or unbraced) and `\include` now
+  recursively read `.tex` files relative to the including file, including
+  preamble macro definitions and body content. Includes are cycle-checked and
+  bounded to 16 nested levels and 4,000,000 included characters; missing,
+  recursive, oversized or non-UTF-8 files produce diagnostics and are skipped.
+  Relative images inside included files are resolved against the included
+  file's directory. Filenames are not macro-expanded, `\includeonly` is not
+  evaluated and `\include` does not add page breaks.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
