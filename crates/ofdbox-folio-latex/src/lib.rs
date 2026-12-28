@@ -5,7 +5,9 @@
 //!
 //! - sections and headings, paragraphs, emphasis, inline and display math;
 //! - itemize/enumerate lists, quotes, verbatim blocks and basic `tabular`;
-//! - `\includegraphics`, `\caption`, `\footnote`, `\url` and `\href`;
+//! - local raster `\includegraphics` with `width`/`height`/`scale` and
+//!   `keepaspectratio`, `\graphicspath`, `\caption` (numbered inside
+//!   `figure`/`table`) and `\footnote`, plus `\url` and `\href`;
 //! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
 //! - simple `\newcommand`/`\renewcommand` definitions with required arguments
 //!   and an optional default, expanded before parsing with a bounded budget.
@@ -116,10 +118,17 @@ struct Macro {
     body: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CaptionKind {
+    Figure,
+    Table,
+}
+
 struct Parser<'a> {
     options: &'a LatexOptions,
     document: FlowDocument,
     macros: HashMap<String, Macro>,
+    graphics_paths: Vec<PathBuf>,
     lines: Vec<String>,
     index: usize,
     list_depth: usize,
@@ -128,6 +137,9 @@ struct Parser<'a> {
     title: Option<String>,
     author: Option<String>,
     date: Option<String>,
+    caption_kind: Option<CaptionKind>,
+    figure_count: u32,
+    table_count: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -139,6 +151,7 @@ impl<'a> Parser<'a> {
             options,
             document,
             macros: HashMap::new(),
+            graphics_paths: Vec::new(),
             lines: Vec::new(),
             index: 0,
             list_depth: 0,
@@ -147,6 +160,9 @@ impl<'a> Parser<'a> {
             title: None,
             author: None,
             date: None,
+            caption_kind: None,
+            figure_count: 0,
+            table_count: 0,
         }
     }
 
@@ -207,6 +223,12 @@ impl<'a> Parser<'a> {
                     if let Some(value) = take_argument(&chars, &mut position) {
                         let expanded = expand_macros(&value, &self.macros).0;
                         self.date = Some(expanded.trim().to_owned());
+                    }
+                }
+                "graphicspath" => {
+                    if let Some(value) = take_argument(&chars, &mut position) {
+                        self.graphics_paths
+                            .extend(parse_graphics_paths(&value).into_iter().map(PathBuf::from));
                     }
                 }
                 _ => {
@@ -364,7 +386,19 @@ impl<'a> Parser<'a> {
                 let source = format!("\\begin{{{star}*}}{}\\end{{{star}*}}", content.trim());
                 self.emit_display_math(&source);
             }
-            "figure" | "table" | "abstract" | "document" => self.parse_fragment(content),
+            "figure" | "figure*" => {
+                let content = strip_placement(content);
+                let previous = self.caption_kind.replace(CaptionKind::Figure);
+                self.parse_fragment(content);
+                self.caption_kind = previous;
+            }
+            "table" | "table*" => {
+                let content = strip_placement(content);
+                let previous = self.caption_kind.replace(CaptionKind::Table);
+                self.parse_fragment(content);
+                self.caption_kind = previous;
+            }
+            "abstract" | "document" => self.parse_fragment(content),
             "tabular" => self.parse_tabular(content),
             other => {
                 self.warn(
@@ -542,6 +576,22 @@ impl<'a> Parser<'a> {
             italic: true,
             ..self.options.body.clone()
         };
+        let prefix = match self.caption_kind {
+            Some(CaptionKind::Figure) => {
+                self.figure_count += 1;
+                format!("Figure {}: ", self.figure_count)
+            }
+            Some(CaptionKind::Table) => {
+                self.table_count += 1;
+                format!("Table {}: ", self.table_count)
+            }
+            None => String::new(),
+        };
+        if !prefix.is_empty() {
+            paragraph
+                .runs
+                .push(Inline::Text(TextRun::new(prefix, caption_style.clone())));
+        }
         paragraph
             .runs
             .extend(self.parse_inlines(text, &caption_style));
@@ -800,10 +850,15 @@ impl<'a> Parser<'a> {
                             }
                         }
                         "includegraphics" => {
+                            if chars.get(index) == Some(&'*') {
+                                index += 1;
+                            }
                             let options = take_optional(chars, &mut index);
                             if let Some(path) = take_argument(chars, &mut index) {
                                 flush_text(&mut runs, &mut buffer, style);
-                                if let Some(image) = self.load_image(&path, options.as_deref()) {
+                                if let Some(image) =
+                                    self.load_image(&path, options.as_deref(), style)
+                                {
                                     runs.push(image);
                                 }
                             }
@@ -953,8 +1008,17 @@ impl<'a> Parser<'a> {
         Some(NoteRef::new(NoteKind::Footnote, id))
     }
 
-    fn load_image(&mut self, path: &str, options: Option<&str>) -> Option<Inline> {
+    fn load_image(
+        &mut self,
+        path: &str,
+        options: Option<&str>,
+        style: &TextStyle,
+    ) -> Option<Inline> {
         let src = path.trim();
+        if src.is_empty() {
+            self.warn(DiagnosticCode::Image, "image path is empty");
+            return None;
+        }
         if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
             self.warn(
                 DiagnosticCode::Image,
@@ -962,9 +1026,9 @@ impl<'a> Parser<'a> {
             );
             return None;
         }
-        let path = match &self.options.base_dir {
-            Some(dir) => dir.join(src),
-            None => PathBuf::from(src),
+        let Some(path) = self.resolve_image_path(src) else {
+            self.warn(DiagnosticCode::Image, format!("image not found: {src}"));
+            return None;
         };
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -997,12 +1061,82 @@ impl<'a> Parser<'a> {
             pixel_height,
         );
         let id = self.document.resources.add_image(asset);
-        let size = options.and_then(|options| parse_image_size(options, pixel_width, pixel_height));
+        let context = self.image_context(style);
+        let (size, warnings) = parse_image_size(options, pixel_width, pixel_height, &context);
+        for warning in warnings {
+            self.warn(DiagnosticCode::Image, warning);
+        }
         Some(Inline::Image(InlineImage {
             image: id,
             size,
             alt: None,
         }))
+    }
+
+    fn image_context(&self, style: &TextStyle) -> ImageContext {
+        let setup = self.options.page_setup;
+        let text_width = (setup.width.0 - setup.margins.left.0 - setup.margins.right.0).max(0);
+        let columns = i64::from(setup.columns.max(1));
+        let total_gap = setup.column_gap.0 * (columns - 1);
+        let column_width = ((text_width - total_gap).max(0) / columns).max(0);
+        let text_height = (setup.height.0 - setup.margins.top.0 - setup.margins.bottom.0).max(0);
+        ImageContext {
+            text_width: Twips(text_width),
+            column_width: Twips(column_width),
+            text_height: Twips(text_height),
+            page_width: setup.width,
+            page_height: setup.height,
+            em: if style.size.0 > 0 {
+                style.size
+            } else {
+                self.options.body.size
+            },
+        }
+    }
+
+    fn resolve_image_path(&self, src: &str) -> Option<PathBuf> {
+        let base = self
+            .options
+            .base_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        let source = Path::new(src);
+        let mut roots = Vec::new();
+        if source.is_absolute() {
+            roots.push(PathBuf::new());
+        } else {
+            roots.push(base.clone());
+            for directory in &self.graphics_paths {
+                roots.push(if directory.is_absolute() {
+                    directory.clone()
+                } else {
+                    base.join(directory)
+                });
+            }
+        }
+        let extensions = [
+            "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "jp2", "j2k", "pdf", "eps", "svg",
+        ];
+        for root in roots {
+            let candidate = if source.is_absolute() {
+                source.to_path_buf()
+            } else {
+                root.join(source)
+            };
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            if candidate.extension().is_none() {
+                for extension in extensions {
+                    let mut with_extension = candidate.clone();
+                    with_extension.set_extension(extension);
+                    if with_extension.is_file() {
+                        return Some(with_extension);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn warn(&mut self, code: DiagnosticCode, message: impl Into<String>) {
@@ -1012,49 +1146,246 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn parse_image_size(options: &str, pixel_width: u32, pixel_height: u32) -> Option<(Twips, Twips)> {
+#[derive(Clone, Copy, Debug)]
+struct ImageContext {
+    text_width: Twips,
+    column_width: Twips,
+    text_height: Twips,
+    page_width: Twips,
+    page_height: Twips,
+    em: Twips,
+}
+
+fn parse_image_size(
+    options: Option<&str>,
+    pixel_width: u32,
+    pixel_height: u32,
+    context: &ImageContext,
+) -> (Option<(Twips, Twips)>, Vec<String>) {
     let mut width = None;
     let mut height = None;
-    for part in options.split(',') {
-        let Some((key, value)) = part.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = parse_length(value)?;
-        match key.trim() {
-            "width" => width = Some(value),
-            "height" => height = Some(value),
+    let mut scale = None;
+    let mut keep_aspect = false;
+    let mut warnings = Vec::new();
+    if let Some(options) = options {
+        for part in split_image_options(options) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (key, value) = match part.split_once('=') {
+                Some((key, value)) => (key.trim(), Some(value.trim())),
+                None => (part, None),
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "width" => match value.and_then(|value| parse_length(value, context)) {
+                    Some(length) => width = Some(length),
+                    None => warnings.push(format!(
+                        "image option width could not be parsed: {}",
+                        value.unwrap_or_default()
+                    )),
+                },
+                "height" => match value.and_then(|value| parse_length(value, context)) {
+                    Some(length) => height = Some(length),
+                    None => warnings.push(format!(
+                        "image option height could not be parsed: {}",
+                        value.unwrap_or_default()
+                    )),
+                },
+                "scale" => match value.and_then(|value| value.parse::<f64>().ok()) {
+                    Some(value) if value.is_finite() && value > 0.0 => scale = Some(value),
+                    _ => warnings.push(format!(
+                        "image option scale is invalid: {}",
+                        value.unwrap_or_default()
+                    )),
+                },
+                "keepaspectratio" => match value.map(str::to_ascii_lowercase).as_deref() {
+                    None | Some("true") | Some("yes") => keep_aspect = true,
+                    Some("false") | Some("no") => keep_aspect = false,
+                    _ => warnings.push(format!(
+                        "image option keepaspectratio is invalid: {}",
+                        value.unwrap_or_default()
+                    )),
+                },
+                "angle" | "trim" | "clip" | "viewport" | "page" => {
+                    warnings.push(format!("image option {key} is not supported; ignored"))
+                }
+                other => warnings.push(format!("unsupported image option: {other}")),
+            }
+        }
+    }
+
+    let natural_width = f64::from(pixel_width) * 15.0;
+    let natural_height = f64::from(pixel_height) * 15.0;
+    if natural_width <= 0.0 || natural_height <= 0.0 {
+        return (None, warnings);
+    }
+    let scale = scale.unwrap_or(1.0);
+    let size = match (width, height) {
+        (None, None) => (scale != 1.0).then(|| {
+            (
+                Twips((natural_width * scale).round() as i64),
+                Twips((natural_height * scale).round() as i64),
+            )
+        }),
+        (Some(width), None) => Some((
+            width,
+            Twips((width.0 as f64 * natural_height / natural_width).round() as i64),
+        )),
+        (None, Some(height)) => Some((
+            Twips((height.0 as f64 * natural_width / natural_height).round() as i64),
+            height,
+        )),
+        (Some(width), Some(height)) if keep_aspect => {
+            let fit = (width.0 as f64 / natural_width).min(height.0 as f64 / natural_height);
+            Some((
+                Twips((natural_width * fit).round() as i64),
+                Twips((natural_height * fit).round() as i64),
+            ))
+        }
+        (Some(width), Some(height)) => Some((width, height)),
+    };
+    (size, warnings)
+}
+
+fn split_image_options(options: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (index, character) in options.char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&options[start..index]);
+                start = index + 1;
+            }
             _ => {}
         }
     }
-    match (width, height) {
-        (Some(width), None) if pixel_width > 0 => Some((
-            width,
-            Twips(width.0 * i64::from(pixel_height) / i64::from(pixel_width)),
-        )),
-        (None, Some(height)) if pixel_height > 0 => Some((
-            Twips(height.0 * i64::from(pixel_width) / i64::from(pixel_height)),
-            height,
-        )),
-        (Some(width), Some(height)) => Some((width, height)),
-        _ => None,
-    }
+    parts.push(&options[start..]);
+    parts
 }
 
-fn parse_length(value: &str) -> Option<Twips> {
-    let value = value.trim();
-    for (suffix, factor) in [
-        ("cm", 566.929),
-        ("mm", 56.6929),
-        ("in", 1440.0),
-        ("pt", 20.0),
-    ] {
-        if let Some(number) = value.strip_suffix(suffix) {
-            let number: f64 = number.trim().parse().ok()?;
-            return Some(Twips((number * factor).round() as i64));
+fn parse_number_prefix(chars: &[char], position: &mut usize) -> Option<f64> {
+    let start = *position;
+    if matches!(chars.get(*position), Some('+' | '-')) {
+        *position += 1;
+    }
+    let mut digits = false;
+    while chars.get(*position).is_some_and(char::is_ascii_digit) {
+        digits = true;
+        *position += 1;
+    }
+    if chars.get(*position) == Some(&'.') {
+        *position += 1;
+        while chars.get(*position).is_some_and(char::is_ascii_digit) {
+            digits = true;
+            *position += 1;
         }
     }
-    None
+    if !digits {
+        *position = start;
+        return None;
+    }
+    chars[start..*position]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+fn parse_length(value: &str, context: &ImageContext) -> Option<Twips> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.contains('\\') {
+        let chars: Vec<char> = value.chars().collect();
+        let mut position = 0usize;
+        let factor = parse_number_prefix(&chars, &mut position).unwrap_or(1.0);
+        skip_whitespace(&chars, &mut position);
+        if chars.get(position) != Some(&'\\') {
+            return None;
+        }
+        position += 1;
+        let command = parse_command_name(&chars, &mut position);
+        if chars[position..]
+            .iter()
+            .any(|character| !character.is_whitespace())
+        {
+            return None;
+        }
+        let base = match command.as_str() {
+            "textwidth" | "linewidth" | "hsize" => context.text_width,
+            "columnwidth" => context.column_width,
+            "textheight" => context.text_height,
+            "paperwidth" => context.page_width,
+            "paperheight" => context.page_height,
+            _ => return None,
+        };
+        let length = (base.0 as f64 * factor).round() as i64;
+        return (length > 0).then_some(Twips(length));
+    }
+
+    let chars: Vec<char> = value.chars().collect();
+    let mut position = 0usize;
+    let number = parse_number_prefix(&chars, &mut position)?;
+    let unit = chars[position..].iter().collect::<String>();
+    let unit = unit.trim();
+    let factor = match unit {
+        "cm" => 566.929,
+        "mm" => 56.6929,
+        "in" => 1440.0,
+        "pt" => 20.0,
+        "pc" => 240.0,
+        "bp" => 20.0,
+        "px" => 15.0,
+        "em" => context.em.0 as f64,
+        "ex" => context.em.0 as f64 / 2.0,
+        _ => return None,
+    };
+    let length = (number * factor).round() as i64;
+    (length > 0).then_some(Twips(length))
+}
+
+fn parse_graphics_paths(value: &str) -> Vec<String> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut paths = Vec::new();
+    let mut position = 0usize;
+    let mut found_group = false;
+    while position < chars.len() {
+        if chars[position] == '{' {
+            found_group = true;
+            let Some(inner) = take_group(&chars, &mut position) else {
+                break;
+            };
+            let inner = inner.trim();
+            if !inner.is_empty() {
+                paths.push(inner.to_owned());
+            }
+        } else {
+            position += 1;
+        }
+    }
+    if !found_group {
+        let value = value.trim();
+        if !value.is_empty() {
+            paths.push(value.to_owned());
+        }
+    }
+    paths
+}
+
+fn strip_placement(content: &str) -> &str {
+    let content = content.trim_start();
+    let Some(rest) = content.strip_prefix('[') else {
+        return content;
+    };
+    let Some(end) = rest.find(']') else {
+        return content;
+    };
+    rest[end + 1..].trim_start()
 }
 
 fn parse_environment_start(line: &str) -> Option<(String, String)> {
