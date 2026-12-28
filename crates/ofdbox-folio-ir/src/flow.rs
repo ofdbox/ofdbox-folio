@@ -401,13 +401,29 @@ impl Default for ListLevel {
     }
 }
 
+/// One per-instance numbering level override.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumberingLevelOverride {
+    /// Zero-based level being overridden.
+    pub level: u8,
+    /// Replacement start value (`w:startOverride`), when present.
+    pub start: Option<u32>,
+    /// Replacement level definition (`w:lvl` inside `w:lvlOverride`), when present.
+    pub replacement: Option<ListLevel>,
+}
+
 /// A list numbering definition shared by paragraphs with the same `num_id`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NumberingDefinition {
     /// Numbering instance ID (`w:numId`).
     pub id: u32,
-    /// Levels in ascending order; index 0 is the outermost level.
+    /// Resolved levels in ascending order; index 0 is the outermost level.
     pub levels: Vec<ListLevel>,
+    /// Base levels from the referenced `w:abstractNum`, used when `overrides` is
+    /// non-empty so the original `w:lvlOverride` structure can be written back.
+    pub base_levels: Vec<ListLevel>,
+    /// Per-instance level overrides from `w:num`, sorted by level.
+    pub overrides: Vec<NumberingLevelOverride>,
 }
 
 /// A paragraph's reference to a native list numbering definition.

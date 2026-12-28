@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use ofdbox_folio_ir::{ListLevel, ListMarkerFormat, ListRestart, NumberingDefinition, Twips};
+use ofdbox_folio_ir::{
+    ListLevel, ListMarkerFormat, ListRestart, NumberingDefinition, NumberingLevelOverride, Twips,
+};
 
 use crate::props::{ThemeFonts, parse_run_props};
 use crate::xml::{XmlReader, attr, attr_i32, attr_u32, is_element, local_name, skip_element};
@@ -61,8 +63,12 @@ pub(crate) struct Level {
 /// Per-level numbering definitions.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Numbering {
-    /// `(numId, ilvl)` → definition.
+    /// `(numId, ilvl)` → resolved definition.
     levels: HashMap<(u32, u8), Level>,
+    /// `numId` → base levels from the referenced abstract definition.
+    base_levels: HashMap<u32, HashMap<u8, Level>>,
+    /// `numId` → original per-instance level overrides.
+    overrides: HashMap<u32, BTreeMap<u8, LevelOverride>>,
 }
 
 impl Numbering {
@@ -85,27 +91,67 @@ impl Numbering {
         grouped
             .into_iter()
             .map(|(id, levels)| {
-                let max_level = levels.keys().copied().max().unwrap_or(0);
+                let base = self.base_levels.get(&id);
+                let max_level = levels
+                    .keys()
+                    .chain(base.into_iter().flat_map(|levels| levels.keys()))
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
                 let mut out = Vec::with_capacity(usize::from(max_level) + 1);
                 for level in 0..=max_level {
                     out.push(
                         levels
                             .get(&level)
-                            .map(|definition| ListLevel {
-                                format: list_format(definition.format),
-                                text: definition.text.clone(),
-                                start: definition.start,
-                                left: definition.left.map(Twips::new),
-                                hanging: definition.hanging.map(Twips::new),
-                                style: definition.run.as_ref().map(|run| run.to_style(theme)),
-                                restart: list_restart(definition.restart),
-                            })
+                            .map(|definition| to_list_level(definition, theme))
                             .unwrap_or_default(),
                     );
                 }
-                NumberingDefinition { id, levels: out }
+                let mut base_out = Vec::with_capacity(usize::from(max_level) + 1);
+                for level in 0..=max_level {
+                    base_out.push(
+                        base.and_then(|levels| levels.get(&level))
+                            .map(|definition| to_list_level(definition, theme))
+                            .unwrap_or_default(),
+                    );
+                }
+                let overrides = self
+                    .overrides
+                    .get(&id)
+                    .map(|overrides| {
+                        overrides
+                            .iter()
+                            .map(|(level, over)| NumberingLevelOverride {
+                                level: *level,
+                                start: over.start,
+                                replacement: over
+                                    .level
+                                    .as_ref()
+                                    .map(|definition| to_list_level(definition, theme)),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                NumberingDefinition {
+                    id,
+                    levels: out,
+                    base_levels: base_out,
+                    overrides,
+                }
             })
             .collect()
+    }
+}
+
+fn to_list_level(definition: &Level, theme: &ThemeFonts) -> ListLevel {
+    ListLevel {
+        format: list_format(definition.format),
+        text: definition.text.clone(),
+        start: definition.start,
+        left: definition.left.map(Twips::new),
+        hanging: definition.hanging.map(Twips::new),
+        style: definition.run.as_ref().map(|run| run.to_style(theme)),
+        restart: list_restart(definition.restart),
     }
 }
 
@@ -273,6 +319,15 @@ impl Numbering {
                 continue;
             };
             if let Some(levels) = abstracts.get(&abstract_id) {
+                numbering.base_levels.insert(num_id, levels.clone());
+                numbering.overrides.insert(
+                    num_id,
+                    definition
+                        .overrides
+                        .iter()
+                        .map(|(level, over)| (*level, over.clone()))
+                        .collect(),
+                );
                 for (level, base) in levels {
                     let mut resolved = base.clone();
                     if let Some(over) = definition.overrides.get(level) {

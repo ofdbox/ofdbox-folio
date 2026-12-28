@@ -8,6 +8,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX numbering level overrides**: numbering definitions now retain the base
+  `abstractNum` levels separately from resolved per-instance levels and keep
+  `w:lvlOverride` entries (`w:startOverride` and replacement `w:lvl`). The writer
+  emits the base abstract levels plus the original override structure instead of
+  flattening both into the resolved level list.
 - **PDF ICC/spot shading colors**: gradient stops and mesh vertices whose
   `ColorSource::ColorSpace` entries share an ICCBased, Separation or DeviceN
   space now write that space into the shading dictionary instead of collapsing

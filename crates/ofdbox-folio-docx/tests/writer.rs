@@ -7,10 +7,10 @@ use ofdbox_folio_ir::{
     Align, Block, Cell, Column, ColumnWidth, Field, FieldKind, FloatingObject, FlowDocument,
     FontFamily, HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, Link,
     LinkTarget, ListLevel, ListMarkerFormat, Margins, Metadata, NamedStyle, Note, NoteKind,
-    NoteRef, NumberingDefinition, PageSetup, ParaStyle, Paragraph, ParagraphNumbering,
-    ParagraphStyle, Point, Row, Section, SectionStart, TabAlign, TabLeader, TabStop, Table,
-    TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion, TableWidth,
-    TextRun, TextStyle, TocBlock, Twips, WrapMode,
+    NoteRef, NumberingDefinition, NumberingLevelOverride, PageSetup, ParaStyle, Paragraph,
+    ParagraphNumbering, ParagraphStyle, Point, Row, Section, SectionStart, TabAlign, TabLeader,
+    TabStop, Table, TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion,
+    TableWidth, TextRun, TextStyle, TocBlock, Twips, WrapMode,
 };
 
 /// A 1×1 RGBA PNG.
@@ -975,6 +975,90 @@ fn round_trips_table_style_definitions() {
 }
 
 #[test]
+fn round_trips_numbering_level_overrides() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    let base0 = ListLevel {
+        format: ListMarkerFormat::Decimal,
+        text: "%1.".to_owned(),
+        start: 1,
+        left: None,
+        hanging: None,
+        style: None,
+        restart: ofdbox_folio_ir::ListRestart::Default,
+    };
+    let base1 = ListLevel {
+        format: ListMarkerFormat::LowerLetter,
+        text: "%2)".to_owned(),
+        start: 1,
+        left: None,
+        hanging: None,
+        style: None,
+        restart: ofdbox_folio_ir::ListRestart::Default,
+    };
+    let resolved0 = ListLevel {
+        start: 5,
+        ..base0.clone()
+    };
+    let replacement1 = ListLevel {
+        format: ListMarkerFormat::UpperRoman,
+        text: "(%2)".to_owned(),
+        start: 2,
+        ..base1.clone()
+    };
+    flow.styles.numbering.push(NumberingDefinition {
+        id: 7,
+        levels: vec![resolved0, replacement1.clone()],
+        base_levels: vec![base0, base1],
+        overrides: vec![
+            NumberingLevelOverride {
+                level: 0,
+                start: Some(5),
+                replacement: None,
+            },
+            NumberingLevelOverride {
+                level: 1,
+                start: None,
+                replacement: Some(replacement1),
+            },
+        ],
+    });
+
+    let numbering = read_part(&flow, "word/numbering.xml");
+    assert!(
+        numbering.contains(
+            "<w:num w:numId=\"7\"><w:abstractNumId w:val=\"7\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"5\"/></w:lvlOverride>"
+        ),
+        "{numbering}"
+    );
+    assert!(
+        numbering.contains(
+            "<w:lvlOverride w:ilvl=\"1\"><w:lvl w:ilvl=\"1\"><w:start w:val=\"2\"/><w:numFmt w:val=\"upperRoman\"/>"
+        ),
+        "{numbering}"
+    );
+
+    let back = read_back(&flow);
+    let definition = &back.styles.numbering[0];
+    assert_eq!(definition.id, 7);
+    assert_eq!(definition.levels[0].start, 5);
+    assert_eq!(definition.levels[1].format, ListMarkerFormat::UpperRoman);
+    assert_eq!(definition.base_levels[0].start, 1);
+    assert_eq!(
+        definition.base_levels[1].format,
+        ListMarkerFormat::LowerLetter
+    );
+    assert_eq!(definition.overrides.len(), 2);
+    assert_eq!(definition.overrides[0].start, Some(5));
+    assert_eq!(
+        definition.overrides[1]
+            .replacement
+            .as_ref()
+            .map(|level| level.text.as_str()),
+        Some("(%2)")
+    );
+}
+
+#[test]
 fn round_trips_native_list_numbering() {
     let mut flow = FlowDocument::new(Metadata::default());
     flow.styles.numbering.push(NumberingDefinition {
@@ -994,6 +1078,8 @@ fn round_trips_native_list_numbering() {
             }),
             restart: ofdbox_folio_ir::ListRestart::At(0),
         }],
+        base_levels: Vec::new(),
+        overrides: Vec::new(),
     });
     let mut item = Paragraph::new(ParaStyle {
         left_indent: Twips::from_mm(6.0),
