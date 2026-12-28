@@ -32,7 +32,9 @@ macros or packages.
 - `\includegraphics` for local raster and PDF images with `width`, `height`,
   `scale`, `keepaspectratio`, `angle`, `trim`, `viewport`, PDF `page`
   selection, `\graphicspath`, extension probing, captions, footnotes, `\url`
-  and `\href`;
+  and `\href`; numbered `figure`/`table` captions (including `figure*`/`table*`),
+  `subfigure`/`\subcaption`, `\captionof` (including inside `center`) and
+  subfigure labels;
 - `\tableofcontents`, page breaks and the common displayed-math environments;
 - recursive `\input`/`\include` file inclusion relative to the including file,
   with extension probing, cycle/depth/total-size limits and relative images
@@ -88,11 +90,13 @@ arbitrary rotation angles are reported and ignored.
 Unsupported commands and environments are reported through Flow IR diagnostics
 and their readable argument text is kept where possible. Package loading, TeX
 programming, citations/BibTeX, custom document classes, nested floats, mixed
-column layouts, subfigures, and page references are outside the current scope;
+column layouts, and page references are outside the current scope;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
 centering are approximated. Figure placement options are accepted but floats
-are laid out in reading order. Tables cover common column widths, horizontal
+are laid out in reading order; subfigures are recognized, but are stacked in
+reading order rather than placed side by side, and `captionof` is handled for
+figure/table captions. Tables cover common column widths, horizontal
 rules, `\multicolumn` and `\multirow`; nested tables, partial `\cline` rules,
 full `tabularx` width distribution details and complete vertical-rule placement
 are approximated. Nested lists, optional item labels, enumitem-style

@@ -10,8 +10,8 @@
 //!   and `longtable`;
 //! - local raster and PDF `\includegraphics` with `width`/`height`/`scale`,
 //!   `keepaspectratio`, `\graphicspath`, `angle`/`trim`/`viewport`, PDF page
-//!   selection, `\caption` (numbered inside `figure`/`table`),
-//!   `\footnote`, `\url` and `\href`;
+//!   selection, `\caption` (numbered inside `figure`/`table`), subfigures and
+//!   `\captionof`, `\footnote`, `\url` and `\href`;
 //! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
 //! - standard document-class presets, common `geometry` options, text font
 //!   packages/fontspec families, class-scaled heading sizes and beamer frames
@@ -151,6 +151,7 @@ struct Macro {
 enum CaptionKind {
     Figure,
     Table,
+    SubFigure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +238,9 @@ struct Parser {
     caption_kind: Option<CaptionKind>,
     figure_count: u32,
     table_count: u32,
+    subfigure_count: u32,
+    line_width_override: Option<Twips>,
+    alignment_override: Option<Align>,
     paper_size: (Twips, Twips),
     landscape: bool,
     is_beamer: bool,
@@ -290,6 +294,9 @@ impl Parser {
             caption_kind: None,
             figure_count: 0,
             table_count: 0,
+            subfigure_count: 0,
+            line_width_override: None,
+            alignment_override: None,
             paper_size,
             landscape,
             is_beamer: false,
@@ -741,20 +748,14 @@ impl Parser {
                 }
                 continue;
             }
-            if let Some(content) = line.strip_prefix("\\caption") {
+            if let Some(content) = line.strip_prefix("\\captionof") {
                 self.flush_paragraph(&mut paragraph);
-                let chars: Vec<char> = content.chars().collect();
-                let mut position = 0usize;
-                if chars.first() == Some(&'[') {
-                    let _ = take_optional(&chars, &mut position);
-                }
-                if let Some(text) = take_argument(&chars, &mut position) {
-                    self.emit_caption(&text);
-                    let trailing: String = chars[position..].iter().collect();
-                    if !trailing.trim().is_empty() {
-                        let _ = self.parse_inlines(&trailing, &self.options.body.clone());
-                    }
-                }
+                self.parse_caption_of_line(content);
+                continue;
+            }
+            if let Some(content) = strip_caption_command(&line) {
+                self.flush_paragraph(&mut paragraph);
+                self.parse_caption_line(content);
                 continue;
             }
             if let Some((name, mut position)) = leading_command(&line) {
@@ -885,18 +886,14 @@ impl Parser {
                 self.document.push(Block::Paragraph(paragraph));
             }
             "center" | "flushleft" | "flushright" => {
-                let text = content.split_whitespace().collect::<Vec<_>>().join(" ");
-                let mut style = self.paragraph_style();
-                style.align = match environment {
+                let align = match environment {
                     "center" => Align::Center,
                     "flushright" => Align::Right,
                     _ => Align::Left,
                 };
-                let mut paragraph = Paragraph::new(style);
-                paragraph
-                    .runs
-                    .extend(self.parse_inlines(&text, &self.options.body.clone()));
-                self.document.push(Block::Paragraph(paragraph));
+                let previous = self.alignment_override.replace(align);
+                self.parse_fragment(content);
+                self.alignment_override = previous;
             }
             "verbatim" | "lstlisting" => self.emit_verbatim(content),
             "equation" | "equation*" => {
@@ -911,13 +908,31 @@ impl Parser {
             "figure" | "figure*" => {
                 let content = strip_placement(content);
                 let previous = self.caption_kind.replace(CaptionKind::Figure);
+                let previous_subfigure_count = self.subfigure_count;
+                self.subfigure_count = 0;
                 self.parse_fragment(content);
+                self.subfigure_count = previous_subfigure_count;
                 self.caption_kind = previous;
             }
             "table" | "table*" => {
                 let content = strip_placement(content);
                 let previous = self.caption_kind.replace(CaptionKind::Table);
                 self.parse_fragment(content);
+                self.caption_kind = previous;
+            }
+            "subfigure" => {
+                let (width, content) = subfigure_arguments(content);
+                let previous = self.caption_kind.replace(CaptionKind::SubFigure);
+                let previous_width = self.line_width_override;
+                if let Some(width) = width {
+                    let style = self.options.body.clone();
+                    let context = self.image_context(&style);
+                    if let Some(width) = parse_length(width.trim(), &context) {
+                        self.line_width_override = Some(width);
+                    }
+                }
+                self.parse_fragment(&content);
+                self.line_width_override = previous_width;
                 self.caption_kind = previous;
             }
             "frame" if self.is_beamer => self.start_frame(content),
@@ -1447,6 +1462,52 @@ impl Parser {
         self.document.push(Block::Paragraph(paragraph));
     }
 
+    fn parse_caption_line(&mut self, content: &str) {
+        let chars: Vec<char> = content.chars().collect();
+        let mut position = 0usize;
+        if chars.first() == Some(&'*') {
+            position = 1;
+        }
+        let _ = take_optional(&chars, &mut position);
+        if let Some(text) = take_argument(&chars, &mut position) {
+            self.emit_caption(&text);
+            let trailing: String = chars[position..].iter().collect();
+            if !trailing.trim().is_empty() {
+                let _ = self.parse_inlines(&trailing, &self.options.body.clone());
+            }
+        }
+    }
+
+    fn parse_caption_of_line(&mut self, content: &str) {
+        let chars: Vec<char> = content.chars().collect();
+        let mut position = 0usize;
+        let Some(kind) = take_argument(&chars, &mut position) else {
+            return;
+        };
+        let kind = match kind.trim() {
+            "figure" => CaptionKind::Figure,
+            "table" => CaptionKind::Table,
+            other => {
+                self.warn(
+                    DiagnosticCode::Unsupported,
+                    format!("unsupported captionof type: {other}"),
+                );
+                return;
+            }
+        };
+        let _ = take_optional(&chars, &mut position);
+        let Some(text) = take_argument(&chars, &mut position) else {
+            return;
+        };
+        let previous = self.caption_kind.replace(kind);
+        self.emit_caption(&text);
+        let trailing: String = chars[position..].iter().collect();
+        if !trailing.trim().is_empty() {
+            let _ = self.parse_inlines(&trailing, &self.options.body.clone());
+        }
+        self.caption_kind = previous;
+    }
+
     fn emit_caption(&mut self, text: &str) {
         let mut style = self.paragraph_style();
         style.align = Align::Center;
@@ -1457,22 +1518,32 @@ impl Parser {
             italic: true,
             ..self.options.body.clone()
         };
-        let prefix = match self.caption_kind {
+        let (prefix, label_target) = match self.caption_kind {
             Some(CaptionKind::Figure) => {
                 self.figure_count += 1;
-                format!("Figure {}: ", self.figure_count)
+                (
+                    format!("Figure {}: ", self.figure_count),
+                    Some(self.figure_count.to_string()),
+                )
             }
             Some(CaptionKind::Table) => {
                 self.table_count += 1;
-                format!("Table {}: ", self.table_count)
+                (
+                    format!("Table {}: ", self.table_count),
+                    Some(self.table_count.to_string()),
+                )
             }
-            None => String::new(),
+            Some(CaptionKind::SubFigure) => {
+                self.subfigure_count += 1;
+                let letter = format_alpha(self.subfigure_count as usize, false);
+                (
+                    format!("({letter}) "),
+                    Some(format!("{}{letter}", self.figure_count + 1)),
+                )
+            }
+            None => (String::new(), None),
         };
-        self.last_label_target = match self.caption_kind {
-            Some(CaptionKind::Figure) => Some(self.figure_count.to_string()),
-            Some(CaptionKind::Table) => Some(self.table_count.to_string()),
-            None => None,
-        };
+        self.last_label_target = label_target;
         if !prefix.is_empty() {
             paragraph
                 .runs
@@ -1538,7 +1609,7 @@ impl Parser {
         {
             let mut block = ImageBlock::new(image.image);
             block.size = image.size;
-            block.align = Align::Center;
+            block.align = self.alignment_override.unwrap_or(Align::Center);
             block.alt = image.alt.clone();
             self.document.push(Block::Image(block));
             return;
@@ -1559,6 +1630,7 @@ impl Parser {
 
     fn paragraph_style(&self) -> ParaStyle {
         ParaStyle {
+            align: self.alignment_override.unwrap_or_default(),
             line_spacing: LineSpacing::Multiple(1.25),
             space_after: Twips::from_pt(6.0),
             ..ParaStyle::default()
@@ -2105,10 +2177,14 @@ impl Parser {
 
     fn image_context(&self, style: &TextStyle) -> ImageContext {
         let setup = self.options.page_setup;
-        let text_width = (setup.width.0 - setup.margins.left.0 - setup.margins.right.0).max(0);
+        let mut text_width = (setup.width.0 - setup.margins.left.0 - setup.margins.right.0).max(0);
         let columns = i64::from(setup.columns.max(1));
         let total_gap = setup.column_gap.0 * (columns - 1);
-        let column_width = ((text_width - total_gap).max(0) / columns).max(0);
+        let mut column_width = ((text_width - total_gap).max(0) / columns).max(0);
+        if let Some(width) = self.line_width_override {
+            text_width = width.0;
+            column_width = width.0;
+        }
         let text_height = (setup.height.0 - setup.margins.top.0 - setup.margins.bottom.0).max(0);
         ImageContext {
             text_width: Twips(text_width),
@@ -2774,6 +2850,34 @@ fn strip_placement(content: &str) -> &str {
         return content;
     };
     rest[end + 1..].trim_start()
+}
+
+fn strip_caption_command(line: &str) -> Option<&str> {
+    if let Some(rest) = line.strip_prefix("\\subcaption") {
+        return Some(rest);
+    }
+    let rest = line.strip_prefix("\\caption")?;
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+fn subfigure_arguments(content: &str) -> (Option<String>, String) {
+    let chars: Vec<char> = content.trim_start().chars().collect();
+    let mut position = 0usize;
+    let _ = take_optional(&chars, &mut position);
+    skip_whitespace(&chars, &mut position);
+    let width = if chars.get(position) == Some(&'{') {
+        take_group(&chars, &mut position)
+    } else {
+        None
+    };
+    (width, chars[position..].iter().collect())
 }
 
 fn extract_first_group(text: &str) -> Option<(String, String)> {
