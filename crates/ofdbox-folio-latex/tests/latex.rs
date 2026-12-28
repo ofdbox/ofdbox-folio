@@ -968,6 +968,104 @@ fn applies_document_class_geometry_and_font_size() {
 }
 
 #[test]
+fn applies_font_packages_fontspec_and_heading_sizes() {
+    for (package, expected) in [
+        ("times", "Times New Roman"),
+        ("mathpazo", "Palatino Linotype"),
+        ("lmodern", "Latin Modern Roman"),
+        ("fourier", "Utopia"),
+        ("libertine", "Linux Libertine"),
+        ("ebgaramond", "EB Garamond"),
+        ("newtxtext", "Times New Roman"),
+    ] {
+        let source = format!(
+            "\\documentclass{{article}}\\usepackage{{{package}}}\\begin{{document}}x\\end{{document}}"
+        );
+        let document = read_latex(&source, &LatexOptions::default());
+        assert_eq!(
+            document.styles.default_character.family.name, expected,
+            "{package}"
+        );
+    }
+
+    let fontspec = read_latex(
+        r#"\documentclass{article}
+\usepackage{fontspec}
+\setmainfont[Ligatures=TeX]{Liberation Serif}
+\setsansfont{Arial}
+\setmonofont{Courier New}
+\begin{document}
+\textsf{Sans} and \texttt{Mono}.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(
+        fontspec.styles.default_character.family.name,
+        "Liberation Serif"
+    );
+    let paragraph = paragraphs(&fontspec)[0];
+    let sans = paragraph.runs.iter().find_map(|inline| match inline {
+        Inline::Text(run) if run.text == "Sans" => Some(run.style.family.name.as_str()),
+        _ => None,
+    });
+    let mono = paragraph.runs.iter().find_map(|inline| match inline {
+        Inline::Text(run) if run.text == "Mono" => Some(run.style.family.name.as_str()),
+        _ => None,
+    });
+    assert_eq!(sans, Some("Arial"));
+    assert_eq!(mono, Some("Courier New"));
+
+    let default_sans = read_latex(
+        r#"\documentclass{article}
+\usepackage{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\begin{document}x\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(default_sans.styles.default_character.family.name, "Arial");
+
+    let article = read_latex(
+        r#"\documentclass[12pt]{article}
+\begin{document}
+\section{Title}
+\subsection{Subtitle}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let sizes = paragraphs(&article)
+        .iter()
+        .filter_map(|paragraph| match paragraph.runs.first() {
+            Some(Inline::Text(run)) => Some(run.style.size),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sizes[0], Twips::from_pt(17.28));
+    assert_eq!(sizes[1], Twips::from_pt(14.4));
+
+    let report = read_latex(
+        r#"\documentclass[11pt]{report}
+\begin{document}
+\chapter{Chapter}
+\section{Section}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let sizes = paragraphs(&report)
+        .iter()
+        .filter_map(|paragraph| match paragraph.runs.first() {
+            Some(Inline::Text(run)) => Some(run.style.size),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sizes[0], Twips::from_pt(20.74));
+    assert_eq!(sizes[1], Twips::from_pt(14.4));
+}
+
+#[test]
 fn beamer_frames_become_page_breaks_and_titles() {
     let document = read_latex(
         r#"\documentclass{beamer}
