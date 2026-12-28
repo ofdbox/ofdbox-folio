@@ -108,7 +108,7 @@ cargo run -p ofdbox-folio --example docx_to_ofd -- input.docx output.ofd
 - 页面不可变：`Page` 可缓存、可跨线程共享；OFD/PDF 打开时不会构建全部页面（DOCX、PPTX 会立即排版）。
 - 单位固定：Flow 用 twip，Fixed 用毫米，原点左上、y 向下。
 - 确定性：不读时钟、随机数或环境变量；相同输入 + 字体 + 选项 + 版本 → 相同输出。
-- 失败以错误或诊断返回；解析器面对不可信输入不 panic。
+- 失败以错误或诊断返回；解析器面对不可信输入不 panic，并包含针对 OFD/PDF 固件与生成的 DOCX/PPTX 包的确定性变异冒烟测试。
 
 已知限制：
 

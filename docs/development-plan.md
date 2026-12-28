@@ -165,8 +165,8 @@ silently reinterpret it.
 - Golden-image corpus for OFD, PDF and DOCX text, images, clips and gradients
   (still open).
 - Fuzz targets for OFD/PDF/DOCX package and page parsing (deterministic
-  mutation smoke tests now cover OFD/PDF fixtures and arbitrary bytes in
-  `crates/ofdbox-folio/tests/malformed.rs`; coverage-guided fuzz targets remain
+  mutation smoke tests now cover OFD/PDF fixtures and generated DOCX/PPTX packages in
+  `crates/ofdbox-folio/tests/malformed.rs` and `malformed_office.rs`; coverage-guided fuzz targets remain
   open).
 - CI benchmark smoke test with a generous regression threshold.
 - `cargo doc` link checks and a documentation test for feature combinations.

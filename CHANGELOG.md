@@ -16,6 +16,9 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **DOCX/PPTX mutation smoke tests**: deterministic truncation, bit-flip and
+  random-byte tests now cover in-memory generated DOCX and PPTX packages through
+  the facade, complementing the OFD/PDF malformed fixtures.
 - **PageLoader convenience APIs**: `PageLoader::open_path`,
   `open_path_with`, `open_bytes`, `page_count` and `prefetch_around` wrap the
   spawn/request workflow, with `PageLoaderOptions` for explicit format, cache
