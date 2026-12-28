@@ -239,6 +239,29 @@ fn measuring_for_keep_with_next_does_not_duplicate_headings() {
 }
 
 #[test]
+fn measuring_for_keep_with_next_does_not_execute_page_breaks() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = FlowDocument::new(Metadata::default());
+    let mut first = paragraph("第一页内容");
+    first.style.keep_with_next = true;
+    first.heading_level = Some(1);
+    flow.push(Block::Paragraph(first));
+    flow.push(Block::PageBreak);
+    flow.push(Block::Paragraph(paragraph("第二页内容")));
+
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    assert_eq!(
+        fixed.pages.len(),
+        2,
+        "page break must not be measured as content"
+    );
+    assert_eq!(page_of(&fixed, "第一页内容"), Some(0));
+    assert_eq!(page_of(&fixed, "第二页内容"), Some(1));
+}
+
+#[test]
 fn single_page_document_is_unaffected() {
     let Some(mut fonts) = fonts() else {
         return;
