@@ -397,6 +397,76 @@ A & B \\
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+#[test]
+fn parses_subfigures_subcaptions_and_captionof() {
+    let directory = image_test_dir("subfigure");
+    std::fs::write(directory.join("figure.png"), TINY_PNG).expect("write image");
+    let options = LatexOptions::default().with_base_dir(&directory);
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{figure*}[h]
+\centering
+\begin{subfigure}[b]{0.45\textwidth}
+\includegraphics[width=\textwidth]{figure.png}
+\caption{First sub}
+\label{fig:first}
+\end{subfigure}
+\begin{subfigure}[b]{0.45\textwidth}
+\includegraphics[width=\textwidth]{figure.png}
+\subcaption{Second sub}
+\end{subfigure}
+\caption{Main caption}
+\label{fig:main}
+\end{figure*}
+See \ref{fig:first} and \ref{fig:main}.
+
+\begin{center}
+\includegraphics[width=2cm]{figure.png}
+\captionof{figure}{Standalone}
+\label{fig:standalone}
+\end{center}
+\end{document}
+"#,
+        &options,
+    );
+    let texts = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert!(texts.contains(&"(a) First sub".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"(b) Second sub".to_owned()), "{texts:?}");
+    assert!(
+        texts.contains(&"Figure 1: Main caption".to_owned()),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.trim() == "See 1a and 1."),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&"Figure 2: Standalone".to_owned()),
+        "{texts:?}"
+    );
+    let images = document
+        .sections
+        .iter()
+        .flat_map(|section| section.blocks.iter())
+        .filter_map(|block| match block {
+            Block::Image(image) => image.size,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(images.len(), 3);
+    let setup = document.sections[0].setup;
+    let text_width = setup.width.0 - setup.margins.left.0 - setup.margins.right.0;
+    assert_eq!(
+        images[0].0,
+        Twips((text_width as f64 * 0.45).round() as i64)
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[cfg(feature = "image-options")]
 fn write_large_png(path: &std::path::Path, width: u32, height: u32) {
     let file = std::fs::File::create(path).expect("create png");

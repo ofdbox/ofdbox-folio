@@ -68,6 +68,14 @@ All notable changes to this workspace are recorded here. The format follows
   Flow IR font families; `\textsf` uses the mapped sans family. Heading sizes
   now follow article/report size tables for 10/11/12pt and scale the chapter
   level for report/book classes.
+- **LaTeX subfigures and standalone captions**: recognize `subfigure`
+  environments (including their width argument for `\linewidth`-relative
+  content), `\subcaption`/`\caption` inside subfigures, subfigure labels as
+  parent number plus letter, and `\captionof{figure|table}` (including inside
+  `center`/`flushleft`/`flushright` blocks; `figure*`/`table*` use the same
+  caption flow. Subfigure content is stacked in reading order rather than
+  placed side by side, and float placement options remain reading-order
+  approximations.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
