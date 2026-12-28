@@ -17,6 +17,7 @@
 //!   frames as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
 //!   `\eqref` resolution;
+//! - recursive `\input`/`\include` files with cycle, depth and size limits;
 //! - simple `\newcommand`/`\renewcommand` definitions with required arguments
 //!   and an optional default, expanded before parsing with a bounded budget.
 //!
@@ -95,13 +96,25 @@ impl LatexOptions {
 /// Parse LaTeX from a string.
 pub fn read_latex(text: &str, options: &LatexOptions) -> FlowDocument {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let (document, labels, unresolved) = Parser::new(options).parse(&normalized);
-    if unresolved && !labels.is_empty() {
-        let (document, _, _) = Parser::with_labels(options, &labels).parse(&normalized);
+    let root_dir = options
+        .base_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    let preprocessed = preprocess_latex_includes(&normalized, &root_dir);
+    let (document, labels, unresolved) = Parser::new(options).parse(&preprocessed.text);
+    let mut document = if unresolved && !labels.is_empty() {
+        let (document, _, _) = Parser::with_labels(options, &labels).parse(&preprocessed.text);
         document
     } else {
         document
+    };
+    for (code, message) in preprocessed.warnings {
+        document
+            .report
+            .diagnostics
+            .push(Diagnostic::new(Severity::Warning, code, message));
     }
+    document
 }
 
 /// Parse LaTeX from UTF-8 bytes.
@@ -3811,6 +3824,261 @@ fn strip_comments(text: &str) -> String {
         index += 1;
     }
     out
+}
+
+const MAX_INCLUDE_DEPTH: usize = 16;
+const MAX_INCLUDED_CHARS: usize = 4_000_000;
+
+struct PreprocessedLatex {
+    text: String,
+    warnings: Vec<(DiagnosticCode, String)>,
+}
+
+#[derive(Default)]
+struct IncludeState {
+    warnings: Vec<(DiagnosticCode, String)>,
+    included_chars: usize,
+    stack: Vec<PathBuf>,
+}
+
+fn preprocess_latex_includes(text: &str, root_dir: &Path) -> PreprocessedLatex {
+    let mut state = IncludeState::default();
+    let mut output = String::new();
+    let text = strip_comments(text);
+    expand_latex_includes(&text, root_dir, 0, &mut state, &mut output);
+    PreprocessedLatex {
+        text: output,
+        warnings: state.warnings,
+    }
+}
+
+fn expand_latex_includes(
+    text: &str,
+    current_dir: &Path,
+    depth: usize,
+    state: &mut IncludeState,
+    output: &mut String,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            let start = index;
+            let mut position = index + 1;
+            let name = parse_command_name(&chars, &mut position);
+            match name.as_str() {
+                "begin" => {
+                    let mut probe = position;
+                    skip_whitespace(&chars, &mut probe);
+                    if let Some(environment) = take_group(&chars, &mut probe)
+                        && matches!(environment.as_str(), "verbatim" | "lstlisting")
+                    {
+                        let end_token = format!("\\end{{{environment}}}");
+                        if let Some(end_start) = find_sequence(&chars, position, &end_token) {
+                            let end = end_start + end_token.chars().count();
+                            output.extend(chars[start..end].iter().copied());
+                            index = end;
+                            continue;
+                        }
+                    }
+                }
+                "verb" => {
+                    let mut probe = position;
+                    if chars.get(probe) == Some(&'*') {
+                        probe += 1;
+                    }
+                    if let Some(&delimiter) = chars.get(probe) {
+                        probe += 1;
+                        if let Some(offset) = chars[probe..]
+                            .iter()
+                            .position(|character| *character == delimiter)
+                        {
+                            let end = probe + offset + 1;
+                            output.extend(chars[start..end].iter().copied());
+                            index = end;
+                            continue;
+                        }
+                    }
+                }
+                "input" | "include" => {
+                    let mut after = position;
+                    if let Some(path) = take_include_path(&chars, &mut after, name == "include") {
+                        let included = load_include_file(&path, current_dir, depth, state);
+                        output.push_str(&included);
+                        index = after;
+                        continue;
+                    }
+                }
+                "includegraphics" if depth > 0 => {
+                    let mut after = position;
+                    if chars.get(after) == Some(&'*') {
+                        after += 1;
+                    }
+                    let _ = take_optional(&chars, &mut after);
+                    skip_whitespace(&chars, &mut after);
+                    let argument_start = after;
+                    if let Some(path) = take_argument(&chars, &mut after)
+                        && let Some(resolved) = resolve_included_image(current_dir, &path)
+                    {
+                        let path_text = resolved.to_string_lossy().replace('\\', "/");
+                        if !path_text.contains('{')
+                            && !path_text.contains('}')
+                            && !path_text.contains('%')
+                        {
+                            output.extend(chars[start..argument_start].iter().copied());
+                            output.push('{');
+                            output.push_str(&path_text);
+                            output.push('}');
+                            index = after;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+}
+
+fn take_include_path(chars: &[char], position: &mut usize, require_group: bool) -> Option<String> {
+    skip_whitespace(chars, position);
+    if chars.get(*position) == Some(&'{') {
+        return take_group(chars, position);
+    }
+    if require_group {
+        return None;
+    }
+    let start = *position;
+    while let Some(character) = chars.get(*position) {
+        if character.is_whitespace() || matches!(character, '{' | '}' | '\\') {
+            break;
+        }
+        *position += 1;
+    }
+    (*position > start).then(|| chars[start..*position].iter().collect())
+}
+
+fn load_include_file(
+    raw_path: &str,
+    current_dir: &Path,
+    depth: usize,
+    state: &mut IncludeState,
+) -> String {
+    if depth >= MAX_INCLUDE_DEPTH {
+        state.warnings.push((
+            DiagnosticCode::LimitExceeded,
+            format!("LaTeX include depth limit reached for {raw_path}"),
+        ));
+        return String::new();
+    }
+    let Some(path) = resolve_include_path(current_dir, raw_path) else {
+        state.warnings.push((
+            DiagnosticCode::Other,
+            format!("LaTeX include file not found: {raw_path}"),
+        ));
+        return String::new();
+    };
+    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if state.stack.contains(&canonical) {
+        state.warnings.push((
+            DiagnosticCode::LimitExceeded,
+            format!("recursive LaTeX include skipped: {raw_path}"),
+        ));
+        return String::new();
+    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            state.warnings.push((
+                DiagnosticCode::Other,
+                format!("failed to read LaTeX include {raw_path}: {error}"),
+            ));
+            return String::new();
+        }
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            state.warnings.push((
+                DiagnosticCode::Other,
+                format!("LaTeX include is not valid UTF-8: {raw_path}"),
+            ));
+            return String::new();
+        }
+    };
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let raw_character_count = text.chars().count();
+    if state.included_chars.saturating_add(raw_character_count) > MAX_INCLUDED_CHARS {
+        state.warnings.push((
+            DiagnosticCode::LimitExceeded,
+            format!("LaTeX include size limit reached for {raw_path}"),
+        ));
+        return String::new();
+    }
+    let text = strip_comments(&text);
+    state.included_chars += text.chars().count();
+    let directory = path
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| current_dir.to_path_buf());
+    state.stack.push(canonical);
+    let mut output = String::new();
+    expand_latex_includes(&text, &directory, depth + 1, state, &mut output);
+    state.stack.pop();
+    output
+}
+
+fn resolve_include_path(current_dir: &Path, raw_path: &str) -> Option<PathBuf> {
+    let raw_path = raw_path.trim();
+    if raw_path.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(raw_path);
+    let path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        current_dir.join(candidate)
+    };
+    if path.is_file() {
+        return Some(path);
+    }
+    let mut extended = path.as_os_str().to_os_string();
+    extended.push(".tex");
+    let extended = PathBuf::from(extended);
+    extended.is_file().then_some(extended)
+}
+
+fn resolve_included_image(current_dir: &Path, raw_path: &str) -> Option<PathBuf> {
+    let raw_path = raw_path.trim();
+    if raw_path.is_empty() || raw_path.contains('\\') || raw_path.contains('{') {
+        return None;
+    }
+    let candidate = Path::new(raw_path);
+    let path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        current_dir.join(candidate)
+    };
+    if path.is_file() {
+        return Some(std::path::absolute(&path).unwrap_or(path));
+    }
+    if candidate.extension().is_none() {
+        for extension in [
+            "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "jp2", "j2k", "pdf", "eps", "svg",
+        ] {
+            let mut extended = path.as_os_str().to_os_string();
+            extended.push(".");
+            extended.push(extension);
+            let extended = PathBuf::from(extended);
+            if extended.is_file() {
+                return Some(std::path::absolute(&extended).unwrap_or(extended));
+            }
+        }
+    }
+    None
 }
 
 fn starts_with_chars(chars: &[char], needle: &str) -> bool {

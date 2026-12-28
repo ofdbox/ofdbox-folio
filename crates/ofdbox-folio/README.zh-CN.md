@@ -41,7 +41,7 @@ cargo run -p ofdbox-folio --example ofd_search -- input.ofd query
 
 - **`Document`** — 用 `open_path` / `open_bytes` 打开，再用 `info`、`metadata`、`page_count`、`outline`、`attachments`、`page_info`、`page`、`page_text`、`text_position`、`prefetch`、`prefetch_around`、`cache_stats` 与 `clear_cache`。
 - **`DocumentSource`** — 每个格式实现的契约：`info`、`page_info`、`load_page`、`load_attachment`，以及可选的 `font_names` 与 `clear_caches`。`FixedDocumentSource` 把排版后的 `FixedDocument` 适配到同一契约。
-- **`LaTeX`** — `Document::from_latex(bytes, fonts, &LatexOptions, ReaderOptions)` 读取受限 LaTeX 子集并排版；`OpenOptions { format: Some(SourceFormat::Latex), .. }` 与 `.tex`/`.latex` 路径走同一路径。通过路径打开时，相对图片路径会相对于 `.tex` 所在目录解析。
+- **`LaTeX`** — `Document::from_latex(bytes, fonts, &LatexOptions, ReaderOptions)` 读取受限 LaTeX 子集并排版；`OpenOptions { format: Some(SourceFormat::Latex), .. }` 与 `.tex`/`.latex` 路径走同一路径。通过路径打开时，相对图片路径与 `\input`/`\include` 引用会相对于 `.tex` 所在目录解析。
 - **排版结果也是 Source** — `Document::from_fixed` 直接包装 `FixedDocument`；`Document::from_flow` 先排版 `FlowDocument`（需要 `layout` feature）。两者都接收 `ReaderOptions`，复用缓存、选择、搜索与命中测试。
 - **缓存** — 每个文档一份 `CacheOptions`，通过 `OpenOptions::cache` 或 `ReaderOptions::cache` 设置；见[阅读器缓存](#阅读器缓存)。
 - **搜索、选择与命中测试** — `search` / `search_all`、`selection_text`、`selection_rects` 与 `hit_test` 读取文本层并返回页面空间几何；见[跨页选择与搜索](#跨页选择与搜索)。

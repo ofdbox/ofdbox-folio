@@ -30,6 +30,9 @@ macros or packages.
   selection, `\graphicspath`, extension probing, captions, footnotes, `\url`
   and `\href`;
 - `\tableofcontents`, page breaks and the common displayed-math environments;
+- recursive `\input`/`\include` file inclusion relative to the including file,
+  with extension probing, cycle/depth/total-size limits and relative images
+  inside included files resolved against the included file's directory;
 - `\newcommand`/`\renewcommand` with required arguments and one optional
   argument default. Expansion is bounded by a depth and output budget.
 
@@ -80,10 +83,9 @@ arbitrary rotation angles are reported and ignored.
 
 Unsupported commands and environments are reported through Flow IR diagnostics
 and their readable argument text is kept where possible. Package loading, TeX
-programming, `\input`, citations/BibTeX, custom document classes, nested
-floats, mixed column layouts, subfigures, and page references are outside
-the current scope; unknown classes produce a diagnostic and keep only generic
-paper/font options. Class and `geometry` handling covers common options rather
+programming, citations/BibTeX, custom document classes, nested floats, mixed
+column layouts, subfigures, and page references are outside the current scope;
+unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
 centering are approximated. Figure placement options are accepted but floats
 are laid out in reading order. Tables cover common column widths, horizontal
@@ -91,8 +93,11 @@ rules, `\multicolumn` and `\multirow`; nested tables, partial `\cline` rules,
 full `tabularx` width distribution details and complete vertical-rule placement
 are approximated. Nested lists, optional item labels, enumitem-style
 `label`/`start`/`resume` and preamble `\setlist` are handled; other enumitem
-options are ignored and label formatting is flattened. Macros in verbatim
-blocks are not expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
+options are ignored and label formatting is flattened. Includes read at most
+16 nested levels and 4,000,000 characters, report missing/cyclic/oversized
+files as diagnostics and are skipped; filenames are not macro-expanded,
+`\includeonly` is not evaluated and `\include` does not force page breaks.
+Macros in verbatim blocks are not expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
 glyphs are skipped.
 
 The crate is licensed under MIT or Apache-2.0. Math dependencies are covered by

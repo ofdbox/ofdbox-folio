@@ -3,7 +3,7 @@
 use ofdbox_folio_ir::{
     Align, Block, ColumnWidth, Inline, MathRun, Paragraph, Table, TableWidth, Twips, VMerge,
 };
-use ofdbox_folio_latex::{LatexOptions, read_latex};
+use ofdbox_folio_latex::{LatexOptions, read_latex, read_latex_path};
 
 const TINY_PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -742,6 +742,172 @@ fn parses_enumitem_labels_resume_and_descriptions() {
             "Term Body"
         ]
     );
+}
+
+#[test]
+fn includes_files_recursively_with_preamble_macros_and_relative_images() {
+    let directory = image_test_dir("includes");
+    let chapters = directory.join("chapters");
+    std::fs::create_dir_all(&chapters).expect("create chapters");
+    std::fs::write(
+        directory.join("macros.tex"),
+        r#"\newcommand{\term}{included term}"#,
+    )
+    .expect("write macros");
+    std::fs::write(
+        chapters.join("one.tex"),
+        r#"One body with \term.
+\input{deep}
+\includegraphics[width=2cm]{pic}
+"#,
+    )
+    .expect("write one");
+    std::fs::write(chapters.join("deep.tex"), "Deep body.").expect("write deep");
+    std::fs::write(chapters.join("two.tex"), "Two body.").expect("write two");
+    std::fs::write(chapters.join("pic.png"), TINY_PNG).expect("write pic");
+    let main = r#"\documentclass{article}
+\input macros
+\begin{document}
+\section{Main}
+\input{chapters/one}
+\include{chapters/two}
+\end{document}
+"#;
+    let path = directory.join("main.tex");
+    std::fs::write(&path, main).expect("write main");
+    let document = read_latex_path(&path, LatexOptions::default()).expect("read main");
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_text.contains("One body with included term"),
+        "{all_text}"
+    );
+    assert!(all_text.contains("Deep body"), "{all_text}");
+    assert!(all_text.contains("Two body"), "{all_text}");
+    assert_eq!(
+        first_image_size(&document),
+        Some((Twips::from_mm(20.0), Twips::from_mm(10.0)))
+    );
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("include")),
+        "{:?}",
+        document.report.diagnostics
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn reports_missing_recursive_and_too_deep_includes() {
+    let directory = image_test_dir("includes-errors");
+    let main = directory.join("main.tex");
+    std::fs::write(
+        &main,
+        r#"\documentclass{article}
+\begin{document}
+\input{missing}
+\input{loop}
+\end{document}
+"#,
+    )
+    .expect("write main");
+    std::fs::write(directory.join("loop.tex"), r#"\input{loop}"#).expect("write loop");
+    let document = read_latex_path(&main, LatexOptions::default()).expect("read main");
+    let messages = document
+        .report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        messages.iter().any(|message| message.contains("not found")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("recursive LaTeX include")),
+        "{messages:?}"
+    );
+
+    for index in 0..18 {
+        let next = if index == 17 {
+            String::new()
+        } else {
+            format!("\\input{{depth{}}}", index + 1)
+        };
+        std::fs::write(directory.join(format!("depth{index}.tex")), next)
+            .expect("write depth file");
+    }
+    std::fs::write(
+        directory.join("deep.tex"),
+        r#"\documentclass{article}
+\begin{document}
+\input{depth0}
+\end{document}
+"#,
+    )
+    .expect("write deep main");
+    let deep = read_latex_path(directory.join("deep.tex"), LatexOptions::default())
+        .expect("read deep main");
+    assert!(
+        deep.report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("depth limit")),
+        "{:?}",
+        deep.report.diagnostics
+    );
+
+    let sized_main = directory.join("sized-main.tex");
+    std::fs::write(directory.join("big.tex"), "x".repeat(4_000_001)).expect("write big file");
+    std::fs::write(
+        &sized_main,
+        r#"\documentclass{article}
+\begin{document}
+\input{big}
+\end{document}
+"#,
+    )
+    .expect("write sized main");
+    let sized = read_latex_path(&sized_main, LatexOptions::default()).expect("read sized main");
+    assert!(
+        sized
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("size limit")),
+        "{:?}",
+        sized.report.diagnostics
+    );
+
+    let ignored = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+% \input{missing}
+\begin{verbatim}
+\input{missing}
+\end{verbatim}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(
+        ignored
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("LaTeX include")),
+        "{:?}",
+        ignored.report.diagnostics
+    );
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]
