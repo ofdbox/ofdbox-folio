@@ -2020,27 +2020,30 @@ impl Writer {
         } else {
             image.format
         };
-        if image.mask.is_none()
-            && image.effects.is_empty()
+        if image.effects.is_empty()
             && let Some(ccitt) = &image.ccitt
         {
-            return self.embed_ccitt(ccitt, name);
+            return self.embed_ccitt(image, ccitt, name);
         }
-        if image.mask.is_none()
-            && image.effects.is_empty()
+        if image.effects.is_empty()
             && let Some(raw) = &image.raw
             && let Some(colorspace) = self.pdf_image_color_space_body(&raw.color_space)
         {
             return self.embed_raw_image(image, raw, colorspace, name);
         }
-        // A JPEG with a mask cannot take the DCTDecode passthrough because the mask would be lost; decode it and write an SMask instead. CMYK JPEGs are passed through like other JPEGs, with an inverting Decode array for Adobe APP14 streams.
-        if format == ImageFormat::Jpeg && image.mask.is_none() && image.effects.is_empty() {
+        // A soft mask is written as a separate /SMask image so DCT, JPX, JBIG2 and
+        // raw Flate images can remain pass-through even when they are masked. Only
+        // 8-bit JPEGs can be embedded directly; 12/16-bit JPEGs decode to 8-bit.
+        if format == ImageFormat::Jpeg
+            && image.effects.is_empty()
+            && jpeg_precision(&image.encoded).is_none_or(|precision| precision <= 8)
+        {
             return self.embed_jpeg(image, name);
         }
-        if format == ImageFormat::Jpeg2000 && image.mask.is_none() && image.effects.is_empty() {
+        if format == ImageFormat::Jpeg2000 && image.effects.is_empty() {
             return self.embed_jpeg2000(image, name);
         }
-        if format == ImageFormat::Jbig2 && image.mask.is_none() && image.effects.is_empty() {
+        if format == ImageFormat::Jbig2 && image.effects.is_empty() {
             return self.embed_jbig2(image, name);
         }
         let mut decoded = decode_rgba(image, self.options.max_image_pixels)?;
@@ -2079,7 +2082,12 @@ impl Writer {
     }
 
     /// Raw CCITT fax data is embedded directly with CCITTFaxDecode.
-    fn embed_ccitt(&mut self, ccitt: &CcittImage, name: String) -> Result<ImageResource, PdfError> {
+    fn embed_ccitt(
+        &mut self,
+        image: &ImageAsset,
+        ccitt: &CcittImage,
+        name: String,
+    ) -> Result<ImageResource, PdfError> {
         let mut dict = format!(
             "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K {} /Columns {} /Rows {} /BlackIs1 {} /EndOfLine {} /EncodedByteAlign {} /EndOfBlock {} /DamagedRowsBeforeError {} >>",
             ccitt.columns,
@@ -2096,6 +2104,7 @@ impl Writer {
         if ccitt.decode_inverted {
             dict.push_str(" /Decode [1 0]");
         }
+        self.attach_soft_mask(&mut dict, image, ccitt.columns, ccitt.rows)?;
         let object = self.writer.stream(&dict, &ccitt.encoded);
         Ok(ImageResource {
             name,
@@ -2126,6 +2135,7 @@ impl Writer {
                 .join(" ");
             dict.push_str(&format!(" /Decode [{values}]"));
         }
+        self.attach_soft_mask(&mut dict, image, width, height)?;
         let object = self.writer.stream(&dict, &deflate(&raw.samples)?);
         Ok(ImageResource {
             name,
@@ -2158,6 +2168,12 @@ impl Writer {
         if components == 4 && jpeg_has_adobe_app14(&image.encoded) {
             dict.push_str(" /Decode [1 0 1 0 1 0 1 0]");
         }
+        self.attach_soft_mask(
+            &mut dict,
+            image,
+            image.pixel_width.max(1),
+            image.pixel_height.max(1),
+        )?;
         let object = self.writer.stream(&dict, &image.encoded);
         Ok(ImageResource {
             name,
@@ -2174,14 +2190,18 @@ impl Writer {
             .as_ref()
             .and_then(|space| self.pdf_image_color_space_body(space))
             .unwrap_or_else(|| "/DeviceGray".to_owned());
-        let object = self.writer.stream(
-            &format!(
-                "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 1 /Filter /JBIG2Decode",
-                image.pixel_width.max(1),
-                image.pixel_height.max(1)
-            ),
-            &image.encoded,
+        let mut dict = format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 1 /Filter /JBIG2Decode",
+            image.pixel_width.max(1),
+            image.pixel_height.max(1)
         );
+        self.attach_soft_mask(
+            &mut dict,
+            image,
+            image.pixel_width.max(1),
+            image.pixel_height.max(1),
+        )?;
+        let object = self.writer.stream(&dict, &image.encoded);
         Ok(ImageResource {
             name,
             object,
@@ -2210,20 +2230,45 @@ impl Writer {
                 _ => "/DeviceRGB".to_owned(),
             },
         };
-        let object = self.writer.stream(
-            &format!(
-                "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /JPXDecode",
-                image.pixel_width.max(1),
-                image.pixel_height.max(1)
-            ),
-            &image.encoded,
+        let mut dict = format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 8 /Filter /JPXDecode",
+            image.pixel_width.max(1),
+            image.pixel_height.max(1)
         );
+        self.attach_soft_mask(
+            &mut dict,
+            image,
+            image.pixel_width.max(1),
+            image.pixel_height.max(1),
+        )?;
+        let object = self.writer.stream(&dict, &image.encoded);
         Ok(ImageResource {
             name,
             object,
             width: image.pixel_width.max(1),
             height: image.pixel_height.max(1),
         })
+    }
+
+    fn attach_soft_mask(
+        &mut self,
+        dict: &mut String,
+        image: &ImageAsset,
+        width: u32,
+        height: u32,
+    ) -> Result<(), PdfError> {
+        let Some(mask) = &image.mask else {
+            return Ok(());
+        };
+        let gray = mask_grayscale(mask, width, height, self.options.max_image_pixels)?;
+        let object = self.writer.stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+            ),
+            &deflate(&gray)?,
+        );
+        dict.push_str(&format!(" /SMask {object} 0 R"));
+        Ok(())
     }
 
     fn pdf_tint_function(&mut self, tint: &SampledTint) -> Option<u32> {
@@ -2462,6 +2507,53 @@ struct DecodedImage {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+}
+
+/// Converts an image mask to an 8-bit gray soft mask at the base image size.
+fn mask_grayscale(
+    mask: &ImageAsset,
+    width: u32,
+    height: u32,
+    max_pixels: u64,
+) -> Result<Vec<u8>, PdfError> {
+    let decoded = decode_rgba(mask, max_pixels)?;
+    if decoded.width == 0 || decoded.height == 0 {
+        return Err(PdfError::Image("image mask has zero size".to_owned()));
+    }
+    let mut gray = Vec::with_capacity(width as usize * height as usize);
+    for y in 0..height {
+        let (y0, y1) = resample_range(y, height, decoded.height);
+        for x in 0..width {
+            let (x0, x1) = resample_range(x, width, decoded.width);
+            let mut sum = 0_u64;
+            let mut count = 0_u64;
+            for source_y in y0..y1 {
+                for source_x in x0..x1 {
+                    let index =
+                        (source_y as usize * decoded.width as usize + source_x as usize) * 4;
+                    sum += u64::from(decoded.rgba[index])
+                        + u64::from(decoded.rgba[index + 1])
+                        + u64::from(decoded.rgba[index + 2]);
+                    count += 1;
+                }
+            }
+            gray.push(if count == 0 {
+                255
+            } else {
+                (sum / (count * 3)) as u8
+            });
+        }
+    }
+    Ok(gray)
+}
+
+fn resample_range(index: u32, destination_length: u32, source_length: u32) -> (u32, u32) {
+    let start =
+        (u64::from(index) * u64::from(source_length) / u64::from(destination_length)) as u32;
+    let start = start.min(source_length - 1);
+    let end =
+        ((u64::from(index) + 1) * u64::from(source_length) / u64::from(destination_length)) as u32;
+    (start, end.max(start + 1).min(source_length))
 }
 
 fn decode_rgba(image: &ImageAsset, max_pixels: u64) -> Result<DecodedImage, PdfError> {
