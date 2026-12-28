@@ -8,7 +8,7 @@ OFDBox Folio 是以“页”为中心的多格式文档引擎：读取 OFD、PDF
 
 - 用同一个 Reader 打开 OFD/PDF/DOCX/PPTX：OFD/PDF 按需加载页面，DOCX 读入 Flow IR 后立即排版，PPTX 组版成幻灯片（解析版式、母版与主题）后立即排版。
 - 将 Markdown 导入 Flow IR（标题、强调、链接、列表、代码块、表格与图片），并走同一套排版与 OFD/PDF 写出。
-- 将受限 LaTeX 文档子集（文档类/纸张/字号选项、`geometry` 边距、beamer 分帧分页、标题、段落、强调、列表、引用、verbatim、支持列宽/表格线/`\multicolumn`/`\multirow` 与 `tabularx`/`longtable` 的表格、支持尺寸/路径/裁剪/页码选项的本地光栅与 PDF 图片、编号图注/表注/公式、`\label`/`\ref`/`\eqref`、脚注、标题页/目录与简单 `\newcommand` 宏）导入 Flow IR。行内/行间公式以 `MathRun` 源码保存，由 RaTeX 数学排版子系统转换为矢量路径；无法解析的公式回退为源码文本并报告诊断。
+- 将受限 LaTeX 文档子集（文档类/纸张/字号选项、`geometry` 边距、beamer 分帧分页、标题、段落、强调、支持标签选项的嵌套列表、引用、verbatim、支持列宽/表格线/`\multicolumn`/`\multirow` 与 `tabularx`/`longtable` 的表格、支持尺寸/路径/裁剪/页码选项的本地光栅与 PDF 图片、编号图注/表注/公式、`\label`/`\ref`/`\eqref`、脚注、标题页/目录与简单 `\newcommand` 宏）导入 Flow IR。行内/行间公式以 `MathRun` 源码保存，由 RaTeX 数学排版子系统转换为矢量路径；无法解析的公式回退为源码文本并报告诊断。
 - 用一套创建 API 构建 Flow IR：可直接写 DOCX，也可排版后从 Fixed IR 写 OFD/PDF/PPTX/位图。
 - DOCX 写出保留原生列表编号、具名段落/字符样式与表格样式、分节起始方式与首页/奇偶页页眉页脚开关、表格样式 ID；读取时将这些结构映射进 Flow IR。
 - 支持把 Fixed IR 页面写回 PPTX：路径写为 DrawingML 自定义几何，文本写为可编辑文本框，图片作为媒体嵌入；不支持的组/图片状态以诊断降级。

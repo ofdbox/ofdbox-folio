@@ -47,6 +47,12 @@ All notable changes to this workspace are recorded here. The format follows
   `\multicolumn`/`\multirow` spans, including vertical-rule hints from the
   column specification. Nested tables, partial `\cline` rules and full
   `tabularx`/vertical-rule semantics remain approximated.
+- **LaTeX nested lists**: nested `itemize`, `enumerate` and `description`
+  environments now render with per-depth indentation and markers. Optional
+  `\item[...]` labels, enumitem-style `label`/`start`/`resume` options,
+  legacy enumerate labels such as `[(a)]`/`[i]`, and preamble `\setlist`
+  defaults are supported; list counters resume per depth. Other enumitem
+  options are ignored and label formatting is flattened.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
