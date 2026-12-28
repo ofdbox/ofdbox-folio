@@ -96,7 +96,7 @@ impl LatexOptions {
 
 /// Parse LaTeX from a string.
 pub fn read_latex(text: &str, options: &LatexOptions) -> FlowDocument {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_latex_text(text);
     let root_dir = options
         .base_dir
         .clone()
@@ -138,6 +138,11 @@ pub fn read_latex_path(
         options.base_dir = path.parent().map(Path::to_path_buf);
     }
     read_latex_bytes(&bytes, &options)
+}
+
+fn normalize_latex_text(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 #[derive(Clone, Debug)]
@@ -4190,7 +4195,7 @@ fn load_include_file(
             return String::new();
         }
     };
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalize_latex_text(&text);
     let raw_character_count = text.chars().count();
     if state.included_chars.saturating_add(raw_character_count) > MAX_INCLUDED_CHARS {
         state.warnings.push((

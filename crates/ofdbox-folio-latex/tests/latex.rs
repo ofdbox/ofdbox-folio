@@ -1038,6 +1038,29 @@ fn applies_document_class_geometry_and_font_size() {
 }
 
 #[test]
+fn strips_utf8_bom_from_main_and_included_files() {
+    let directory = image_test_dir("bom");
+    let main = directory.join("main.tex");
+    std::fs::write(
+        &main,
+        "\u{feff}\\documentclass{article}\n\\begin{document}\n\\input{chap}\n\\end{document}\n",
+    )
+    .expect("write main");
+    std::fs::write(
+        directory.join("chap.tex"),
+        "\u{feff}\\begin{enumerate}\n\\item Included\n\\end{enumerate}\n",
+    )
+    .expect("write chapter");
+    let document = read_latex_path(&main, LatexOptions::default()).expect("read main");
+    let texts = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["1. Included"]);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn applies_font_packages_fontspec_and_heading_sizes() {
     for (package, expected) in [
         ("times", "Times New Roman"),
