@@ -8,6 +8,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Added
 
+- **PDF JBIG2 pass-through**: unmasked JBIG2 image XObjects are written back
+  with their original page data and `/Filter /JBIG2Decode`, `/ColorSpace
+  /DeviceGray` (or the retained colour space) and `/BitsPerComponent 1` instead
+  of being decoded to sRGB. External `/JBIG2Globals` are not retained.
 - **Malformed-input smoke tests**: deterministic truncation, bit-flip, fill and
   swap mutations of OFD and PDF fixtures plus arbitrary bytes are opened through
   the facade, with bounded page/page-text reads, so parser panic regressions

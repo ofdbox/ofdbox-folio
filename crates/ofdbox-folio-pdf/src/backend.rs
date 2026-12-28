@@ -2040,6 +2040,9 @@ impl Writer {
         if format == ImageFormat::Jpeg2000 && image.mask.is_none() && image.effects.is_empty() {
             return self.embed_jpeg2000(image, name);
         }
+        if format == ImageFormat::Jbig2 && image.mask.is_none() && image.effects.is_empty() {
+            return self.embed_jbig2(image, name);
+        }
         let mut decoded = decode_rgba(image, self.options.max_image_pixels)?;
         if !image.effects.is_empty() {
             apply_image_effects(&mut decoded.rgba, &image.effects);
@@ -2156,6 +2159,29 @@ impl Writer {
             dict.push_str(" /Decode [1 0 1 0 1 0 1 0]");
         }
         let object = self.writer.stream(&dict, &image.encoded);
+        Ok(ImageResource {
+            name,
+            object,
+            width: image.pixel_width.max(1),
+            height: image.pixel_height.max(1),
+        })
+    }
+
+    /// JBIG2 page data is embedded directly with JBIG2Decode.
+    fn embed_jbig2(&mut self, image: &ImageAsset, name: String) -> Result<ImageResource, PdfError> {
+        let colorspace = image
+            .color_space
+            .as_ref()
+            .and_then(|space| self.pdf_image_color_space_body(space))
+            .unwrap_or_else(|| "/DeviceGray".to_owned());
+        let object = self.writer.stream(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {colorspace} /BitsPerComponent 1 /Filter /JBIG2Decode",
+                image.pixel_width.max(1),
+                image.pixel_height.max(1)
+            ),
+            &image.encoded,
+        );
         Ok(ImageResource {
             name,
             object,

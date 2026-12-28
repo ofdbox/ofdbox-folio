@@ -1650,6 +1650,56 @@ fn passes_through_adobe_cmyk_jpeg() {
 }
 
 #[test]
+fn passes_through_jbig2_images() {
+    // Minimal embedded JBIG2 stream: a 4x4 page-info segment, EndOfPage and
+    // EndOfFile. The image itself is blank, which is enough to exercise the
+    // passthrough path and its dictionary.
+    let mut jbig2 = Vec::new();
+    jbig2.extend_from_slice(&0_u32.to_be_bytes());
+    jbig2.extend_from_slice(&[48, 0x00, 1]);
+    jbig2.extend_from_slice(&19_u32.to_be_bytes());
+    jbig2.extend_from_slice(&4_u32.to_be_bytes());
+    jbig2.extend_from_slice(&4_u32.to_be_bytes());
+    jbig2.extend_from_slice(&0_u32.to_be_bytes());
+    jbig2.extend_from_slice(&0_u32.to_be_bytes());
+    jbig2.push(0);
+    jbig2.extend_from_slice(&0_u16.to_be_bytes());
+    jbig2.extend_from_slice(&1_u32.to_be_bytes());
+    jbig2.extend_from_slice(&[49, 0x00, 1]);
+    jbig2.extend_from_slice(&0_u32.to_be_bytes());
+    jbig2.extend_from_slice(&2_u32.to_be_bytes());
+    jbig2.extend_from_slice(&[51, 0x00, 0]);
+    jbig2.extend_from_slice(&0_u32.to_be_bytes());
+
+    let image = plain_image(ImageAsset::new(
+        ImageFormat::Jbig2,
+        Arc::from(jbig2.clone()),
+        4,
+        4,
+    ));
+    let mut scene = scene();
+    scene
+        .root
+        .children
+        .push(Element::Image(image_element(image)));
+    let pdf = write_fixed(&fixed(scene), &PdfOptions::default()).expect("pdf");
+    let text = pdf_text(&pdf);
+    assert!(text.contains("/Filter /JBIG2Decode"), "{text}");
+    assert!(text.contains("/ColorSpace /DeviceGray"), "{text}");
+    assert!(text.contains("/BitsPerComponent 1"), "{text}");
+
+    #[cfg(all(feature = "hayro-syntax", not(feature = "lopdf-pdf")))]
+    {
+        let mut reader = open_reader(pdf, None).expect("open");
+        let page = reader.load_page(0).expect("page");
+        let element = Element::Group(page.content.root);
+        let image = find_image(&element).expect("image");
+        assert_eq!(image.image.format, ImageFormat::Jbig2);
+        assert_eq!(&image.image.encoded[..], &jbig2[..]);
+    }
+}
+
+#[test]
 fn embeds_raw_ccitt_images_with_decode_parameters() {
     let raw = [
         0x26_u8, 0xa0, 0xbf, 0x2f, 0xff, 0xff, 0x1e, 0x00, 0x20, 0x02,
