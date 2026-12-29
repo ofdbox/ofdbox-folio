@@ -505,6 +505,8 @@ impl Parser {
                         for package in packages.split(',').map(str::trim) {
                             if package.eq_ignore_ascii_case("geometry") {
                                 self.apply_geometry(options.as_deref());
+                            } else if package.eq_ignore_ascii_case("fullpage") {
+                                self.apply_fullpage(options.as_deref());
                             }
                             self.apply_font_package(package);
                         }
@@ -631,6 +633,28 @@ impl Parser {
             "sourcecodepro" => self.options.code.family = FontFamily::new("Source Code Pro"),
             _ => {}
         }
+    }
+
+    fn apply_fullpage(&mut self, options: Option<&str>) {
+        let values = option_values(options);
+        let margin = if values.iter().any(|value| value == "cm") {
+            Twips::from_mm(15.0)
+        } else {
+            Twips::from_pt(72.0)
+        };
+        self.options.page_setup.margins = Margins::uniform(margin);
+        let page_style = values
+            .iter()
+            .find(|value| {
+                matches!(
+                    value.as_str(),
+                    "plain" | "empty" | "headings" | "myheadings"
+                )
+            })
+            .map(String::as_str)
+            .unwrap_or("plain");
+        self.set_page_style(page_style);
+        self.sync_page_setup();
     }
 
     fn apply_document_class(&mut self, class: &str, options: Option<&str>) {
@@ -2075,6 +2099,24 @@ impl Parser {
                         "%" | "$" | "&" | "#" | "_" | "{" | "}" => {
                             buffer.push(command.chars().next().unwrap())
                         }
+                        "markboth" => {
+                            let _ = take_argument(chars, &mut index);
+                            let _ = take_argument(chars, &mut index);
+                        }
+                        "markright" | "markleft" => {
+                            let _ = take_argument(chars, &mut index);
+                        }
+                        "printbibliography" => {
+                            while chars.get(index) == Some(&'[') {
+                                let _ = take_optional(chars, &mut index);
+                            }
+                        }
+                        "bibliography" | "bibliographystyle" | "addbibresource" | "nocite" => {
+                            while chars.get(index) == Some(&'[') {
+                                let _ = take_optional(chars, &mut index);
+                            }
+                            let _ = take_argument(chars, &mut index);
+                        }
                         "label" => {
                             if let Some(label) = take_argument(chars, &mut index) {
                                 self.register_labels(&[label]);
@@ -2121,13 +2163,10 @@ impl Parser {
                                 runs.push(Inline::Text(TextRun::new("??", style.clone())));
                             }
                         }
-                        "cite" | "bibliography" | "bibliographystyle" | "vspace" | "hspace"
-                        | "pagebreak" | "begin" | "end" | "item" | "caption" => {
+                        "cite" | "vspace" | "hspace" | "pagebreak" | "begin" | "end" | "item"
+                        | "caption" => {
                             let _ = take_argument(chars, &mut index);
-                            if matches!(
-                                command.as_str(),
-                                "cite" | "bibliography" | "bibliographystyle"
-                            ) {
+                            if command == "cite" {
                                 self.warn(
                                     DiagnosticCode::Unsupported,
                                     format!("LaTeX {command} is not resolved yet"),

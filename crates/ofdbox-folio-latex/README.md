@@ -10,7 +10,8 @@ macros or packages.
 - standard `article`/`report`/`book`/`letter`/`beamer` class presets (plus
   selected article-like aliases), with 10/11/12pt, paper, landscape and
   one/two-column options; `geometry` package margins, text width/height and
-  paper options;
+  paper options, plus `fullpage` package margins and page-style options applied
+  in source order;
 - common text font packages (`times`/`mathptmx`, `mathpazo`, `lmodern`,
   `fourier`, `libertine`, `ebgaramond`, `charter`, `bookman` and others) plus
   fontspec `\setmainfont`/`\setsansfont`/`\setmonofont` and CJK variants;
@@ -42,7 +43,11 @@ macros or packages.
   with extension probing, cycle/depth/total-size limits and relative images
   inside included files resolved against the included file's directory;
 - `\newcommand`/`\renewcommand` with required arguments and one optional
-  argument default. Expansion is bounded by a depth and output budget.
+  argument default. Expansion is bounded by a depth and output budget;
+- page-mark commands (`\markboth`, `\markright`, `\markleft`) and bibliography
+  print commands (`\printbibliography`, `\bibliography`, `\bibliographystyle`,
+  `\addbibresource`, `\nocite`) as metadata no-ops; bibliography entries and
+  citations are still not resolved.
 
 Inline math (`$...$`, `\(...\)`), display math (`$$...$$`, `\[...\]` and the
 `equation`/`align`/`gather`/`multline`/`eqnarray` environments) become
