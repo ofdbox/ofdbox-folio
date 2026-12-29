@@ -8,7 +8,8 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     Align, Block, Element, Field, FieldKind, FlowDocument, FontError, FontProvider, FontRequest,
     ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, MathRun, Metadata, NamedStyle,
-    PageSetup, ParaStyle, Paragraph, ParagraphStyle, Size, TextRun, TextStyle, Twips,
+    PageSetup, ParaStyle, Paragraph, ParagraphStyle, RowBlock, RowCell, Size, TextRun, TextStyle,
+    Twips,
 };
 use ofdbox_folio_layout::{LayoutOptions, layout, layout_with, layout_with_page_callback};
 
@@ -346,6 +347,55 @@ fn honours_justification() {
         "first line right edge {:.2}, expected {:.2}",
         first.bbox.right(),
         content_right
+    );
+}
+
+#[test]
+fn lays_out_row_cells_side_by_side() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = doc();
+    let image = |flow: &mut FlowDocument| {
+        let id = flow.resources.add_image(ImageAsset::new(
+            ImageFormat::Png,
+            Arc::from(&b"png"[..]),
+            32,
+            16,
+        ));
+        let mut image = ImageBlock::new(id);
+        image.size = Some((Twips::from_mm(40.0), Twips::from_mm(20.0)));
+        Block::Image(image)
+    };
+    let left = image(&mut flow);
+    let right = image(&mut flow);
+    let mut row = RowBlock::new(vec![
+        RowCell::new(Twips::from_mm(50.0), vec![left]),
+        RowCell::new(Twips::from_mm(50.0), vec![right]),
+    ]);
+    row.gap = Twips::from_mm(4.0);
+    row.alignment = Align::Center;
+    flow.push(Block::Row(row));
+
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    let images = fixed.pages[0]
+        .content
+        .root
+        .children
+        .iter()
+        .filter_map(|element| match element {
+            Element::Image(image) => Some(image),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(images.len(), 2);
+    assert!(
+        (images[0].transform.f - images[1].transform.f).abs() < 0.2,
+        "row cells should share a top edge"
+    );
+    assert!(
+        (images[1].transform.e - images[0].transform.e - 54.0).abs() < 0.2,
+        "cells should be separated by their widths and the row gap"
     );
 }
 

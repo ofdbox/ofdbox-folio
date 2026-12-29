@@ -958,6 +958,13 @@ fn write_block(block: &Block, document: &FlowDocument, out: &mut String) {
                 out.push_str(&format!("![{alt}]({url})\n\n"));
             }
         }
+        Block::Row(row) => {
+            for cell in &row.cells {
+                for block in &cell.blocks {
+                    write_block(block, document, out);
+                }
+            }
+        }
         Block::Toc(_) => out.push_str("[TOC]\n\n"),
         Block::PageBreak => out.push_str("---\n\n"),
         Block::Floating(floating) => write_block(&floating.block, document, out),
@@ -1068,14 +1075,25 @@ fn write_table(table: &Table, document: &FlowDocument, out: &mut String) {
 fn cell_text(blocks: &[Block], document: &FlowDocument) -> String {
     let mut parts = Vec::new();
     for block in blocks {
-        if let Block::Paragraph(paragraph) = block {
-            parts.push(
-                paragraph
-                    .runs
-                    .iter()
-                    .map(|inline| inline_markdown(inline, document))
-                    .collect::<String>(),
-            );
+        match block {
+            Block::Paragraph(paragraph) => {
+                parts.push(
+                    paragraph
+                        .runs
+                        .iter()
+                        .map(|inline| inline_markdown(inline, document))
+                        .collect::<String>(),
+                );
+            }
+            Block::Row(row) => {
+                for cell in &row.cells {
+                    let text = cell_text(&cell.blocks, document);
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     parts.join("<br>").replace('\n', "<br>")
@@ -1208,7 +1226,7 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ofdbox_folio_ir::MathRun;
+    use ofdbox_folio_ir::{MathRun, RowBlock, RowCell};
 
     fn parse(text: &str) -> FlowDocument {
         read_markdown(text, &MarkdownOptions::default())
@@ -1345,6 +1363,35 @@ mod tests {
         assert!(markdown.contains("# Title"), "{markdown}");
         assert!(markdown.contains("**bold**"));
         assert!(markdown.contains("[link](https://example.com)"));
+    }
+
+    #[test]
+    fn writes_row_cells_in_order() {
+        let mut flow = FlowDocument::new(Metadata::default());
+        flow.push(Block::Row(RowBlock {
+            cells: vec![
+                RowCell::new(
+                    Twips::from_mm(40.0),
+                    vec![Block::Paragraph(Paragraph::plain(
+                        "Left",
+                        TextStyle::default(),
+                    ))],
+                ),
+                RowCell::new(
+                    Twips::from_mm(40.0),
+                    vec![Block::Paragraph(Paragraph::plain(
+                        "Right",
+                        TextStyle::default(),
+                    ))],
+                ),
+            ],
+            gap: Twips::from_mm(2.0),
+            alignment: Align::Center,
+        }));
+        let markdown = write_markdown(&flow);
+        let left = markdown.find("Left").expect("left cell");
+        let right = markdown.find("Right").expect("right cell");
+        assert!(left < right, "{markdown}");
     }
 
     #[test]

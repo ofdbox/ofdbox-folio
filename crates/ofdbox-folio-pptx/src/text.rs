@@ -939,6 +939,11 @@ fn scale_block(block: &mut Block, scale: f64) {
                 }
             }
         }
+        Block::Row(row) => {
+            for cell in &mut row.cells {
+                scale_blocks(&mut cell.blocks, scale);
+            }
+        }
         Block::Floating(floating) => scale_block(&mut floating.block, scale),
         _ => {}
     }
@@ -1013,6 +1018,11 @@ fn reduce_line_spacing(blocks: &mut [Block], reduction: f64) {
                     for cell in &mut row.cells {
                         reduce_line_spacing(&mut cell.blocks, reduction);
                     }
+                }
+            }
+            Block::Row(row) => {
+                for cell in &mut row.cells {
+                    reduce_line_spacing(&mut cell.blocks, reduction);
                 }
             }
             Block::Floating(floating) => {

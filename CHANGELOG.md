@@ -72,10 +72,17 @@ All notable changes to this workspace are recorded here. The format follows
   environments (including their width argument for `\linewidth`-relative
   content), `\subcaption`/`\caption` inside subfigures, subfigure labels as
   parent number plus letter, and `\captionof{figure|table}` (including inside
-  `center`/`flushleft`/`flushright` blocks; `figure*`/`table*` use the same
-  caption flow. Subfigure content is stacked in reading order rather than
-  placed side by side, and float placement options remain reading-order
-  approximations.
+  `center`/`flushleft`/`flushright` blocks); `figure*`/`table*` use the same
+  caption flow. Subfigures with explicit widths are grouped into a new
+  `Block::Row` horizontal group, so they lay out side by side instead of
+  stacking vertically. The inter-cell gap is approximate; `\hfill` and other
+  horizontal glue are not measured precisely, and float placement options
+  remain reading-order approximations.
+- **Flow IR horizontal rows**: add `Block::Row`, `RowBlock` and `RowCell` for
+  fixed-width cells that share a row. Layout lowers a row to a borderless
+  single-row table, DOCX writes that table, and Markdown flattens the cells in
+  order. The row is reusable for other horizontal block groups beyond LaTeX
+  subfigures.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning

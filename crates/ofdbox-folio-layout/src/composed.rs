@@ -953,6 +953,15 @@ fn scale_block(block: &mut Block, scale: f64) {
             }
         }
         Block::Floating(floating) => scale_block(&mut floating.block, scale),
+        Block::Row(row) => {
+            row.gap = scale_twips(row.gap, scale);
+            for cell in &mut row.cells {
+                cell.width = scale_twips(cell.width, scale);
+                for block in &mut cell.blocks {
+                    scale_block(block, scale);
+                }
+            }
+        }
         _ => {}
     }
 }

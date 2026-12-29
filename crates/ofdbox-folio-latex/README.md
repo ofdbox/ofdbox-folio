@@ -34,7 +34,8 @@ macros or packages.
   selection, `\graphicspath`, extension probing, captions, footnotes, `\url`
   and `\href`; numbered `figure`/`table` captions (including `figure*`/`table*`),
   `subfigure`/`\subcaption`, `\captionof` (including inside `center`) and
-  subfigure labels;
+  subfigure labels; adjacent subfigures with explicit widths are grouped into
+  horizontal rows;
 - `\tableofcontents`, page breaks and the common displayed-math environments;
 - recursive `\input`/`\include` file inclusion relative to the including file,
   with extension probing, cycle/depth/total-size limits and relative images
@@ -94,8 +95,9 @@ column layouts, and page references are outside the current scope;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
 centering are approximated. Figure placement options are accepted but floats
-are laid out in reading order; subfigures are recognized, but are stacked in
-reading order rather than placed side by side, and `captionof` is handled for
+are laid out in reading order. Subfigures with explicit widths are grouped into
+horizontal rows with an approximate inter-cell gap; `\hfill` spacing and other
+horizontal glue are not measured precisely. `\captionof` is handled for
 figure/table captions. Tables cover common column widths, horizontal
 rules, `\multicolumn` and `\multirow`; nested tables, partial `\cline` rules,
 full `tabularx` width distribution details and complete vertical-rule placement

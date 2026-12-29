@@ -102,6 +102,9 @@ An empty paragraph still occupies one line. When it has no runs, layout uses the
 - Splitting within a table row: when a row is taller than the remaining space on the page, cell content is laid out down to the page
   bottom and the remainder continues on the next page (with header rows laid out again on each page), and a
   `DiagnosticCode::Geometry` diagnostic is recorded.
+- `Block::Row` lays fixed-width cells from left to right with the configured gap and row alignment; cells use their own
+  `RowCell::vertical_align`, the row has no borders or padding, and it is kept on one page. It is lowered to a borderless
+  single-row table for layout.
 - Unknown block types are skipped and a `DiagnosticCode::Geometry` diagnostic is recorded; `Toc` is implemented (see §5.3).
 - Pagination control: keep_with_next (including chained keep_with_next) and keep_lines_together are implemented; widows/orphans at page
   breaks are handled as "at least two lines per page".

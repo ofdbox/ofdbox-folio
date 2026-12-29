@@ -35,9 +35,9 @@ use std::sync::Arc;
 use ofdbox_folio_ir::{
     Align, Block, Border, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, FlowDocument,
     FontFamily, ImageAsset, ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget,
-    Margins, MathRun, Metadata, Note, NoteKind, NoteRef, ParaStyle, Paragraph, Rgba, Row, Severity,
-    Table, TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge, VerticalAlign,
-    detect_image_format, image_dimensions,
+    Margins, MathRun, Metadata, Note, NoteKind, NoteRef, ParaStyle, Paragraph, Rgba, Row, RowBlock,
+    RowCell, Severity, Table, TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge,
+    VerticalAlign, detect_image_format, image_dimensions,
 };
 
 /// Error returned when a LaTeX file cannot be read.
@@ -223,9 +223,17 @@ struct ParsedHeading {
     labels: Vec<String>,
 }
 
+#[derive(Default)]
+struct CaptureFrame {
+    blocks: Vec<Block>,
+    pending_row: Vec<RowCell>,
+}
+
 struct Parser {
     options: LatexOptions,
     document: FlowDocument,
+    captures: Vec<CaptureFrame>,
+    pending_row: Vec<RowCell>,
     macros: HashMap<String, Macro>,
     graphics_paths: Vec<PathBuf>,
     lines: Vec<String>,
@@ -278,6 +286,8 @@ impl Parser {
         Self {
             options,
             document,
+            captures: Vec::new(),
+            pending_row: Vec::new(),
             macros: HashMap::new(),
             graphics_paths: Vec::new(),
             lines: Vec::new(),
@@ -330,7 +340,84 @@ impl Parser {
         self.lines = expanded.lines().map(str::to_owned).collect();
         self.index = 0;
         self.parse_block_lines();
+        self.flush_pending_row();
+        debug_assert!(self.captures.is_empty());
         (self.document, self.labels, self.unresolved_references)
+    }
+
+    fn push_block(&mut self, block: Block) {
+        self.flush_pending_row();
+        self.push_block_raw(block);
+    }
+
+    fn push_block_raw(&mut self, block: Block) {
+        if let Some(frame) = self.captures.last_mut() {
+            frame.blocks.push(block);
+        } else {
+            self.document.push(block);
+        }
+    }
+
+    fn push_row_cell(&mut self, cell: RowCell, available_width: Twips) {
+        let gap = self.row_gap();
+        let (count, existing_width) = if let Some(frame) = self.captures.last() {
+            (
+                frame.pending_row.len(),
+                frame
+                    .pending_row
+                    .iter()
+                    .fold(Twips::ZERO, |total, cell| total + cell.width),
+            )
+        } else {
+            (
+                self.pending_row.len(),
+                self.pending_row
+                    .iter()
+                    .fold(Twips::ZERO, |total, cell| total + cell.width),
+            )
+        };
+        if count > 0 && existing_width + gap * count as i64 + cell.width > available_width {
+            self.flush_pending_row();
+        }
+        if let Some(frame) = self.captures.last_mut() {
+            frame.pending_row.push(cell);
+        } else {
+            self.pending_row.push(cell);
+        }
+    }
+
+    fn row_gap(&self) -> Twips {
+        Twips::from_pt(self.options.body.size.to_pt() * 0.3)
+    }
+
+    fn flush_pending_row(&mut self) {
+        let cells = if let Some(frame) = self.captures.last_mut() {
+            std::mem::take(&mut frame.pending_row)
+        } else {
+            std::mem::take(&mut self.pending_row)
+        };
+        if cells.is_empty() {
+            return;
+        }
+        let gap = self.row_gap();
+        let row = RowBlock {
+            cells,
+            gap,
+            alignment: Align::Center,
+        };
+        self.push_block_raw(Block::Row(row));
+    }
+
+    fn begin_capture(&mut self) {
+        self.captures.push(CaptureFrame::default());
+    }
+
+    fn end_capture(&mut self) -> Vec<Block> {
+        self.flush_pending_row();
+        self.captures
+            .pop()
+            .map(|frame| frame.blocks)
+            .unwrap_or_default()
     }
 
     fn parse_preamble(&mut self, preamble: &str) {
@@ -785,7 +872,7 @@ impl Parser {
                     }
                     "tableofcontents" => {
                         self.flush_paragraph(&mut paragraph);
-                        self.document.push(Block::Toc(TocBlock::default()));
+                        self.push_block(Block::Toc(TocBlock::default()));
                         continue;
                     }
                     "frame" if self.is_beamer => {
@@ -827,10 +914,11 @@ impl Parser {
                     }
                     "newpage" | "clearpage" | "pagebreak" => {
                         self.flush_paragraph(&mut paragraph);
-                        self.document.push(Block::PageBreak);
+                        self.push_block(Block::PageBreak);
                         continue;
                     }
-                    "centering" | "noindent" | "smallskip" | "medskip" | "bigskip" => {
+                    "centering" | "noindent" | "smallskip" | "medskip" | "bigskip" | "hfill"
+                    | "vfill" => {
                         continue;
                     }
                     _ => {}
@@ -888,7 +976,7 @@ impl Parser {
                 paragraph
                     .runs
                     .extend(self.parse_inlines(&text, &self.options.body.clone()));
-                self.document.push(Block::Paragraph(paragraph));
+                self.push_block(Block::Paragraph(paragraph));
             }
             "center" | "flushleft" | "flushright" => {
                 let align = match environment {
@@ -915,9 +1003,14 @@ impl Parser {
                 let previous = self.caption_kind.replace(CaptionKind::Figure);
                 let previous_subfigure_count = self.subfigure_count;
                 self.subfigure_count = 0;
+                self.begin_capture();
                 self.parse_fragment(content);
+                let blocks = self.end_capture();
                 self.subfigure_count = previous_subfigure_count;
                 self.caption_kind = previous;
+                for block in blocks {
+                    self.push_block(block);
+                }
             }
             "table" | "table*" => {
                 let content = strip_placement(content);
@@ -926,19 +1019,38 @@ impl Parser {
                 self.caption_kind = previous;
             }
             "subfigure" => {
-                let (width, content) = subfigure_arguments(content);
+                let (placement, width, content) = subfigure_arguments(content);
+                let style = self.options.body.clone();
+                let context = self.image_context(&style);
+                let resolved_width = width
+                    .as_deref()
+                    .and_then(|value| parse_length(value.trim(), &context));
+                let cell_width = resolved_width
+                    .or(self.line_width_override)
+                    .unwrap_or(context.text_width);
+                let vertical_align = match placement.as_deref().map(str::trim) {
+                    Some("b") => VerticalAlign::Bottom,
+                    Some("t") => VerticalAlign::Top,
+                    _ => VerticalAlign::Center,
+                };
                 let previous = self.caption_kind.replace(CaptionKind::SubFigure);
                 let previous_width = self.line_width_override;
-                if let Some(width) = width {
-                    let style = self.options.body.clone();
-                    let context = self.image_context(&style);
-                    if let Some(width) = parse_length(width.trim(), &context) {
-                        self.line_width_override = Some(width);
-                    }
+                if let Some(width) = resolved_width {
+                    self.line_width_override = Some(width);
                 }
+                self.begin_capture();
                 self.parse_fragment(&content);
+                let blocks = self.end_capture();
                 self.line_width_override = previous_width;
                 self.caption_kind = previous;
+                self.push_row_cell(
+                    RowCell {
+                        width: cell_width,
+                        blocks,
+                        vertical_align,
+                    },
+                    context.text_width,
+                );
             }
             "frame" if self.is_beamer => self.start_frame(content),
             "abstract" | "document" => self.parse_fragment(content),
@@ -969,7 +1081,7 @@ impl Parser {
     fn start_frame(&mut self, content: &str) {
         let (title, body) = split_frame_header(content);
         if self.frame_count > 0 {
-            self.document.push(Block::PageBreak);
+            self.push_block(Block::PageBreak);
         }
         self.frame_count += 1;
         self.flush_beamer_headings();
@@ -1001,7 +1113,7 @@ impl Parser {
             paragraph.style.keep_with_next = false;
             self.last_label_target = target;
             paragraph.runs = self.parse_inlines(&title, &style);
-            self.document.push(Block::Paragraph(paragraph));
+            self.push_block(Block::Paragraph(paragraph));
         }
     }
 
@@ -1058,7 +1170,7 @@ impl Parser {
         paragraph_style.space_after = Twips::from_pt(10.0);
         let mut paragraph = Paragraph::new(paragraph_style);
         paragraph.runs = self.parse_inlines(title, &style);
-        self.document.push(Block::Paragraph(paragraph));
+        self.push_block(Block::Paragraph(paragraph));
     }
 
     fn emit_frame_subtitle(&mut self, subtitle: &str) {
@@ -1071,7 +1183,7 @@ impl Parser {
         paragraph_style.space_after = Twips::from_pt(8.0);
         let mut paragraph = Paragraph::new(paragraph_style);
         paragraph.runs = self.parse_inlines(subtitle, &style);
-        self.document.push(Block::Paragraph(paragraph));
+        self.push_block(Block::Paragraph(paragraph));
     }
 
     fn parse_list(&mut self, content: &str, kind: ListKind) {
@@ -1180,7 +1292,7 @@ impl Parser {
                         .runs
                         .extend(self.parse_inlines(text.trim(), &self.options.body.clone()));
                     if !paragraph.runs.is_empty() {
-                        self.document.push(Block::Paragraph(paragraph));
+                        self.push_block(Block::Paragraph(paragraph));
                     }
                 }
                 ListSegment::Environment {
@@ -1197,7 +1309,7 @@ impl Parser {
                         paragraph
                             .runs
                             .push(Inline::Text(TextRun::new(marker, marker_style.clone())));
-                        self.document.push(Block::Paragraph(paragraph));
+                        self.push_block(Block::Paragraph(paragraph));
                     }
                     self.handle_environment(&environment, &content);
                 }
@@ -1212,7 +1324,7 @@ impl Parser {
             paragraph
                 .runs
                 .push(Inline::Text(TextRun::new(marker, marker_style.clone())));
-            self.document.push(Block::Paragraph(paragraph));
+            self.push_block(Block::Paragraph(paragraph));
         }
     }
 
@@ -1344,7 +1456,7 @@ impl Parser {
             table.rows.push(row);
         }
         if !table.rows.is_empty() {
-            self.document.push(Block::Table(table));
+            self.push_block(Block::Table(table));
         }
     }
 
@@ -1383,7 +1495,7 @@ impl Parser {
                     self.options.code.clone(),
                 )));
             }
-            self.document.push(Block::Paragraph(paragraph));
+            self.push_block(Block::Paragraph(paragraph));
         }
     }
 
@@ -1401,7 +1513,7 @@ impl Parser {
             display: true,
             style: self.options.body.clone(),
         }));
-        self.document.push(Block::Paragraph(paragraph));
+        self.push_block(Block::Paragraph(paragraph));
     }
 
     fn emit_equation_environment(&mut self, content: &str, environment: &str) {
@@ -1464,7 +1576,7 @@ impl Parser {
         if self.document.metadata.title.is_none() {
             self.document.metadata.title = Some(plain_text(&paragraph.runs));
         }
-        self.document.push(Block::Paragraph(paragraph));
+        self.push_block(Block::Paragraph(paragraph));
     }
 
     fn parse_caption_line(&mut self, content: &str) {
@@ -1557,7 +1669,7 @@ impl Parser {
         paragraph
             .runs
             .extend(self.parse_inlines(text, &caption_style));
-        self.document.push(Block::Paragraph(paragraph));
+        self.push_block(Block::Paragraph(paragraph));
     }
 
     fn emit_title(&mut self) {
@@ -1575,7 +1687,7 @@ impl Parser {
             if self.document.metadata.title.is_none() {
                 self.document.metadata.title = Some(plain_text(&paragraph.runs));
             }
-            self.document.push(Block::Paragraph(paragraph));
+            self.push_block(Block::Paragraph(paragraph));
         }
         if let Some(author) = self.author.clone() {
             let mut style_paragraph = self.paragraph_style();
@@ -1585,7 +1697,7 @@ impl Parser {
             paragraph
                 .runs
                 .extend(self.parse_inlines(&author, &self.options.body.clone()));
-            self.document.push(Block::Paragraph(paragraph));
+            self.push_block(Block::Paragraph(paragraph));
         }
         if let Some(date) = self.date.clone() {
             let mut style_paragraph = self.paragraph_style();
@@ -1595,7 +1707,7 @@ impl Parser {
             paragraph
                 .runs
                 .extend(self.parse_inlines(&date, &self.options.body.clone()));
-            self.document.push(Block::Paragraph(paragraph));
+            self.push_block(Block::Paragraph(paragraph));
         }
     }
 
@@ -1616,7 +1728,7 @@ impl Parser {
             block.size = image.size;
             block.align = self.alignment_override.unwrap_or(Align::Center);
             block.alt = image.alt.clone();
-            self.document.push(Block::Image(block));
+            self.push_block(Block::Image(block));
             return;
         }
         let mut style = self.paragraph_style();
@@ -1630,7 +1742,7 @@ impl Parser {
         }
         let mut output = Paragraph::new(style);
         output.runs = runs;
-        self.document.push(Block::Paragraph(output));
+        self.push_block(Block::Paragraph(output));
     }
 
     fn paragraph_style(&self) -> ParaStyle {
@@ -1913,7 +2025,7 @@ impl Parser {
                             }
                         }
                         "noindent" | "centering" | "smallskip" | "medskip" | "bigskip"
-                        | "hline" | "toprule" | "midrule" | "bottomrule" => {}
+                        | "hfill" | "vfill" | "hline" | "toprule" | "midrule" | "bottomrule" => {}
                         _ => {
                             if let Some(argument) = take_argument(chars, &mut index) {
                                 flush_text(&mut runs, &mut buffer, style);
@@ -2872,17 +2984,17 @@ fn strip_caption_command(line: &str) -> Option<&str> {
     Some(rest)
 }
 
-fn subfigure_arguments(content: &str) -> (Option<String>, String) {
+fn subfigure_arguments(content: &str) -> (Option<String>, Option<String>, String) {
     let chars: Vec<char> = content.trim_start().chars().collect();
     let mut position = 0usize;
-    let _ = take_optional(&chars, &mut position);
+    let placement = take_optional(&chars, &mut position);
     skip_whitespace(&chars, &mut position);
     let width = if chars.get(position) == Some(&'{') {
         take_group(&chars, &mut position)
     } else {
         None
     };
-    (width, chars[position..].iter().collect())
+    (placement, width, chars[position..].iter().collect())
 }
 
 fn extract_first_group(text: &str) -> Option<(String, String)> {

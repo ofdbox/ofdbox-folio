@@ -68,7 +68,7 @@ OFD / PDF 读取 ──────┘
 
 本库有三个模型，内容只沿阶梯向下流动，从不回流。
 
-**Flow IR** 是语义化、可编辑的流式文档模型，包含段落、行内 run、标题、表格、图片、字段、目录、分节、页眉页脚；长度以整数 twips 表示，不涉及绝对坐标。
+**Flow IR** 是语义化、可编辑的流式文档模型，包含段落、行内 run、标题、表格、横向行分组、图片、字段、目录、分节、页眉页脚；长度以整数 twips 表示，不涉及绝对坐标。
 
 **Composed IR**（见 [composed-ir.md](composed-ir.md)）面向「页面已定位、页面内文字仍在流动」的文档：演示文稿（PPTX、ODP、UOF-P、WPS DPS）以及带可变文本域的套打报表。页面尺寸、每个元素的位置与层序都已确定，但 `FlowBox` 内的文字仍是流。几何用毫米（与 Fixed IR 一致），盒内内容仍是 Flow IR 的块（twips）。Composed 不承载任何继承：主题色、母版图形、占位符文本样式都由适配器在构建模型之前解析完毕。
 
@@ -95,6 +95,7 @@ OFD / PDF 读取 ──────┘
 - **字体**：`FontProvider` 按「字族 + 粗斜体」解析字体字节，度量取自 `hmtx`；缺字记录诊断并按 `.notdef` 宽度排版。
 - **大纲**：排版时登记 `heading_level`，按层级生成 `OutlineItem` 树，目标页与 y 坐标取自标题首行。
 - **表格**：支持固定/权重列宽、单元格子框排版（列宽减内边距）、按行跨页并重复表头、逐格边框；单行高于本页剩余空间时拆分续排。
+- **行分组**：`Block::Row` 借用无边框单行表格将固定宽度单元格横向排列，支持显式间距、逐格垂直对齐，并保持整行在同一页内。
 - **页眉页脚**：页眉从上边距上方往下排，页脚先量高再贴底；支持首页不同/偶数页，`PAGE`/`NUMPAGES` 与正文共用同一套页码。
 - **浮动对象**：`Block::Floating` 按页面坐标绝对定位，支持不绕排、上下型与四周型（整段让开）三种绕排。
 - **脚注尾注**：`Inline::Note` 按出现顺序编号；脚注在引用页底部预留空间并画分隔线，尾注收集到文档末尾单独成页，标题可通过 `LayoutOptions::endnote_title` 配置（默认 `"Endnotes"`）。
@@ -108,7 +109,7 @@ OFD / PDF 读取 ──────┘
 
 ### DOCX 读写
 
-`ofdbox_folio::docx::write_flow()` 把 Flow IR 写进 DOCX 包（`[Content_Types].xml`、`document.xml`、`styles.xml`、页眉页脚、`footnotes.xml`/`endnotes.xml`、`media/*`、`docProps`），覆盖分节与页面设置（含分栏）、段落与字符格式、制表位与前导符、表格（边框/表头行/单元格内边距）、行内与浮动图片（`wp:inline`/`wp:anchor`）、页眉页脚、`PAGE`/`NUMPAGES` 域、超链接、脚注尾注引用、自动目录域、书签与大纲级别。附件以「清单 + 原文件部件」形式写入包中（Word 不展示，本库可往返），ZIP 时间戳固定，因此相同输入产生相同字节；`write_flow_with_report` 还会额外返回降级诊断。
+`ofdbox_folio::docx::write_flow()` 把 Flow IR 写进 DOCX 包（`[Content_Types].xml`、`document.xml`、`styles.xml`、页眉页脚、`footnotes.xml`/`endnotes.xml`、`media/*`、`docProps`），覆盖分节与页面设置（含分栏）、段落与字符格式、制表位与前导符、表格与横向行分组（行分组会写成无边框单行表格）、行内与浮动图片（`wp:inline`/`wp:anchor`）、页眉页脚、`PAGE`/`NUMPAGES` 域、超链接、脚注尾注引用、自动目录域、书签与大纲级别。附件以「清单 + 原文件部件」形式写入包中（Word 不展示，本库可往返），ZIP 时间戳固定，因此相同输入产生相同字节；`write_flow_with_report` 还会额外返回降级诊断。
 
 `examples/create_document.rs` 从零构建文档，并用同一份 Flow IR 同时写出 DOCX 与 OFD（标题、字符格式、点线制表位、表格、行内与浮动图片、脚注、目录域、带页码字段的页眉页脚；OFD 路径经过排版与字体子集化）：
 

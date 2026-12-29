@@ -2,6 +2,7 @@
 
 use ofdbox_folio_ir::{
     Align, Block, ColumnWidth, Inline, MathRun, Paragraph, Table, TableWidth, Twips, VMerge,
+    VerticalAlign,
 };
 use ofdbox_folio_latex::{LatexOptions, read_latex, read_latex_path};
 
@@ -434,8 +435,6 @@ See \ref{fig:first} and \ref{fig:main}.
         .iter()
         .map(|paragraph| text(paragraph))
         .collect::<Vec<_>>();
-    assert!(texts.contains(&"(a) First sub".to_owned()), "{texts:?}");
-    assert!(texts.contains(&"(b) Second sub".to_owned()), "{texts:?}");
     assert!(
         texts.contains(&"Figure 1: Main caption".to_owned()),
         "{texts:?}"
@@ -448,6 +447,43 @@ See \ref{fig:first} and \ref{fig:main}.
         texts.contains(&"Figure 2: Standalone".to_owned()),
         "{texts:?}"
     );
+    let setup = document.sections[0].setup;
+    let text_width = setup.width.0 - setup.margins.left.0 - setup.margins.right.0;
+    let expected_width = Twips((text_width as f64 * 0.45).round() as i64);
+    let row = document
+        .sections
+        .iter()
+        .flat_map(|section| section.blocks.iter())
+        .find_map(|block| match block {
+            Block::Row(row) => Some(row),
+            _ => None,
+        })
+        .expect("subfigure row");
+    assert_eq!(row.cells.len(), 2);
+    assert_eq!(row.alignment, Align::Center);
+    for (cell, caption) in row.cells.iter().zip(["(a) First sub", "(b) Second sub"]) {
+        assert_eq!(cell.width, expected_width);
+        assert_eq!(cell.vertical_align, VerticalAlign::Bottom);
+        let image = cell
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Image(image) => image.size,
+                _ => None,
+            })
+            .expect("subfigure image");
+        assert_eq!(image.0, expected_width);
+        let caption_text = cell
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Paragraph(paragraph) => Some(text(paragraph)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(caption_text, caption);
+    }
     let images = document
         .sections
         .iter()
@@ -457,13 +493,8 @@ See \ref{fig:first} and \ref{fig:main}.
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(images.len(), 3);
-    let setup = document.sections[0].setup;
-    let text_width = setup.width.0 - setup.margins.left.0 - setup.margins.right.0;
-    assert_eq!(
-        images[0].0,
-        Twips((text_width as f64 * 0.45).round() as i64)
-    );
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].0, Twips::from_mm(20.0));
     let _ = std::fs::remove_dir_all(&directory);
 }
 
@@ -1035,6 +1066,68 @@ fn applies_document_class_geometry_and_font_size() {
     let setup = wide.sections[0].setup;
     assert_eq!(setup.width, Twips::from_mm(160.0));
     assert_eq!(setup.height, Twips::from_mm(90.0));
+}
+
+#[test]
+fn keeps_subfigures_in_one_row_across_hfill() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{figure}
+\begin{subfigure}{0.4\textwidth}Left\end{subfigure}
+\hfill
+\begin{subfigure}{0.4\textwidth}Right\end{subfigure}
+\end{figure}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let rows = document
+        .sections
+        .iter()
+        .flat_map(|section| section.blocks.iter())
+        .filter_map(|block| match block {
+            Block::Row(row) => Some(row),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cells.len(), 2);
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("hfill"))
+    );
+}
+
+#[test]
+fn wraps_subfigures_that_exceed_the_row_width() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{figure}
+\begin{subfigure}{0.4\textwidth}A\end{subfigure}
+\begin{subfigure}{0.4\textwidth}B\end{subfigure}
+\begin{subfigure}{0.4\textwidth}C\end{subfigure}
+\end{figure}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let rows = document
+        .sections
+        .iter()
+        .flat_map(|section| section.blocks.iter())
+        .filter_map(|block| match block {
+            Block::Row(row) => Some(row),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].cells.len(), 2);
+    assert_eq!(rows[1].cells.len(), 1);
 }
 
 #[test]

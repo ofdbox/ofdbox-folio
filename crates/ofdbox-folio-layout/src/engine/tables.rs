@@ -327,6 +327,10 @@ impl<'a> Engine<'a> {
                     + laid.style.right_indent.to_mm().max(0.0)
             }
             Block::Image(image) => image.size.map(|(width, _)| width.to_mm()).unwrap_or(0.0),
+            Block::Row(row) => {
+                let cells: f64 = row.cells.iter().map(|cell| cell.width.to_mm()).sum();
+                cells + row.gap.to_mm() * row.cells.len().saturating_sub(1) as f64
+            }
             _ => 0.0,
         }
     }
