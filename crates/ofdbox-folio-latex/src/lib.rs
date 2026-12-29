@@ -1034,7 +1034,8 @@ impl Parser {
             "displaymath" | "math" => {
                 self.emit_display_math(content.trim());
             }
-            "align" | "align*" | "gather" | "gather*" | "multline" | "multline*" => {
+            "align" | "align*" | "gather" | "gather*" | "multline" | "multline*" | "eqnarray"
+            | "eqnarray*" => {
                 self.emit_equation_environment(content, environment);
             }
             "figure" | "figure*" => {
@@ -1565,6 +1566,7 @@ impl Parser {
     fn emit_equation_environment(&mut self, content: &str, environment: &str) {
         let starred = environment.ends_with('*');
         let base = environment.trim_end_matches('*');
+        let output_base = if base == "eqnarray" { "align" } else { base };
         let (clean, labels) = extract_labels(content);
         let clean = clean.trim();
         let mut last_number = None;
@@ -1583,6 +1585,11 @@ impl Parser {
             let mut rows = Vec::new();
             for row in split_math_rows(clean) {
                 let row = row.trim();
+                let row = if base == "eqnarray" {
+                    normalize_eqnarray_row(row)
+                } else {
+                    row.to_owned()
+                };
                 let suppressed =
                     row.contains("\\notag") || row.contains("\\nonumber") || row.contains("\\tag");
                 if !starred && !suppressed {
@@ -1591,10 +1598,13 @@ impl Parser {
                     last_number = Some(number.clone());
                     rows.push(format!("{row}\\tag{{{number}}}"));
                 } else {
-                    rows.push(row.to_owned());
+                    rows.push(row);
                 }
             }
-            format!("\\begin{{{base}*}}{}\\end{{{base}*}}", rows.join("\\\\"))
+            format!(
+                "\\begin{{{output_base}*}}{}\\end{{{output_base}*}}",
+                rows.join("\\\\")
+            )
         };
         self.last_label_target = last_number;
         self.register_labels(&labels);
@@ -1793,18 +1803,43 @@ impl Parser {
             self.push_block(Block::Image(block));
             return;
         }
-        let mut style = self.paragraph_style();
-        if runs.len() == 1
-            && let Inline::Math(math) = &runs[0]
-            && math.display
+        if runs
+            .iter()
+            .any(|inline| matches!(inline, Inline::Math(math) if math.display))
         {
-            style.align = Align::Center;
-            style.space_before = Twips::from_pt(6.0);
-            style.space_after = Twips::from_pt(6.0);
+            let mut segment = Vec::new();
+            for run in runs {
+                if matches!(&run, Inline::Math(math) if math.display) {
+                    self.push_paragraph_runs(std::mem::take(&mut segment));
+                    self.push_display_math_block(run);
+                } else {
+                    segment.push(run);
+                }
+            }
+            self.push_paragraph_runs(segment);
+            return;
         }
-        let mut output = Paragraph::new(style);
-        output.runs = runs;
-        self.push_block(Block::Paragraph(output));
+        self.push_paragraph_runs(runs);
+    }
+
+    fn push_paragraph_runs(&mut self, mut runs: Vec<Inline>) {
+        trim_inlines(&mut runs);
+        if runs.is_empty() {
+            return;
+        }
+        let mut paragraph = Paragraph::new(self.paragraph_style());
+        paragraph.runs = runs;
+        self.push_block(Block::Paragraph(paragraph));
+    }
+
+    fn push_display_math_block(&mut self, math: Inline) {
+        let mut style = self.paragraph_style();
+        style.align = Align::Center;
+        style.space_before = Twips::from_pt(6.0);
+        style.space_after = Twips::from_pt(6.0);
+        let mut paragraph = Paragraph::new(style);
+        paragraph.runs.push(math);
+        self.push_block(Block::Paragraph(paragraph));
     }
 
     fn paragraph_style(&self) -> ParaStyle {
@@ -3299,8 +3334,41 @@ fn split_items(content: &str) -> Vec<ListItem> {
 }
 
 fn find_next_list_environment(text: &str, from: usize) -> Option<(usize, String)> {
+    const ENVIRONMENTS: &[&str] = &[
+        "itemize",
+        "enumerate",
+        "description",
+        "equation",
+        "equation*",
+        "displaymath",
+        "math",
+        "align",
+        "align*",
+        "gather",
+        "gather*",
+        "multline",
+        "multline*",
+        "eqnarray",
+        "eqnarray*",
+        "center",
+        "flushleft",
+        "flushright",
+        "quote",
+        "quotation",
+        "verbatim",
+        "lstlisting",
+        "figure",
+        "figure*",
+        "table",
+        "table*",
+        "subfigure",
+        "tabular",
+        "tabular*",
+        "tabularx",
+        "longtable",
+    ];
     let mut best: Option<(usize, String)> = None;
-    for environment in ["itemize", "enumerate", "description"] {
+    for environment in ENVIRONMENTS {
         let token = format!("\\begin{{{environment}}}");
         if let Some(relative) = text[from..].find(&token) {
             let position = from + relative;
@@ -3308,7 +3376,7 @@ fn find_next_list_environment(text: &str, from: usize) -> Option<(usize, String)
                 .as_ref()
                 .is_none_or(|(best_position, _)| position < *best_position)
             {
-                best = Some((position, environment.to_owned()));
+                best = Some((position, (*environment).to_owned()));
             }
         }
     }
@@ -3353,21 +3421,82 @@ fn extract_list_environment(
     }
 }
 
+fn next_list_display_token(text: &str, from: usize, token: &str) -> Option<usize> {
+    text.get(from..)?
+        .find(token)
+        .map(|relative| from + relative)
+}
+
+fn find_next_list_display_math(text: &str, from: usize) -> Option<(usize, String, usize)> {
+    let mut search = from;
+    loop {
+        let mut bracket = next_list_display_token(text, search, "\\[");
+        while let Some(position) = bracket {
+            if position > 0 && text.as_bytes().get(position - 1) == Some(&b'\\') {
+                bracket = next_list_display_token(text, position + 1, "\\[");
+            } else {
+                break;
+            }
+        }
+        let double = next_list_display_token(text, search, "$$");
+        let (opening, token) = match (bracket, double) {
+            (Some(bracket), Some(double)) if double < bracket => (double, "$$"),
+            (Some(bracket), _) => (bracket, "\\["),
+            (None, Some(double)) => (double, "$$"),
+            (None, None) => return None,
+        };
+        let closer = if token == "\\[" { "\\]" } else { "$$" };
+        let content_start = opening + token.len();
+        if let Some(relative) = text.get(content_start..)?.find(closer) {
+            let content_end = content_start + relative;
+            return Some((
+                opening,
+                text[content_start..content_end].to_owned(),
+                content_end + closer.len(),
+            ));
+        }
+        search = opening + 1;
+    }
+}
+
 fn split_list_body(content: &str) -> Vec<ListSegment> {
     let mut segments = Vec::new();
     let mut cursor = 0usize;
-    while let Some((start, environment)) = find_next_list_environment(content, cursor) {
-        let Some((inner, end)) = extract_list_environment(content, start, &environment) else {
-            break;
+    loop {
+        let environment = find_next_list_environment(content, cursor);
+        let display_math = find_next_list_display_math(content, cursor);
+        let environment_start = environment.as_ref().map(|(position, _)| *position);
+        let display_start = display_math.as_ref().map(|(position, _, _)| *position);
+        let use_environment = match (environment_start, display_start) {
+            (Some(environment), Some(display)) => environment <= display,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
         };
-        if start > cursor {
-            segments.push(ListSegment::Text(content[cursor..start].to_owned()));
+        if use_environment {
+            let (start, environment) = environment.expect("environment candidate checked above");
+            let Some((inner, end)) = extract_list_environment(content, start, &environment) else {
+                break;
+            };
+            if start > cursor {
+                segments.push(ListSegment::Text(content[cursor..start].to_owned()));
+            }
+            segments.push(ListSegment::Environment {
+                environment,
+                content: inner,
+            });
+            cursor = end;
+        } else {
+            let (start, source, end) = display_math.expect("display math candidate checked above");
+            if start > cursor {
+                segments.push(ListSegment::Text(content[cursor..start].to_owned()));
+            }
+            segments.push(ListSegment::Environment {
+                environment: "displaymath".to_owned(),
+                content: source,
+            });
+            cursor = end;
         }
-        segments.push(ListSegment::Environment {
-            environment,
-            content: inner,
-        });
-        cursor = end;
     }
     if cursor < content.len() {
         segments.push(ListSegment::Text(content[cursor..].to_owned()));
@@ -3706,6 +3835,57 @@ fn split_math_rows(content: &str) -> Vec<String> {
     }
     rows.push(current);
     rows
+}
+
+/// Convert an `eqnarray` row (`lhs &=& rhs`) into an `align` row (`lhs &= rhs`).
+fn normalize_eqnarray_row(row: &str) -> String {
+    let chars: Vec<char> = row.chars().collect();
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0usize;
+    let mut environment_depth = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        match character {
+            '{' => {
+                brace_depth += 1;
+                current.push(character);
+                index += 1;
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                current.push(character);
+                index += 1;
+            }
+            '&' if brace_depth == 0 && environment_depth == 0 => {
+                cells.push(std::mem::take(&mut current));
+                index += 1;
+            }
+            '\\' => {
+                let mut position = index + 1;
+                let command = parse_command_name(&chars, &mut position);
+                if command == "begin" {
+                    environment_depth += 1;
+                } else if command == "end" {
+                    environment_depth = environment_depth.saturating_sub(1);
+                }
+                current.push('\\');
+                current.push_str(&command);
+                index = position;
+            }
+            _ => {
+                current.push(character);
+                index += 1;
+            }
+        }
+    }
+    cells.push(current);
+    if cells.len() == 3 {
+        format!("{}&{}{}", cells[0], cells[1], cells[2])
+    } else {
+        row.to_owned()
+    }
 }
 
 fn split_table_rows(content: &str) -> Vec<String> {

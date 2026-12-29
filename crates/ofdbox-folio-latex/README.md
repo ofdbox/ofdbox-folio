@@ -36,7 +36,8 @@ macros or packages.
   `subfigure`/`\subcaption`, `\captionof` (including inside `center`) and
   subfigure labels; adjacent subfigures with explicit widths are grouped into
   horizontal rows;
-- `\tableofcontents`, page breaks and the common displayed-math environments;
+- `\tableofcontents`, page breaks and the common displayed-math environments
+  (including `eqnarray`/`eqnarray*`);
 - recursive `\input`/`\include` file inclusion relative to the including file,
   with extension probing, cycle/depth/total-size limits and relative images
   inside included files resolved against the included file's directory;
@@ -44,13 +45,16 @@ macros or packages.
   argument default. Expansion is bounded by a depth and output budget.
 
 Inline math (`$...$`, `\(...\)`), display math (`$$...$$`, `\[...\]` and the
-`equation`/`align`/`gather`/`multline` environments) become
+`equation`/`align`/`gather`/`multline`/`eqnarray` environments) become
 `ofdbox_folio_ir::Inline::Math` with the LaTeX math source, display flag and
-current text style. Display math in `equation`, `align`, `gather` and `multline` is numbered by the
-reader; `\tag`/`\notag` remain in the retained math source, and labels bind to
-the equation (or to the last numbered row of a multi-row alignment). The math
-crate parses and lays out that source; malformed formulas fall back to source
-text with a diagnostic.
+current text style. Display math found inside a paragraph or list item is
+emitted as a separate centered display block, splitting the surrounding text.
+`eqnarray`/`eqnarray*` rows are rewritten to `align`/`align*` so they use the
+same math engine. Display math in `equation`, `align`, `gather`, `multline` and
+`eqnarray` is numbered by the reader; `\tag`/`\notag` remain in the retained
+math source, and labels bind to the equation (or to the last numbered row of a
+multi-row alignment). The math crate parses and lays out that source; malformed
+formulas fall back to source text with a diagnostic.
 
 ## API
 
