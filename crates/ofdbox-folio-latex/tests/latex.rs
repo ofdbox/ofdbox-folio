@@ -793,6 +793,132 @@ fn parses_table_alignment_rules_spans_and_multirow() {
 }
 
 #[test]
+fn applies_table_row_and_cell_backgrounds() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage[table]{xcolor}
+\begin{document}
+\begin{tabular}{cc}
+\rowcolor{red}
+A & B \\
+\multicolumn{2}{l}{\cellcolor[HTML]{DDFFFF}Criação} \\
+\rowcolor{Gainsboro!60}
+C & \cellcolor[HTML]{00FF00}D \\
+\end{tabular}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let tables = tables(&document);
+    let table = tables.last().expect("table");
+    assert_eq!(table.rows.len(), 3);
+    assert_eq!(table.rows[0].cells[0].shading, Some(rgb(255, 0, 0)));
+    assert_eq!(table.rows[0].cells[1].shading, Some(rgb(255, 0, 0)));
+    assert_eq!(table.rows[1].cells[0].span, 2);
+    assert_eq!(table.rows[1].cells[0].shading, Some(rgb(221, 255, 255)));
+    assert_eq!(table.rows[2].cells[0].shading, Some(rgb(234, 234, 234)));
+    assert_eq!(table.rows[2].cells[1].shading, Some(rgb(0, 255, 0)));
+}
+
+#[test]
+fn renders_block_boxes_with_shading_and_borders() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{tcolorbox}[colback=blue, colframe=red, title={Box Title}, coltitle=green]
+Box body.
+\end{tcolorbox}
+
+\begin{mdframed}[backgroundcolor=lightgray, linecolor=blue]
+Framed body.
+\end{mdframed}
+
+\begin{framed}
+Plain framed.
+\end{framed}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let tables = tables(&document);
+    assert_eq!(tables.len(), 3);
+
+    let tcolorbox = tables[0];
+    assert_eq!(tcolorbox.rows.len(), 2);
+    assert_eq!(tcolorbox.rows[0].cells[0].shading, Some(rgb(255, 0, 0)));
+    let title = cell_paragraph(&tcolorbox.rows[0].cells[0]);
+    assert_eq!(text(title), "Box Title");
+    assert_eq!(text_run(title, "Box Title").style.color, rgb(0, 255, 0));
+    assert_eq!(tcolorbox.rows[1].cells[0].shading, Some(rgb(0, 0, 255)));
+    assert_eq!(
+        text(cell_paragraph(&tcolorbox.rows[1].cells[0])),
+        "Box body."
+    );
+    assert_eq!(
+        tcolorbox
+            .borders
+            .outer
+            .as_ref()
+            .expect("tcolorbox border")
+            .color,
+        rgb(255, 0, 0)
+    );
+
+    let mdframed = tables[1];
+    assert_eq!(mdframed.rows.len(), 1);
+    assert_eq!(mdframed.rows[0].cells[0].shading, Some(rgb(204, 204, 204)));
+    assert_eq!(
+        text(cell_paragraph(&mdframed.rows[0].cells[0])),
+        "Framed body."
+    );
+    assert_eq!(
+        mdframed
+            .borders
+            .outer
+            .as_ref()
+            .expect("mdframed border")
+            .color,
+        rgb(0, 0, 255)
+    );
+
+    let framed = tables[2];
+    assert_eq!(framed.rows.len(), 1);
+    assert_eq!(framed.rows[0].cells[0].shading, None);
+    assert_eq!(
+        text(cell_paragraph(&framed.rows[0].cells[0])),
+        "Plain framed."
+    );
+    assert_eq!(
+        framed.borders.outer.as_ref().expect("framed border").color,
+        Rgba::BLACK
+    );
+}
+
+#[test]
+fn supports_block_boxes_inside_list_items() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{itemize}
+\item \begin{tcolorbox}[colback=cyan]Box in item.\end{tcolorbox}
+\end{itemize}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let tables = tables(&document);
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].rows[0].cells[0].shading, Some(rgb(0, 255, 255)));
+    assert_eq!(
+        text(cell_paragraph(&tables[0].rows[0].cells[0])),
+        "Box in item."
+    );
+}
+
+#[test]
 fn parses_tabularx_and_longtable_environments() {
     let source = r#"\documentclass{article}
 \begin{document}
