@@ -108,6 +108,12 @@ All notable changes to this workspace are recorded here. The format follows
   line, including a following environment. The `palatino` package maps to
   Palatino Linotype. Adds parser coverage for default indents, heading and
   noindent suppression, preamble overrides and package mapping.
+- **LaTeX titlesec package options**: common `titlesec` options now control
+  heading alignment (`center`, `raggedright`, `raggedleft`), family (`rm`,
+  `sf`, `tt`), weight (`bf`, `md`) and italic shape (`up`, `it`, `sl`), with
+  later options taking precedence. Explicit `\titleformat`/`\titlespacing`,
+  small caps and titlesec size/spacing options remain unsupported. Adds parser
+  coverage for centered sans bold headings and option ordering.
 - **LaTeX table sizing and captions**: plain `tabular`/`longtable` now use
   content-driven natural widths (`Table::autofit`) while `tabular*`/`tabularx`
   keep their declared widths. Autofit preserves fixed column widths and widens
