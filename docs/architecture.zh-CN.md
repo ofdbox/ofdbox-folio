@@ -91,6 +91,7 @@ OFD / PDF 读取 ──────┘
 - **段落**：支持首行/左右缩进、单倍/多倍/固定/最小行距、段前段后、左/中/右与两端对齐；两端对齐优先拉伸空格，没有空格时把余量均摊到字间。
 - **行高与字体回退**：单倍行高取字体 `hhea` 的 ascent/descent/lineGap，基线按 ascent 定位；主字体缺字形时逐字回退到兜底字体。
 - **分页与分栏**：按行分页，段前间距在页首丢弃；`PageSetup::columns` 支持等宽多栏流式排版（最后一栏排满才换页）；引用总页数时排版跑两遍，第一遍统计、第二遍代入。
+- **局部栏**：`Block::Columns` 在当前游标处开始页内区域，将完整块按等宽栏流排；`balanced` 区域平衡其最终页，嵌套、不支持或超高的情况会回退为单栏并记录诊断。
 - **图片**：块级图片按声明尺寸或 DPI 换算，超宽时等比缩放并记录诊断；行内图片是不可断单元，底部贴基线。
 - **字体**：`FontProvider` 按「字族 + 粗斜体」解析字体字节，度量取自 `hmtx`；缺字记录诊断并按 `.notdef` 宽度排版。
 - **大纲**：排版时登记 `heading_level`，按层级生成 `OutlineItem` 树，目标页与 y 坐标取自标题首行。
@@ -109,7 +110,7 @@ OFD / PDF 读取 ──────┘
 
 ### DOCX 读写
 
-`ofdbox_folio::docx::write_flow()` 把 Flow IR 写进 DOCX 包（`[Content_Types].xml`、`document.xml`、`styles.xml`、页眉页脚、`footnotes.xml`/`endnotes.xml`、`media/*`、`docProps`），覆盖分节与页面设置（含分栏）、段落与字符格式、制表位与前导符、表格与横向行分组（行分组会写成无边框单行表格）、行内与浮动图片（`wp:inline`/`wp:anchor`）、页眉页脚、`PAGE`/`NUMPAGES` 域、超链接、脚注尾注引用、自动目录域、书签与大纲级别。附件以「清单 + 原文件部件」形式写入包中（Word 不展示，本库可往返），ZIP 时间戳固定，因此相同输入产生相同字节；`write_flow_with_report` 还会额外返回降级诊断。
+`ofdbox_folio::docx::write_flow()` 把 Flow IR 写进 DOCX 包（`[Content_Types].xml`、`document.xml`、`styles.xml`、页眉页脚、`footnotes.xml`/`endnotes.xml`、`media/*`、`docProps`），覆盖分节与页面设置（含页面级分栏，以及写成带独立 `w:cols` 连续分节的局部 `Block::Columns` 区域）、段落与字符格式、制表位与前导符、表格与横向行分组（行分组会写成无边框单行表格）、行内与浮动图片（`wp:inline`/`wp:anchor`）、页眉页脚、`PAGE`/`NUMPAGES` 域、超链接、脚注尾注引用、自动目录域、书签与大纲级别。附件以「清单 + 原文件部件」形式写入包中（Word 不展示，本库可往返），ZIP 时间戳固定，因此相同输入产生相同字节；`write_flow_with_report` 还会额外返回降级诊断。
 
 `examples/create_document.rs` 从零构建文档，并用同一份 Flow IR 同时写出 DOCX 与 OFD（标题、字符格式、点线制表位、表格、行内与浮动图片、脚注、目录域、带页码字段的页眉页脚；OFD 路径经过排版与字体子集化）：
 
@@ -126,7 +127,7 @@ cargo run -p ofdbox-folio --example create_document -- out.docx  # 同时产出 
 - **列表**：`numbering.xml` 中的编号/项目符号成为段落首个 run 的标记，并配合悬挂缩进；Symbol 字体的私用区码位映射为普通符号。
 - **页眉页脚**：`headerReference`/`footerReference` 读成 `HeaderFooterSet`，`fldSimple` 与复杂域中的 `PAGE`/`NUMPAGES` 转成 `Field`。
 - **元数据**：`docProps/core.xml` 与 `app.xml`。
-- **降级**：浮动图片按行内处理，合并单元格按普通单元格处理，VML、脚注、符号字体等记入 `FlowDocument.report` 诊断。
+- **降级**：浮动图片按行内处理，合并单元格按普通单元格处理，局部栏分节按独立的页面级分节读出而不会折回 `Block::Columns`，VML、脚注、符号字体等记入 `FlowDocument.report` 诊断。
 - **Reader 集成**：`Document::open_bytes` 识别 DOCX 后调用 `read_flow()`，排版并包成 `FixedDocumentSource`；DOCX 页面因此与原生格式共用缓存、选择、搜索与命中测试 API。
 
 ### 文本与字体

@@ -208,6 +208,8 @@ Visible % this comment is removed
 text.
 \begin{verbatim}
 raw \foo % not a comment
+
+after blank
 \end{verbatim}
 \end{document}
 "#;
@@ -223,6 +225,11 @@ raw \foo % not a comment
     assert!(
         texts.iter().any(|text| text == "raw \\foo % not a comment"),
         "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "after blank"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text.is_empty()),
+        "verbatim should preserve its blank line: {texts:?}"
     );
 }
 
@@ -1725,6 +1732,116 @@ c &= d
     assert!(math.source.contains("a &= b"));
     assert!(math.source.contains("\\begin{align*}"));
     assert!(math.source.contains("\\end{align*}"));
+}
+
+#[test]
+fn parses_multicols_regions_with_local_gap_and_balanced_default() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage[columnsep=30pt]{geometry}
+\begin{document}
+Before.
+
+\begin{multicols}{2}[ignored heading]
+Alpha
+
+\columnbreak
+Beta
+\end{multicols}
+
+After.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let blocks = &document.sections[0].blocks;
+    let columns = blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Columns(columns) => Some(columns),
+            _ => None,
+        })
+        .expect("columns block");
+    assert_eq!(columns.columns, 2);
+    assert_eq!(columns.column_gap, Twips::from_pt(30.0));
+    assert!(columns.balanced);
+    assert_eq!(columns.blocks.len(), 2);
+    let child_text = |block: &Block| match block {
+        Block::Paragraph(paragraph) => Some(text(paragraph)),
+        _ => None,
+    };
+    assert_eq!(child_text(&columns.blocks[0]).as_deref(), Some("Alpha"));
+    assert_eq!(child_text(&columns.blocks[1]).as_deref(), Some("Beta"));
+    let outer = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert!(outer.iter().any(|value| value == "Before."));
+    assert!(outer.iter().any(|value| value == "After."));
+
+    let starred = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{multicols*}{3}
+Gamma
+\end{multicols}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let columns = starred.sections[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Columns(columns) => Some(columns),
+            _ => None,
+        })
+        .expect("starred columns block");
+    assert_eq!(columns.columns, 3);
+    assert!(!columns.balanced);
+}
+
+#[test]
+fn continues_enumerate_numbering_across_a_leading_multicols_group() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{enumerate}
+\begin{multicols}{2}
+\item One
+\item Two
+\end{multicols}
+\setlength{\itemindent}{+.5in}
+\item Three
+\end{enumerate}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let blocks = &document.sections[0].blocks;
+    let columns = blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Columns(columns) => Some(columns),
+            _ => None,
+        })
+        .expect("columns block");
+    assert_eq!(columns.columns, 2);
+    let items = columns
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(text(paragraph)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(items, vec!["1. One", "2. Two"]);
+    let outer = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert!(outer.iter().any(|value| value == "3. Three"), "{outer:?}");
+    assert!(!outer.iter().any(|value| value.contains("+.5in")));
 }
 
 #[test]

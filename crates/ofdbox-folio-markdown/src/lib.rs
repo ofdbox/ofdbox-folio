@@ -965,6 +965,11 @@ fn write_block(block: &Block, document: &FlowDocument, out: &mut String) {
                 }
             }
         }
+        Block::Columns(columns) => {
+            for block in &columns.blocks {
+                write_block(block, document, out);
+            }
+        }
         Block::Toc(_) => out.push_str("[TOC]\n\n"),
         Block::PageBreak => out.push_str("---\n\n"),
         Block::Floating(floating) => write_block(&floating.block, document, out),
@@ -1091,6 +1096,12 @@ fn cell_text(blocks: &[Block], document: &FlowDocument) -> String {
                     if !text.is_empty() {
                         parts.push(text);
                     }
+                }
+            }
+            Block::Columns(columns) => {
+                let text = cell_text(&columns.blocks, document);
+                if !text.is_empty() {
+                    parts.push(text);
                 }
             }
             _ => {}
@@ -1226,10 +1237,38 @@ fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ofdbox_folio_ir::{MathRun, RowBlock, RowCell};
+    use ofdbox_folio_ir::{ColumnsBlock, MathRun, RowBlock, RowCell};
 
     fn parse(text: &str) -> FlowDocument {
         read_markdown(text, &MarkdownOptions::default())
+    }
+
+    #[test]
+    fn writes_local_columns_in_source_order() {
+        let mut flow = FlowDocument::new(Metadata::default());
+        flow.push(Block::Paragraph(Paragraph::plain(
+            "Before",
+            TextStyle::default(),
+        )));
+        flow.push(Block::Columns(ColumnsBlock {
+            columns: 2,
+            column_gap: Twips::from_mm(8.0),
+            balanced: true,
+            blocks: vec![
+                Block::Paragraph(Paragraph::plain("One", TextStyle::default())),
+                Block::Paragraph(Paragraph::plain("Two", TextStyle::default())),
+            ],
+        }));
+        flow.push(Block::Paragraph(Paragraph::plain(
+            "After",
+            TextStyle::default(),
+        )));
+        let markdown = write_markdown(&flow);
+        let before = markdown.find("Before").expect("before");
+        let one = markdown.find("One").expect("one");
+        let two = markdown.find("Two").expect("two");
+        let after = markdown.find("After").expect("after");
+        assert!(before < one && one < two && two < after, "{markdown}");
     }
 
     #[test]

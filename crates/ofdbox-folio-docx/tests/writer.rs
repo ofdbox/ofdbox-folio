@@ -6,14 +6,15 @@ use ofdbox_folio_docx::{
     DocxReadOptions, DocxWriteOptions, read_flow, write_flow, write_flow_with_report,
 };
 use ofdbox_folio_ir::{
-    Align, Block, Cell, Column, ColumnWidth, Field, FieldKind, FloatingObject, FlowDocument,
-    FontFamily, HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline, LineNumberRestart,
-    LineNumbering, LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat, Margins, MathRun,
-    Metadata, NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, NumberingLevelOverride,
-    PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, ParagraphStyle, Point,
-    Row, RowBlock, RowCell, Section, SectionStart, SectionVerticalAlignment, TabAlign, TabLeader,
-    TabStop, Table, TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion,
-    TableWidth, TextRun, TextStyle, TocBlock, Twips, WrapMode,
+    Align, Block, Cell, Column, ColumnWidth, ColumnsBlock, Field, FieldKind, FloatingObject,
+    FlowDocument, FontFamily, HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline,
+    LineNumberRestart, LineNumbering, LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat,
+    Margins, MathRun, Metadata, NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition,
+    NumberingLevelOverride, PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering,
+    ParagraphStyle, Point, Row, RowBlock, RowCell, Section, SectionStart, SectionVerticalAlignment,
+    TabAlign, TabLeader, TabStop, Table, TableBorders, TableLook, TableStyle,
+    TableStyleConditional, TableStyleRegion, TableWidth, TextRun, TextStyle, TocBlock, Twips,
+    WrapMode,
 };
 
 /// A 1×1 RGBA PNG.
@@ -386,6 +387,56 @@ fn round_trips_images_positions_and_floating_objects() {
     );
     assert!((floating.position.x - 30.0).abs() < 0.1);
     assert!((floating.position.y - 20.0).abs() < 0.1);
+}
+
+#[test]
+fn writes_local_columns_as_continuous_sections() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.sections[0].setup.page_number_start = Some(5);
+    flow.sections[0].setup.title_page = true;
+    flow.push(Block::Paragraph(paragraph("Before")));
+    flow.push(Block::Columns(ColumnsBlock {
+        columns: 2,
+        column_gap: Twips::from_mm(8.0),
+        balanced: true,
+        blocks: vec![
+            Block::Paragraph(paragraph("Left or right one")),
+            Block::Paragraph(paragraph("Left or right two")),
+        ],
+    }));
+    flow.push(Block::Paragraph(paragraph("After")));
+
+    let xml = read_part(&flow, "word/document.xml");
+    let gap = Twips::from_mm(8.0).0;
+    assert!(
+        xml.contains(&format!("<w:cols w:num=\"2\" w:space=\"{gap}\"/>")),
+        "{xml}"
+    );
+    assert_eq!(
+        xml.matches("<w:type w:val=\"continuous\"/>").count(),
+        2,
+        "{xml}"
+    );
+    assert_eq!(
+        xml.matches("<w:pgNumType").count(),
+        1,
+        "only the first effective section may start page numbering: {xml}"
+    );
+    assert_eq!(
+        xml.matches("<w:titlePg/>").count(),
+        1,
+        "only the first effective section may use a different first page: {xml}"
+    );
+    for needle in ["Before", "Left or right one", "Left or right two", "After"] {
+        assert!(xml.contains(needle), "missing {needle}: {xml}");
+    }
+
+    let back = read_back(&flow);
+    assert!(
+        back.sections
+            .iter()
+            .any(|section| section.setup.columns == 2)
+    );
 }
 
 #[test]

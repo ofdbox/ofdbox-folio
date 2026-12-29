@@ -26,6 +26,7 @@ impl<'a> Engine<'a> {
                     self.place_table(&row.to_table());
                 }
             }
+            Block::Columns(columns) => self.place_columns(columns),
             Block::PageBreak => self.new_page(),
             Block::Table(table) => {
                 self.flush_pending_space();
@@ -113,6 +114,15 @@ impl<'a> Engine<'a> {
                 let rows = usize::try_from(table.header_rows).unwrap_or(0).max(1);
                 head.rows.truncate(rows.min(table.rows.len()));
                 self.measure_blocks(&[Block::Table(head)], width)
+            }
+            Block::Columns(columns) => {
+                let count = f64::from(columns.columns.max(1));
+                let gap = columns.column_gap.to_mm().max(0.0);
+                let column_width = ((width - gap * (count - 1.0)) / count).max(1.0);
+                columns
+                    .blocks
+                    .first()
+                    .map_or(0.0, |block| self.block_leading_height(block, column_width))
             }
             _ => self.measure_blocks(std::slice::from_ref(block), width),
         }

@@ -944,6 +944,9 @@ fn scale_block(block: &mut Block, scale: f64) {
                 scale_blocks(&mut cell.blocks, scale);
             }
         }
+        Block::Columns(columns) => {
+            scale_blocks(&mut columns.blocks, scale);
+        }
         Block::Floating(floating) => scale_block(&mut floating.block, scale),
         _ => {}
     }
@@ -1024,6 +1027,9 @@ fn reduce_line_spacing(blocks: &mut [Block], reduction: f64) {
                 for cell in &mut row.cells {
                     reduce_line_spacing(&mut cell.blocks, reduction);
                 }
+            }
+            Block::Columns(columns) => {
+                reduce_line_spacing(&mut columns.blocks, reduction);
             }
             Block::Floating(floating) => {
                 reduce_line_spacing(std::slice::from_mut(&mut floating.block), reduction);

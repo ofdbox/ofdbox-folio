@@ -14,11 +14,12 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Align, AssetId, Block, Border, BorderStyle, Cell, CellBorders, ColumnWidth, Diagnostic,
-    DiagnosticCode, Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageFormat, Inline,
-    LineSpacing, LinkTarget, ListMarkerFormat, ListRestart, Margins, Metadata, NoteKind,
-    PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, PositionFrom, Report,
-    Row, SectionStart, SectionVerticalAlignment, TabAlign, TabLeader, TableBorders, TableLook,
-    TableStyle, TableStyleRegion, TableWidth, TextStyle, TocBlock, Twips, VerticalAlign, WrapMode,
+    DiagnosticCode, Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, HeaderFooterSet,
+    ImageFormat, Inline, LineSpacing, LinkTarget, ListMarkerFormat, ListRestart, Margins, Metadata,
+    NoteKind, PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, PositionFrom,
+    Report, Row, SectionStart, SectionVerticalAlignment, TabAlign, TabLeader, TableBorders,
+    TableLook, TableStyle, TableStyleRegion, TableWidth, TextStyle, TocBlock, Twips, VerticalAlign,
+    WrapMode,
 };
 
 use crate::DocxError;
@@ -82,6 +83,93 @@ struct AreaPart {
     /// `header` or `footer`.
     kind: &'static str,
     xml: String,
+}
+
+/// One effective Word section produced from a Flow section.
+///
+/// A top-level `Block::Columns` is represented as a continuous section whose
+/// `w:cols` matches the local column count, surrounded when needed by
+/// continuous sections that restore the surrounding page setup. The blocks are
+/// borrowed from the Flow document so splitting does not copy the document
+/// content.
+struct DocxSection<'a> {
+    setup: PageSetup,
+    start: SectionStart,
+    headers: &'a HeaderFooterSet,
+    footers: &'a HeaderFooterSet,
+    blocks: &'a [Block],
+    /// Whether this is the first effective section of a Flow section. Only
+    /// that part keeps the first-page header/footer and a page-number start;
+    /// the continuous parts created around local columns continue the flow.
+    first_part: bool,
+}
+
+fn effective_section_setup(setup: PageSetup, first_part: bool) -> PageSetup {
+    if first_part {
+        setup
+    } else {
+        PageSetup {
+            page_number_start: None,
+            title_page: false,
+            ..setup
+        }
+    }
+}
+
+fn split_docx_sections(document: &FlowDocument) -> Vec<DocxSection<'_>> {
+    let mut sections = Vec::new();
+    for section in &document.sections {
+        let mut part_start = 0usize;
+        let mut next_start = section.start;
+        let mut first_part = true;
+        let mut split = false;
+        for (index, block) in section.blocks.iter().enumerate() {
+            let Block::Columns(columns) = block else {
+                continue;
+            };
+            if columns.columns <= 1 || columns.blocks.is_empty() {
+                continue;
+            }
+            split = true;
+            if part_start < index {
+                sections.push(DocxSection {
+                    setup: effective_section_setup(section.setup, first_part),
+                    start: next_start,
+                    headers: &section.headers,
+                    footers: &section.footers,
+                    blocks: &section.blocks[part_start..index],
+                    first_part,
+                });
+                first_part = false;
+                next_start = SectionStart::Continuous;
+            }
+            let mut setup = section.setup;
+            setup.columns = columns.columns;
+            setup.column_gap = columns.column_gap;
+            sections.push(DocxSection {
+                setup: effective_section_setup(setup, first_part),
+                start: next_start,
+                headers: &section.headers,
+                footers: &section.footers,
+                blocks: &columns.blocks,
+                first_part,
+            });
+            first_part = false;
+            next_start = SectionStart::Continuous;
+            part_start = index + 1;
+        }
+        if !split || part_start < section.blocks.len() {
+            sections.push(DocxSection {
+                setup: effective_section_setup(section.setup, first_part),
+                start: next_start,
+                headers: &section.headers,
+                footers: &section.footers,
+                blocks: &section.blocks[part_start..],
+                first_part,
+            });
+        }
+    }
+    sections
 }
 
 /// State of the write process.
@@ -154,22 +242,23 @@ impl<'a> Writer<'a> {
     // ---- Body ----
 
     fn write_body(&mut self) {
-        let sections = &self.document.sections;
+        let sections = split_docx_sections(self.document);
         for (index, section) in sections.iter().enumerate() {
             self.content_width = (section.setup.width.0
                 - section.setup.margins.left.0
                 - section.setup.margins.right.0)
                 .max(1);
             let mut blocks = String::new();
-            self.blocks_xml(&section.blocks, &mut blocks);
+            self.blocks_xml(section.blocks, &mut blocks);
             self.body.push_str(&blocks);
             let last = index + 1 == sections.len();
             if last {
                 let sect = self.section_props(
                     section.setup,
                     section.start,
-                    &section.headers,
-                    &section.footers,
+                    section.headers,
+                    section.footers,
+                    section.first_part,
                 );
                 self.body.push_str(&sect);
             } else {
@@ -177,8 +266,9 @@ impl<'a> Writer<'a> {
                 let sect = self.section_props(
                     section.setup,
                     section.start,
-                    &section.headers,
-                    &section.footers,
+                    section.headers,
+                    section.footers,
+                    section.first_part,
                 );
                 self.body
                     .push_str(&format!("<w:p><w:pPr>{sect}</w:pPr></w:p>"));
@@ -192,6 +282,7 @@ impl<'a> Writer<'a> {
         start: SectionStart,
         headers: &ofdbox_folio_ir::HeaderFooterSet,
         footers: &ofdbox_folio_ir::HeaderFooterSet,
+        first_part: bool,
     ) -> String {
         let mut xml = String::from("<w:sectPr>");
         for (slot, area) in [
@@ -199,6 +290,9 @@ impl<'a> Writer<'a> {
             ("first", &headers.first),
             ("even", &headers.even),
         ] {
+            if !first_part && slot == "first" {
+                continue;
+            }
             if let Some(area) = area {
                 let id = self.area_part("header", area);
                 xml.push_str(&format!(
@@ -211,6 +305,9 @@ impl<'a> Writer<'a> {
             ("first", &footers.first),
             ("even", &footers.even),
         ] {
+            if !first_part && slot == "first" {
+                continue;
+            }
             if let Some(area) = area {
                 let id = self.area_part("footer", area);
                 xml.push_str(&format!(
@@ -275,7 +372,7 @@ impl<'a> Writer<'a> {
                 setup.vertical_alignment.as_str()
             ));
         }
-        if setup.title_page || headers.first.is_some() || footers.first.is_some() {
+        if first_part && (setup.title_page || headers.first.is_some() || footers.first.is_some()) {
             xml.push_str("<w:titlePg/>");
         }
         xml.push_str("</w:sectPr>");
@@ -345,6 +442,7 @@ impl<'a> Writer<'a> {
                 out.push_str(&self.paragraph_xml(&paragraph));
             }
             Block::PageBreak => out.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>"),
+            Block::Columns(columns) => self.blocks_xml(&columns.blocks, out),
             Block::Toc(toc) => self.toc_xml(toc, out),
             Block::Floating(floating) => self.floating_xml(floating, out),
             _ => {}
@@ -800,12 +898,7 @@ impl<'a> Writer<'a> {
         out.push_str("</w:tcPr>");
         let mut content = String::new();
         self.blocks_xml(&cell.blocks, &mut content);
-        if content.is_empty()
-            || !cell
-                .blocks
-                .last()
-                .is_some_and(|block| matches!(block, Block::Paragraph(_)))
-        {
+        if content.is_empty() || !blocks_end_with_paragraph(&cell.blocks) {
             // OOXML requires a cell to end with a paragraph.
             content.push_str("<w:p/>");
         }
@@ -1893,6 +1986,16 @@ fn relative_from(value: PositionFrom) -> &'static str {
     }
 }
 
+/// Whether the last block (after flattening local column regions) emits a
+/// paragraph. OOXML requires a table cell to end with one.
+fn blocks_end_with_paragraph(blocks: &[Block]) -> bool {
+    match blocks.last() {
+        Some(Block::Paragraph(_)) => true,
+        Some(Block::Columns(columns)) => blocks_end_with_paragraph(&columns.blocks),
+        _ => false,
+    }
+}
+
 /// XML escaping.
 fn collect_table_style_ids(blocks: &[Block], ids: &mut BTreeSet<String>) {
     for block in blocks {
@@ -1916,6 +2019,9 @@ fn collect_table_style_ids(blocks: &[Block], ids: &mut BTreeSet<String>) {
                 for cell in &row.cells {
                     collect_table_style_ids(&cell.blocks, ids);
                 }
+            }
+            Block::Columns(columns) => {
+                collect_table_style_ids(&columns.blocks, ids);
             }
             _ => {}
         }

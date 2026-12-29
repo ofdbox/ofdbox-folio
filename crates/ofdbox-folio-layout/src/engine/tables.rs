@@ -389,6 +389,11 @@ impl<'a> Engine<'a> {
                 let cells: f64 = row.cells.iter().map(|cell| cell.width.to_mm()).sum();
                 cells + row.gap.to_mm() * row.cells.len().saturating_sub(1) as f64
             }
+            Block::Columns(columns) => columns
+                .blocks
+                .iter()
+                .map(|block| self.intrinsic_block_width(block))
+                .fold(0.0_f64, f64::max),
             _ => 0.0,
         }
     }
