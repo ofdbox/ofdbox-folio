@@ -19,8 +19,9 @@
 //!   packages/fontspec families, class-scaled heading sizes, per-heading
 //!   `sectsty` and `titleformat` style codes, NFSS font-size/family switches and
 //!   an approximate small-caps mode, standard color commands, table row/cell
-//!   backgrounds and block box environments, side-by-side `minipage` rows and
-//!   `wrapfigure`/`wraptable` approximations, and inline font-size/style
+//!   backgrounds and block box environments, side-by-side `minipage` rows,
+//!   `wrapfigure`/`wraptable` approximations, even/odd fancy header/footer
+//!   slots and first-page page-style overrides, and inline font-size/style
 //!   declarations and beamer frames as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
 //!   `\eqref` resolution;
@@ -191,7 +192,7 @@ enum FancySlot {
     Right,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FancySlots {
     left: Option<String>,
     center: Option<String>,
@@ -206,6 +207,29 @@ impl FancySlots {
             FancySlot::Right => self.right = Some(content),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FancyArea {
+    Header,
+    Footer,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FancyPlacement {
+    header: bool,
+    footer: bool,
+    slot: FancySlot,
+    even: bool,
+    odd: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageStyleKind {
+    Plain,
+    Empty,
+    Fancy,
 }
 
 #[derive(Clone, Debug)]
@@ -319,11 +343,16 @@ struct Parser {
     heading_formats: [Vec<String>; 6],
     fancy_enabled: bool,
     fancy_page_style: bool,
-    fancy_header: FancySlots,
-    fancy_footer: FancySlots,
+    fancy_header_odd: FancySlots,
+    fancy_header_even: FancySlots,
+    fancy_footer_odd: FancySlots,
+    fancy_footer_even: FancySlots,
     fancy_head_rule: Twips,
     fancy_foot_rule: Twips,
     fancy_defined_styles: Vec<String>,
+    first_page_style: Option<PageStyleKind>,
+    body_content_started: bool,
+    emitting_title: bool,
     colors: HashMap<String, Rgba>,
     paper_size: (Twips, Twips),
     landscape: bool,
@@ -396,11 +425,16 @@ impl Parser {
             heading_formats: std::array::from_fn(|_| Vec::new()),
             fancy_enabled: false,
             fancy_page_style: false,
-            fancy_header: FancySlots::default(),
-            fancy_footer: FancySlots::default(),
+            fancy_header_odd: FancySlots::default(),
+            fancy_header_even: FancySlots::default(),
+            fancy_footer_odd: FancySlots::default(),
+            fancy_footer_even: FancySlots::default(),
             fancy_head_rule: Twips::from_pt(0.4),
             fancy_foot_rule: Twips::ZERO,
             fancy_defined_styles: Vec::new(),
+            first_page_style: None,
+            body_content_started: false,
+            emitting_title: false,
             colors: HashMap::new(),
             paper_size,
             landscape,
@@ -432,6 +466,7 @@ impl Parser {
         self.parse_block_lines();
         self.flush_pending_row();
         self.flush_pending_wrap_floats();
+        self.apply_page_style_settings();
         debug_assert!(self.captures.is_empty());
         (self.document, self.labels, self.unresolved_references)
     }
@@ -456,6 +491,9 @@ impl Parser {
     }
 
     fn push_block_raw(&mut self, block: Block) {
+        if !self.emitting_title {
+            self.body_content_started = true;
+        }
         if let Some(frame) = self.captures.last_mut() {
             frame.blocks.push(block);
         } else {
@@ -622,6 +660,11 @@ impl Parser {
                         self.set_page_style(&style);
                     }
                 }
+                "thispagestyle" => {
+                    if let Some(style) = take_argument(&chars, &mut position) {
+                        self.record_first_page_style(&style);
+                    }
+                }
                 "usepackage" | "RequirePackage" => {
                     let options = if chars.get(position) == Some(&'[') {
                         take_optional(&chars, &mut position)
@@ -709,7 +752,12 @@ impl Parser {
                         None
                     };
                     let content = take_argument(&chars, &mut position);
-                    self.apply_fancy_area(name == "fancyhead", positions.as_deref(), content);
+                    let area = if name == "fancyhead" {
+                        FancyArea::Header
+                    } else {
+                        FancyArea::Footer
+                    };
+                    self.apply_fancy_command(area, positions.as_deref(), content);
                 }
                 "fancyhf" => {
                     skip_whitespace(&chars, &mut position);
@@ -719,7 +767,7 @@ impl Parser {
                         None
                     };
                     let content = take_argument(&chars, &mut position);
-                    self.apply_fancy_hf(positions.as_deref(), content);
+                    self.apply_fancy_command(FancyArea::Both, positions.as_deref(), content);
                 }
                 "lhead" | "chead" | "rhead" | "lfoot" | "cfoot" | "rfoot" => {
                     skip_whitespace(&chars, &mut position);
@@ -736,9 +784,11 @@ impl Parser {
                             _ => (false, FancySlot::Right),
                         };
                         if header {
-                            self.fancy_header.set(slot, content);
+                            self.fancy_header_odd.set(slot, content.clone());
+                            self.fancy_header_even.set(slot, content);
                         } else {
-                            self.fancy_footer.set(slot, content);
+                            self.fancy_footer_odd.set(slot, content.clone());
+                            self.fancy_footer_even.set(slot, content);
                         }
                     }
                 }
@@ -840,14 +890,18 @@ impl Parser {
             self.options.body.family = FontFamily::new(family);
             self.sync_page_setup();
         }
+    }
+
+    fn apply_page_style_settings(&mut self) {
         if self.fancy_page_style {
             self.apply_fancy_page_style();
         } else if self.page_number_footer {
             self.apply_default_page_footer();
         }
+        self.apply_first_page_style();
     }
 
-    fn apply_default_page_footer(&mut self) {
+    fn plain_page_footer() -> HeaderFooter {
         let mut paragraph = Paragraph::new(ParaStyle {
             align: Align::Center,
             ..ParaStyle::default()
@@ -855,26 +909,21 @@ impl Parser {
         paragraph
             .runs
             .push(Inline::Field(Field::new(FieldKind::PageNumber)));
-        self.document.sections[0].footers.default = Some(HeaderFooter {
+        HeaderFooter {
             blocks: vec![Block::Paragraph(paragraph)],
-        });
+        }
     }
 
-    fn set_page_style(&mut self, style: &str) {
+    fn apply_default_page_footer(&mut self) {
+        self.document.sections[0].footers.default = Some(Self::plain_page_footer());
+    }
+
+    fn page_style_kind(&mut self, style: &str) -> Option<PageStyleKind> {
         let style = style.trim().to_ascii_lowercase();
         match style.as_str() {
-            "plain" => {
-                self.page_number_footer = true;
-                self.fancy_page_style = false;
-            }
-            "empty" => {
-                self.page_number_footer = false;
-                self.fancy_page_style = false;
-            }
-            "fancy" | "fancyplain" => {
-                self.page_number_footer = false;
-                self.fancy_page_style = true;
-            }
+            "plain" => Some(PageStyleKind::Plain),
+            "empty" => Some(PageStyleKind::Empty),
+            "fancy" | "fancyplain" => Some(PageStyleKind::Fancy),
             other
                 if self.fancy_enabled
                     && self
@@ -882,16 +931,35 @@ impl Parser {
                         .iter()
                         .any(|defined| defined == other) =>
             {
-                self.page_number_footer = false;
-                self.fancy_page_style = true;
+                Some(PageStyleKind::Fancy)
             }
             other => {
-                self.page_number_footer = false;
-                self.fancy_page_style = false;
                 self.warn(
                     DiagnosticCode::Unsupported,
                     format!("unsupported LaTeX page style: {other}"),
                 );
+                None
+            }
+        }
+    }
+
+    fn set_page_style(&mut self, style: &str) {
+        match self.page_style_kind(style) {
+            Some(PageStyleKind::Plain) => {
+                self.page_number_footer = true;
+                self.fancy_page_style = false;
+            }
+            Some(PageStyleKind::Empty) => {
+                self.page_number_footer = false;
+                self.fancy_page_style = false;
+            }
+            Some(PageStyleKind::Fancy) => {
+                self.page_number_footer = false;
+                self.fancy_page_style = true;
+            }
+            None => {
+                self.page_number_footer = false;
+                self.fancy_page_style = false;
             }
         }
     }
@@ -992,26 +1060,38 @@ impl Parser {
         }
     }
 
-    fn apply_fancy_area(&mut self, header: bool, positions: Option<&str>, content: Option<String>) {
-        let Some(content) = content else {
-            return;
-        };
-        for slot in fancy_slots(positions) {
-            if header {
-                self.fancy_header.set(slot, content.clone());
-            } else {
-                self.fancy_footer.set(slot, content.clone());
-            }
+    fn record_first_page_style(&mut self, style: &str) {
+        if let Some(kind) = self.page_style_kind(style) {
+            self.first_page_style = Some(kind);
         }
     }
 
-    fn apply_fancy_hf(&mut self, positions: Option<&str>, content: Option<String>) {
+    fn apply_fancy_command(
+        &mut self,
+        area: FancyArea,
+        positions: Option<&str>,
+        content: Option<String>,
+    ) {
         let Some(content) = content else {
             return;
         };
-        for slot in fancy_slots(positions) {
-            self.fancy_header.set(slot, content.clone());
-            self.fancy_footer.set(slot, content.clone());
+        for placement in fancy_placements(positions, area) {
+            if placement.header {
+                if placement.odd {
+                    self.fancy_header_odd.set(placement.slot, content.clone());
+                }
+                if placement.even {
+                    self.fancy_header_even.set(placement.slot, content.clone());
+                }
+            }
+            if placement.footer {
+                if placement.odd {
+                    self.fancy_footer_odd.set(placement.slot, content.clone());
+                }
+                if placement.even {
+                    self.fancy_footer_even.set(placement.slot, content.clone());
+                }
+            }
         }
     }
 
@@ -1130,14 +1210,67 @@ impl Parser {
     }
 
     fn apply_fancy_page_style(&mut self) {
-        let header = self.fancy_header.clone();
-        let footer = self.fancy_footer.clone();
+        let header_odd_slots = self.fancy_header_odd.clone();
+        let header_even_slots = self.fancy_header_even.clone();
+        let footer_odd_slots = self.fancy_footer_odd.clone();
+        let footer_even_slots = self.fancy_footer_even.clone();
         let head_rule = self.fancy_head_rule;
         let foot_rule = self.fancy_foot_rule;
-        let header_area = self.build_fancy_area(&header, head_rule, true);
-        let footer_area = self.build_fancy_area(&footer, foot_rule, false);
-        self.document.sections[0].headers.default = header_area;
-        self.document.sections[0].footers.default = footer_area;
+        let header_odd = self.build_fancy_area(&header_odd_slots, head_rule, true);
+        let footer_odd = self.build_fancy_area(&footer_odd_slots, foot_rule, false);
+        let header_even = if header_odd_slots != header_even_slots {
+            Some(
+                self.build_fancy_area(&header_even_slots, head_rule, true)
+                    .unwrap_or_else(empty_header_footer),
+            )
+        } else {
+            None
+        };
+        let footer_even = if footer_odd_slots != footer_even_slots {
+            Some(
+                self.build_fancy_area(&footer_even_slots, foot_rule, false)
+                    .unwrap_or_else(empty_header_footer),
+            )
+        } else {
+            None
+        };
+        let even = header_even.is_some() || footer_even.is_some();
+        self.document.sections[0].headers.default = header_odd;
+        self.document.sections[0].headers.even = header_even;
+        self.document.sections[0].footers.default = footer_odd;
+        self.document.sections[0].footers.even = footer_even;
+        self.options.page_setup.even_and_odd_headers = even;
+        self.sync_page_setup();
+    }
+
+    fn apply_first_page_style(&mut self) {
+        let Some(style) = self.first_page_style else {
+            return;
+        };
+        match style {
+            PageStyleKind::Empty => {
+                self.document.sections[0].headers.first = Some(empty_header_footer());
+                self.document.sections[0].footers.first = Some(empty_header_footer());
+            }
+            PageStyleKind::Plain => {
+                self.document.sections[0].headers.first = Some(empty_header_footer());
+                self.document.sections[0].footers.first = Some(Self::plain_page_footer());
+            }
+            PageStyleKind::Fancy => {
+                let header_slots = self.fancy_header_odd.clone();
+                let footer_slots = self.fancy_footer_odd.clone();
+                let head_rule = self.fancy_head_rule;
+                let foot_rule = self.fancy_foot_rule;
+                let header = self
+                    .build_fancy_area(&header_slots, head_rule, true)
+                    .unwrap_or_else(empty_header_footer);
+                let footer = self
+                    .build_fancy_area(&footer_slots, foot_rule, false)
+                    .unwrap_or_else(empty_header_footer);
+                self.document.sections[0].headers.first = Some(header);
+                self.document.sections[0].footers.first = Some(footer);
+            }
+        }
     }
 
     fn apply_document_class(&mut self, class: &str, options: Option<&str>) {
@@ -1439,7 +1572,9 @@ impl Parser {
                     }
                     "maketitle" => {
                         self.flush_paragraph(&mut paragraph);
+                        self.emitting_title = true;
                         self.emit_title();
+                        self.emitting_title = false;
                         continue;
                     }
                     "tableofcontents" => {
@@ -1481,12 +1616,34 @@ impl Parser {
                     }
                     "titlepage" => {
                         self.flush_paragraph(&mut paragraph);
+                        self.emitting_title = true;
                         self.emit_title();
+                        self.emitting_title = false;
                         continue;
                     }
                     "newpage" | "clearpage" | "pagebreak" => {
                         self.flush_paragraph(&mut paragraph);
                         self.push_block(Block::PageBreak);
+                        continue;
+                    }
+                    "pagestyle" => {
+                        self.flush_paragraph(&mut paragraph);
+                        if !self.body_content_started {
+                            let chars: Vec<char> = line.chars().collect();
+                            if let Some(style) = take_argument(&chars, &mut position) {
+                                self.set_page_style(&style);
+                            }
+                        }
+                        continue;
+                    }
+                    "thispagestyle" => {
+                        self.flush_paragraph(&mut paragraph);
+                        if !self.body_content_started {
+                            let chars: Vec<char> = line.chars().collect();
+                            if let Some(style) = take_argument(&chars, &mut position) {
+                                self.record_first_page_style(&style);
+                            }
+                        }
                         continue;
                     }
                     "centering" | "smallskip" | "medskip" | "bigskip" | "hfill" | "vfill"
@@ -4513,19 +4670,78 @@ fn parse_number_prefix(chars: &[char], position: &mut usize) -> Option<f64> {
         .ok()
 }
 
-fn fancy_slots(positions: Option<&str>) -> Vec<FancySlot> {
-    match positions {
-        Some(positions) => positions
-            .chars()
-            .filter_map(|character| match character.to_ascii_uppercase() {
-                'L' => Some(FancySlot::Left),
-                'C' => Some(FancySlot::Center),
-                'R' => Some(FancySlot::Right),
-                _ => None,
-            })
-            .collect(),
-        None => vec![FancySlot::Left, FancySlot::Center, FancySlot::Right],
+fn empty_header_footer() -> HeaderFooter {
+    HeaderFooter { blocks: Vec::new() }
+}
+
+fn fancy_placements(positions: Option<&str>, area: FancyArea) -> Vec<FancyPlacement> {
+    let tokens: Vec<&str> = positions
+        .map(|positions| {
+            positions
+                .split(',')
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut placements = Vec::new();
+    if tokens.is_empty() {
+        for slot in [FancySlot::Left, FancySlot::Center, FancySlot::Right] {
+            placements.push(FancyPlacement {
+                header: area != FancyArea::Footer,
+                footer: area != FancyArea::Header,
+                slot,
+                even: true,
+                odd: true,
+            });
+        }
+        return placements;
     }
+    for token in tokens {
+        let mut has_header = false;
+        let mut has_footer = false;
+        let mut has_even = false;
+        let mut has_odd = false;
+        let mut slots = Vec::new();
+        for character in token
+            .chars()
+            .map(|character| character.to_ascii_uppercase())
+        {
+            match character {
+                'H' => has_header = true,
+                'F' => has_footer = true,
+                'E' => has_even = true,
+                'O' => has_odd = true,
+                'L' => slots.push(FancySlot::Left),
+                'C' => slots.push(FancySlot::Center),
+                'R' => slots.push(FancySlot::Right),
+                _ => {}
+            }
+        }
+        if !has_header && !has_footer && !has_even && !has_odd && slots.is_empty() {
+            continue;
+        }
+        let (header, footer) = match area {
+            FancyArea::Header => (true, false),
+            FancyArea::Footer => (false, true),
+            FancyArea::Both => (has_header || !has_footer, has_footer || !has_header),
+        };
+        let even = has_even || !has_odd;
+        let odd = has_odd || !has_even;
+        if slots.is_empty() {
+            slots.extend([FancySlot::Left, FancySlot::Center, FancySlot::Right]);
+        }
+        for slot in slots {
+            placements.push(FancyPlacement {
+                header,
+                footer,
+                slot,
+                even,
+                odd,
+            });
+        }
+    }
+    placements
 }
 
 fn parse_length_prefix(value: &str, context: &ImageContext) -> Option<Twips> {
