@@ -919,6 +919,131 @@ fn supports_block_boxes_inside_list_items() {
 }
 
 #[test]
+fn lays_out_side_by_side_minipages_as_rows() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{minipage}[t]{0.4\textwidth}
+Left.
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.4\textwidth}
+Right.
+\end{minipage}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let row = document.sections[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Row(row) => Some(row),
+            _ => None,
+        })
+        .expect("minipage row");
+    assert_eq!(row.cells.len(), 2);
+    assert_eq!(row.cells[0].vertical_align, VerticalAlign::Top);
+    assert_eq!(row.cells[1].vertical_align, VerticalAlign::Bottom);
+    assert_eq!(row.cells[0].width, row.cells[1].width);
+    let cell_text = |cell: &ofdbox_folio_ir::RowCell| {
+        cell.blocks
+            .iter()
+            .find_map(|block| match block {
+                Block::Paragraph(paragraph) => Some(text(paragraph)),
+                _ => None,
+            })
+            .expect("cell paragraph")
+    };
+    assert_eq!(cell_text(&row.cells[0]), "Left.");
+    assert_eq!(cell_text(&row.cells[1]), "Right.");
+}
+
+#[test]
+fn flattens_a_standalone_minipage_into_flow() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{minipage}{0.5\textwidth}
+Loose text.
+\end{minipage}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let blocks = &document.sections[0].blocks;
+    assert!(!blocks.iter().any(|block| matches!(block, Block::Row(_))));
+    assert!(blocks.iter().any(
+        |block| matches!(block, Block::Paragraph(paragraph) if text(paragraph) == "Loose text.")
+    ));
+}
+
+#[test]
+fn flattens_tall_minipage_rows_to_keep_content_in_flow() {
+    let mut source = String::from("\\documentclass{article}\n\\begin{document}\n");
+    for _ in 0..2 {
+        source.push_str("\\begin{minipage}{0.45\\textwidth}\n");
+        for index in 0..70 {
+            source.push_str(&format!("tall line {index}\n\n"));
+        }
+        source.push_str("\\end{minipage}\\hfill\n");
+    }
+    source.push_str("\\end{document}\n");
+    let document = read_latex(&source, &LatexOptions::default());
+    assert!(document.report.diagnostics.is_empty());
+    let blocks = &document.sections[0].blocks;
+    assert!(!blocks.iter().any(|block| matches!(block, Block::Row(_))));
+    assert!(blocks.iter().any(
+        |block| matches!(block, Block::Paragraph(paragraph) if text(paragraph) == "tall line 0")
+    ));
+}
+
+#[test]
+fn anchors_a_wrapped_float_after_the_next_paragraph() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{wrapfigure}{l}{0.4\textwidth}
+Figure body.
+\end{wrapfigure}
+Following text.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let blocks = &document.sections[0].blocks;
+    let paragraph_index = blocks
+        .iter()
+        .position(|block| matches!(block, Block::Paragraph(paragraph) if text(paragraph) == "Following text."))
+        .expect("following paragraph");
+    let floating_index = blocks
+        .iter()
+        .position(|block| matches!(block, Block::Floating(_)))
+        .expect("wrapped float");
+    assert!(floating_index > paragraph_index);
+    let Block::Floating(floating) = &blocks[floating_index] else {
+        panic!("not a floating object");
+    };
+    assert_eq!(floating.wrap, ofdbox_folio_ir::WrapMode::Square);
+    assert_eq!(
+        floating.position_from,
+        (
+            ofdbox_folio_ir::PositionFrom::Paragraph,
+            ofdbox_folio_ir::PositionFrom::Paragraph
+        )
+    );
+    assert_eq!(floating.align, Some(Align::Left));
+    assert!(floating.width.is_some());
+    let Block::Paragraph(figure) = floating.block.as_ref() else {
+        panic!("wrapfigure paragraph");
+    };
+    assert_eq!(text(figure), "Figure body.");
+}
+
+#[test]
 fn parses_tabularx_and_longtable_environments() {
     let source = r#"\documentclass{article}
 \begin{document}

@@ -66,7 +66,10 @@ macros or packages.
   and `\href`; numbered `figure`/`table` captions (including `figure*`/`table*`),
   `subfigure`/`\subcaption`, `\captionof` (including inside `center`) and
   subfigure labels; adjacent subfigures with explicit widths are grouped into
-  horizontal rows;
+  horizontal rows; adjacent `minipage` environments are grouped into rows when
+  they fit, while standalone or tall minipages are flattened to sequential
+  flow; `wrapfigure`/`wraptable` become square-wrapping floats anchored to the
+  following paragraph;
 - `\tableofcontents`, page breaks and the common displayed-math environments
   (including `eqnarray`/`eqnarray*`);
 - recursive `\input`/`\include` file inclusion relative to the including file,
@@ -150,7 +153,11 @@ region that begins an existing list redistributes that list's items into
 columns and continues the surrounding numbering; `\item` commands in a
 `multicols` elsewhere are not resolved. Figure placement
 options are accepted but floats
-are laid out in reading order. Subfigures with explicit widths are grouped into
+are laid out in reading order, except `wrapfigure`/`wraptable`, which are
+approximated as square-wrapping floats anchored to the following paragraph.
+Adjacent `minipage` environments are grouped into rows when practical;
+standalone or tall minipages are flattened to sequential flow, and tall rows
+still cannot split across pages. Subfigures with explicit widths are grouped into
 horizontal rows with an approximate inter-cell gap; `\hfill` spacing and other
 horizontal glue are not measured precisely. `\captionof` is handled for
 figure/table captions. Tables cover common column widths, horizontal
