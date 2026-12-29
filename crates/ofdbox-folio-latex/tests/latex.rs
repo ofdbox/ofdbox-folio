@@ -1,8 +1,8 @@
 //! End-to-end tests for the restricted LaTeX reader.
 
 use ofdbox_folio_ir::{
-    Align, Block, ColumnWidth, FieldKind, Inline, LineSpacing, Margins, MathRun, Paragraph, Table,
-    TableWidth, Twips, VMerge, VerticalAlign,
+    Align, Block, ColumnWidth, FieldKind, Inline, LineSpacing, Margins, MathRun, Paragraph, Rgba,
+    Table, TableWidth, Twips, VMerge, VerticalAlign,
 };
 use ofdbox_folio_latex::{LatexOptions, read_latex, read_latex_path};
 
@@ -45,6 +45,16 @@ fn text(paragraph: &Paragraph) -> String {
         }
     }
     text
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+    Rgba {
+        r,
+        g,
+        b,
+        a: 255,
+        source: None,
+    }
 }
 
 fn text_run<'a>(paragraph: &'a Paragraph, wanted: &str) -> &'a ofdbox_folio_ir::TextRun {
@@ -1522,6 +1532,75 @@ Normal {\bf Claim:} rest {\large Large} normal.
     assert!(!text_run(body, " rest ").style.bold);
     assert_eq!(text_run(body, "Large").style.size, Twips::from_pt(14.4));
     assert_eq!(text_run(body, " normal.").style.size, Twips::from_pt(12.0));
+}
+
+#[test]
+fn applies_textcolor_color_declarations_and_named_color_mixes() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\definecolor{brand}{RGB}{10,20,30}
+\definecolor{fade}{gray}{.5}
+\definecolor{web}{HTML}{336699}
+\begin{document}
+Normal {\color{red}Red} normal \textcolor{blue}{Blue} normal.
+
+\textcolor{gray}{Gray} \textcolor{black!90}{Dark} \textcolor{red!80!black}{Crimson} \textcolor{brand}{Brand} \textcolor{fade}{Fade} \textcolor{web}{Web} \textcolor[RGB]{1,2,3}{Model}.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let all = paragraphs(&document);
+    let first = all
+        .iter()
+        .find(|paragraph| text(paragraph).starts_with("Normal"))
+        .expect("first paragraph");
+    assert_eq!(text_run(first, "Normal ").style.color, Rgba::BLACK);
+    assert_eq!(text_run(first, "Red").style.color, rgb(255, 0, 0));
+    assert_eq!(text_run(first, " normal ").style.color, Rgba::BLACK);
+    assert_eq!(text_run(first, "Blue").style.color, rgb(0, 0, 255));
+    assert_eq!(text_run(first, " normal.").style.color, Rgba::BLACK);
+
+    let second = all
+        .iter()
+        .find(|paragraph| text(paragraph).starts_with("Gray"))
+        .expect("second paragraph");
+    assert_eq!(text_run(second, "Gray").style.color, rgb(128, 128, 128));
+    assert_eq!(text_run(second, "Dark").style.color, rgb(25, 25, 25));
+    assert_eq!(text_run(second, "Crimson").style.color, rgb(204, 0, 0));
+    assert_eq!(text_run(second, "Brand").style.color, rgb(10, 20, 30));
+    assert_eq!(text_run(second, "Fade").style.color, rgb(128, 128, 128));
+    assert_eq!(text_run(second, "Web").style.color, rgb(51, 102, 153));
+    assert_eq!(text_run(second, "Model").style.color, rgb(1, 2, 3));
+}
+
+#[test]
+fn applies_textcolor_in_fancy_footer() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\fancyfoot[C]{\textcolor{gray}{Material}}
+\pagestyle{fancy}
+\begin{document}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let footer = document.sections[0]
+        .footers
+        .default
+        .as_ref()
+        .expect("fancy footer");
+    let Block::Table(table) = &footer.blocks[0] else {
+        panic!("footer table");
+    };
+    let paragraph = cell_paragraph(&table.rows[0].cells[1]);
+    assert_eq!(text(paragraph), "Material");
+    assert_eq!(
+        text_run(paragraph, "Material").style.color,
+        rgb(128, 128, 128)
+    );
 }
 
 #[test]

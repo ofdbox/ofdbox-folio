@@ -125,6 +125,14 @@ All notable changes to this workspace are recorded here. The format follows
   switches do not recompute the paragraph baselineskip. Adds parser coverage
   for the section environment, a `\Large` centered title, group-scoped `\bf`
   and the class font-size tables.
+- **LaTeX color commands and definitions**: support `\textcolor`, `\color`
+  declarations and preamble `\definecolor` definitions with `RGB`, `rgb`,
+  `HTML`, `gray` and `cmyk` models, common base color names and two- or
+  three-part `!` mixes. Color state follows brace groups and paragraphs, so
+  colored text in headers, footers and body content no longer leaks the color
+  name as text. Adds parser coverage for color declarations, custom colors,
+  models, mixes and fancy footer content. `\colorlet`, package color-name sets,
+  unsupported color models and colors on fields remain outside the model.
 - **LaTeX table sizing and captions**: plain `tabular`/`longtable` now use
   content-driven natural widths (`Table::autofit`) while `tabular*`/`tabularx`
   keep their declared widths. Autofit preserves fixed column widths and widens

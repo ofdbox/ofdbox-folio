@@ -17,8 +17,8 @@
 //!   standard-class paragraph indentation and skip with preamble
 //!   `\parindent`/`\parskip` overrides and `\noindent`, text font
 //!   packages/fontspec families, class-scaled heading sizes, common `titlesec`
-//!   heading options, standard inline font-size/style declarations and beamer
-//!   frames as pages;
+//!   heading options, standard color commands and inline font-size/style
+//!   declarations and beamer frames as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
 //!   `\eqref` resolution;
 //! - recursive `\input`/`\include` files with cycle, depth and size limits;
@@ -305,6 +305,7 @@ struct Parser {
     fancy_head_rule: Twips,
     fancy_foot_rule: Twips,
     fancy_defined_styles: Vec<String>,
+    colors: HashMap<String, Rgba>,
     paper_size: (Twips, Twips),
     landscape: bool,
     is_beamer: bool,
@@ -378,6 +379,7 @@ impl Parser {
             fancy_head_rule: Twips::from_pt(0.4),
             fancy_foot_rule: Twips::ZERO,
             fancy_defined_styles: Vec::new(),
+            colors: HashMap::new(),
             paper_size,
             landscape,
             is_beamer: false,
@@ -645,6 +647,35 @@ impl Parser {
                             self.fancy_defined_styles.push(style);
                         }
                         self.fancy_enabled = true;
+                    }
+                }
+                "definecolor" => {
+                    let color_name = take_argument(&chars, &mut position);
+                    let model = take_argument(&chars, &mut position);
+                    let specification = take_argument(&chars, &mut position);
+                    match (color_name, model, specification) {
+                        (Some(color_name), Some(model), Some(specification)) => {
+                            let color_name = color_name.trim();
+                            match parse_color_model(&model, &specification) {
+                                Some(color) if !color_name.is_empty() => {
+                                    self.colors.insert(color_name.to_owned(), color);
+                                }
+                                Some(_) => self.warn(
+                                    DiagnosticCode::Unsupported,
+                                    "LaTeX color definition has an empty color name",
+                                ),
+                                None => self.warn(
+                                    DiagnosticCode::Unsupported,
+                                    format!(
+                                        "unsupported LaTeX color model or value: {model} {{{specification}}}"
+                                    ),
+                                ),
+                            }
+                        }
+                        _ => self.warn(
+                            DiagnosticCode::Unsupported,
+                            "malformed LaTeX color definition",
+                        ),
                     }
                 }
                 "setmainfont" | "setromanfont" | "setCJKmainfont" => {
@@ -2365,6 +2396,13 @@ impl Parser {
             .to_owned()
     }
 
+    fn resolve_color(&self, specification: &str, model: Option<&str>) -> Option<Rgba> {
+        match model {
+            Some(model) => parse_color_model(model, specification),
+            None => resolve_color_expression(&self.colors, specification),
+        }
+    }
+
     fn parse_inline_chars(&mut self, chars: &[char], style: &TextStyle) -> Vec<Inline> {
         let mut current_style = style.clone();
         let mut runs = Vec::new();
@@ -2402,6 +2440,58 @@ impl Parser {
                                 );
                                 buffer.push('\\');
                                 buffer.push_str(&command);
+                            }
+                        }
+                        "color" => {
+                            let model = take_optional(chars, &mut index);
+                            let Some(specification) = take_argument(chars, &mut index) else {
+                                self.warn(
+                                    DiagnosticCode::Unsupported,
+                                    "malformed LaTeX color declaration",
+                                );
+                                continue;
+                            };
+                            match self.resolve_color(&specification, model.as_deref()) {
+                                Some(color) => current_style.color = color,
+                                None => self.warn(
+                                    DiagnosticCode::Unsupported,
+                                    format!("unsupported LaTeX color: {specification}"),
+                                ),
+                            }
+                        }
+                        "textcolor" => {
+                            let model = take_optional(chars, &mut index);
+                            let Some(specification) = take_argument(chars, &mut index) else {
+                                self.warn(
+                                    DiagnosticCode::Unsupported,
+                                    "malformed LaTeX color command",
+                                );
+                                continue;
+                            };
+                            match self.resolve_color(&specification, model.as_deref()) {
+                                Some(color) => {
+                                    self.parse_styled_argument(
+                                        chars,
+                                        &mut index,
+                                        &current_style,
+                                        &mut runs,
+                                        &mut buffer,
+                                        |style| style.color = color,
+                                    );
+                                }
+                                None => {
+                                    self.warn(
+                                        DiagnosticCode::Unsupported,
+                                        format!("unsupported LaTeX color: {specification}"),
+                                    );
+                                    if let Some(text) = take_argument(chars, &mut index) {
+                                        flush_text(&mut runs, &mut buffer, &current_style);
+                                        let inner_chars: Vec<char> = text.chars().collect();
+                                        runs.extend(
+                                            self.parse_inline_chars(&inner_chars, &current_style),
+                                        );
+                                    }
+                                }
                             }
                         }
                         "bf" | "bfseries" => current_style.bold = true,
@@ -5399,6 +5489,184 @@ fn take_font_spec(chars: &[char], position: &mut usize) -> Option<String> {
 
 /// Font size declared by a standard LaTeX size switch for the current class
 /// size.  Values follow the `size10.clo`/`size11.clo`/`size12.clo` tables.
+fn opaque_color(r: u8, g: u8, b: u8) -> Rgba {
+    Rgba {
+        r,
+        g,
+        b,
+        a: 255,
+        source: None,
+    }
+}
+
+fn parse_color_number(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let normalized = if value.starts_with('.') {
+        format!("0{value}")
+    } else {
+        value.to_owned()
+    };
+    normalized
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
+}
+
+fn parse_color_components(specification: &str, expected: usize) -> Option<Vec<f64>> {
+    let comma_separated: Vec<&str> = specification
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    let components: Vec<&str> = if comma_separated.len() == expected {
+        comma_separated
+    } else {
+        specification.split_whitespace().collect()
+    };
+    if components.len() != expected {
+        return None;
+    }
+    components
+        .iter()
+        .map(|component| parse_color_number(component))
+        .collect()
+}
+
+fn parse_color_model(model: &str, specification: &str) -> Option<Rgba> {
+    match model.trim() {
+        "RGB" => {
+            let components = parse_color_components(specification, 3)?;
+            Some(opaque_color(
+                components[0].clamp(0.0, 255.0).round() as u8,
+                components[1].clamp(0.0, 255.0).round() as u8,
+                components[2].clamp(0.0, 255.0).round() as u8,
+            ))
+        }
+        "rgb" => {
+            let components = parse_color_components(specification, 3)?;
+            Some(opaque_color(
+                (components[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (components[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (components[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ))
+        }
+        "gray" => {
+            let components = parse_color_components(specification, 1)?;
+            let channel = (components[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            Some(opaque_color(channel, channel, channel))
+        }
+        "cmyk" => {
+            let components = parse_color_components(specification, 4)?;
+            let c = components[0].clamp(0.0, 1.0);
+            let m = components[1].clamp(0.0, 1.0);
+            let y = components[2].clamp(0.0, 1.0);
+            let k = components[3].clamp(0.0, 1.0);
+            Some(opaque_color(
+                ((1.0 - c) * (1.0 - k) * 255.0).round() as u8,
+                ((1.0 - m) * (1.0 - k) * 255.0).round() as u8,
+                ((1.0 - y) * (1.0 - k) * 255.0).round() as u8,
+            ))
+        }
+        "HTML" => {
+            let specification = specification.trim().trim_start_matches('#');
+            if !specification.is_ascii() {
+                return None;
+            }
+            let bytes = specification.as_bytes();
+            let (r, g, b) = if bytes.len() == 6 {
+                (
+                    u8::from_str_radix(&specification[0..2], 16).ok()?,
+                    u8::from_str_radix(&specification[2..4], 16).ok()?,
+                    u8::from_str_radix(&specification[4..6], 16).ok()?,
+                )
+            } else if bytes.len() == 3 {
+                (
+                    u8::from_str_radix(&specification[0..1], 16).ok()? * 17,
+                    u8::from_str_radix(&specification[1..2], 16).ok()? * 17,
+                    u8::from_str_radix(&specification[2..3], 16).ok()? * 17,
+                )
+            } else {
+                return None;
+            };
+            Some(opaque_color(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+fn named_color(name: &str) -> Option<Rgba> {
+    let name = name.trim().to_ascii_lowercase();
+    Some(match name.as_str() {
+        "black" => opaque_color(0, 0, 0),
+        "white" => opaque_color(255, 255, 255),
+        "red" => opaque_color(255, 0, 0),
+        "green" => opaque_color(0, 255, 0),
+        "blue" => opaque_color(0, 0, 255),
+        "cyan" => opaque_color(0, 255, 255),
+        "magenta" => opaque_color(255, 0, 255),
+        "yellow" => opaque_color(255, 255, 0),
+        "gray" | "grey" => opaque_color(128, 128, 128),
+        "darkgray" | "darkgrey" => opaque_color(77, 77, 77),
+        "lightgray" | "lightgrey" => opaque_color(204, 204, 204),
+        "brown" => opaque_color(191, 128, 64),
+        "lime" => opaque_color(191, 255, 0),
+        "olive" => opaque_color(128, 128, 0),
+        "orange" => opaque_color(255, 128, 0),
+        "pink" => opaque_color(255, 191, 191),
+        "purple" => opaque_color(191, 0, 64),
+        "teal" => opaque_color(0, 128, 128),
+        "violet" => opaque_color(128, 0, 128),
+        _ => return None,
+    })
+}
+
+fn resolve_color_name(colors: &HashMap<String, Rgba>, name: &str) -> Option<Rgba> {
+    colors.get(name).cloned().or_else(|| named_color(name))
+}
+
+fn mix_colors(first: &Rgba, second: &Rgba, first_weight: f64) -> Rgba {
+    let weight = first_weight.clamp(0.0, 1.0);
+    let mix = |first: u8, second: u8| -> u8 {
+        (f64::from(first) * weight + f64::from(second) * (1.0 - weight)).round() as u8
+    };
+    opaque_color(
+        mix(first.r, second.r),
+        mix(first.g, second.g),
+        mix(first.b, second.b),
+    )
+}
+
+fn parse_color_percent(value: &str) -> Option<f64> {
+    let percent = parse_color_number(value)?;
+    Some((percent / 100.0).clamp(0.0, 1.0))
+}
+
+fn resolve_color_expression(colors: &HashMap<String, Rgba>, expression: &str) -> Option<Rgba> {
+    let expression = expression.trim();
+    if expression.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = expression.split('!').map(str::trim).collect();
+    match parts.as_slice() {
+        [name] => resolve_color_name(colors, name),
+        [name, percent] => {
+            let base = resolve_color_name(colors, name)?;
+            let weight = parse_color_percent(percent)?;
+            Some(mix_colors(&base, &opaque_color(255, 255, 255), weight))
+        }
+        [first, percent, second] => {
+            let first = resolve_color_name(colors, first)?;
+            let second = resolve_color_name(colors, second)?;
+            let weight = parse_color_percent(percent)?;
+            Some(mix_colors(&first, &second, weight))
+        }
+        _ => None,
+    }
+}
+
 fn font_size_command_pt(command: &str, body_size: f64) -> Option<f64> {
     let size_class = if body_size <= 10.5 {
         10

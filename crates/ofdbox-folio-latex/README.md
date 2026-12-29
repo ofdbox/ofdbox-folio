@@ -28,6 +28,10 @@ macros or packages.
   `\sl`, `\up`, `\em`, `\normalfont`) within the enclosing brace group or
   paragraph; sectioning commands invoked through TeX's `\begin` resolution
   (such as `\begin{section}{Title}`) are treated as numbered headings;
+- standard color commands: `\textcolor`, `\color` declarations and preamble
+  `\definecolor` definitions with `RGB`/`rgb`/`HTML`/`gray`/`cmyk` models,
+  common base color names and two- or three-part `!` mixes; color follows brace
+  groups and paragraphs;
 - `fancyhdr` header/footer styles (`\fancyhead`/`\fancyfoot`, `\lhead`/`\chead`/
   `\rhead`/`\lfoot`/`\cfoot`/`\rfoot`, `\fancyhf`), `\thepage`,
   `\headrulewidth`/`\footrulewidth`, `\pagestyle{fancy|fancyplain}`, named
@@ -160,8 +164,11 @@ Text families come from selected font packages or fontspec family commands;
 standard inline size switches and style declarations are applied within a
 brace group or paragraph, but declarations do not carry across paragraphs,
 inline size switches do not recompute the paragraph baselineskip, and explicit
-`\fontsize`/`\selectfont` and small caps are not modeled; math fonts remain the
-bundled KaTeX set. For `article`, `report`, and `book`,
+`\fontsize`/`\selectfont` and small caps are not modeled. Color support covers
+`\textcolor`, `\color`, preamble `\definecolor`, common base color names,
+two- or three-part `!` mixes and `RGB`/`rgb`/`HTML`/`gray`/`cmyk` models;
+`\colorlet`, package color-name sets, other models and colors on fields are not
+modeled. Math fonts remain the bundled KaTeX set. For `article`, `report`, and `book`,
 paragraph indentation follows the standard-class defaults (15pt/17pt/1.5em for
 10/11/12pt, or 1em in two-column mode); a preamble `\setlength` can override
 `\parindent` and `\parskip`, using only the base dimension of a value with
