@@ -99,6 +99,15 @@ All notable changes to this workspace are recorded here. The format follows
   titles with `\large` author/date text, and `\today` expands to the current
   English date on native targets. Adds parser and unit coverage for baseline
   spacing, title styles and date conversion.
+- **LaTeX paragraph indentation and spacing**: standard article/report/book
+  classes now use their paragraph indent defaults (15pt/17pt/1.5em for
+  10/11/12pt, or 1em in two-column mode) and zero default paragraph skip.
+  Preamble `\setlength` commands can override `\parindent` and `\parskip` (the
+  base dimension of a value with `plus`/`minus` components is used), and
+  `\noindent` suppresses the paragraph indent while preserving the rest of its
+  line, including a following environment. The `palatino` package maps to
+  Palatino Linotype. Adds parser coverage for default indents, heading and
+  noindent suppression, preamble overrides and package mapping.
 - **LaTeX table sizing and captions**: plain `tabular`/`longtable` now use
   content-driven natural widths (`Table::autofit`) while `tabular*`/`tabularx`
   keep their declared widths. Autofit preserves fixed column widths and widens

@@ -13,7 +13,9 @@
 //!   selection, `\caption` (numbered inside `figure`/`table`), subfigures and
 //!   `\captionof`, `\footnote`, `\url` and `\href`;
 //! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
-//! - standard document-class presets, common `geometry` options, text font
+//! - standard document-class presets, common `geometry` options,
+//!   standard-class paragraph indentation and skip with preamble
+//!   `\parindent`/`\parskip` overrides and `\noindent`, text font
 //!   packages/fontspec families, class-scaled heading sizes and beamer frames
 //!   as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
@@ -256,6 +258,9 @@ struct Parser {
     subfigure_count: u32,
     line_width_override: Option<Twips>,
     alignment_override: Option<Align>,
+    paragraph_indent: Twips,
+    paragraph_skip: Twips,
+    suppress_next_indent: bool,
     paper_size: (Twips, Twips),
     landscape: bool,
     is_beamer: bool,
@@ -315,6 +320,9 @@ impl Parser {
             subfigure_count: 0,
             line_width_override: None,
             alignment_override: None,
+            paragraph_indent: Twips::ZERO,
+            paragraph_skip: Twips::from_pt(6.0),
+            suppress_next_indent: true,
             paper_size,
             landscape,
             is_beamer: false,
@@ -359,6 +367,7 @@ impl Parser {
         } else {
             self.document.push(block);
         }
+        self.suppress_next_indent = true;
     }
 
     fn push_row_cell(&mut self, cell: RowCell, available_width: Twips) {
@@ -518,6 +527,13 @@ impl Parser {
                         self.apply_geometry(Some(&options));
                     }
                 }
+                "setlength" | "addtolength" => {
+                    let target = take_argument(&chars, &mut position);
+                    let value = take_argument(&chars, &mut position);
+                    if let (Some(target), Some(value)) = (target, value) {
+                        self.apply_length_setting(&target, &value, name == "addtolength");
+                    }
+                }
                 "setmainfont" | "setromanfont" | "setCJKmainfont" => {
                     if let Some(font) = take_font_spec(&chars, &mut position) {
                         self.options.body.family = FontFamily::new(font);
@@ -613,7 +629,9 @@ impl Parser {
         let package = package.trim().to_ascii_lowercase();
         if let Some(family) = match package.as_str() {
             "times" | "mathptmx" | "newtxtext" | "txfonts" => Some("Times New Roman"),
-            "mathpazo" | "newpxtext" | "pxfonts" | "kpfonts" => Some("Palatino Linotype"),
+            "mathpazo" | "newpxtext" | "pxfonts" | "kpfonts" | "palatino" => {
+                Some("Palatino Linotype")
+            }
             "lmodern" => Some("Latin Modern Roman"),
             "fourier" | "fouriernc" | "utopia" => Some("Utopia"),
             "libertine" | "libertinus" => Some("Linux Libertine"),
@@ -656,6 +674,33 @@ impl Parser {
             .unwrap_or("plain");
         self.set_page_style(page_style);
         self.sync_page_setup();
+    }
+
+    fn apply_length_setting(&mut self, target: &str, value: &str, add: bool) {
+        let target = target.trim();
+        if target != "\\parindent" && target != "\\parskip" {
+            return;
+        }
+        let style = self.options.body.clone();
+        let context = self.image_context(&style);
+        let expanded = expand_macros(value, &self.macros).0;
+        // Only the base dimension of values such as `6pt plus 2pt` is modeled.
+        let Some(length) = parse_length_prefix(expanded.trim(), &context) else {
+            return;
+        };
+        if target == "\\parindent" {
+            self.paragraph_indent = if add {
+                Twips(self.paragraph_indent.0 + length.0)
+            } else {
+                length
+            };
+        } else {
+            self.paragraph_skip = if add {
+                Twips(self.paragraph_skip.0 + length.0)
+            } else {
+                length
+            };
+        }
     }
 
     fn apply_document_class(&mut self, class: &str, options: Option<&str>) {
@@ -713,6 +758,10 @@ impl Parser {
         self.options.body.size = Twips::from_pt(font_size);
         self.options.page_setup.columns = if columns { 2 } else { 1 };
         self.options.page_setup.column_gap = Twips::from_pt(10.0);
+        if matches!(class_name.as_str(), "article" | "report" | "book") {
+            self.paragraph_indent = class_paragraph_indent(font_size, columns);
+            self.paragraph_skip = Twips::ZERO;
+        }
 
         let default_paper = if self.is_beamer {
             beamer_paper_size(&values)
@@ -866,8 +915,22 @@ impl Parser {
     fn parse_block_lines(&mut self) {
         let mut paragraph = String::new();
         while self.index < self.lines.len() {
-            let line = self.lines[self.index].trim().to_owned();
+            let mut line = self.lines[self.index].trim().to_owned();
             self.index += 1;
+            if let Some((name, position)) = leading_command(&line)
+                && name == "noindent"
+            {
+                let chars: Vec<char> = line.chars().collect();
+                line = chars[position..]
+                    .iter()
+                    .collect::<String>()
+                    .trim_start()
+                    .to_owned();
+                self.suppress_next_indent = true;
+                if line.is_empty() {
+                    continue;
+                }
+            }
             if line.is_empty() {
                 self.flush_paragraph(&mut paragraph);
                 continue;
@@ -986,8 +1049,8 @@ impl Parser {
                         self.push_block(Block::PageBreak);
                         continue;
                     }
-                    "centering" | "noindent" | "smallskip" | "medskip" | "bigskip" | "hfill"
-                    | "vfill" | "columnbreak" => {
+                    "centering" | "smallskip" | "medskip" | "bigskip" | "hfill" | "vfill"
+                    | "columnbreak" => {
                         continue;
                     }
                     _ => {}
@@ -1617,6 +1680,9 @@ impl Parser {
     fn emit_multicols(&mut self, content: &str, starred: bool) {
         let (columns, column_gap, balanced, body) = self.multicols_parameters(content, starred);
         self.flush_pending_row();
+        // A multicols region starts a fresh paragraph flow, so its first
+        // paragraph is indented even when the region follows a heading.
+        self.suppress_next_indent = false;
         self.begin_capture();
         self.parse_fragment(&body);
         let blocks = self.end_capture();
@@ -1933,9 +1999,15 @@ impl Parser {
         if runs.is_empty() {
             return;
         }
-        let mut paragraph = Paragraph::new(self.paragraph_style());
+        let mut style = self.paragraph_style();
+        style.space_after = self.paragraph_skip;
+        if !self.suppress_next_indent {
+            style.first_line_indent = self.paragraph_indent;
+        }
+        let mut paragraph = Paragraph::new(style);
         paragraph.runs = runs;
         self.push_block(Block::Paragraph(paragraph));
+        self.suppress_next_indent = false;
     }
 
     fn push_display_math_block(&mut self, math: Inline) {
@@ -3110,6 +3182,15 @@ fn parse_number_prefix(chars: &[char], position: &mut usize) -> Option<f64> {
         .collect::<String>()
         .parse()
         .ok()
+}
+
+fn parse_length_prefix(value: &str, context: &ImageContext) -> Option<Twips> {
+    let value = value.trim();
+    if let Some(length) = parse_length(value, context) {
+        return Some(length);
+    }
+    let first = value.split_whitespace().next()?;
+    parse_length(first, context)
 }
 
 fn parse_length(value: &str, context: &ImageContext) -> Option<Twips> {
@@ -4910,6 +4991,22 @@ fn heading_size_pt(level: u8, body_size: f64, uses_chapters: bool) -> f64 {
             _ => body_size,
         }
     }
+}
+
+/// Standard LaTeX class paragraph indent: 1em in two columns, otherwise
+/// 15pt/17pt/1.5em for 10/11/12pt body text.
+fn class_paragraph_indent(font_size_pt: f64, two_column: bool) -> Twips {
+    if two_column {
+        return Twips::from_pt(font_size_pt);
+    }
+    let indent = if font_size_pt <= 10.5 {
+        15.0
+    } else if font_size_pt <= 11.5 {
+        17.0
+    } else {
+        font_size_pt * 1.5
+    };
+    Twips::from_pt(indent)
 }
 
 fn body_baseline_skip_pt(body_size: f64) -> f64 {
