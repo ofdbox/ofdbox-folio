@@ -412,12 +412,102 @@ pub enum Block {
     Table(Table),
     /// A block-level image.
     Image(ImageBlock),
+    /// A horizontal row of fixed-width cells.
+    Row(RowBlock),
     /// An automatic table of contents.
     Toc(TocBlock),
     /// A page break.
     PageBreak,
     /// A floating object: detached from the body flow and positioned by page coordinates.
     Floating(Box<FloatingObject>),
+}
+
+/// A horizontal group of cells that share one row.
+///
+/// Rows are the block-level counterpart of table rows and are used for layouts such as
+/// side-by-side LaTeX subfigures. A row is purely a grouping container: it has no borders,
+/// padding, or header semantics. The caller chooses the cell widths and the gap between
+/// adjacent cells.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RowBlock {
+    /// Cells laid out from left to right.
+    pub cells: Vec<RowCell>,
+    /// Gap between adjacent cells.
+    pub gap: Twips,
+    /// Horizontal alignment of the row within the available text width.
+    pub alignment: Align,
+}
+
+impl RowBlock {
+    /// Create a row with no gap, aligned to the left edge of the text area.
+    pub fn new(cells: Vec<RowCell>) -> Self {
+        Self {
+            cells,
+            gap: Twips::ZERO,
+            alignment: Align::Left,
+        }
+    }
+
+    /// Lower this row to a single-row, borderless table.
+    ///
+    /// This is the shared fallback for layout backends and writers that can represent
+    /// arbitrary block groups only through tables. The table has fixed column widths, no
+    /// padding or borders, and one row that cannot split across pages.
+    pub fn to_table(&self) -> Table {
+        let mut table = Table::new(Vec::new());
+        table.cell_padding = Margins::uniform(Twips::ZERO);
+        table.alignment = match self.alignment {
+            Align::Center => Align::Center,
+            Align::Right => Align::Right,
+            _ => Align::Left,
+        };
+        let mut row = Row::new(Vec::new());
+        let mut total_width = Twips::ZERO;
+        for (index, cell) in self.cells.iter().enumerate() {
+            if index > 0 && self.gap > Twips::ZERO {
+                table.columns.push(Column {
+                    width: ColumnWidth::Twips(self.gap),
+                });
+                row.cells.push(Cell::new(Vec::new()));
+                total_width = total_width + self.gap;
+            }
+            table.columns.push(Column {
+                width: ColumnWidth::Twips(cell.width),
+            });
+            let mut target = Cell::new(cell.blocks.clone());
+            target.vertical_align = cell.vertical_align;
+            row.cells.push(target);
+            total_width = total_width + cell.width;
+        }
+        if !row.cells.is_empty() {
+            row.cant_split = true;
+            table.rows.push(row);
+            table.width = TableWidth::Twips(total_width);
+        }
+        table
+    }
+}
+
+/// One cell in a [`RowBlock`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RowCell {
+    /// Fixed width of the cell.
+    pub width: Twips,
+    /// Cell content.
+    pub blocks: Vec<Block>,
+    /// Vertical alignment of the cell content.
+    pub vertical_align: VerticalAlign,
+}
+
+impl RowCell {
+    /// Create a top-aligned cell with the given fixed width.
+    pub fn new(width: Twips, blocks: Vec<Block>) -> Self {
+        Self {
+            width,
+            blocks,
+            vertical_align: VerticalAlign::Top,
+        }
+    }
 }
 
 /// The text wrapping mode of a floating object.

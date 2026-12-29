@@ -322,6 +322,10 @@ impl<'a> Writer<'a> {
         match block {
             Block::Paragraph(paragraph) => out.push_str(&self.paragraph_xml(paragraph)),
             Block::Table(table) => self.table_xml(table, out),
+            Block::Row(row) => {
+                let table = row.to_table();
+                self.table_xml(&table, out);
+            }
             Block::Image(image) => {
                 let paragraph = Paragraph {
                     style: ParaStyle {
@@ -1907,6 +1911,11 @@ fn collect_table_style_ids(blocks: &[Block], ids: &mut BTreeSet<String>) {
             }
             Block::Floating(floating) => {
                 collect_table_style_ids(std::slice::from_ref(floating.block.as_ref()), ids);
+            }
+            Block::Row(row) => {
+                for cell in &row.cells {
+                    collect_table_style_ids(&cell.blocks, ids);
+                }
             }
             _ => {}
         }

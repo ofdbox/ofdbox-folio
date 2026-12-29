@@ -20,6 +20,12 @@ impl<'a> Engine<'a> {
                 self.flush_pending_space();
                 self.place_image_block(image);
             }
+            Block::Row(row) => {
+                if !row.cells.is_empty() {
+                    self.flush_pending_space();
+                    self.place_table(&row.to_table());
+                }
+            }
             Block::PageBreak => self.new_page(),
             Block::Table(table) => {
                 self.flush_pending_space();

@@ -11,9 +11,9 @@ use ofdbox_folio_ir::{
     LineNumbering, LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat, Margins, MathRun,
     Metadata, NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, NumberingLevelOverride,
     PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, ParagraphStyle, Point,
-    Row, Section, SectionStart, SectionVerticalAlignment, TabAlign, TabLeader, TabStop, Table,
-    TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion, TableWidth,
-    TextRun, TextStyle, TocBlock, Twips, WrapMode,
+    Row, RowBlock, RowCell, Section, SectionStart, SectionVerticalAlignment, TabAlign, TabLeader,
+    TabStop, Table, TableBorders, TableLook, TableStyle, TableStyleConditional, TableStyleRegion,
+    TableWidth, TextRun, TextStyle, TocBlock, Twips, WrapMode,
 };
 
 /// A 1×1 RGBA PNG.
@@ -1286,6 +1286,29 @@ fn round_trips_native_list_numbering() {
         }
         other => panic!("expected marker run: {other:?}"),
     }
+}
+
+#[test]
+fn writes_row_blocks_as_borderless_tables() {
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.push(Block::Row(RowBlock {
+        cells: vec![
+            RowCell::new(
+                Twips::from_mm(40.0),
+                vec![Block::Paragraph(paragraph("Left"))],
+            ),
+            RowCell::new(
+                Twips::from_mm(40.0),
+                vec![Block::Paragraph(paragraph("Right"))],
+            ),
+        ],
+        gap: Twips::from_mm(2.0),
+        alignment: Align::Center,
+    }));
+    let xml = read_part(&flow, "word/document.xml");
+    assert!(xml.contains("<w:tbl>"), "{xml}");
+    assert!(xml.contains("Left"), "{xml}");
+    assert!(xml.contains("Right"), "{xml}");
 }
 
 #[test]

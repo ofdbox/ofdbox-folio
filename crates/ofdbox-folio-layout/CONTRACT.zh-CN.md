@@ -96,6 +96,8 @@
 - 表格按行跨页：整行放不下就换页，换页后重排 `Table::header_rows` 指定的表头行。
 - 表格行内拆分：一行高于本页剩余空间时，单元格内容按行排到页底，剩余部分在下一页
   继续（每页都重排表头），并记 `DiagnosticCode::Geometry` 诊断。
+- `Block::Row` 将固定宽度的单元格按配置的间距和行对齐从左到右排列；单元格使用各自的
+  `RowCell::vertical_align`，行没有边框与内边距，并保持在单页内。布局时降级为无边框的单行表格。
 - 未知块类型跳过并记 `DiagnosticCode::Geometry` 诊断；`Toc` 已实现（见 §5.3）。
 - 分页控制：keep_with_next（含连续链）与 keep_lines_together 已实现；分页时的孤行/寡行按「每页至少两行」处理。
 

@@ -896,6 +896,15 @@ fn scale_block(block: &mut Block, scale_x: f64, scale_y: f64) {
             floating.width = floating.width.map(|width| scale_twips(width, scale_x));
             scale_block(&mut floating.block, scale_x, scale_y);
         }
+        Block::Row(row) => {
+            row.gap = scale_twips(row.gap, scale_x);
+            for cell in &mut row.cells {
+                cell.width = scale_twips(cell.width, scale_x);
+                for block in &mut cell.blocks {
+                    scale_block(block, scale_x, scale_y);
+                }
+            }
+        }
         _ => {}
     }
 }

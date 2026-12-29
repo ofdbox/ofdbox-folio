@@ -373,6 +373,10 @@ fn uses_floating(document: &FlowDocument) -> bool {
                     .iter()
                     .any(|cell| blocks_use_floating(&cell.blocks))
             }),
+            Block::Row(row) => row
+                .cells
+                .iter()
+                .any(|cell| blocks_use_floating(&cell.blocks)),
             _ => false,
         })
     }
@@ -400,6 +404,7 @@ fn uses_toc(document: &FlowDocument) -> bool {
                 .rows
                 .iter()
                 .any(|row| row.cells.iter().any(|cell| blocks_use_toc(&cell.blocks))),
+            Block::Row(row) => row.cells.iter().any(|cell| blocks_use_toc(&cell.blocks)),
             _ => false,
         })
     }
@@ -431,6 +436,10 @@ fn block_uses_total_pages(block: &Block) -> bool {
                 .iter()
                 .any(|cell| cell.blocks.iter().any(block_uses_total_pages))
         }),
+        Block::Row(row) => row
+            .cells
+            .iter()
+            .any(|cell| cell.blocks.iter().any(block_uses_total_pages)),
         _ => false,
     }
 }
@@ -1034,6 +1043,11 @@ fn collect_toc_text(blocks: &[Block], chars: &mut HashSet<char>) {
                     }
                 }
             }
+            Block::Row(row) => {
+                for cell in &row.cells {
+                    collect_toc_text(&cell.blocks, chars);
+                }
+            }
             _ => {}
         }
     }
@@ -1054,6 +1068,11 @@ fn collect_toc_styles(blocks: &[Block], styles: &mut Vec<TextStyle>) {
                     for cell in &row.cells {
                         collect_toc_styles(&cell.blocks, styles);
                     }
+                }
+            }
+            Block::Row(row) => {
+                for cell in &row.cells {
+                    collect_toc_styles(&cell.blocks, styles);
                 }
             }
             _ => {}
@@ -1078,6 +1097,11 @@ fn collect_block_chars(
                     for cell in &row.cells {
                         collect_block_chars(&cell.blocks, engine, wanted, fallbacks);
                     }
+                }
+            }
+            Block::Row(row) => {
+                for cell in &row.cells {
+                    collect_block_chars(&cell.blocks, engine, wanted, fallbacks);
                 }
             }
             _ => {}

@@ -20,7 +20,7 @@ ofdbox-folio-render  ──► ofdbox-folio-ir
 
 ### Flow IR
 
-`FlowDocument` 是语义化、可编辑的文档模型：分节、段落与行内 run、标题、原生列表编号、表格、图片、字段、目录、页眉页脚、脚注尾注。它记录的是意图——一个标题、一个居中段落、一个列表层级、一个分页符——而不是位置，也从不携带绝对坐标。数学公式由 `Inline::Math(MathRun)` 表示，保存 LaTeX 源码、显示模式与字符样式；排版阶段再把该源码转换为矢量路径，因此公式渲染不会向 Flow IR 引入坐标。
+`FlowDocument` 是语义化、可编辑的文档模型：分节、段落与行内 run、标题、原生列表编号、表格、横向行分组、图片、字段、目录、页眉页脚、脚注尾注。它记录的是意图——一个标题、一个居中段落、一个列表层级、一个分页符——而不是位置，也从不携带绝对坐标。数学公式由 `Inline::Math(MathRun)` 表示，保存 LaTeX 源码、显示模式与字符样式；排版阶段再把该源码转换为矢量路径，因此公式渲染不会向 Flow IR 引入坐标。
 
 原生列表编号由 `StyleSheet.numbering`（`NumberingDefinition`/`ListLevel`）与 `Paragraph.numbering`（`ParagraphNumbering`）表示；`ListLevel` 携带格式、标记模板、起始值、缩进、重新编号规则与可选标记字符样式；具名段落样式通过 `ParagraphStyle` 携带解析后的段落与字符属性，样式表保留默认样式 ID；`StyleSheet.table` 携带具名表格样式（`TableStyle`），包括 look 标志、单元格段落属性以及条件底纹/段落格式；分节起始方式和首页/奇偶页页眉页脚开关位于 `Section` 与 `PageSetup`；表格可携带 `style_id` 和自身的 `look` 标志。把列表标记压入 run 的读取器会把标记记录到 `ParagraphNumbering.marker`，语义化写出器据此删除标记并写出原生编号。
 
