@@ -90,6 +90,13 @@ fn cell_paragraph(cell: &ofdbox_folio_ir::Cell) -> &Paragraph {
         .expect("cell paragraph")
 }
 
+fn area_cells(area: &ofdbox_folio_ir::HeaderFooter) -> &[ofdbox_folio_ir::Cell] {
+    let Block::Table(table) = &area.blocks[0] else {
+        panic!("header or footer table");
+    };
+    &table.rows[0].cells
+}
+
 fn tables(document: &ofdbox_folio_ir::FlowDocument) -> Vec<&Table> {
     document
         .sections
@@ -2127,6 +2134,161 @@ Body.
             .width,
         Twips::from_pt(0.75)
     );
+}
+
+#[test]
+fn applies_fancyhdr_even_odd_and_area_filters() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\fancyhf[HC]{Header Center}
+\fancyhf[FC]{Footer Center}
+\fancyhf[LE]{Even Left}
+\fancyhead[RO]{Odd Right}
+\pagestyle{fancy}
+\begin{document}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let section = &document.sections[0];
+    assert!(section.setup.even_and_odd_headers);
+
+    let header_default = area_cells(section.headers.default.as_ref().expect("odd header"));
+    assert_eq!(text(cell_paragraph(&header_default[0])), "");
+    assert_eq!(text(cell_paragraph(&header_default[1])), "Header Center");
+    assert_eq!(text(cell_paragraph(&header_default[2])), "Odd Right");
+    let header_even = area_cells(section.headers.even.as_ref().expect("even header"));
+    assert_eq!(text(cell_paragraph(&header_even[0])), "Even Left");
+    assert_eq!(text(cell_paragraph(&header_even[1])), "Header Center");
+    assert_eq!(text(cell_paragraph(&header_even[2])), "");
+
+    let footer_default = area_cells(section.footers.default.as_ref().expect("odd footer"));
+    assert_eq!(text(cell_paragraph(&footer_default[0])), "");
+    assert_eq!(text(cell_paragraph(&footer_default[1])), "Footer Center");
+    assert_eq!(text(cell_paragraph(&footer_default[2])), "");
+    let footer_even = area_cells(section.footers.even.as_ref().expect("even footer"));
+    assert_eq!(text(cell_paragraph(&footer_even[0])), "Even Left");
+    assert_eq!(text(cell_paragraph(&footer_even[1])), "Footer Center");
+    assert_eq!(text(cell_paragraph(&footer_even[2])), "");
+}
+
+#[test]
+fn applies_parity_only_fancy_slots_to_all_zones() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\fancyhead[E]{Even}
+\fancyhead[O]{Odd}
+\pagestyle{fancy}
+\begin{document}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let section = &document.sections[0];
+    assert!(section.setup.even_and_odd_headers);
+    let header_default = area_cells(section.headers.default.as_ref().expect("odd header"));
+    let header_even = area_cells(section.headers.even.as_ref().expect("even header"));
+    for cell in header_default {
+        assert_eq!(text(cell_paragraph(cell)), "Odd");
+    }
+    for cell in header_even {
+        assert_eq!(text(cell_paragraph(cell)), "Even");
+    }
+}
+
+#[test]
+fn applies_first_page_fancy_and_plain_styles() {
+    let empty = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\title{Title}
+\author{Author}
+\fancyhead[L]{Header}
+\fancyfoot[C]{\thepage}
+\pagestyle{fancy}
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let section = &empty.sections[0];
+    assert!(
+        section
+            .headers
+            .first
+            .as_ref()
+            .expect("first header")
+            .blocks
+            .is_empty()
+    );
+    assert!(
+        section
+            .footers
+            .first
+            .as_ref()
+            .expect("first footer")
+            .blocks
+            .is_empty()
+    );
+    let header_default = area_cells(section.headers.default.as_ref().expect("fancy header"));
+    assert_eq!(text(cell_paragraph(&header_default[0])), "Header");
+    let footer_default = area_cells(section.footers.default.as_ref().expect("fancy footer"));
+    assert!(
+        cell_paragraph(&footer_default[1])
+            .runs
+            .iter()
+            .any(|inline| {
+                matches!(inline, Inline::Field(field) if field.kind == FieldKind::PageNumber)
+            })
+    );
+
+    let plain = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\fancyhead[L]{Header}
+\pagestyle{fancy}
+\thispagestyle{plain}
+\begin{document}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let section = &plain.sections[0];
+    assert!(
+        section
+            .headers
+            .first
+            .as_ref()
+            .expect("first plain header")
+            .blocks
+            .is_empty()
+    );
+    let footer_first = section.footers.first.as_ref().expect("first plain footer");
+    assert!(footer_first
+        .blocks
+        .iter()
+        .any(|block| matches!(block, Block::Paragraph(paragraph) if paragraph.runs.iter().any(|inline| matches!(inline, Inline::Field(field) if field.kind == FieldKind::PageNumber)))));
+    let header_default = area_cells(section.headers.default.as_ref().expect("fancy header"));
+    assert_eq!(text(cell_paragraph(&header_default[0])), "Header");
+
+    let empty_body = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\pagestyle{empty}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(empty_body.sections[0].footers.default.is_none());
 }
 
 #[test]

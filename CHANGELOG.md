@@ -143,6 +143,14 @@ All notable changes to this workspace are recorded here. The format follows
   unmodeled. Adds parser coverage for per-level heading styles, titleformat
   style code, font size/family switching, small caps scoping and chapter-class
   level mapping.
+- **LaTeX page-style parity and first-page overrides**: parse `fancyhdr`
+  `E`/`O` parity qualifiers and `H`/`F` area filters into separate odd/even
+  header and footer sets, populate `HeaderFooterSet.even` and
+  `PageSetup.even_and_odd_headers`, and honor `\pagestyle`/`\thispagestyle`
+  before body content (including directly after `\maketitle`) to set global
+  and first-page styles. Later style switches remain unsupported; independent
+  named fancy styles remain approximated. Adds parser coverage for even/odd
+  sets, area filters and first-page headers/footers.
 - **LaTeX minipage rows and wrapped floats**: group adjacent `minipage`
   environments into horizontal rows with `t`/`c`/`b` vertical alignment when
   they fit, while standalone or tall minipages fall back to sequential flow so
