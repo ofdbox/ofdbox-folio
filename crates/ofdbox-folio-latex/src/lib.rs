@@ -33,11 +33,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Align, Block, Border, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, Field, FieldKind,
-    FlowDocument, FontFamily, HeaderFooter, ImageAsset, ImageBlock, Inline, InlineImage,
-    LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata, Note, NoteKind, NoteRef, ParaStyle,
-    Paragraph, Rgba, Row, RowBlock, RowCell, Severity, Table, TableWidth, TextRun, TextStyle,
-    TocBlock, Twips, VMerge, VerticalAlign, detect_image_format, image_dimensions,
+    Align, Block, Border, Cell, Column, ColumnWidth, ColumnsBlock, Diagnostic, DiagnosticCode,
+    Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageAsset, ImageBlock, Inline,
+    InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata, Note, NoteKind,
+    NoteRef, ParaStyle, Paragraph, Rgba, Row, RowBlock, RowCell, Severity, Table, TableWidth,
+    TextRun, TextStyle, TocBlock, Twips, VMerge, VerticalAlign, detect_image_format,
+    image_dimensions,
 };
 
 /// Error returned when a LaTeX file cannot be read.
@@ -804,6 +805,11 @@ impl Parser {
                 }
                 "twocolumn" => self.options.page_setup.columns = 2,
                 "onecolumn" => self.options.page_setup.columns = 1,
+                "columnsep" => {
+                    if let Some(length) = value.and_then(|value| parse_length(value, &context)) {
+                        self.options.page_setup.column_gap = length;
+                    }
+                }
                 _ => {}
             }
         }
@@ -981,7 +987,7 @@ impl Parser {
                         continue;
                     }
                     "centering" | "noindent" | "smallskip" | "medskip" | "bigskip" | "hfill"
-                    | "vfill" => {
+                    | "vfill" | "columnbreak" => {
                         continue;
                     }
                     _ => {}
@@ -1005,13 +1011,17 @@ impl Parser {
         {
             return content;
         }
+        let mut started = !rest.is_empty();
         while self.index < self.lines.len() {
             let line = self.lines[self.index].clone();
             self.index += 1;
-            if !content.is_empty() && !content.ends_with('\n') {
+            if started {
                 content.push('\n');
             }
-            if scan_environment_segment(&line, &start_token, &end_token, &mut depth, &mut content) {
+            let ended =
+                scan_environment_segment(&line, &start_token, &end_token, &mut depth, &mut content);
+            started = true;
+            if ended {
                 return content;
             }
         }
@@ -1052,6 +1062,9 @@ impl Parser {
                 self.alignment_override = previous;
             }
             "verbatim" | "lstlisting" => self.emit_verbatim(content),
+            "multicols" | "multicols*" => {
+                self.emit_multicols(content, environment.ends_with('*'));
+            }
             "equation" | "equation*" => {
                 self.emit_equation_environment(content, environment);
             }
@@ -1268,7 +1281,6 @@ impl Parser {
             spec.start = local_spec.start;
         }
         spec.resume |= local_spec.resume;
-        let items = split_items(&body);
         let item_style = self.paragraph_style();
         self.list_depth = depth + 1;
         let mut counter = if kind == ListKind::Enumerate {
@@ -1282,10 +1294,46 @@ impl Parser {
         } else {
             1
         };
+        let mut remaining = body;
+        if let Some((environment, inner, rest)) = split_leading_multicols(&remaining) {
+            let starred = environment.ends_with('*');
+            let (columns, column_gap, balanced, inner_body) =
+                self.multicols_parameters(&inner, starred);
+            if inner_body.trim_start().starts_with("\\item") {
+                let items = split_items(&inner_body);
+                self.begin_capture();
+                self.emit_list_items(items, kind, depth, &spec, &item_style, &mut counter);
+                let blocks = self.end_capture();
+                self.push_block(Block::Columns(ColumnsBlock {
+                    columns,
+                    column_gap,
+                    balanced,
+                    blocks,
+                }));
+                remaining = strip_leading_layout_commands(&rest);
+            }
+        }
+        let items = split_items(&remaining);
+        self.emit_list_items(items, kind, depth, &spec, &item_style, &mut counter);
+        if kind == ListKind::Enumerate {
+            self.list_counters[counter_depth] = counter;
+        }
+        self.list_depth = depth;
+    }
+
+    fn emit_list_items(
+        &mut self,
+        items: Vec<ListItem>,
+        kind: ListKind,
+        depth: usize,
+        spec: &ListSpec,
+        item_style: &ParaStyle,
+        counter: &mut u32,
+    ) {
         for item in items {
             let value = if kind == ListKind::Enumerate {
-                let value = counter;
-                counter += 1;
+                let value = *counter;
+                *counter += 1;
                 value
             } else {
                 0
@@ -1295,7 +1343,7 @@ impl Parser {
             } else {
                 match kind {
                     ListKind::Itemize | ListKind::Enumerate => normalize_list_marker(
-                        &format_list_label(&list_pattern(&spec, kind, depth), value as usize),
+                        &format_list_label(&list_pattern(spec, kind, depth), value as usize),
                     ),
                     ListKind::Description => String::new(),
                 }
@@ -1304,14 +1352,10 @@ impl Parser {
                 &item.content,
                 depth,
                 &marker,
-                &item_style,
+                item_style,
                 kind == ListKind::Description,
             );
         }
-        if kind == ListKind::Enumerate {
-            self.list_counters[counter_depth] = counter;
-        }
-        self.list_depth = depth;
     }
 
     fn emit_list_item(
@@ -1568,6 +1612,44 @@ impl Parser {
             }
             self.push_block(Block::Paragraph(paragraph));
         }
+    }
+
+    fn emit_multicols(&mut self, content: &str, starred: bool) {
+        let (columns, column_gap, balanced, body) = self.multicols_parameters(content, starred);
+        self.flush_pending_row();
+        self.begin_capture();
+        self.parse_fragment(&body);
+        let blocks = self.end_capture();
+        self.push_block(Block::Columns(ColumnsBlock {
+            columns,
+            column_gap,
+            balanced,
+            blocks,
+        }));
+    }
+
+    fn multicols_parameters(&mut self, content: &str, starred: bool) -> (u16, Twips, bool, String) {
+        let chars: Vec<char> = content.chars().collect();
+        let mut position = 0usize;
+        let columns = take_argument(&chars, &mut position)
+            .and_then(|value| {
+                expand_macros(&value, &self.macros)
+                    .0
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+            })
+            .unwrap_or_else(|| {
+                self.warn(
+                    DiagnosticCode::Other,
+                    "multicols environment has no column count; using 2",
+                );
+                2
+            })
+            .max(1);
+        let _ = take_optional(&chars, &mut position);
+        let body: String = chars[position..].iter().collect();
+        (columns, self.options.page_setup.column_gap, !starred, body)
     }
 
     fn emit_display_math(&mut self, source: &str) {
@@ -2111,6 +2193,10 @@ impl Parser {
                                 let _ = take_optional(chars, &mut index);
                             }
                         }
+                        "setlength" | "addtolength" => {
+                            let _ = take_argument(chars, &mut index);
+                            let _ = take_argument(chars, &mut index);
+                        }
                         "bibliography" | "bibliographystyle" | "addbibresource" | "nocite" => {
                             while chars.get(index) == Some(&'[') {
                                 let _ = take_optional(chars, &mut index);
@@ -2174,7 +2260,8 @@ impl Parser {
                             }
                         }
                         "noindent" | "centering" | "smallskip" | "medskip" | "bigskip"
-                        | "hfill" | "vfill" | "hline" | "toprule" | "midrule" | "bottomrule" => {}
+                        | "hfill" | "vfill" | "columnbreak" | "hline" | "toprule" | "midrule"
+                        | "bottomrule" => {}
                         _ => {
                             if let Some(argument) = take_argument(chars, &mut index) {
                                 flush_text(&mut runs, &mut buffer, style);
@@ -3372,6 +3459,42 @@ fn split_items(content: &str) -> Vec<ListItem> {
     items
 }
 
+fn split_leading_multicols(text: &str) -> Option<(String, String, String)> {
+    let trimmed = text.trim_start();
+    let environment = if trimmed.starts_with("\\begin{multicols*}") {
+        "multicols*"
+    } else if trimmed.starts_with("\\begin{multicols}") {
+        "multicols"
+    } else {
+        return None;
+    };
+    let (inner, end) = extract_list_environment(trimmed, 0, environment)?;
+    Some((environment.to_owned(), inner, trimmed[end..].to_owned()))
+}
+
+fn strip_leading_layout_commands(text: &str) -> String {
+    let mut rest = text.trim_start().to_owned();
+    loop {
+        let chars: Vec<char> = rest.chars().collect();
+        if chars.first() != Some(&'\\') {
+            return rest;
+        }
+        let mut position = 1usize;
+        let command = parse_command_name(&chars, &mut position);
+        if command != "setlength" && command != "addtolength" {
+            return rest;
+        }
+        let mut cursor = position;
+        let first = take_argument(&chars, &mut cursor);
+        let second = take_argument(&chars, &mut cursor);
+        if first.is_none() || second.is_none() {
+            return rest;
+        }
+        rest = chars[cursor..].iter().collect::<String>();
+        rest = rest.trim_start().to_owned();
+    }
+}
+
 fn find_next_list_environment(text: &str, from: usize) -> Option<(usize, String)> {
     const ENVIRONMENTS: &[&str] = &[
         "itemize",
@@ -3389,6 +3512,8 @@ fn find_next_list_environment(text: &str, from: usize) -> Option<(usize, String)
         "multline*",
         "eqnarray",
         "eqnarray*",
+        "multicols",
+        "multicols*",
         "center",
         "flushleft",
         "flushright",

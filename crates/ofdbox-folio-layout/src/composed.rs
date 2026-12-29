@@ -962,6 +962,12 @@ fn scale_block(block: &mut Block, scale: f64) {
                 }
             }
         }
+        Block::Columns(columns) => {
+            columns.column_gap = scale_twips(columns.column_gap, scale);
+            for block in &mut columns.blocks {
+                scale_block(block, scale);
+            }
+        }
         _ => {}
     }
 }

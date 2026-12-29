@@ -83,6 +83,16 @@ All notable changes to this workspace are recorded here. The format follows
   single-row table, DOCX writes that table, and Markdown flattens the cells in
   order. The row is reusable for other horizontal block groups beyond LaTeX
   subfigures.
+- **LaTeX multicols and local column regions**: add `Block::Columns` for
+  mid-page column regions. `multicols`/`multicols*` map to it with their
+  column count, the `geometry` `columnsep` gap, and a final page balanced for
+  `multicols` or filled left to right for `multicols*`; a leading `multicols`
+  group inside an `enumerate` keeps the outer list numbering. Layout flows
+  whole child blocks through equal-width columns and resumes surrounding
+  content below the region. Unsupported, nested or over-tall cases fall back
+  to one-column flow with a diagnostic, and `\columnbreak` is ignored. DOCX
+  writes local regions as continuous sections with matching `w:cols`, while
+  Markdown flattens them in source order.
 - **LaTeX typography defaults**: body paragraphs now use the class baseline skip
   (12pt/13.6pt/14.5pt for 10/11/12pt) instead of a fixed 1.25× font-metric
   multiple. Article/report/book title blocks use upright class-scaled `\LARGE`
@@ -129,6 +139,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Fixed
 
+- **LaTeX environment paragraph boundaries**: blank lines inside captured
+  environment bodies are preserved, so paragraph splits in `multicols` and
+  blank lines in verbatim no longer collapse into one block. Body-level
+  `\setlength`/`\addtolength` configurations no longer leak their arguments
+  into list or paragraph text.
 - **LaTeX metadata leakage**: `\markboth`/`\markright` page marks and
   bibliography-print commands (`\printbibliography`, `\bibliography`,
   `\bibliographystyle`, `\addbibresource`, `\nocite`) are now metadata no-ops

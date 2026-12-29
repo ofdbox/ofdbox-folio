@@ -414,12 +414,33 @@ pub enum Block {
     Image(ImageBlock),
     /// A horizontal row of fixed-width cells.
     Row(RowBlock),
+    /// A local multi-column region: its blocks flow through a fixed number of
+    /// equal-width columns.
+    Columns(ColumnsBlock),
     /// An automatic table of contents.
     Toc(TocBlock),
     /// A page break.
     PageBreak,
     /// A floating object: detached from the body flow and positioned by page coordinates.
     Floating(Box<FloatingObject>),
+}
+
+/// A local multi-column region.
+///
+/// Unlike [`PageSetup::columns`], which applies to a whole section, this block
+/// changes the column count only for its own content and returns to the
+/// surrounding flow below the region.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnsBlock {
+    /// Number of equal-width columns; values below one are treated as one.
+    pub columns: u16,
+    /// Gap between adjacent columns.
+    pub column_gap: Twips,
+    /// Whether the final page balances the columns instead of filling them to
+    /// the bottom in order.
+    pub balanced: bool,
+    /// Content flowed through the columns.
+    pub blocks: Vec<Block>,
 }
 
 /// A horizontal group of cells that share one row.

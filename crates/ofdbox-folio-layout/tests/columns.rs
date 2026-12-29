@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Block, FlowDocument, FontError, FontProvider, FontRequest, Metadata, PageSetup, Paragraph,
-    TextStyle, Twips,
+    Block, ColumnsBlock, FlowDocument, FontError, FontProvider, FontRequest, Metadata, PageSetup,
+    Paragraph, TextStyle, Twips,
 };
 use ofdbox_folio_layout::layout;
 
@@ -169,6 +169,128 @@ fn columns_share_the_same_tops_and_bottoms() {
     assert!(
         (left_bottom - right_bottom).abs() < 20.0,
         "both columns should end at roughly the same bottom: {left_bottom} vs {right_bottom}"
+    );
+}
+
+fn lines_with_y(page: &ofdbox_folio_ir::Page) -> Vec<(String, f64, f64)> {
+    page.text
+        .lines
+        .iter()
+        .map(|line| {
+            let start = line.items.start as usize;
+            let end = line.items.end as usize;
+            let text: String = page.text.items[start..end]
+                .iter()
+                .map(|item| item.run.text.as_str())
+                .collect();
+            (text, line.bbox.x, line.bbox.y)
+        })
+        .collect()
+}
+
+fn local_columns_paragraphs(count: usize) -> Vec<Block> {
+    (0..count)
+        .map(|index| {
+            Block::Paragraph(paragraph(&format!(
+                "LOCALCOL {index:03} alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu."
+            )))
+        })
+        .collect()
+}
+
+#[test]
+fn local_columns_balance_side_by_side_and_continue_below() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.sections[0].setup = PageSetup::a4();
+    flow.push(Block::Paragraph(paragraph("BEFORE")));
+    flow.push(Block::Columns(ColumnsBlock {
+        columns: 2,
+        column_gap: Twips::from_mm(8.0),
+        balanced: true,
+        blocks: local_columns_paragraphs(10),
+    }));
+    flow.push(Block::Paragraph(paragraph("AFTER")));
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    let page = &fixed.pages[0];
+
+    let entries = lines_with_y(page);
+    let before = entries
+        .iter()
+        .find(|(text, _, _)| text == "BEFORE")
+        .expect("before paragraph");
+    let after = entries
+        .iter()
+        .find(|(text, _, _)| text == "AFTER")
+        .expect("after paragraph");
+    assert!(after.2 > before.2, "after should follow the column region");
+
+    let local: Vec<&(String, f64, f64)> = entries
+        .iter()
+        .filter(|(text, _, _)| text.starts_with("LOCALCOL"))
+        .collect();
+    assert!(!local.is_empty(), "local column text is missing");
+    let left: Vec<&(String, f64, f64)> = local
+        .iter()
+        .copied()
+        .filter(|(_, x, _)| (*x - 25.4).abs() < 1.5)
+        .collect();
+    let right: Vec<&(String, f64, f64)> = local
+        .iter()
+        .copied()
+        .filter(|(_, x, _)| *x > 90.0)
+        .collect();
+    assert!(!left.is_empty(), "left local column is empty");
+    assert!(!right.is_empty(), "right local column is empty");
+    let left_top = left.iter().map(|(_, _, y)| *y).fold(f64::MAX, f64::min);
+    let right_top = right.iter().map(|(_, _, y)| *y).fold(f64::MAX, f64::min);
+    assert!(
+        (left_top - right_top).abs() < 0.5,
+        "local columns should start at the same height: {left_top} vs {right_top}"
+    );
+    let lowest = local.iter().map(|(_, _, y)| *y).fold(f64::MIN, f64::max);
+    assert!(
+        after.2 > lowest,
+        "following content should start below the columns"
+    );
+    assert!(
+        (after.1 - 25.4).abs() < 1.5,
+        "following content should return to the full text width"
+    );
+}
+
+#[test]
+fn local_columns_paginate_all_paragraphs() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = FlowDocument::new(Metadata::default());
+    flow.sections[0].setup = PageSetup::a4();
+    flow.push(Block::Columns(ColumnsBlock {
+        columns: 2,
+        column_gap: Twips::from_mm(8.0),
+        balanced: true,
+        blocks: local_columns_paragraphs(40),
+    }));
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    assert!(fixed.pages.len() >= 2, "pages: {}", fixed.pages.len());
+    let mut found = vec![false; 40];
+    for page in &fixed.pages {
+        for (text, _, _) in lines_with_y(page) {
+            if let Some(index) = text
+                .strip_prefix("LOCALCOL ")
+                .and_then(|rest| rest.get(..3))
+                .and_then(|digits| digits.parse::<usize>().ok())
+            {
+                found[index] = true;
+            }
+        }
+    }
+    assert!(
+        found.iter().all(|value| *value),
+        "missing columns text: {found:?}"
     );
 }
 

@@ -9,9 +9,9 @@ macros or packages.
 - title, author, date, class-scaled `\maketitle` styles and `\today`; sectioning headings;
 - standard `article`/`report`/`book`/`letter`/`beamer` class presets (plus
   selected article-like aliases), with 10/11/12pt, paper, landscape and
-  one/two-column options; `geometry` package margins, text width/height and
-  paper options, plus `fullpage` package margins and page-style options applied
-  in source order;
+  one/two-column options; `geometry` package margins, text width/height,
+  `columnsep` gap and paper options, plus `fullpage` package margins and
+  page-style options applied in source order;
 - common text font packages (`times`/`mathptmx`, `mathpazo`, `lmodern`,
   `fourier`, `libertine`, `ebgaramond`, `charter`, `bookman` and others) plus
   fontspec `\setmainfont`/`\setsansfont`/`\setmonofont` and CJK variants;
@@ -25,7 +25,10 @@ macros or packages.
   super/subscript;
 - nested `itemize`, `enumerate` and `description` lists with optional item
   labels, enumitem-style `label`/`start`/`resume` options and preamble
-  `\setlist`; quotes, verbatim and `lstlisting`;
+  `\setlist`; `multicols`/`multicols*` local column regions with a column
+  count and `geometry` `columnsep` gap (starred regions keep the final page
+  unbalanced; a trailing optional heading is ignored); quotes, verbatim and
+  `lstlisting`;
 - `tabular`, `tabular*`, `tabularx` and `longtable` with `l`/`c`/`r`/`X`
   and `p`/`m`/`b` column specifications, column widths, horizontal rules
   (`\hline`, `\toprule`, `\midrule`, `\bottomrule`), `\multicolumn` and
@@ -99,13 +102,22 @@ arbitrary rotation angles are reported and ignored.
 
 Unsupported commands and environments are reported through Flow IR diagnostics
 and their readable argument text is kept where possible. Package loading, TeX
-programming, citations/BibTeX, custom document classes, nested floats, mixed
-column layouts, and page references are outside the current scope;
+programming, citations/BibTeX, custom document classes, nested floats, and page
+references are outside the current scope;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
 centering are approximated. Article/report classes get a centered page-number
 footer; preamble `\pagestyle{plain|empty}` selects or suppresses it. Book
-heading pages and per-page styles are not modeled. Figure placement options are accepted but floats
+heading pages and per-page styles are not modeled. Local `multicols`/`multicols*` regions
+flow whole blocks and never split a block across columns; a block taller than
+a column, unsupported column content (notes, nested columns, page breaks, TOC
+or floats), or a region inside page-level columns, table cells or other frames
+falls back to one column with a Geometry diagnostic. `\columnbreak` and the
+trailing optional heading are ignored rather than forced. A `multicols`
+region that begins an existing list redistributes that list's items into
+columns and continues the surrounding numbering; `\item` commands in a
+`multicols` elsewhere are not resolved. Figure placement
+options are accepted but floats
 are laid out in reading order. Subfigures with explicit widths are grouped into
 horizontal rows with an approximate inter-cell gap; `\hfill` spacing and other
 horizontal glue are not measured precisely. `\captionof` is handled for

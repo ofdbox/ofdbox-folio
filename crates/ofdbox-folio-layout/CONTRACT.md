@@ -95,6 +95,11 @@ An empty paragraph still occupies one line. When it has no runs, layout uses the
   two lines are guaranteed per page (widow/orphan control, equivalent to Word's widow/orphan).
 - Columns: `PageSetup::columns` and `column_gap` divide the text block evenly into N columns; the body fills the current column first,
   then flows to the next column, and only starts a new page when the last column is full. Headers and footers still span the full page width.
+- Local columns: `Block::Columns` starts a mid-page region at the current cursor and flows whole child blocks through its equal-width
+  columns and `column_gap`. The final page is balanced when `balanced` is true (`multicols`) and filled left to right when false
+  (`multicols*`); surrounding flow resumes below the tallest column. A block taller than a column, unsupported content (notes, nested
+  columns, page breaks, TOC or floats), or a region inside `PageSetup::columns`/table frames falls back to one-column flow with a
+  `DiagnosticCode::Geometry` warning. A block is never split across columns.
 - `Block::PageBreak` breaks the page immediately; trailing whitespace on the page is preserved.
 - A paragraph at the top of a page omits `space_before`.
 - Tables break across pages by row: a row that does not fit moves to the next page, and after the break the header rows specified by
@@ -260,7 +265,7 @@ Font resources: the bytes of every font used are registered as a `FontAsset` in 
 | --- | --- | --- |
 | Paragraph / character styles, bold italic underline strikethrough, color, font size | Yes | `styles.xml` + `basedOn`, flattened into direct formatting on read |
 | Alignment, indentation, line spacing, space before/after | Yes | |
-| Sections (page size/margins/columns) | Yes | Columns are laid out (equal-width columns; fill the current column before switching) |
+| Sections (page size/margins/columns) | Yes | Columns are laid out (equal-width columns; fill the current column before switching); local column blocks are written as continuous sections with matching `w:cols` and read back as page-level sections, and only the first part keeps the section's page-number start and first-page header |
 | Tables (column widths/table width/autofit, alignment/indent, cell padding, cell borders, vertical alignment, shading, conditional first-row/band shading, header rows, merged cells, row height rules) | Yes | gridSpan/vMerge are read and written; tblW/tblLayout/tblJc/tblInd, tcMar, tcBorders, vAlign and shd are read/written; firstRow/band1Horz/band2Horz shading is resolved through the table style; trHeight hRule and cantSplit are read/written; vertical merge rows stretch for their start cell content within one page |
 | Images (inline/floating) | Yes | Floating images go into Block::Floating, supporting page/margin/column references and three wrap modes; masked images are baked into alpha when written |
 | Headers and footers, page-number fields | Yes | Go into HeaderFooterSet and are laid out (top-pinned/bottom-pinned, PAGE/NUMPAGES fields) |

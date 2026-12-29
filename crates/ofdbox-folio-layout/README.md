@@ -57,6 +57,7 @@ let fixed = layout_with(&flow, &mut fonts, options)?;
 - **Paragraphs**: first-line, left and right indents; single, multiple, exact and at-least line spacing; space before and after; left, center, right and justified alignment.
 - **Line height and font fallback**: single spacing uses the font's `hhea` ascent, descent and line gap, the baseline follows the ascent, and a missing glyph falls back one character at a time.
 - **Pagination and columns**: pages break by line, space before a paragraph is dropped at the top of a page, `PageSetup::columns` flows equal-width columns, and widow/orphan control keeps at least two lines per page.
+- **Local columns**: `Block::Columns` begins a mid-page region at the current cursor, flows whole child blocks through equal-width columns, balances the final page when `balanced` is set and fills it otherwise, and resumes surrounding content below the tallest column.
 - **Images**: block images use their declared size or a DPI conversion, are scaled proportionally with a diagnostic when oversized, and inline images are unbreakable units sitting on the baseline.
 - **Math**: `Inline::Math` formulas are parsed and laid out by the RaTeX-backed `ofdbox-folio-math` crate into vector paths. The layout uses the formula's width, height above the baseline and depth below it, so inline formulas participate correctly in line height and baseline alignment; an unparsable formula falls back to its `$...$` source text with a diagnostic.
 - **Outlines**: `heading_level` produces an `OutlineItem` tree, targeted at the page and y of the heading's first line.
@@ -96,6 +97,7 @@ let fixed = layout_with(&flow, &mut fonts, options)?;
 - Line height falls back to `1.2 × font size` when the font metrics cannot be resolved.
 - A table row's fixed height only takes effect after the whole row has been laid out.
 - Block variants the engine does not handle are skipped with a `DiagnosticCode::Geometry` diagnostic.
+- Local column regions keep each child block whole and never split a block across columns. A block taller than a column, unsupported content (notes, nested columns, page breaks, TOC or floats), or a region inside page-level columns or table frames falls back to one-column flow with a `DiagnosticCode::Geometry` diagnostic.
 
 ## See Also
 
