@@ -17,7 +17,8 @@
 //!   standard-class paragraph indentation and skip with preamble
 //!   `\parindent`/`\parskip` overrides and `\noindent`, text font
 //!   packages/fontspec families, class-scaled heading sizes, common `titlesec`
-//!   heading options and beamer frames as pages;
+//!   heading options, standard inline font-size/style declarations and beamer
+//!   frames as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
 //!   `\eqref` resolution;
 //! - recursive `\input`/`\include` files with cycle, depth and size limits;
@@ -1237,6 +1238,9 @@ impl Parser {
                 self.flush_paragraph(&mut paragraph);
                 continue;
             }
+            if let Some(heading_line) = environment_heading_line(&line) {
+                line = heading_line;
+            }
             if let Some((environment, rest)) = parse_environment_start(&line) {
                 self.flush_paragraph(&mut paragraph);
                 let content = self.collect_environment(&environment, &rest);
@@ -2362,6 +2366,7 @@ impl Parser {
     }
 
     fn parse_inline_chars(&mut self, chars: &[char], style: &TextStyle) -> Vec<Inline> {
+        let mut current_style = style.clone();
         let mut runs = Vec::new();
         let mut buffer = String::new();
         let mut index = 0usize;
@@ -2377,17 +2382,17 @@ impl Parser {
                     }
                     match command.as_str() {
                         "\\" => {
-                            flush_text(&mut runs, &mut buffer, style);
-                            runs.push(Inline::Text(TextRun::new("\n", style.clone())));
+                            flush_text(&mut runs, &mut buffer, &current_style);
+                            runs.push(Inline::Text(TextRun::new("\n", current_style.clone())));
                         }
                         "(" | "[" => {
                             let close = if command == "(" { "\\)" } else { "\\]" };
                             if let Some((source, next)) = take_until_sequence(chars, index, close) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 runs.push(Inline::Math(MathRun {
                                     source: source.trim().to_owned(),
                                     display: command == "[",
-                                    style: style.clone(),
+                                    style: current_style.clone(),
                                 }));
                                 index = next;
                             } else {
@@ -2399,11 +2404,42 @@ impl Parser {
                                 buffer.push_str(&command);
                             }
                         }
-                        "textbf" | "bfseries" => {
+                        "bf" | "bfseries" => current_style.bold = true,
+                        "md" | "mdseries" => current_style.bold = false,
+                        "it" | "itshape" | "sl" | "slshape" => current_style.italic = true,
+                        "up" | "upshape" => current_style.italic = false,
+                        "em" => current_style.italic = !current_style.italic,
+                        "rm" | "rmfamily" => {
+                            current_style.family = self.options.body.family.clone();
+                        }
+                        "sf" | "sffamily" => {
+                            current_style.family = self
+                                .sans_family
+                                .clone()
+                                .map(FontFamily::new)
+                                .unwrap_or_else(|| self.options.body.family.clone());
+                        }
+                        "tt" | "ttfamily" => {
+                            current_style.family = self.options.code.family.clone();
+                        }
+                        "tiny" | "scriptsize" | "footnotesize" | "small" | "normalsize"
+                        | "large" | "Large" | "LARGE" | "huge" | "Huge" => {
+                            if let Some(size) =
+                                font_size_command_pt(&command, self.options.body.size.to_pt())
+                            {
+                                current_style.size = Twips::from_pt(size);
+                            }
+                        }
+                        "normalfont" => {
+                            current_style.family = self.options.body.family.clone();
+                            current_style.bold = false;
+                            current_style.italic = false;
+                        }
+                        "textbf" => {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2415,7 +2451,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2427,7 +2463,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2440,7 +2476,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2453,7 +2489,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2470,7 +2506,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2482,7 +2518,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |_| {},
@@ -2492,7 +2528,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2504,7 +2540,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2516,7 +2552,7 @@ impl Parser {
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
-                                style,
+                                &current_style,
                                 &mut runs,
                                 &mut buffer,
                                 |s| {
@@ -2526,10 +2562,10 @@ impl Parser {
                         }
                         "url" => {
                             if let Some(url) = take_argument(chars, &mut index) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 runs.push(Inline::Link(Link::new(
                                     LinkTarget::Uri(url.clone()),
-                                    vec![Inline::Text(TextRun::new(url, style.clone()))],
+                                    vec![Inline::Text(TextRun::new(url, current_style.clone()))],
                                 )));
                             }
                         }
@@ -2537,9 +2573,9 @@ impl Parser {
                             let url = take_argument(chars, &mut index);
                             let text = take_argument(chars, &mut index);
                             if let (Some(url), Some(text)) = (url, text) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 let chars: Vec<char> = text.chars().collect();
-                                let inner = self.parse_inline_chars(&chars, style);
+                                let inner = self.parse_inline_chars(&chars, &current_style);
                                 runs.push(Inline::Link(Link::new(LinkTarget::Uri(url), inner)));
                             }
                         }
@@ -2549,9 +2585,9 @@ impl Parser {
                             }
                             let options = take_optional(chars, &mut index);
                             if let Some(path) = take_argument(chars, &mut index) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 if let Some(image) =
-                                    self.load_image(&path, options.as_deref(), style)
+                                    self.load_image(&path, options.as_deref(), &current_style)
                                 {
                                     runs.push(image);
                                 }
@@ -2559,15 +2595,15 @@ impl Parser {
                         }
                         "footnote" => {
                             if let Some(text) = take_argument(chars, &mut index) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 if let Some(note) = self.push_footnote(&text) {
                                     runs.push(Inline::Note(note));
                                 }
                             }
                         }
                         "newline" | "linebreak" | "par" => {
-                            flush_text(&mut runs, &mut buffer, style);
-                            runs.push(Inline::Text(TextRun::new("\n", style.clone())));
+                            flush_text(&mut runs, &mut buffer, &current_style);
+                            runs.push(Inline::Text(TextRun::new("\n", current_style.clone())));
                         }
                         " " | "," | ";" | ":" | "!" | "quad" | "qquad" | "enspace"
                         | "thinspace" => {
@@ -2577,7 +2613,7 @@ impl Parser {
                             buffer.push(command.chars().next().unwrap())
                         }
                         "markboth" => {
-                            flush_text(&mut runs, &mut buffer, style);
+                            flush_text(&mut runs, &mut buffer, &current_style);
                             let left = take_argument(chars, &mut index)
                                 .map(|text| self.mark_text(&text))
                                 .filter(|text| !text.is_empty());
@@ -2587,14 +2623,14 @@ impl Parser {
                             runs.push(Inline::Mark(PageMark { left, right }));
                         }
                         "markright" => {
-                            flush_text(&mut runs, &mut buffer, style);
+                            flush_text(&mut runs, &mut buffer, &current_style);
                             let right = take_argument(chars, &mut index)
                                 .map(|text| self.mark_text(&text))
                                 .filter(|text| !text.is_empty());
                             runs.push(Inline::Mark(PageMark { left: None, right }));
                         }
                         "markleft" => {
-                            flush_text(&mut runs, &mut buffer, style);
+                            flush_text(&mut runs, &mut buffer, &current_style);
                             let left = take_argument(chars, &mut index)
                                 .map(|text| self.mark_text(&text))
                                 .filter(|text| !text.is_empty());
@@ -2622,7 +2658,7 @@ impl Parser {
                         }
                         "ref" | "eqref" => {
                             if let Some(label) = take_argument(chars, &mut index) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 let resolved = self.labels.get(&label).cloned();
                                 let text = match resolved {
                                     Some(value) if command == "eqref" => format!("({value})"),
@@ -2636,13 +2672,13 @@ impl Parser {
                                         "??".to_owned()
                                     }
                                 };
-                                runs.push(Inline::Text(TextRun::new(text, style.clone())));
+                                runs.push(Inline::Text(TextRun::new(text, current_style.clone())));
                             }
                         }
                         "today" => {
-                            flush_text(&mut runs, &mut buffer, style);
+                            flush_text(&mut runs, &mut buffer, &current_style);
                             if let Some(date) = current_latex_date() {
-                                runs.push(Inline::Text(TextRun::new(date, style.clone())));
+                                runs.push(Inline::Text(TextRun::new(date, current_style.clone())));
                             } else {
                                 self.warn(
                                     DiagnosticCode::Unsupported,
@@ -2652,33 +2688,33 @@ impl Parser {
                         }
                         "pageref" => {
                             if let Some(label) = take_argument(chars, &mut index) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 self.unresolved_references = true;
                                 self.warn(
                                     DiagnosticCode::Unsupported,
                                     format!("page references are not resolved: {label}"),
                                 );
-                                runs.push(Inline::Text(TextRun::new("??", style.clone())));
+                                runs.push(Inline::Text(TextRun::new("??", current_style.clone())));
                             }
                         }
                         "thepage" => {
-                            flush_text(&mut runs, &mut buffer, style);
+                            flush_text(&mut runs, &mut buffer, &current_style);
                             runs.push(Inline::Field(Field::new(FieldKind::PageNumber)));
                         }
                         "leftmark" => {
-                            flush_text(&mut runs, &mut buffer, style);
+                            flush_text(&mut runs, &mut buffer, &current_style);
                             runs.push(Inline::Field(Field::new(FieldKind::LeftMark)));
                         }
                         "rightmark" => {
-                            flush_text(&mut runs, &mut buffer, style);
+                            flush_text(&mut runs, &mut buffer, &current_style);
                             runs.push(Inline::Field(Field::new(FieldKind::RightMark)));
                         }
                         "fancyplain" => {
                             let _ = take_argument(chars, &mut index);
                             if let Some(fancy) = take_argument(chars, &mut index) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 let inner_chars: Vec<char> = fancy.chars().collect();
-                                runs.extend(self.parse_inline_chars(&inner_chars, style));
+                                runs.extend(self.parse_inline_chars(&inner_chars, &current_style));
                             }
                         }
                         "cite" | "vspace" | "hspace" | "pagebreak" | "begin" | "end" | "item"
@@ -2696,9 +2732,9 @@ impl Parser {
                         | "bottomrule" => {}
                         _ => {
                             if let Some(argument) = take_argument(chars, &mut index) {
-                                flush_text(&mut runs, &mut buffer, style);
+                                flush_text(&mut runs, &mut buffer, &current_style);
                                 let inner_chars: Vec<char> = argument.chars().collect();
-                                runs.extend(self.parse_inline_chars(&inner_chars, style));
+                                runs.extend(self.parse_inline_chars(&inner_chars, &current_style));
                             }
                             self.warn(
                                 DiagnosticCode::Unsupported,
@@ -2713,11 +2749,11 @@ impl Parser {
                     if let Some((source, next)) =
                         take_until_sequence(chars, index + if double { 2 } else { 1 }, closer)
                     {
-                        flush_text(&mut runs, &mut buffer, style);
+                        flush_text(&mut runs, &mut buffer, &current_style);
                         runs.push(Inline::Math(MathRun {
                             source: source.trim().to_owned(),
                             display: double,
-                            style: style.clone(),
+                            style: current_style.clone(),
                         }));
                         index = next;
                     } else {
@@ -2729,8 +2765,8 @@ impl Parser {
                     let mut position = index;
                     if let Some(inner) = take_group(chars, &mut position) {
                         let inner_chars: Vec<char> = inner.chars().collect();
-                        flush_text(&mut runs, &mut buffer, style);
-                        runs.extend(self.parse_inline_chars(&inner_chars, style));
+                        flush_text(&mut runs, &mut buffer, &current_style);
+                        runs.extend(self.parse_inline_chars(&inner_chars, &current_style));
                         index = position;
                     } else {
                         buffer.push('{');
@@ -2758,7 +2794,7 @@ impl Parser {
                 }
             }
         }
-        flush_text(&mut runs, &mut buffer, style);
+        flush_text(&mut runs, &mut buffer, &current_style);
         runs
     }
 
@@ -3762,6 +3798,31 @@ fn parse_environment_start(line: &str) -> Option<(String, String)> {
         rest[..end].trim().to_owned(),
         rest[end + 1..].trim().to_owned(),
     ))
+}
+
+/// LaTeX's `\begin` resolves its argument as a control sequence.  The
+/// sectioning commands are therefore callable as fake environments, e.g.
+/// `\begin{section}{Title}`, and TeX produces a numbered section heading.
+fn environment_heading_line(line: &str) -> Option<String> {
+    const HEADINGS: [&str; 7] = [
+        "part",
+        "chapter",
+        "section",
+        "subsection",
+        "subsubsection",
+        "paragraph",
+        "subparagraph",
+    ];
+    for name in HEADINGS {
+        let prefix = format!("\\begin{{{name}}}");
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let rest = rest.trim_start();
+            if rest.starts_with('{') || rest.starts_with('[') {
+                return Some(format!("\\{name}{rest}"));
+            }
+        }
+    }
+    None
 }
 
 fn parse_heading_line(line: &str, uses_chapters: bool) -> Option<ParsedHeading> {
@@ -5334,6 +5395,58 @@ fn take_font_spec(chars: &[char], position: &mut usize) -> Option<String> {
         return None;
     }
     Some(font.to_owned())
+}
+
+/// Font size declared by a standard LaTeX size switch for the current class
+/// size.  Values follow the `size10.clo`/`size11.clo`/`size12.clo` tables.
+fn font_size_command_pt(command: &str, body_size: f64) -> Option<f64> {
+    let size_class = if body_size <= 10.5 {
+        10
+    } else if body_size <= 11.5 {
+        11
+    } else {
+        12
+    };
+    let size = match command {
+        "tiny" => match size_class {
+            10 => 5.0,
+            _ => 6.0,
+        },
+        "scriptsize" => match size_class {
+            10 => 7.0,
+            _ => 8.0,
+        },
+        "footnotesize" => match size_class {
+            10 => 8.0,
+            11 => 9.0,
+            _ => 10.0,
+        },
+        "small" => match size_class {
+            10 => 9.0,
+            11 => 10.0,
+            _ => 11.0,
+        },
+        "normalsize" => body_size,
+        "large" => match size_class {
+            10 | 11 => 12.0,
+            _ => 14.4,
+        },
+        "Large" => match size_class {
+            10 | 11 => 14.4,
+            _ => 17.28,
+        },
+        "LARGE" => match size_class {
+            10 | 11 => 17.28,
+            _ => 20.74,
+        },
+        "huge" => match size_class {
+            10 | 11 => 20.74,
+            _ => 24.88,
+        },
+        "Huge" => 24.88,
+        _ => return None,
+    };
+    Some(size)
 }
 
 fn heading_size_pt(level: u8, body_size: f64, uses_chapters: bool) -> f64 {

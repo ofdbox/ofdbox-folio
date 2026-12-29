@@ -47,6 +47,17 @@ fn text(paragraph: &Paragraph) -> String {
     text
 }
 
+fn text_run<'a>(paragraph: &'a Paragraph, wanted: &str) -> &'a ofdbox_folio_ir::TextRun {
+    paragraph
+        .runs
+        .iter()
+        .find_map(|inline| match inline {
+            Inline::Text(run) if run.text == wanted => Some(run),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("text run {wanted:?} not found"))
+}
+
 fn paragraphs(document: &ofdbox_folio_ir::FlowDocument) -> Vec<&Paragraph> {
     document
         .sections
@@ -1447,6 +1458,70 @@ Second.
     assert_eq!(paragraphs[1].style.first_line_indent, Twips::ZERO);
     assert_eq!(paragraphs[0].style.space_after, Twips::ZERO);
     assert_eq!(paragraphs[1].style.space_after, Twips::ZERO);
+}
+
+#[test]
+fn treats_section_environment_as_a_numbered_heading() {
+    let document = read_latex(
+        r#"\documentclass[12pt]{article}
+\begin{document}
+\begin{section} {Proof-A-Day, January 16}
+{\bf Claim:} Body text.
+\end{section}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let heading = paragraphs(&document)
+        .into_iter()
+        .find(|paragraph| paragraph.heading_level == Some(1))
+        .expect("numbered section heading");
+    assert_eq!(text(heading), "1 Proof-A-Day, January 16");
+    assert!(document.report.diagnostics.is_empty());
+    let body = paragraphs(&document)
+        .into_iter()
+        .find(|paragraph| text(paragraph).contains("Body text."))
+        .expect("section body");
+    assert!(body.heading_level.is_none());
+    assert!(text_run(body, "Claim:").style.bold);
+}
+
+#[test]
+fn applies_font_size_and_shape_declarations_with_group_scope() {
+    let document = read_latex(
+        r#"\documentclass[12pt]{article}
+\begin{document}
+\begin{center}
+\Large Linear Algebra: Proofs
+\end{center}
+Normal {\bf Claim:} rest {\large Large} normal.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let all = paragraphs(&document);
+    assert!(document.report.diagnostics.is_empty());
+    let title = all
+        .iter()
+        .find(|paragraph| text(paragraph) == "Linear Algebra: Proofs")
+        .expect("centered title");
+    assert_eq!(title.style.align, Align::Center);
+    assert_eq!(
+        text_run(title, "Linear Algebra: Proofs").style.size,
+        Twips::from_pt(17.28)
+    );
+
+    let body = all
+        .iter()
+        .find(|paragraph| text(paragraph).contains("Claim:"))
+        .expect("body paragraph");
+    assert!(!text_run(body, "Normal ").style.bold);
+    assert_eq!(text_run(body, "Normal ").style.size, Twips::from_pt(12.0));
+    assert!(text_run(body, "Claim:").style.bold);
+    assert_eq!(text_run(body, "Claim:").style.size, Twips::from_pt(12.0));
+    assert!(!text_run(body, " rest ").style.bold);
+    assert_eq!(text_run(body, "Large").style.size, Twips::from_pt(14.4));
+    assert_eq!(text_run(body, " normal.").style.size, Twips::from_pt(12.0));
 }
 
 #[test]

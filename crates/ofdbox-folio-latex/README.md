@@ -23,6 +23,11 @@ macros or packages.
   its line;
 - common `titlesec` package options for heading alignment, family, weight and
   italic shape;
+- standard inline font-size switches (`\tiny` through `\Huge`) and
+  family/series/shape declarations (`\rm`, `\sf`, `\tt`, `\bf`, `\md`, `\it`,
+  `\sl`, `\up`, `\em`, `\normalfont`) within the enclosing brace group or
+  paragraph; sectioning commands invoked through TeX's `\begin` resolution
+  (such as `\begin{section}{Title}`) are treated as numbered headings;
 - `fancyhdr` header/footer styles (`\fancyhead`/`\fancyfoot`, `\lhead`/`\chead`/
   `\rhead`/`\lfoot`/`\cfoot`/`\rfoot`, `\fancyhf`), `\thepage`,
   `\headrulewidth`/`\footrulewidth`, `\pagestyle{fancy|fancyplain}`, named
@@ -152,8 +157,11 @@ options are ignored and label formatting is flattened. Includes read at most
 files as diagnostics and are skipped; filenames are not macro-expanded,
 `\includeonly` is not evaluated and `\include` does not force page breaks.
 Text families come from selected font packages or fontspec family commands;
-per-command size declarations beyond standard headings are not modeled, and
-math fonts remain the bundled KaTeX set. For `article`, `report`, and `book`,
+standard inline size switches and style declarations are applied within a
+brace group or paragraph, but declarations do not carry across paragraphs,
+inline size switches do not recompute the paragraph baselineskip, and explicit
+`\fontsize`/`\selectfont` and small caps are not modeled; math fonts remain the
+bundled KaTeX set. For `article`, `report`, and `book`,
 paragraph indentation follows the standard-class defaults (15pt/17pt/1.5em for
 10/11/12pt, or 1em in two-column mode); a preamble `\setlength` can override
 `\parindent` and `\parskip`, using only the base dimension of a value with
