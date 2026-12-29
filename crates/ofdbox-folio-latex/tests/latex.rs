@@ -1,8 +1,8 @@
 //! End-to-end tests for the restricted LaTeX reader.
 
 use ofdbox_folio_ir::{
-    Align, Block, ColumnWidth, Inline, MathRun, Paragraph, Table, TableWidth, Twips, VMerge,
-    VerticalAlign,
+    Align, Block, ColumnWidth, FieldKind, Inline, MathRun, Paragraph, Table, TableWidth, Twips,
+    VMerge, VerticalAlign,
 };
 use ofdbox_folio_latex::{LatexOptions, read_latex, read_latex_path};
 
@@ -1152,6 +1152,94 @@ fn wraps_subfigures_that_exceed_the_row_width() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].cells.len(), 2);
     assert_eq!(rows[1].cells.len(), 1);
+}
+
+#[test]
+fn applies_default_article_page_number_footer_and_page_styles() {
+    let article = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+Body
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let footer = article.sections[0]
+        .footers
+        .default
+        .as_ref()
+        .expect("article footer");
+    let paragraph = footer
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        })
+        .expect("footer paragraph");
+    assert_eq!(paragraph.style.align, Align::Center);
+    assert!(paragraph.runs.iter().any(|run| {
+        matches!(
+            run,
+            Inline::Field(field) if field.kind == FieldKind::PageNumber
+        )
+    }));
+
+    let empty = read_latex(
+        r#"\documentclass{article}
+\pagestyle{empty}
+\begin{document}
+Body
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(empty.sections[0].footers.default.is_none());
+    assert!(
+        empty
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.message != "unsupported LaTeX page style: empty")
+    );
+
+    let book_plain = read_latex(
+        r#"\documentclass{book}
+\pagestyle{plain}
+\begin{document}
+Body
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(book_plain.sections[0].footers.default.is_some());
+    let book = read_latex(
+        r#"\documentclass{book}
+\begin{document}
+Body
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(book.sections[0].footers.default.is_none());
+
+    let headings = read_latex(
+        r#"\documentclass{article}
+\pagestyle{headings}
+\begin{document}
+Body
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(headings.sections[0].footers.default.is_none());
+    assert!(
+        headings
+            .report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| { diagnostic.message == "unsupported LaTeX page style: headings" })
+    );
 }
 
 #[test]

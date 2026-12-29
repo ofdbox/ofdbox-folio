@@ -89,6 +89,11 @@ All notable changes to this workspace are recorded here. The format follows
   flexible columns to fit spanning cells. Captions use upright, class-scaled
   text instead of fixed 9pt italic. Vertical centering of `\multirow` cells
   remains approximated.
+- **LaTeX page-number footers**: article and report documents now get the
+  standard centered page-number footer. A preamble `\pagestyle{plain}` enables
+  it and `\pagestyle{empty}` suppresses it; other page styles are reported as
+  unsupported. Book heading pages and per-page `\thispagestyle` remain outside
+  the current model.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
