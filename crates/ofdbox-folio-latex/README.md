@@ -94,7 +94,9 @@ programming, citations/BibTeX, custom document classes, nested floats, mixed
 column layouts, and page references are outside the current scope;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
-centering are approximated. Figure placement options are accepted but floats
+centering are approximated. Article/report classes get a centered page-number
+footer; preamble `\pagestyle{plain|empty}` selects or suppresses it. Book
+heading pages and per-page styles are not modeled. Figure placement options are accepted but floats
 are laid out in reading order. Subfigures with explicit widths are grouped into
 horizontal rows with an approximate inter-cell gap; `\hfill` spacing and other
 horizontal glue are not measured precisely. `\captionof` is handled for

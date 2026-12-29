@@ -33,11 +33,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ofdbox_folio_ir::{
-    Align, Block, Border, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, FlowDocument,
-    FontFamily, ImageAsset, ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget,
-    Margins, MathRun, Metadata, Note, NoteKind, NoteRef, ParaStyle, Paragraph, Rgba, Row, RowBlock,
-    RowCell, Severity, Table, TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge,
-    VerticalAlign, detect_image_format, image_dimensions,
+    Align, Block, Border, Cell, Column, ColumnWidth, Diagnostic, DiagnosticCode, Field, FieldKind,
+    FlowDocument, FontFamily, HeaderFooter, ImageAsset, ImageBlock, Inline, InlineImage,
+    LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata, Note, NoteKind, NoteRef, ParaStyle,
+    Paragraph, Rgba, Row, RowBlock, RowCell, Severity, Table, TableWidth, TextRun, TextStyle,
+    TocBlock, Twips, VMerge, VerticalAlign, detect_image_format, image_dimensions,
 };
 
 /// Error returned when a LaTeX file cannot be read.
@@ -249,6 +249,7 @@ struct Parser {
     author: Option<String>,
     date: Option<String>,
     caption_kind: Option<CaptionKind>,
+    page_number_footer: bool,
     figure_count: u32,
     table_count: u32,
     subfigure_count: u32,
@@ -307,6 +308,7 @@ impl Parser {
             author: None,
             date: None,
             caption_kind: None,
+            page_number_footer: false,
             figure_count: 0,
             table_count: 0,
             subfigure_count: 0,
@@ -488,6 +490,11 @@ impl Parser {
                         self.apply_document_class(&class, options.as_deref());
                     }
                 }
+                "pagestyle" => {
+                    if let Some(style) = take_argument(&chars, &mut position) {
+                        self.set_page_style(&style);
+                    }
+                }
                 "usepackage" | "RequirePackage" => {
                     let options = if chars.get(position) == Some(&'[') {
                         take_optional(&chars, &mut position)
@@ -567,6 +574,36 @@ impl Parser {
             self.options.body.family = FontFamily::new(family);
             self.sync_page_setup();
         }
+        if self.page_number_footer {
+            self.apply_default_page_footer();
+        }
+    }
+
+    fn apply_default_page_footer(&mut self) {
+        let mut paragraph = Paragraph::new(ParaStyle {
+            align: Align::Center,
+            ..ParaStyle::default()
+        });
+        paragraph
+            .runs
+            .push(Inline::Field(Field::new(FieldKind::PageNumber)));
+        self.document.sections[0].footers.default = Some(HeaderFooter {
+            blocks: vec![Block::Paragraph(paragraph)],
+        });
+    }
+
+    fn set_page_style(&mut self, style: &str) {
+        match style.trim().to_ascii_lowercase().as_str() {
+            "plain" => self.page_number_footer = true,
+            "empty" => self.page_number_footer = false,
+            other => {
+                self.page_number_footer = false;
+                self.warn(
+                    DiagnosticCode::Unsupported,
+                    format!("unsupported LaTeX page style: {other}"),
+                );
+            }
+        }
     }
 
     fn apply_font_package(&mut self, package: &str) {
@@ -631,6 +668,7 @@ impl Parser {
             }
             self.is_beamer = false;
             self.uses_chapters = false;
+            self.page_number_footer = false;
             self.options.page_setup.columns = if columns { 2 } else { 1 };
             self.options.page_setup.column_gap = Twips::from_pt(10.0);
             self.apply_page_dimensions();
@@ -644,6 +682,7 @@ impl Parser {
 
         self.is_beamer = profile == ClassProfile::Beamer;
         self.uses_chapters = matches!(profile, ClassProfile::Report | ClassProfile::Book);
+        self.page_number_footer = matches!(profile, ClassProfile::Article | ClassProfile::Report);
         let default_font_size = if self.is_beamer { 11.0 } else { 10.0 };
         let font_size = font_size.unwrap_or(default_font_size);
         self.options.body.size = Twips::from_pt(font_size);
