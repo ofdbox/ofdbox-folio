@@ -889,6 +889,8 @@ pub enum Inline {
     Link(Link),
     /// A footnote or endnote reference.
     Note(NoteRef),
+    /// A running page-mark event; it contributes no visible content.
+    Mark(PageMark),
 }
 
 /// A mathematical formula.
@@ -1085,6 +1087,15 @@ impl Field {
     }
 }
 
+/// A running page mark from `\markboth`, `\markleft` or `\markright`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageMark {
+    /// Left component, usually set by `\markboth` or `\markleft`.
+    pub left: Option<String>,
+    /// Right component, usually set by `\markboth` or `\markright`.
+    pub right: Option<String>,
+}
+
 /// Field kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1097,6 +1108,10 @@ pub enum FieldKind {
     Date,
     /// Reference to a bookmark.
     Ref(crate::asset::AnchorId),
+    /// Left component of the last page mark on the page.
+    LeftMark,
+    /// Right component of the first page mark on the page.
+    RightMark,
 }
 
 /// Note kind.

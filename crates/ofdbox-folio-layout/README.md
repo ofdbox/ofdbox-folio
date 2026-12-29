@@ -26,7 +26,8 @@ FlowDocument ──► layout() / layout_with() ──► FixedDocument ──�
 `layout_with(document, fonts, options)` is the full entry point. It returns `Err(LayoutError::NoSection)` when the document has no sections, and it runs extra passes when the document needs them:
 
 - a dry run to count the total pages for `FieldKind::TotalPages`, with the value substituted in the next pass;
-- a dry run that collects heading page numbers for an automatic table of contents, followed by re-layout until the TOC entries and the total page count are stable, at most four passes.
+- a dry run that collects heading page numbers for an automatic table of contents, followed by re-layout until the TOC entries and the total page count are stable, at most four passes;
+- a pass that collects per-page running marks for `FieldKind::LeftMark`/`RightMark`, repeated until the TOC entries, total page count, floating placement and page marks are stable, at most four passes.
 
 ```rust
 use ofdbox_folio_layout::{layout, layout_with, LayoutOptions};

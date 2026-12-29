@@ -26,7 +26,8 @@ FlowDocument ──► layout() / layout_with() ──► FixedDocument ──�
 `layout_with(document, fonts, options)` 是完整入口。文档没有分节时返回 `Err(LayoutError::NoSection)`；文档需要时它会追加额外遍次：
 
 - 先空跑一遍统计总页数，供 `FieldKind::TotalPages` 在下一遍代入；
-- 自动目录先空跑收集标题页码，再重新排版，直到目录条目与总页数稳定，最多四遍。
+- 自动目录先空跑收集标题页码，再重新排版，直到目录条目与总页数稳定，最多四遍；
+- 收集逐页运行标记供 `FieldKind::LeftMark`/`RightMark` 使用，并重复排版直到目录条目、总页数、浮动体位置与页标记都稳定，最多四遍。
 
 ```rust
 use ofdbox_folio_layout::{layout, layout_with, LayoutOptions};

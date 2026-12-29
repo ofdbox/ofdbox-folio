@@ -175,9 +175,11 @@ impl<'a> Engine<'a> {
         }
         let width = self.page_frame().width;
         let saved = (self.frame, self.cursor, self.in_frame);
+        let saved_marks = self.marks_suppressed;
         let saved_exclusions = std::mem::take(&mut self.frame_exclusions);
         let saved_element_start = self.frame_element_start;
         let saved_float_bottom = self.frame_float_bottom;
+        self.marks_suppressed = true;
         self.in_frame = true;
         self.frame = Frame {
             left: self.margins.left,
@@ -197,6 +199,7 @@ impl<'a> Engine<'a> {
         self.frame = saved.0;
         self.cursor = saved.1;
         self.in_frame = saved.2;
+        self.marks_suppressed = saved_marks;
         self.frame_exclusions = saved_exclusions;
         self.frame_element_start = saved_element_start;
         self.frame_float_bottom = saved_float_bottom;
@@ -221,9 +224,11 @@ impl<'a> Engine<'a> {
         let bottom = (self.page_height - self.footer_distance).max(self.margins.bottom);
         let top = (bottom - height).max(0.0);
         let saved = (self.frame, self.cursor, self.in_frame);
+        let saved_marks = self.marks_suppressed;
         let saved_exclusions = std::mem::take(&mut self.frame_exclusions);
         let saved_element_start = self.frame_element_start;
         let saved_float_bottom = self.frame_float_bottom;
+        self.marks_suppressed = true;
         self.in_frame = true;
         self.frame = Frame {
             left: self.margins.left,
@@ -240,6 +245,7 @@ impl<'a> Engine<'a> {
         self.frame = saved.0;
         self.cursor = saved.1;
         self.in_frame = saved.2;
+        self.marks_suppressed = saved_marks;
         self.frame_exclusions = saved_exclusions;
         self.frame_element_start = saved_element_start;
         self.frame_float_bottom = saved_float_bottom;

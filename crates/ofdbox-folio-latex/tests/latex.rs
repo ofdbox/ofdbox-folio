@@ -59,6 +59,16 @@ fn paragraphs(document: &ofdbox_folio_ir::FlowDocument) -> Vec<&Paragraph> {
         .collect()
 }
 
+fn cell_paragraph(cell: &ofdbox_folio_ir::Cell) -> &Paragraph {
+    cell.blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(paragraph),
+            _ => None,
+        })
+        .expect("cell paragraph")
+}
+
 fn tables(document: &ofdbox_folio_ir::FlowDocument) -> Vec<&Table> {
     document
         .sections
@@ -1417,6 +1427,29 @@ Second.
 }
 
 #[test]
+fn parses_zero_paragraph_length_overrides() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\setlength{\parindent}{6pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\setlength{\parskip}{0pt}
+\begin{document}
+First.
+
+Second.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let paragraphs = paragraphs(&document);
+    assert_eq!(paragraphs.len(), 2);
+    assert_eq!(paragraphs[1].style.first_line_indent, Twips::ZERO);
+    assert_eq!(paragraphs[0].style.space_after, Twips::ZERO);
+    assert_eq!(paragraphs[1].style.space_after, Twips::ZERO);
+}
+
+#[test]
 fn applies_titlesec_package_options_to_headings() {
     let document = read_latex(
         r#"\documentclass{article}
@@ -1482,6 +1515,267 @@ fn applies_titlesec_family_series_shape_and_alignment_options() {
     );
     assert!(!run.style.bold);
     assert!(run.style.italic);
+}
+
+#[test]
+fn applies_fancyhdr_slots_page_fields_and_rules() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\fancyhead[L]{\fancyplain{plain}{\textbf{Left}}}
+\fancyhead[R]{Right}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{1.5pt}
+\renewcommand{\footrulewidth}{0.75pt}
+\pagestyle{fancy}
+\begin{document}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let header = document.sections[0]
+        .headers
+        .default
+        .as_ref()
+        .expect("fancy header");
+    let Block::Table(header_table) = &header.blocks[0] else {
+        panic!("header table");
+    };
+    assert_eq!(header_table.rows[0].cells.len(), 3);
+    let header_cells = &header_table.rows[0].cells;
+    let left = cell_paragraph(&header_cells[0]);
+    assert_eq!(text(left), "Left");
+    assert_eq!(left.style.align, Align::Left);
+    assert!(
+        left.runs.iter().any(
+            |inline| matches!(inline, Inline::Text(run) if run.text == "Left" && run.style.bold)
+        )
+    );
+    assert_eq!(text(cell_paragraph(&header_cells[1])), "");
+    let right = cell_paragraph(&header_cells[2]);
+    assert_eq!(text(right), "Right");
+    assert_eq!(right.style.align, Align::Right);
+    assert_eq!(
+        header_cells[0]
+            .borders
+            .bottom
+            .as_ref()
+            .expect("header rule")
+            .width,
+        Twips::from_pt(1.5)
+    );
+
+    let footer = document.sections[0]
+        .footers
+        .default
+        .as_ref()
+        .expect("fancy footer");
+    let Block::Table(footer_table) = &footer.blocks[0] else {
+        panic!("footer table");
+    };
+    let footer_cells = &footer_table.rows[0].cells;
+    let center = cell_paragraph(&footer_cells[1]);
+    assert_eq!(center.style.align, Align::Center);
+    assert!(center.runs.iter().any(
+        |inline| matches!(inline, Inline::Field(field) if field.kind == FieldKind::PageNumber)
+    ));
+    assert_eq!(
+        footer_cells[0]
+            .borders
+            .top
+            .as_ref()
+            .expect("footer rule")
+            .width,
+        Twips::from_pt(0.75)
+    );
+}
+
+#[test]
+fn applies_named_fancy_pagestyles_and_short_header_commands() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\fancypagestyle{CVfooter}{
+  \lhead{Header left}
+  \rhead{Header right}
+  \lfoot{Foot left}
+  \rfoot{\thepage}
+  \renewcommand{\headrulewidth}{0pt}
+}
+\pagestyle{CVfooter}
+\begin{document}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let header = document.sections[0]
+        .headers
+        .default
+        .as_ref()
+        .expect("named fancy header");
+    let Block::Table(header_table) = &header.blocks[0] else {
+        panic!("header table");
+    };
+    let header_cells = &header_table.rows[0].cells;
+    assert_eq!(text(cell_paragraph(&header_cells[0])), "Header left");
+    assert_eq!(text(cell_paragraph(&header_cells[2])), "Header right");
+    assert!(header_cells[0].borders.bottom.is_none());
+
+    let footer = document.sections[0]
+        .footers
+        .default
+        .as_ref()
+        .expect("named fancy footer");
+    let Block::Table(footer_table) = &footer.blocks[0] else {
+        panic!("footer table");
+    };
+    let footer_cells = &footer_table.rows[0].cells;
+    assert_eq!(text(cell_paragraph(&footer_cells[0])), "Foot left");
+    assert!(cell_paragraph(&footer_cells[2]).runs.iter().any(
+        |inline| matches!(inline, Inline::Field(field) if field.kind == FieldKind::PageNumber)
+    ));
+}
+
+#[test]
+fn captures_page_marks_and_header_mark_fields() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\fancyhead[L]{\rightmark}
+\fancyhead[R]{\leftmark}
+\pagestyle{fancy}
+\begin{document}
+\markboth{First}{First}Alpha.
+
+\markboth{Second}{Second}Beta.
+
+\markright{RightOnly}Gamma.
+
+\markleft{LeftOnly}Delta.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let header = document.sections[0]
+        .headers
+        .default
+        .as_ref()
+        .expect("fancy header");
+    let Block::Table(header_table) = &header.blocks[0] else {
+        panic!("header table");
+    };
+    let header_cells = &header_table.rows[0].cells;
+    assert!(cell_paragraph(&header_cells[0]).runs.iter().any(
+        |inline| matches!(inline, Inline::Field(field) if field.kind == FieldKind::RightMark)
+    ));
+    assert!(
+        cell_paragraph(&header_cells[2]).runs.iter().any(
+            |inline| matches!(inline, Inline::Field(field) if field.kind == FieldKind::LeftMark)
+        )
+    );
+
+    let paragraphs = paragraphs(&document);
+    let first = paragraphs
+        .iter()
+        .find(|paragraph| text(paragraph) == "Alpha.")
+        .expect("first body paragraph");
+    assert!(first.runs.iter().any(|inline| matches!(
+        inline,
+        Inline::Mark(mark)
+            if mark.left.as_deref() == Some("First")
+                && mark.right.as_deref() == Some("First")
+    )));
+    let second = paragraphs
+        .iter()
+        .find(|paragraph| text(paragraph) == "Beta.")
+        .expect("second body paragraph");
+    assert!(second.runs.iter().any(|inline| matches!(
+        inline,
+        Inline::Mark(mark)
+            if mark.left.as_deref() == Some("Second")
+                && mark.right.as_deref() == Some("Second")
+    )));
+    let third = paragraphs
+        .iter()
+        .find(|paragraph| text(paragraph) == "Gamma.")
+        .expect("third body paragraph");
+    assert!(third.runs.iter().any(|inline| matches!(
+        inline,
+        Inline::Mark(mark)
+            if mark.left.is_none() && mark.right.as_deref() == Some("RightOnly")
+    )));
+    let fourth = paragraphs
+        .iter()
+        .find(|paragraph| text(paragraph) == "Delta.")
+        .expect("fourth body paragraph");
+    assert!(fourth.runs.iter().any(|inline| matches!(
+        inline,
+        Inline::Mark(mark)
+            if mark.left.as_deref() == Some("LeftOnly") && mark.right.is_none()
+    )));
+}
+
+#[test]
+fn clears_fancy_slots_with_fancyhf() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\fancyhead[L]{Left}
+\fancyhead[C]{Center}
+\fancyhead[R]{Right}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0pt}
+\fancyhf{}
+\pagestyle{fancy}
+\begin{document}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.sections[0].headers.default.is_none());
+    assert!(document.sections[0].footers.default.is_none());
+}
+
+#[test]
+fn expands_macros_in_fancy_header_and_footer_content() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fancyhdr}
+\newcommand{\lefthead}{Course Name}
+\newcommand{\footerlabel}{Page}
+\fancyhead[L]{\lefthead}
+\fancyfoot[C]{\footerlabel}
+\pagestyle{fancy}
+\begin{document}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let header = document.sections[0]
+        .headers
+        .default
+        .as_ref()
+        .expect("fancy header");
+    let Block::Table(header_table) = &header.blocks[0] else {
+        panic!("header table");
+    };
+    assert_eq!(
+        text(cell_paragraph(&header_table.rows[0].cells[0])),
+        "Course Name"
+    );
+    let footer = document.sections[0]
+        .footers
+        .default
+        .as_ref()
+        .expect("fancy footer");
+    let Block::Table(footer_table) = &footer.blocks[0] else {
+        panic!("footer table");
+    };
+    assert_eq!(text(cell_paragraph(&footer_table.rows[0].cells[1])), "Page");
 }
 
 #[test]
@@ -1563,7 +1857,7 @@ fn applies_fullpage_margins_in_package_order() {
 }
 
 #[test]
-fn ignores_page_marks_and_bibliography_print_commands() {
+fn keeps_page_marks_and_bibliography_print_commands_out_of_body_text() {
     let document = read_latex(
         r#"\documentclass{article}
 \newcommand{\entry}[1]{\markboth{#1}{#1}\textbf{#1} entry}

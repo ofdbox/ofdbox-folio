@@ -622,6 +622,43 @@ fn table_alignment_and_cell_padding_shift_content() {
 }
 
 #[test]
+fn tall_header_table_does_not_paginate() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = FlowDocument::new(Metadata::default());
+    let mut setup = PageSetup::a4();
+    setup.header_distance = Twips::from_mm(2.0);
+    setup.margins.top = Twips::from_mm(15.0);
+    flow.sections[0].setup = setup;
+
+    let long_text = "Tall header content ".repeat(20);
+    let mut header_table = table(
+        vec![Row::new(vec![
+            cell(&long_text),
+            cell(&long_text),
+            cell(&long_text),
+        ])],
+        0,
+    );
+    header_table.width = TableWidth::Percent(100.0);
+    header_table.autofit = false;
+    flow.sections[0].headers.default = Some(HeaderFooter {
+        blocks: vec![Block::Table(header_table)],
+    });
+    flow.push(Block::Paragraph(paragraph("Body.")));
+
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    assert_eq!(fixed.pages.len(), 1);
+    let page_text: String = texts(&fixed.pages[0])
+        .into_iter()
+        .map(|(value, _, _)| value)
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(page_text.contains("Tall header content"), "{page_text}");
+}
+
+#[test]
 fn cell_border_override_suppresses_table_border() {
     let Some(mut fonts) = fonts() else {
         return;

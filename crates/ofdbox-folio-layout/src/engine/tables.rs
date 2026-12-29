@@ -56,7 +56,10 @@ impl<'a> Engine<'a> {
         let header_rows = usize::try_from(table.header_rows)
             .unwrap_or(0)
             .min(table.rows.len());
-        let page_bottom = self.bottom();
+        // Tables inside a frame (headers, footers, cells) must not trigger page
+        // breaks: doing so while laying out a header would recursively rebuild
+        // the page header forever. Let a too-tall row overflow its frame instead.
+        let page_bottom = if nested { 1.0e9 } else { self.bottom() };
         let mut index = 0_usize;
         // Continuation position for in-row splitting: `Some` means this row has
         // not been fully laid out yet.
@@ -981,6 +984,7 @@ impl<'a> Engine<'a> {
     }
 
     pub(crate) fn place_paragraph(&mut self, paragraph: &Paragraph, total_pages: Option<usize>) {
+        self.begin_paragraph_marks(paragraph);
         let laid = self.lay_out_paragraph(paragraph, total_pages);
         let LaidParagraph {
             style,
@@ -1007,6 +1011,7 @@ impl<'a> Engine<'a> {
         // Word lays it out.
         if lines.is_empty() {
             self.begin_paragraph_spacing(&style);
+            self.apply_pending_page_marks();
             self.cursor += 12.0 * 25.4 / 72.0 * 1.2;
             self.advance_space(style.space_after);
             return;
@@ -1107,6 +1112,9 @@ impl<'a> Engine<'a> {
                 let baseline = self.cursor + line_box.ascent;
                 let first = index + offset == 0;
                 let last = index + offset + 1 == line_count;
+                if first {
+                    self.apply_pending_page_marks();
+                }
                 self.emit_line(
                     &style, &pieces, line, first, last, baseline, &links, &images, inset_left,
                 );
@@ -1207,6 +1215,9 @@ impl<'a> Engine<'a> {
             }
             let baseline = self.cursor + line_box.ascent;
             let last = span.end >= pieces.len();
+            if first {
+                self.apply_pending_page_marks();
+            }
             self.emit_line(
                 style, pieces, &span, first, last, baseline, links, images, left,
             );
@@ -1656,6 +1667,10 @@ impl<'a> Engine<'a> {
                         FieldKind::TotalPages => total_pages
                             .map(|total| total.to_string())
                             .unwrap_or_default(),
+                        FieldKind::LeftMark => self.left_mark_text(page_number).unwrap_or_default(),
+                        FieldKind::RightMark => {
+                            self.right_mark_text(page_number).unwrap_or_default()
+                        }
                         _ => field.cached_text.clone().unwrap_or_default(),
                     };
                     self.push_text(&text, &style, index, pieces);

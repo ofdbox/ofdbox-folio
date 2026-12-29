@@ -44,7 +44,7 @@ pub use flow::{
     ColumnsBlock, Field, FieldKind, FloatingObject, FlowDocument, FontFamily, HeaderFooter,
     HeaderFooterSet, ImageBlock, Inline, InlineImage, LineNumberRestart, LineNumbering,
     LineSpacing, Link, LinkTarget, ListLevel, ListMarkerFormat, ListRestart, Margins, MathRun,
-    NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, NumberingLevelOverride,
+    NamedStyle, Note, NoteKind, NoteRef, NumberingDefinition, NumberingLevelOverride, PageMark,
     PageNumberFormat, PageSetup, ParaStyle, Paragraph, ParagraphNumbering, ParagraphStyle,
     PositionFrom, Row, RowBlock, RowCell, RowHeightRule, Section, SectionStart,
     SectionVerticalAlignment, StyleSheet, TabAlign, TabLeader, TabStop, Table, TableBorders,

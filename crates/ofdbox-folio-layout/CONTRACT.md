@@ -206,8 +206,10 @@ An empty paragraph still occupies one line. When it has no runs, layout uses the
   when the body flow moves to the next column or page, so text on later pages does not wrap around an object from an earlier page.
 - Floating objects inside a table cell or header/footer are positioned relative to that frame, with frame-local square-wrap exclusion
   areas; cell paragraphs are re-broken line by line around them. An object overflowing its cell records a `DiagnosticCode::Geometry` warning.
-- Repeated header rows do not redraw floating objects contained in header cells. A table row containing floating objects that spans
-  pages, or a nested table that spans pages, records a `DiagnosticCode::Geometry` warning and continues approximately.
+- Repeated header rows do not redraw floating objects contained in header cells. A top-level table row containing floating
+  objects that spans pages records a `DiagnosticCode::Geometry` warning and continues approximately. Tables placed inside
+  a frame (a table cell, header or footer) never paginate; a row taller than the frame overflows it instead, and headers
+  or footers that exceed their area record a warning.
 
 ## 6. Style resolution
 
@@ -226,6 +228,12 @@ An empty paragraph still occupies one line. When it has no runs, layout uses the
 - `FieldKind::TotalPages`: two-pass layout — the first pass counts total pages and the second substitutes the value.
 - `FieldKind::Date`: uses `cached_text`; when missing, it renders as empty and a diagnostic is recorded.
 - `FieldKind::Ref`: currently renders `cached_text`; anchor resolution uses heading anchors in document order.
+- `FieldKind::LeftMark` / `FieldKind::RightMark`: resolved from running page marks collected during a prior
+  layout pass. `LeftMark` is the left component of the last mark on the page; `RightMark` is the right
+  component of the first mark on the page. Pages with no marks resolve to empty.
+- `Inline::Mark` events contribute no visible content. They are staged for the paragraph containing them and
+  recorded on the page that receives the paragraph's first line. Layout repeats passes until the collected
+  page marks stabilize (up to four passes).
 
 ## 8. Images
 

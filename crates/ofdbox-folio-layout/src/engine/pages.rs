@@ -107,6 +107,45 @@ impl<'a> Engine<'a> {
         self.fixed.pages.len() + 1
     }
 
+    /// Stage the marks of the paragraph that is about to be placed. They are
+    /// recorded on the page where its first line is emitted.
+    pub(crate) fn begin_paragraph_marks(&mut self, paragraph: &Paragraph) {
+        self.pending_page_marks.clear();
+        if !self.marks_suppressed {
+            collect_page_marks(&paragraph.runs, &mut self.pending_page_marks);
+        }
+    }
+
+    /// Record staged marks on the current page. Called at the first line of the
+    /// paragraph so a paragraph that spills to the next page marks the page it
+    /// actually starts on.
+    pub(crate) fn apply_pending_page_marks(&mut self) {
+        for mark in self.pending_page_marks.drain(..) {
+            if self.current_page_marks.first.is_none() {
+                self.current_page_marks.first = Some(mark.clone());
+            }
+            self.current_page_marks.last = Some(mark);
+        }
+    }
+
+    /// Left component of the last mark seen on the page in the previous pass.
+    pub(crate) fn left_mark_text(&self, page_number: usize) -> Option<String> {
+        let marks = self
+            .page_marks_in
+            .as_ref()?
+            .get(page_number.checked_sub(1)?)?;
+        marks.last.as_ref()?.left.clone()
+    }
+
+    /// Right component of the first mark seen on the page in the previous pass.
+    pub(crate) fn right_mark_text(&self, page_number: usize) -> Option<String> {
+        let marks = self
+            .page_marks_in
+            .as_ref()?
+            .get(page_number.checked_sub(1)?)?;
+        marks.first.as_ref()?.right.clone()
+    }
+
     pub(crate) fn new_page(&mut self) {
         self.finish_page();
         self.page = PageBuffer::new();
@@ -129,6 +168,7 @@ impl<'a> Engine<'a> {
     /// End the current page; pages without body content are not emitted.
     pub(crate) fn finish_page(&mut self) {
         if !self.page_body {
+            self.current_page_marks = PageMarks::default();
             return;
         }
         if !self.front_elements.is_empty() {
@@ -163,6 +203,8 @@ impl<'a> Engine<'a> {
         };
         page.links = std::mem::take(&mut self.page.links);
         self.fixed.pages.push(page);
+        self.page_marks_out
+            .push(std::mem::take(&mut self.current_page_marks));
         if let Some(callback) = self.page_callback.as_deref_mut()
             && let Some(page) = self.fixed.pages.last()
         {
@@ -197,5 +239,15 @@ impl<'a> Engine<'a> {
 
     pub(crate) fn diagnostic(&mut self, code: DiagnosticCode, message: impl Into<String>) {
         self.fixed.report.push(Diagnostic::warning(code, message));
+    }
+}
+
+fn collect_page_marks(runs: &[Inline], marks: &mut Vec<PageMark>) {
+    for inline in runs {
+        match inline {
+            Inline::Mark(mark) => marks.push(mark.clone()),
+            Inline::Link(link) => collect_page_marks(&link.runs, marks),
+            _ => {}
+        }
     }
 }

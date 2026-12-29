@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Align, Block, Element, Field, FieldKind, FlowDocument, FontError, FontProvider, FontRequest,
-    ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, MathRun, Metadata, NamedStyle,
-    PageSetup, ParaStyle, Paragraph, ParagraphStyle, RowBlock, RowCell, Size, TextRun, TextStyle,
-    Twips,
+    HeaderFooter, ImageAsset, ImageBlock, ImageFormat, Inline, LineSpacing, MathRun, Metadata,
+    NamedStyle, PageMark, PageSetup, ParaStyle, Paragraph, ParagraphStyle, RowBlock, RowCell, Size,
+    TextRun, TextStyle, Twips,
 };
 use ofdbox_folio_layout::{LayoutOptions, layout, layout_with, layout_with_page_callback};
 
@@ -142,6 +142,59 @@ fn page_callback_reports_finalized_pages_in_order() {
     assert!(fixed.pages.len() > 1);
     assert_eq!(seen.len(), fixed.pages.len());
     assert_eq!(seen, (0..fixed.pages.len()).collect::<Vec<_>>());
+}
+
+#[test]
+fn resolves_running_page_marks_in_headers_and_footers() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = doc();
+    let mut header = Paragraph::plain("", body_style());
+    header
+        .runs
+        .push(Inline::Field(Field::new(FieldKind::RightMark)));
+    flow.sections[0].headers.default = Some(HeaderFooter {
+        blocks: vec![Block::Paragraph(header)],
+    });
+    let mut footer = Paragraph::plain("", body_style());
+    footer
+        .runs
+        .push(Inline::Field(Field::new(FieldKind::LeftMark)));
+    flow.sections[0].footers.default = Some(HeaderFooter {
+        blocks: vec![Block::Paragraph(footer)],
+    });
+
+    let mut first = paragraph("First paragraph.");
+    first.runs.push(Inline::Mark(PageMark {
+        left: Some("FirstLeft".to_owned()),
+        right: Some("FirstRight".to_owned()),
+    }));
+    flow.push(Block::Paragraph(first));
+    let mut second = paragraph("Second paragraph.");
+    second.runs.push(Inline::Mark(PageMark {
+        left: Some("LastLeft".to_owned()),
+        right: Some("LastRight".to_owned()),
+    }));
+    flow.push(Block::Paragraph(second));
+    flow.push(Block::PageBreak);
+    let mut third = paragraph("Third paragraph.");
+    third.runs.push(Inline::Mark(PageMark {
+        left: Some("SecondLeft".to_owned()),
+        right: Some("SecondRight".to_owned()),
+    }));
+    flow.push(Block::Paragraph(third));
+
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    assert_eq!(fixed.pages.len(), 2);
+    let page_one = fixed.pages[0].text.plain_text();
+    assert!(page_one.contains("FirstRight"), "{page_one}");
+    assert!(page_one.contains("LastLeft"), "{page_one}");
+    assert!(!page_one.contains("LastRight"), "{page_one}");
+    assert!(!page_one.contains("FirstLeft"), "{page_one}");
+    let page_two = fixed.pages[1].text.plain_text();
+    assert!(page_two.contains("SecondRight"), "{page_two}");
+    assert!(page_two.contains("SecondLeft"), "{page_two}");
 }
 
 #[test]

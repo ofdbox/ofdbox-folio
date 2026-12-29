@@ -23,6 +23,12 @@ macros or packages.
   its line;
 - common `titlesec` package options for heading alignment, family, weight and
   italic shape;
+- `fancyhdr` header/footer styles (`\fancyhead`/`\fancyfoot`, `\lhead`/`\chead`/
+  `\rhead`/`\lfoot`/`\cfoot`/`\rfoot`, `\fancyhf`), `\thepage`,
+  `\headrulewidth`/`\footrulewidth`, `\pagestyle{fancy|fancyplain}`, named
+  `\fancypagestyle` definitions and `\fancyplain`; running marks from
+  `\markboth`/`\markright`/`\markleft` feed `\leftmark`/`\rightmark` through
+  multi-pass layout;
 - beamer `\begin{frame}`/`\frame`, `\frametitle`, `\titlepage` and
   `\tableofcontents`, with each frame starting a slide;
 - section, figure, table and equation numbering, document-local
@@ -114,8 +120,13 @@ references are outside the current scope;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
 centering are approximated. Article/report classes get a centered page-number
-footer; preamble `\pagestyle{plain|empty}` selects or suppresses it. Book
-heading pages and per-page styles are not modeled. Local `multicols`/`multicols*` regions
+footer; preamble `\pagestyle{plain|empty}` selects or suppresses it. `fancyhdr`
+styles are modeled as one shared set of left/center/right header and footer
+slots, `\thepage`, rule widths and running marks; even/odd position qualifiers,
+first/even page style sets, per-page `\thispagestyle`, independent named fancy
+styles, mark carry-over onto pages with no new marks and field-specific
+character styling are approximated or not modeled. Book heading pages remain
+unmodeled. Local `multicols`/`multicols*` regions
 flow whole blocks and never split a block across columns; a block taller than
 a column, unsupported column content (notes, nested columns, page breaks, TOC
 or floats), or a region inside page-level columns, table cells or other frames
