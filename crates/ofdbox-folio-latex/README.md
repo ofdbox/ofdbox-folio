@@ -32,8 +32,11 @@ macros or packages.
   (such as `\begin{section}{Title}`) are treated as numbered headings;
 - standard color commands: `\textcolor`, `\color` declarations and preamble
   `\definecolor` definitions with `RGB`/`rgb`/`HTML`/`gray`/`cmyk` models,
-  common base color names and two- or three-part `!` mixes; color follows brace
-  groups and paragraphs;
+  common base color names plus a few common SVG/dvips names and two- or
+  three-part `!` mixes; color follows brace groups and paragraphs;
+- table `\rowcolor`/leading `\cellcolor` backgrounds and block-level
+  `tcolorbox`/`mdframed`/`framed` environments with common background, title
+  and border options;
 - `fancyhdr` header/footer styles (`\fancyhead`/`\fancyfoot`, `\lhead`/`\chead`/
   `\rhead`/`\lfoot`/`\cfoot`/`\rfoot`, `\fancyhf`), `\thepage`,
   `\headrulewidth`/`\footrulewidth`, `\pagestyle{fancy|fancyplain}`, named
@@ -169,10 +172,15 @@ brace group or paragraph, but declarations do not carry across paragraphs.
 family/series/shape codes approximately, but neither recomputes the paragraph
 baselineskip; small caps are approximated by uppercasing lowercase letters at
 80% of the current size rather than using a font's real small-caps feature. Color support covers
-`\textcolor`, `\color`, preamble `\definecolor`, common base color names,
-two- or three-part `!` mixes and `RGB`/`rgb`/`HTML`/`gray`/`cmyk` models;
-`\colorlet`, package color-name sets, other models and colors on fields are not
-modeled. Math fonts remain the bundled KaTeX set. For `article`, `report`, and `book`,
+`\textcolor`, `\color`, preamble `\definecolor`, common base color names plus a
+few common SVG/dvips names, two- or three-part `!` mixes and
+`RGB`/`rgb`/`HTML`/`gray`/`cmyk` models; `\colorlet`, arbitrary package
+color-name sets, other models and colors on fields are not modeled. Table
+`\rowcolor` and leading `\cellcolor` commands apply cell shading; `tcolorbox`,
+`mdframed` and `framed` environments become square bordered blocks with common
+background, title and border options, while inline `\colorbox`/`\fcolorbox`/
+`\fbox`, page background colors, rounded corners, gradients, shadows and
+advanced box options are not modeled. Math fonts remain the bundled KaTeX set. For `article`, `report`, and `book`,
 paragraph indentation follows the standard-class defaults (15pt/17pt/1.5em for
 10/11/12pt, or 1em in two-column mode); a preamble `\setlength` can override
 `\parindent` and `\parskip`, using only the base dimension of a value with

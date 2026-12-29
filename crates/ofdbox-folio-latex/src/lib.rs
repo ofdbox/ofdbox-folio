@@ -18,8 +18,9 @@
 //!   `\parindent`/`\parskip` overrides and `\noindent`, text font
 //!   packages/fontspec families, class-scaled heading sizes, per-heading
 //!   `sectsty` and `titleformat` style codes, NFSS font-size/family switches and
-//!   an approximate small-caps mode, standard color commands and inline
-//!   font-size/style declarations and beamer frames as pages;
+//!   an approximate small-caps mode, standard color commands, table row/cell
+//!   backgrounds and block box environments, and inline font-size/style
+//!   declarations and beamer frames as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
 //!   `\eqref` resolution;
 //! - recursive `\input`/`\include` files with cycle, depth and size limits;
@@ -204,6 +205,18 @@ impl FancySlots {
             FancySlot::Right => self.right = Some(content),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct BoxStyle {
+    background: Option<Rgba>,
+    frame: Option<Rgba>,
+    title_background: Option<Rgba>,
+    title_color: Option<Rgba>,
+    border_width: Twips,
+    padding: Margins,
+    title: Option<String>,
+    font_title: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1500,6 +1513,9 @@ impl Parser {
                     .extend(self.parse_inlines(&text, &self.options.body.clone()));
                 self.push_block(Block::Paragraph(paragraph));
             }
+            "tcolorbox" | "mdframed" | "framed" => {
+                self.emit_box_environment(environment, content);
+            }
             "center" | "flushleft" | "flushright" => {
                 let align = match environment {
                     "center" => Align::Center,
@@ -1939,7 +1955,8 @@ impl Parser {
         let mut active_multirow = vec![0usize; columns];
         let total_rows = table_data.rows.len();
         for (row_index, raw_row) in table_data.rows.iter().enumerate() {
-            let raw_cells = split_table_cells(raw_row)
+            let (row_shading, row_content) = self.take_leading_color_command(raw_row, "rowcolor");
+            let raw_cells = split_table_cells(&row_content)
                 .into_iter()
                 .map(|cell| parse_raw_table_cell(&cell))
                 .collect::<Vec<_>>();
@@ -1949,15 +1966,19 @@ impl Parser {
                 if column >= columns {
                     break;
                 }
+                let (cell_shading, cell_text) =
+                    self.take_leading_color_command(&raw.text, "cellcolor");
                 if raw.multirow > 0 {
                     let spec = &column_specs[column];
-                    cells.push(self.make_table_cell(
-                        &raw.text,
+                    let mut cell = self.make_table_cell(
+                        &cell_text,
                         raw.align.unwrap_or(spec.align),
                         VerticalAlign::Center,
                         1,
                         VMerge::Restart,
-                    ));
+                    );
+                    cell.shading = cell_shading;
+                    cells.push(cell);
                     active_multirow[column] = active_multirow[column].max(raw.multirow - 1);
                     column += 1;
                 } else if active_multirow[column] > 0 {
@@ -1966,6 +1987,7 @@ impl Parser {
                         .with_span(span as u32)
                         .with_v_merge(VMerge::Continue);
                     cell.vertical_align = column_specs[column].vertical;
+                    cell.shading = cell_shading;
                     cells.push(cell);
                     for active in &mut active_multirow[column..column + span] {
                         *active = active.saturating_sub(1);
@@ -1974,13 +1996,15 @@ impl Parser {
                 } else {
                     let span = raw.span.min(columns - column).max(1);
                     let spec = &column_specs[column];
-                    cells.push(self.make_table_cell(
-                        &raw.text,
+                    let mut cell = self.make_table_cell(
+                        &cell_text,
                         raw.align.unwrap_or(spec.align),
                         spec.vertical,
                         span,
                         VMerge::None,
-                    ));
+                    );
+                    cell.shading = cell_shading;
+                    cells.push(cell);
                     column += span;
                 }
             }
@@ -2001,6 +2025,13 @@ impl Parser {
                     ));
                 }
                 column += 1;
+            }
+            if row_shading.is_some() {
+                for cell in &mut cells {
+                    if cell.shading.is_none() {
+                        cell.shading = row_shading.clone();
+                    }
+                }
             }
             let mut row = Row::new(cells);
             row.is_header = row_index < table_data.header_rows as usize;
@@ -2102,6 +2133,181 @@ impl Parser {
         let _ = take_optional(&chars, &mut position);
         let body: String = chars[position..].iter().collect();
         (columns, self.options.page_setup.column_gap, !starred, body)
+    }
+
+    fn emit_box_environment(&mut self, environment: &str, content: &str) {
+        let (options, body) = if environment == "framed" {
+            (None, content.to_owned())
+        } else {
+            let chars: Vec<char> = content.chars().collect();
+            let mut position = 0usize;
+            let options = take_optional(&chars, &mut position);
+            (options, chars[position..].iter().collect::<String>())
+        };
+        let mut style = BoxStyle {
+            background: None,
+            frame: Some(opaque_color(0, 0, 0)),
+            title_background: None,
+            title_color: Some(opaque_color(255, 255, 255)),
+            border_width: Twips::from_pt(0.4),
+            padding: Margins::uniform(Twips::from_pt(6.0)),
+            title: None,
+            font_title: None,
+        };
+        if environment == "tcolorbox" {
+            style.border_width = Twips::from_mm(0.5);
+            style.background = Some(opaque_color(255, 255, 255));
+            style.padding = Margins {
+                top: Twips::from_mm(2.0),
+                right: Twips::from_mm(4.0),
+                bottom: Twips::from_mm(2.0),
+                left: Twips::from_mm(4.0),
+            };
+        }
+        if let Some(options) = options {
+            let expanded = expand_macros(&options, &self.macros).0;
+            for (key, value) in parse_box_options(&expanded) {
+                self.apply_box_option(&key, value.as_deref(), &mut style);
+            }
+        }
+
+        self.begin_capture();
+        self.parse_fragment(&body);
+        let body_blocks = self.end_capture();
+
+        let mut table = Table::new(vec![Column {
+            width: ColumnWidth::Weight(1),
+        }]);
+        table.width = TableWidth::Percent(100.0);
+        table.autofit = false;
+        table.alignment = Align::Left;
+        table.cell_padding = Margins::uniform(Twips::ZERO);
+        if let Some(frame) = style.frame.clone()
+            && style.border_width.0 > 0
+        {
+            table.borders.outer = Some(Border {
+                width: style.border_width,
+                color: frame,
+                ..Border::default()
+            });
+            table.borders.horizontal = Some(Border {
+                width: Twips::ZERO,
+                ..Border::default()
+            });
+        }
+
+        if let Some(title) = style.title.clone().filter(|title| !title.trim().is_empty()) {
+            let mut title_style = self.options.body.clone();
+            title_style.bold = true;
+            if let Some(color) = style.title_color.clone() {
+                title_style.color = color;
+            }
+            let mut title_small_caps = false;
+            let mut title_alignment = None;
+            if let Some(code) = style.font_title.as_ref() {
+                let expanded = expand_macros(code, &self.macros).0;
+                self.apply_heading_style_code(
+                    &expanded,
+                    &mut title_style,
+                    &mut title_small_caps,
+                    &mut title_alignment,
+                );
+            }
+            let mut paragraph = Paragraph::new(ParaStyle {
+                align: title_alignment.unwrap_or(Align::Left),
+                line_spacing: LineSpacing::Single,
+                space_before: Twips::ZERO,
+                space_after: Twips::ZERO,
+                ..self.paragraph_style()
+            });
+            paragraph.runs = self.parse_inlines_styled(&title, &title_style, title_small_caps);
+            let mut cell = Cell::new(vec![Block::Paragraph(paragraph)]);
+            cell.shading = style
+                .title_background
+                .clone()
+                .or_else(|| style.frame.clone());
+            cell.padding = Some(style.padding);
+            table.rows.push(Row::new(vec![cell]));
+        }
+
+        let mut body_cell = Cell::new(body_blocks);
+        body_cell.shading = style.background.clone();
+        body_cell.padding = Some(style.padding);
+        table.rows.push(Row::new(vec![body_cell]));
+        self.push_block(Block::Table(table));
+    }
+
+    fn apply_box_option(&mut self, key: &str, value: Option<&str>, style: &mut BoxStyle) {
+        let value = value.unwrap_or("").trim();
+        let context_style = self.options.body.clone();
+        match key {
+            "title" | "frametitle" => {
+                if !value.is_empty() {
+                    style.title = Some(value.to_owned());
+                }
+            }
+            "colback" | "backgroundcolor" => {
+                if let Some(color) = self.resolve_color(value, None) {
+                    style.background = Some(color);
+                } else if !value.is_empty() {
+                    self.warn(
+                        DiagnosticCode::Unsupported,
+                        format!("unsupported LaTeX color: {value}"),
+                    );
+                }
+            }
+            "colframe" | "linecolor" => {
+                if let Some(color) = self.resolve_color(value, None) {
+                    style.frame = Some(color);
+                } else if !value.is_empty() {
+                    self.warn(
+                        DiagnosticCode::Unsupported,
+                        format!("unsupported LaTeX color: {value}"),
+                    );
+                }
+            }
+            "colbacktitle" => {
+                if let Some(color) = self.resolve_color(value, None) {
+                    style.title_background = Some(color);
+                }
+            }
+            "coltitle" => {
+                if let Some(color) = self.resolve_color(value, None) {
+                    style.title_color = Some(color);
+                }
+            }
+            "fonttitle" => {
+                if !value.is_empty() {
+                    style.font_title = Some(value.to_owned());
+                }
+            }
+            "boxrule" | "linewidth" => {
+                if let Some(length) = self.parse_dimension_argument(value, &context_style) {
+                    style.border_width = length;
+                }
+            }
+            "left" | "innerleftmargin" => {
+                if let Some(length) = self.parse_dimension_argument(value, &context_style) {
+                    style.padding.left = length;
+                }
+            }
+            "right" | "innerrightmargin" => {
+                if let Some(length) = self.parse_dimension_argument(value, &context_style) {
+                    style.padding.right = length;
+                }
+            }
+            "top" | "innertopmargin" => {
+                if let Some(length) = self.parse_dimension_argument(value, &context_style) {
+                    style.padding.top = length;
+                }
+            }
+            "bottom" | "innerbottommargin" => {
+                if let Some(length) = self.parse_dimension_argument(value, &context_style) {
+                    style.padding.bottom = length;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn emit_display_math(&mut self, source: &str) {
@@ -2477,7 +2683,23 @@ impl Parser {
         }
     }
 
-    fn font_size_argument(&self, specification: &str, style: &TextStyle) -> Option<Twips> {
+    fn take_leading_color_command(&mut self, text: &str, command: &str) -> (Option<Rgba>, String) {
+        let Some((specification, model, rest)) = strip_color_command(text, command) else {
+            return (None, text.to_owned());
+        };
+        match self.resolve_color(&specification, model.as_deref()) {
+            Some(color) => (Some(color), rest),
+            None => {
+                self.warn(
+                    DiagnosticCode::Unsupported,
+                    format!("unsupported LaTeX color: {specification}"),
+                );
+                (None, rest)
+            }
+        }
+    }
+
+    fn parse_dimension_argument(&self, specification: &str, style: &TextStyle) -> Option<Twips> {
         let expanded = expand_macros(specification, &self.macros).0;
         let specification = expanded.trim();
         let context = self.image_context(style);
@@ -2569,7 +2791,7 @@ impl Parser {
                     let size = take_argument(&chars, &mut position);
                     let _baseline_skip = take_argument(&chars, &mut position);
                     if let Some(size) = size
-                        && let Some(size) = self.font_size_argument(&size, style)
+                        && let Some(size) = self.parse_dimension_argument(&size, style)
                     {
                         style.size = size;
                     }
@@ -2800,7 +3022,8 @@ impl Parser {
                             let size = take_argument(chars, &mut index);
                             let _baseline_skip = take_argument(chars, &mut index);
                             if let Some(size) = size
-                                && let Some(size) = self.font_size_argument(&size, &current_style)
+                                && let Some(size) =
+                                    self.parse_dimension_argument(&size, &current_style)
                             {
                                 current_style.size = size;
                             }
@@ -4026,6 +4249,62 @@ fn split_image_options(options: &str) -> Vec<&str> {
     parts
 }
 
+fn split_box_option_parts(options: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (index, character) in options.char_indices() {
+        match character {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' if brace_depth == 0 && bracket_depth == 0 => {
+                parts.push(&options[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&options[start..]);
+    parts
+}
+
+fn strip_outer_braces(value: &str) -> String {
+    let value = value.trim();
+    let chars: Vec<char> = value.chars().collect();
+    if chars.first() != Some(&'{') {
+        return value.to_owned();
+    }
+    let mut position = 0usize;
+    if let Some(inner) = take_group(&chars, &mut position)
+        && position == chars.len()
+    {
+        return inner;
+    }
+    value.to_owned()
+}
+
+fn parse_box_options(options: &str) -> Vec<(String, Option<String>)> {
+    split_box_option_parts(options)
+        .into_iter()
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            match part.split_once('=') {
+                Some((key, value)) => Some((
+                    key.trim().to_ascii_lowercase(),
+                    Some(strip_outer_braces(value)),
+                )),
+                None => Some((part.to_ascii_lowercase(), None)),
+            }
+        })
+        .collect()
+}
+
 fn parse_number_prefix(chars: &[char], position: &mut usize) -> Option<f64> {
     let start = *position;
     if matches!(chars.get(*position), Some('+' | '-')) {
@@ -4545,6 +4824,9 @@ fn find_next_list_environment(text: &str, from: usize) -> Option<(usize, String)
         "tabular*",
         "tabularx",
         "longtable",
+        "tcolorbox",
+        "mdframed",
+        "framed",
     ];
     let mut best: Option<(usize, String)> = None;
     for environment in ENVIRONMENTS {
@@ -5369,6 +5651,24 @@ fn strip_table_commands(text: &str) -> String {
     output
 }
 
+fn strip_color_command(text: &str, command: &str) -> Option<(String, Option<String>, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut position = 0usize;
+    skip_whitespace(&chars, &mut position);
+    if chars.get(position) != Some(&'\\') {
+        return None;
+    }
+    position += 1;
+    let name = parse_command_name(&chars, &mut position);
+    if name != command {
+        return None;
+    }
+    let model = take_optional(&chars, &mut position);
+    let specification = take_argument(&chars, &mut position)?;
+    let rest: String = chars[position..].iter().collect();
+    Some((specification, model, rest.trim_start().to_owned()))
+}
+
 fn parse_table_data(content: &str) -> TableData {
     let mut rows = Vec::new();
     let mut first_rules = Vec::new();
@@ -6023,6 +6323,12 @@ fn named_color(name: &str) -> Option<Rgba> {
         "purple" => opaque_color(191, 0, 64),
         "teal" => opaque_color(0, 128, 128),
         "violet" => opaque_color(128, 0, 128),
+        "gainsboro" => opaque_color(220, 220, 220),
+        "lightcoral" => opaque_color(240, 128, 128),
+        "turquoise" => opaque_color(64, 224, 208),
+        "darkslategray" | "darkslategrey" => opaque_color(47, 79, 79),
+        "navy" | "navyblue" => opaque_color(0, 0, 128),
+        "saddlebrown" => opaque_color(139, 69, 19),
         _ => return None,
     })
 }

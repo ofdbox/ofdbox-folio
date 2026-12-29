@@ -130,8 +130,9 @@ All notable changes to this workspace are recorded here. The format follows
   three-part `!` mixes. Color state follows brace groups and paragraphs, so
   colored text in headers, footers and body content no longer leaks the color
   name as text. Adds parser coverage for color declarations, custom colors,
-  models, mixes and fancy footer content. `\colorlet`, package color-name sets,
-  unsupported color models and colors on fields remain outside the model.
+  models, mixes and fancy footer content. `\colorlet`, arbitrary package
+  color-name sets, unsupported color models and colors on fields remain outside
+  the model.
 - **LaTeX heading and text style declarations**: apply `sectsty`
   per-heading `\sectionfont`-style codes and the style portion of
   `\titleformat`/`\titleformat*`, including color, family, size, weight, shape
@@ -142,6 +143,14 @@ All notable changes to this workspace are recorded here. The format follows
   unmodeled. Adds parser coverage for per-level heading styles, titleformat
   style code, font size/family switching, small caps scoping and chapter-class
   level mapping.
+- **LaTeX table backgrounds and block boxes**: apply leading `\rowcolor` and
+  `\cellcolor` commands as cell shading, recognize a few common SVG/dvips color
+  names alongside the base palette, and render `tcolorbox`, `mdframed` and
+  `framed` environments as square bordered blocks with common background,
+  title and border options. Inline `\colorbox`/`\fcolorbox`/`\fbox`, page
+  background colors, rounded corners, gradients, shadows and advanced
+  tcolorbox/mdframed options remain unmodeled. Adds parser coverage for table
+  row/cell backgrounds and block boxes, including boxes inside list items.
 - **LaTeX table sizing and captions**: plain `tabular`/`longtable` now use
   content-driven natural widths (`Table::autofit`) while `tabular*`/`tabularx`
   keep their declared widths. Autofit preserves fixed column widths and widens
