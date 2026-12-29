@@ -114,6 +114,17 @@ All notable changes to this workspace are recorded here. The format follows
   later options taking precedence. Explicit `\titleformat`/`\titlespacing`,
   small caps and titlesec size/spacing options remain unsupported. Adds parser
   coverage for centered sans bold headings and option ordering.
+- **LaTeX heading declarations and section environments**: support standard
+  inline font-size switches (`\tiny` through `\Huge`) and family/series/shape
+  declarations (`\rm`, `\sf`, `\tt`, `\bf`, `\md`, `\it`, `\sl`, `\up`, `\em`,
+  `\normalfont`) with brace-group/paragraph scoping. Sectioning commands used
+  through TeX's `\begin` resolution (for example `\begin{section}{Title}`) are
+  now recognized as numbered headings, matching TeX's behavior for that input.
+  Explicit `\fontsize`/`\selectfont`, small caps and declarations that span
+  multiple paragraphs of an environment remain unsupported, and inline size
+  switches do not recompute the paragraph baselineskip. Adds parser coverage
+  for the section environment, a `\Large` centered title, group-scoped `\bf`
+  and the class font-size tables.
 - **LaTeX table sizing and captions**: plain `tabular`/`longtable` now use
   content-driven natural widths (`Table::autofit`) while `tabular*`/`tabularx`
   keep their declared widths. Autofit preserves fixed column widths and widens
