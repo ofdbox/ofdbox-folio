@@ -1604,6 +1604,139 @@ Body.
 }
 
 #[test]
+fn applies_sectsty_heading_fonts_and_titleformat_styles() {
+    let document = read_latex(
+        r#"\documentclass[12pt]{article}
+\definecolor{headingred}{RGB}{10,20,30}
+\setsansfont{Test Sans}
+\sectionfont{\color{headingred}\usefont{OT1}{lmss}{b}{n}\Large}
+\titleformat*{\subsection}{\normalsize\itshape\mdseries\color{blue}}
+\titleformat{\subsubsection}{\normalsize\itshape\mdseries\color{green}}{\thesubsubsection}{1em}{}
+\begin{document}
+\section{Colored Heading}
+\subsection{Italic Heading}
+\subsubsection{Green Heading}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let all = paragraphs(&document);
+    let section = all
+        .iter()
+        .find(|paragraph| paragraph.heading_level == Some(1))
+        .expect("section heading");
+    assert_eq!(text(section), "1 Colored Heading");
+    let run = text_run(section, "1 Colored Heading");
+    assert_eq!(run.style.size, Twips::from_pt(17.28));
+    assert_eq!(run.style.color, rgb(10, 20, 30));
+    assert_eq!(run.style.family.name, "Test Sans");
+    assert!(run.style.bold);
+    assert!(!run.style.italic);
+
+    let subsection = all
+        .iter()
+        .find(|paragraph| paragraph.heading_level == Some(2))
+        .expect("subsection heading");
+    assert_eq!(text(subsection), "1.1 Italic Heading");
+    let run = text_run(subsection, "1.1 Italic Heading");
+    assert_eq!(run.style.size, Twips::from_pt(12.0));
+    assert_eq!(run.style.color, rgb(0, 0, 255));
+    assert!(!run.style.bold);
+    assert!(run.style.italic);
+
+    let subsubsection = all
+        .iter()
+        .find(|paragraph| paragraph.heading_level == Some(3))
+        .expect("subsubsection heading");
+    assert_eq!(text(subsubsection), "1.1.1 Green Heading");
+    let run = text_run(subsubsection, "1.1.1 Green Heading");
+    assert_eq!(run.style.color, rgb(0, 255, 0));
+    assert!(run.style.italic);
+}
+
+#[test]
+fn maps_sectsty_styles_to_chapter_class_heading_levels() {
+    let document = read_latex(
+        r#"\documentclass{report}
+\sectionfont{\color{red}}
+\begin{document}
+\chapter{Chapter}
+\section{Section}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let all = paragraphs(&document);
+    let chapter = all
+        .iter()
+        .find(|paragraph| paragraph.heading_level == Some(1))
+        .expect("chapter heading");
+    let chapter_run = text_run(chapter, "1 Chapter");
+    assert_eq!(chapter_run.style.color, Rgba::BLACK);
+    let section = all
+        .iter()
+        .find(|paragraph| paragraph.heading_level == Some(2))
+        .expect("section heading");
+    let section_run = text_run(section, "1.1 Section");
+    assert_eq!(section_run.style.color, rgb(255, 0, 0));
+}
+
+#[test]
+fn applies_fontsize_usefont_and_small_caps_approximation() {
+    let document = read_latex(
+        r#"\documentclass[12pt]{article}
+\setsansfont{Test Sans}
+\begin{document}
+{\fontsize{17}{20}\selectfont Large}
+
+{\usefont{OT1}{lmss}{b}{it}Sans}
+
+\textsc{Hello} {\scshape World}
+
+Normal after.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(document.report.diagnostics.is_empty());
+    let all = paragraphs(&document);
+    let large = all
+        .iter()
+        .find(|paragraph| text(paragraph) == "Large")
+        .expect("fontsize text");
+    assert_eq!(text_run(large, "Large").style.size, Twips::from_pt(17.0));
+
+    let sans = all
+        .iter()
+        .find(|paragraph| text(paragraph) == "Sans")
+        .expect("usefont text");
+    let run = text_run(sans, "Sans");
+    assert_eq!(run.style.family.name, "Test Sans");
+    assert!(run.style.bold);
+    assert!(run.style.italic);
+
+    let small_caps = all
+        .iter()
+        .find(|paragraph| text(paragraph) == "HELLO WORLD")
+        .expect("small caps text");
+    assert_eq!(text_run(small_caps, "H").style.size, Twips::from_pt(12.0));
+    assert_eq!(text_run(small_caps, "ELLO").style.size, Twips::from_pt(9.6));
+    assert_eq!(text_run(small_caps, "W").style.size, Twips::from_pt(12.0));
+    assert_eq!(text_run(small_caps, "ORLD").style.size, Twips::from_pt(9.6));
+
+    let after = all
+        .iter()
+        .find(|paragraph| text(paragraph) == "Normal after.")
+        .expect("text after small caps");
+    assert_eq!(
+        text_run(after, "Normal after.").style.size,
+        Twips::from_pt(12.0)
+    );
+}
+
+#[test]
 fn applies_titlesec_package_options_to_headings() {
     let document = read_latex(
         r#"\documentclass{article}
