@@ -116,8 +116,10 @@ An empty paragraph still occupies one line. When it has no runs, layout uses the
 - Table alignment: `Table::alignment` (`Left`/`Center`/`Right`) and `Table::indent` shift the table box inside the text block; column widths
   are unchanged. `Cell::padding`, when present, overrides the table's `cell_padding` for that cell.
 - Table width: `Table::width` is `Auto` (column-driven, the default), `Twips` (a fixed width) or `Percent` (percentage of the text block);
-  for fixed/percent widths the columns scale to the target width. When `Table::autofit` is set, single-span column widths are derived from
-  cell content (paragraph text and image width plus padding), then clamped to the target width; spanning cells and nested tables fall back.
+  for fixed/percent widths the columns scale to the target width. When `Table::autofit` is set, fixed columns keep their declared width,
+  weighted columns are sized from their widest single-span cell content (paragraph text and image width plus padding), and spanning cells
+  widen flexible columns in their span when their content needs more room; the result is clamped to the target width. Nested tables fall
+  back to the declared columns.
 - Merged cells: `Cell.span` (gridSpan) occupies the width of multiple columns; continuation cells of `Cell.v_merge` (vMerge) have empty
   content, are covered by the starting cell above, and skip the top border. The start cell's content height is measured and the spanned
   rows are stretched (up to one page) so the merged content fits; exact-height rows and merges taller than a page keep the previous

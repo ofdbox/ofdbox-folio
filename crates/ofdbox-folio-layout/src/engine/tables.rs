@@ -273,13 +273,24 @@ impl<'a> Engine<'a> {
     }
 
     /// Content-derived column widths for autofit tables.
+    ///
+    /// Fixed columns keep their declared width; weighted columns are sized from their
+    /// widest single-span cell content.
     fn autofit_widths(&mut self, table: &Table, target: f64) -> Option<Vec<f64>> {
         let mut desired = vec![0.0_f64; table.columns.len()];
+        for (index, column) in table.columns.iter().enumerate() {
+            if let ColumnWidth::Twips(width) = column.width {
+                desired[index] = width.to_mm().max(0.0);
+            }
+        }
         for row in &table.rows {
             let mut column = 0_usize;
             for cell in &row.cells {
                 let span = usize::try_from(cell.span.max(1)).unwrap_or(1);
-                if span == 1 && column < desired.len() {
+                if span == 1
+                    && column < desired.len()
+                    && !matches!(table.columns[column].width, ColumnWidth::Twips(_))
+                {
                     let padding = cell.padding.unwrap_or(table.cell_padding);
                     let mut width = 0.0_f64;
                     for block in &cell.blocks {
@@ -288,6 +299,39 @@ impl<'a> Engine<'a> {
                     let width =
                         width + padding.left.to_mm().max(0.0) + padding.right.to_mm().max(0.0);
                     desired[column] = desired[column].max(width);
+                }
+                column += span;
+            }
+        }
+        // A spanning cell can be wider than the single-span columns under it. Widen
+        // the flexible columns in its span so the entry fits, just as TeX distributes
+        // a multicolumn's natural width over its columns.
+        for row in &table.rows {
+            let mut column = 0_usize;
+            for cell in &row.cells {
+                let span = usize::try_from(cell.span.max(1)).unwrap_or(1);
+                if span > 1 && column + span <= desired.len() {
+                    let padding = cell.padding.unwrap_or(table.cell_padding);
+                    let mut width = 0.0_f64;
+                    for block in &cell.blocks {
+                        width = width.max(self.intrinsic_block_width(block));
+                    }
+                    let required =
+                        width + padding.left.to_mm().max(0.0) + padding.right.to_mm().max(0.0);
+                    let current: f64 = desired[column..column + span].iter().sum();
+                    if required > current {
+                        let flexible: Vec<usize> = (column..column + span)
+                            .filter(|index| {
+                                !matches!(table.columns[*index].width, ColumnWidth::Twips(_))
+                            })
+                            .collect();
+                        if !flexible.is_empty() {
+                            let extra = (required - current) / flexible.len() as f64;
+                            for index in flexible {
+                                desired[index] += extra;
+                            }
+                        }
+                    }
                 }
                 column += span;
             }
