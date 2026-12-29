@@ -1631,6 +1631,142 @@ c &= d
 }
 
 #[test]
+fn splits_display_math_out_of_paragraphs() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+Before \[x^2\] after.
+
+\[
+y^2
+\]
+tail
+
+$$z^2$$
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let blocks = &document.sections[0].blocks;
+    assert!(matches!(&blocks[0], Block::Paragraph(p) if text(p) == "Before"));
+    assert!(matches!(
+        &blocks[1],
+        Block::Paragraph(p) if p.runs.len() == 1
+            && matches!(&p.runs[0], Inline::Math(math) if math.display && math.source == "x^2")
+    ));
+    assert!(matches!(&blocks[2], Block::Paragraph(p) if text(p) == "after."));
+    assert!(matches!(
+        &blocks[3],
+        Block::Paragraph(p) if p.runs.len() == 1
+            && matches!(&p.runs[0], Inline::Math(math) if math.display && math.source == "y^2")
+    ));
+    assert!(matches!(&blocks[4], Block::Paragraph(p) if text(p) == "tail"));
+    assert!(matches!(
+        &blocks[5],
+        Block::Paragraph(p) if p.runs.len() == 1
+            && matches!(&p.runs[0], Inline::Math(math) if math.display && math.source == "z^2")
+    ));
+}
+
+#[test]
+fn maps_eqnarray_to_aligned_display_math() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{eqnarray*}
+a &=& b \\
+c &<& d
+\end{eqnarray*}
+\begin{eqnarray}
+e &=& f
+\end{eqnarray}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let math = paragraphs(&document)
+        .iter()
+        .flat_map(|paragraph| paragraph.runs.iter())
+        .filter_map(|inline| match inline {
+            Inline::Math(math) => Some(math),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(math.len(), 2);
+    assert!(math[0].display);
+    assert!(
+        math[0].source.contains("\\begin{align*}"),
+        "{:?}",
+        math[0].source
+    );
+    assert!(math[0].source.contains("a &= b"), "{:?}", math[0].source);
+    assert!(math[0].source.contains("c &< d"), "{:?}", math[0].source);
+    assert!(!math[0].source.contains("&&"), "{:?}", math[0].source);
+    assert!(math[1].source.contains("e &= f"), "{:?}", math[1].source);
+    assert!(math[1].source.contains("\\tag{1}"), "{:?}", math[1].source);
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("eqnarray"))
+    );
+}
+
+#[test]
+fn handles_display_math_inside_list_items() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\begin{enumerate}
+\item Before \[x^2\] after.
+\item \begin{eqnarray*}
+a &=& b \\
+c &=& d
+\end{eqnarray*} tail
+\end{enumerate}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let paragraphs = paragraphs(&document);
+    let math = paragraphs
+        .iter()
+        .flat_map(|paragraph| paragraph.runs.iter())
+        .filter_map(|inline| match inline {
+            Inline::Math(math) => Some(math),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(math.len(), 2);
+    assert_eq!(math[0].source, "x^2");
+    assert!(
+        math[1].source.contains("\\begin{align*}"),
+        "{:?}",
+        math[1].source
+    );
+    assert!(math[1].source.contains("a &= b"), "{:?}", math[1].source);
+    let all_text = paragraphs
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(!all_text.contains("&&"), "{all_text}");
+    for needle in ["Before", "after.", "tail"] {
+        assert!(all_text.contains(needle), "{all_text}");
+    }
+    assert!(
+        paragraphs
+            .iter()
+            .filter(|paragraph| paragraph
+                .runs
+                .iter()
+                .any(|inline| matches!(inline, Inline::Math(math) if math.display)))
+            .all(|paragraph| paragraph.runs.len() == 1)
+    );
+}
+
+#[test]
 fn math_run_can_be_constructed_directly() {
     let math = MathRun::new("x^2", ofdbox_folio_ir::TextStyle::default());
     assert!(!math.display);

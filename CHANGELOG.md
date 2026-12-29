@@ -126,6 +126,10 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Fixed
 
+- **LaTeX display math grouping**: `\[...\]` and `$$...$$` now become separate
+  centered display-math blocks instead of inline runs inside the surrounding
+  text, and `eqnarray`/`eqnarray*` rows map to `align`/`align*` instead of
+  leaking TeX alignment tabs into body text.
 - **LaTeX UTF-8 byte-order marks**: a leading U+FEFF in the main LaTeX source
   or an included file is now stripped before parsing, so BOM-prefixed files do
   not break environment detection or consume the first character of
