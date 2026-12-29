@@ -86,7 +86,7 @@ let fixed = layout_with(&flow, &mut fonts, options)?;
 
 ## Known Approximations
 
-- A vertically merged table cell takes its height from the row that contains the starting cell; rows are not stretched across that boundary.
+- Vertical alignment of a merged cell uses the combined measured height of its spanned rows only when the merge fits on the current page; a merge split by a page break keeps top alignment.
 - Default values written explicitly in a base style are overridden by direct formatting.
 - A justified line without spaces distributes the remainder between characters; stretched word spacing may go negative, and glyphs are never compressed.
 - A floating object using `PositionFrom::Paragraph` is treated as anchored to the text block, which is identical to `Margin`/`Column` in a single-column layout.

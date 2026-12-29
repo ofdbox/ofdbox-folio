@@ -121,9 +121,9 @@ An empty paragraph still occupies one line. When it has no runs, layout uses the
   widen flexible columns in their span when their content needs more room; the result is clamped to the target width. Nested tables fall
   back to the declared columns.
 - Merged cells: `Cell.span` (gridSpan) occupies the width of multiple columns; continuation cells of `Cell.v_merge` (vMerge) have empty
-  content, are covered by the starting cell above, and skip the top border. The start cell's content height is measured and the spanned
-  rows are stretched (up to one page) so the merged content fits; exact-height rows and merges taller than a page keep the previous
-  approximation.
+  content, are covered by the starting cell above, and skip the top border. When the start cell uses Center or Bottom vertical alignment
+  and its spanned rows fit on the current page, its content is offset against the combined measured height of those rows; otherwise it
+  stays top-aligned. Merges split by a page boundary keep top alignment.
 - Cells: content is laid out in a sub-box of "column width − left/right padding", with the page bottom as the lower boundary; row height
   is the larger of each cell's content height and `Row::height` when `Row::height_rule` is `AtLeast`, exactly `Row::height` for `Exact`,
   and content-driven for `Auto`. A fixed row height only takes effect once the whole row has been laid out. When `Row::cant_split` is set,

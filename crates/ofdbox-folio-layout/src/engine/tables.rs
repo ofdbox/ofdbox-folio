@@ -39,7 +39,12 @@ impl<'a> Engine<'a> {
             _ => (content_width, false),
         };
         let widths = self.table_widths(table, target_width, scale_fixed);
-        let min_heights = self.table_row_min_heights(table, &widths);
+        let (row_baselines, min_heights) = self.table_row_min_heights(table, &widths);
+        let row_heights: Vec<f64> = row_baselines
+            .iter()
+            .zip(&min_heights)
+            .map(|(baseline, extra)| baseline + extra)
+            .collect();
         let table_width: f64 = widths.iter().sum();
         let indent = table.indent.to_mm();
         let offset = match table.alignment {
@@ -76,6 +81,7 @@ impl<'a> Engine<'a> {
                 true,
                 table_left,
                 min_heights[index],
+                &row_heights,
             );
             let complete = fragment.continuation.iter().all(Option::is_none);
             if complete && fragment.bottom <= page_bottom + 1e-6 {
@@ -96,6 +102,7 @@ impl<'a> Engine<'a> {
                     page_bottom,
                     table_left,
                     &min_heights,
+                    &row_heights,
                 );
                 let retry = self.layout_row(
                     table,
@@ -108,6 +115,7 @@ impl<'a> Engine<'a> {
                     true,
                     table_left,
                     min_heights[index],
+                    &row_heights,
                 );
                 if retry.continuation.iter().any(Option::is_some) {
                     self.diagnostic(
@@ -132,6 +140,7 @@ impl<'a> Engine<'a> {
                     page_bottom,
                     table_left,
                     &min_heights,
+                    &row_heights,
                 );
                 let retry = self.layout_row(
                     table,
@@ -144,6 +153,7 @@ impl<'a> Engine<'a> {
                     true,
                     table_left,
                     min_heights[index],
+                    &row_heights,
                 );
                 if retry.bottom > page_bottom + 1e-6 {
                     self.diagnostic(
@@ -167,6 +177,7 @@ impl<'a> Engine<'a> {
                 page_bottom,
                 table_left,
                 &min_heights,
+                &row_heights,
             );
             if complete {
                 // Only padding / fixed row height overflows; the row itself is
@@ -198,6 +209,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Repeat the header rows when the table crosses a page.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn repeat_header_rows(
         &mut self,
         table: &Table,
@@ -206,6 +218,7 @@ impl<'a> Engine<'a> {
         limit: f64,
         table_left: f64,
         min_heights: &[f64],
+        row_heights: &[f64],
     ) {
         for header in 0..count {
             let fragment = self.layout_row(
@@ -219,6 +232,7 @@ impl<'a> Engine<'a> {
                 false,
                 table_left,
                 min_heights.get(header).copied().unwrap_or(1.0),
+                row_heights,
             );
             self.cursor = fragment.bottom;
         }
@@ -379,8 +393,9 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Minimum row heights derived from cell content and vertical merges.
-    fn table_row_min_heights(&mut self, table: &Table, widths: &[f64]) -> Vec<f64> {
+    /// Per-row content baselines and the extra height added to rows covered by a
+    /// vertical merge.
+    fn table_row_min_heights(&mut self, table: &Table, widths: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let mut heights = vec![0.0_f64; table.rows.len()];
         let mut baseline = vec![0.0_f64; table.rows.len()];
         for (row_index, row) in table.rows.iter().enumerate() {
@@ -444,7 +459,7 @@ impl<'a> Engine<'a> {
                 column += span;
             }
         }
-        heights
+        (baseline, heights)
     }
 
     /// Content height of one cell at the given cell width.
@@ -483,6 +498,7 @@ impl<'a> Engine<'a> {
         allow_floating: bool,
         table_left: f64,
         min_height: f64,
+        row_heights: &[f64],
     ) -> RowFragment {
         let row: &Row = &table.rows[index];
         let saved_frame = self.frame;
@@ -523,15 +539,45 @@ impl<'a> Engine<'a> {
                 column += span;
                 continue;
             }
+            // Vertically merged cells are anchored in their first row. Center or
+            // bottom-align them against the combined height of the rows they span
+            // so they sit where the merge indicates instead of at the row top.
+            let mut content_offset = 0.0_f64;
+            let mut align = cell.vertical_align;
+            if cell.v_merge == ofdbox_folio_ir::VMerge::Restart
+                && cell.vertical_align != VerticalAlign::Top
+                && resume.is_none()
+            {
+                let end = vertical_merge_end(table, index, column);
+                if end > index + 1 {
+                    let target: f64 = row_heights
+                        .get(index..end)
+                        .map(|heights| heights.iter().sum())
+                        .unwrap_or(0.0);
+                    if target > 0.0 && top + target <= limit + 1e-6 {
+                        let content_height = self.measure_cell_height(cell, width, table);
+                        let offset = match cell.vertical_align {
+                            VerticalAlign::Center => (target - content_height) / 2.0,
+                            VerticalAlign::Bottom => target - content_height,
+                            _ => 0.0,
+                        };
+                        if offset > 0.01 {
+                            content_offset = offset;
+                            align = VerticalAlign::Top;
+                        }
+                    }
+                }
+            }
+            let content_top = top + padding_top + content_offset;
             let outcome = self.layout_cell(
                 cell,
                 Frame {
                     left: inner_left,
                     width: inner_width,
-                    top: top + padding_top,
+                    top: content_top,
                     bottom: limit,
                 },
-                top + padding_top,
+                content_top,
                 resume_at,
                 force,
                 allow_floating,
@@ -540,17 +586,17 @@ impl<'a> Engine<'a> {
                 scene: scene_start..self.page.scene.children.len(),
                 items: items_start..self.page.items.len(),
                 lines: lines_start..self.page.lines.len(),
-                content_top: top + padding_top,
+                content_top,
                 content_bottom: outcome.bottom,
                 padding_top,
                 padding_bottom,
-                align: cell.vertical_align,
+                align,
                 left: x,
                 width,
                 shading: cell.shading.clone(),
             });
             placed_any |= outcome.placed_any;
-            max_bottom = max_bottom.max(outcome.bottom + padding_bottom);
+            max_bottom = max_bottom.max(outcome.bottom + padding_bottom - content_offset);
             continuation[cell_index] = outcome.continuation;
             x += width;
             column += span;
@@ -2451,6 +2497,18 @@ fn cell_at_column(row: &Row, column: usize) -> Option<&ofdbox_folio_ir::Cell> {
         current += usize::try_from(cell.span.max(1)).unwrap_or(1);
     }
     None
+}
+
+/// Last row (exclusive) covered by a vertical merge starting at `row_index`.
+fn vertical_merge_end(table: &Table, row_index: usize, column: usize) -> usize {
+    let mut end = row_index + 1;
+    while end < table.rows.len() {
+        match cell_at_column(&table.rows[end], column) {
+            Some(cell) if cell.v_merge == ofdbox_folio_ir::VMerge::Continue => end += 1,
+            _ => break,
+        }
+    }
+    end
 }
 
 fn shift_element_y(element: &mut Element, dy: f64) {

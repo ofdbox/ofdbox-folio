@@ -9,7 +9,7 @@ use ofdbox_folio_ir::{
     Align, Block, Border, Cell, Column, ColumnWidth, Element, Field, FieldKind, FlowDocument,
     FontError, FontProvider, FontRequest, HeaderFooter, Inline, LineSpacing, Margins, Metadata,
     PageSetup, Paint, ParaStyle, Paragraph, Rgba, Row, RowHeightRule, Table, TableBorders,
-    TableWidth, TextRun, TextStyle, Twips, VMerge,
+    TableWidth, TextRun, TextStyle, Twips, VMerge, VerticalAlign,
 };
 use ofdbox_folio_layout::{LayoutOptions, layout, layout_with};
 
@@ -885,5 +885,42 @@ fn vertical_merge_stretches_spanned_rows() {
     assert!(
         y_b - y_a > 20.0,
         "the vertical merge should stretch row 0: A={y_a} B={y_b}"
+    );
+}
+
+#[test]
+fn vertical_merge_centers_a_started_cell_across_rows() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = FlowDocument::new(Metadata::default());
+    let mut merged =
+        Cell::new(vec![Block::Paragraph(paragraph("M"))]).with_v_merge(VMerge::Restart);
+    merged.vertical_align = VerticalAlign::Center;
+    let row0 = Row::new(vec![merged, cell("A"), cell("")]);
+    let row1 = Row::new(vec![
+        Cell::new(Vec::new()).with_v_merge(VMerge::Continue),
+        cell("B"),
+        cell(""),
+    ]);
+    flow.push(Block::Table(table(vec![row0, row1], 0)));
+
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    let lines = texts(&fixed.pages[0]);
+    let y_of = |needle: &str| {
+        lines
+            .iter()
+            .find(|(text, _, _)| text.contains(needle))
+            .map(|(_, _, y)| *y)
+            .unwrap_or_else(|| panic!("did not find {needle}: {lines:?}"))
+    };
+    let y_m = y_of("M");
+    let y_a = y_of("A");
+    let y_b = y_of("B");
+    let between = y_m - y_a;
+    let total = y_b - y_a;
+    assert!(
+        between > total * 0.3 && between < total * 0.7,
+        "merged cell should be vertically centered: M={y_m}, A={y_a}, B={y_b}"
     );
 }

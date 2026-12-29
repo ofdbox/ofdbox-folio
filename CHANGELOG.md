@@ -87,8 +87,12 @@ All notable changes to this workspace are recorded here. The format follows
   content-driven natural widths (`Table::autofit`) while `tabular*`/`tabularx`
   keep their declared widths. Autofit preserves fixed column widths and widens
   flexible columns to fit spanning cells. Captions use upright, class-scaled
-  text instead of fixed 9pt italic. Vertical centering of `\multirow` cells
-  remains approximated.
+  text instead of fixed 9pt italic.
+- **LaTeX multirow alignment**: `\multirow` start cells now vertically center
+  across the rows they span when the merged region fits on one page. Layout uses
+  the combined measured height of the spanned rows and supports Center/Bottom
+  alignment for vertical merges; merges split by a page break keep top
+  alignment. Adds parser and layout regression coverage.
 - **LaTeX page-number footers**: article and report documents now get the
   standard centered page-number footer. A preamble `\pagestyle{plain}` enables
   it and `\pagestyle{empty}` suppresses it; other page styles are reported as
