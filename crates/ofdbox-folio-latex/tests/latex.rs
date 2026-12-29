@@ -1,7 +1,7 @@
 //! End-to-end tests for the restricted LaTeX reader.
 
 use ofdbox_folio_ir::{
-    Align, Block, ColumnWidth, FieldKind, Inline, LineSpacing, MathRun, Paragraph, Table,
+    Align, Block, ColumnWidth, FieldKind, Inline, LineSpacing, Margins, MathRun, Paragraph, Table,
     TableWidth, Twips, VMerge, VerticalAlign,
 };
 use ofdbox_folio_latex::{LatexOptions, read_latex, read_latex_path};
@@ -1297,6 +1297,103 @@ fn uses_class_baseline_spacing_and_article_title_typography() {
             heading.style.line_spacing,
             LineSpacing::MultipleEm(1.0),
             "{options} heading line spacing"
+        );
+    }
+}
+
+#[test]
+fn applies_fullpage_margins_in_package_order() {
+    let fullpage = read_latex(
+        r#"\documentclass{article}
+\usepackage{fullpage}
+\begin{document}x\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(
+        fullpage.sections[0].setup.margins,
+        Margins::uniform(Twips::from_pt(72.0))
+    );
+
+    let centimetres = read_latex(
+        r#"\documentclass{article}
+\usepackage[cm,empty]{fullpage}
+\begin{document}x\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(
+        centimetres.sections[0].setup.margins,
+        Margins::uniform(Twips::from_mm(15.0))
+    );
+    assert!(centimetres.sections[0].footers.default.is_none());
+
+    let geometry_after = read_latex(
+        r#"\documentclass{article}
+\usepackage{fullpage}
+\usepackage[margin=2cm]{geometry}
+\begin{document}x\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(
+        geometry_after.sections[0].setup.margins,
+        Margins::uniform(Twips::from_mm(20.0))
+    );
+
+    let fullpage_after = read_latex(
+        r#"\documentclass{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage{fullpage}
+\begin{document}x\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(
+        fullpage_after.sections[0].setup.margins,
+        Margins::uniform(Twips::from_pt(72.0))
+    );
+}
+
+#[test]
+fn ignores_page_marks_and_bibliography_print_commands() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\newcommand{\entry}[1]{\markboth{#1}{#1}\textbf{#1} entry}
+\begin{document}
+\entry{Term}
+
+Before \markright{Right} after.
+
+\printbibliography[keyword={Cognition}, heading=none]
+\bibliography{refs}
+\addbibresource{refs.bib}
+\nocite{*}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(all_text.matches("Term").count(), 1, "{all_text}");
+    assert!(all_text.contains("Term entry"), "{all_text}");
+    for leaked in ["Right", "Cognition", "keyword", "refs", "refs.bib"] {
+        assert!(!all_text.contains(leaked), "{all_text}");
+    }
+    for command in [
+        "markboth",
+        "markright",
+        "printbibliography",
+        "bibliography",
+        "addbibresource",
+        "nocite",
+    ] {
+        assert!(
+            document
+                .report
+                .diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.message.contains(command)),
+            "{command}"
         );
     }
 }

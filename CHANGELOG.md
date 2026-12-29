@@ -99,6 +99,9 @@ All notable changes to this workspace are recorded here. The format follows
   the combined measured height of the spanned rows and supports Center/Bottom
   alignment for vertical merges; merges split by a page break keep top
   alignment. Adds parser and layout regression coverage.
+- **LaTeX fullpage margins**: the `fullpage` package now applies its uniform
+  margins (1in by default, 1.5cm with the `cm` option) and supported page-style
+  options, respecting source order relative to `geometry`.
 - **LaTeX page-number footers**: article and report documents now get the
   standard centered page-number footer. A preamble `\pagestyle{plain}` enables
   it and `\pagestyle{empty}` suppresses it; other page styles are reported as
@@ -126,6 +129,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Fixed
 
+- **LaTeX metadata leakage**: `\markboth`/`\markright` page marks and
+  bibliography-print commands (`\printbibliography`, `\bibliography`,
+  `\bibliographystyle`, `\addbibresource`, `\nocite`) are now metadata no-ops
+  instead of dumping their arguments into body text. Citations and
+  bibliography entries remain unsupported.
 - **LaTeX display math grouping**: `\[...\]` and `$$...$$` now become separate
   centered display-math blocks instead of inline runs inside the surrounding
   text, and `eqnarray`/`eqnarray*` rows map to `align`/`align*` instead of
