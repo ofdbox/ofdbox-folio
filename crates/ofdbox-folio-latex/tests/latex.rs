@@ -1309,6 +1309,142 @@ fn uses_class_baseline_spacing_and_article_title_typography() {
 }
 
 #[test]
+fn applies_class_paragraph_indent_and_noindent() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+Opening.
+
+\section{Intro}
+After heading.
+
+Second paragraph.
+
+\noindent No indent.
+
+\noindent
+Own line.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let paragraphs = paragraphs(&document);
+    let find = |needle: &str| {
+        paragraphs
+            .iter()
+            .find(|paragraph| text(paragraph) == needle)
+            .unwrap_or_else(|| panic!("missing paragraph {needle}"))
+    };
+    assert_eq!(find("Opening.").style.first_line_indent, Twips::ZERO);
+    assert_eq!(find("Opening.").style.space_after, Twips::ZERO);
+    assert_eq!(find("After heading.").style.first_line_indent, Twips::ZERO);
+    assert_eq!(
+        find("Second paragraph.").style.first_line_indent,
+        Twips::from_pt(15.0)
+    );
+    assert_eq!(find("Second paragraph.").style.space_after, Twips::ZERO);
+    assert_eq!(find("No indent.").style.first_line_indent, Twips::ZERO);
+    assert_eq!(find("Own line.").style.first_line_indent, Twips::ZERO);
+}
+
+#[test]
+fn uses_class_paragraph_indent_defaults_for_size_and_columns() {
+    for (class_options, indent_pt) in [
+        ("10pt", 15.0),
+        ("11pt", 17.0),
+        ("12pt", 18.0),
+        ("10pt,twocolumn", 10.0),
+        ("11pt,twocolumn", 11.0),
+        ("12pt,twocolumn", 12.0),
+    ] {
+        let source = format!(
+            "\\documentclass[{class_options}]{{article}}\n\
+             \\begin{{document}}\n\
+             First.\n\n\
+             Second.\n\
+             \\end{{document}}\n"
+        );
+        let document = read_latex(&source, &LatexOptions::default());
+        let paragraphs = paragraphs(&document);
+        assert_eq!(paragraphs.len(), 2, "{class_options}");
+        assert_eq!(
+            paragraphs[1].style.first_line_indent,
+            Twips::from_pt(indent_pt),
+            "{class_options}"
+        );
+    }
+}
+
+#[test]
+fn keeps_paragraph_defaults_for_nonstandard_class_aliases() {
+    let document = read_latex(
+        r#"\documentclass{amsart}
+\begin{document}
+First.
+
+Second.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let paragraphs = paragraphs(&document);
+    assert_eq!(paragraphs.len(), 2);
+    assert_eq!(paragraphs[0].style.first_line_indent, Twips::ZERO);
+    assert_eq!(paragraphs[1].style.first_line_indent, Twips::ZERO);
+    assert_eq!(paragraphs[1].style.space_after, Twips::from_pt(6.0));
+}
+
+#[test]
+fn parses_preamble_paragraph_length_overrides() {
+    let document = read_latex(
+        r#"\documentclass[11pt]{article}
+\setlength{\parindent}{6pt}
+\setlength\parskip{4pt plus 2pt minus 1pt}
+\begin{document}
+First.
+
+Second.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let paragraphs = paragraphs(&document);
+    assert_eq!(paragraphs.len(), 2);
+    assert_eq!(paragraphs[0].style.first_line_indent, Twips::ZERO);
+    assert_eq!(paragraphs[1].style.first_line_indent, Twips::from_pt(6.0));
+    assert_eq!(paragraphs[0].style.space_after, Twips::from_pt(4.0));
+    assert_eq!(paragraphs[1].style.space_after, Twips::from_pt(4.0));
+}
+
+#[test]
+fn keeps_noindent_content_before_an_environment() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\noindent\begin{tabular}{lc}
+Alpha & Beta \\
+\end{tabular}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    assert!(
+        document.sections[0]
+            .blocks
+            .iter()
+            .any(|block| matches!(block, Block::Table(_)))
+    );
+    let texts = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert!(
+        texts.iter().all(|value| !value.contains("noindent")),
+        "{texts:?}"
+    );
+}
+
+#[test]
 fn applies_fullpage_margins_in_package_order() {
     let fullpage = read_latex(
         r#"\documentclass{article}
@@ -1487,6 +1623,7 @@ fn applies_font_packages_fontspec_and_heading_sizes() {
     for (package, expected) in [
         ("times", "Times New Roman"),
         ("mathpazo", "Palatino Linotype"),
+        ("palatino", "Palatino Linotype"),
         ("lmodern", "Latin Modern Roman"),
         ("fourier", "Utopia"),
         ("libertine", "Linux Libertine"),

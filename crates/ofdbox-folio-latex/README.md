@@ -12,10 +12,15 @@ macros or packages.
   one/two-column options; `geometry` package margins, text width/height,
   `columnsep` gap and paper options, plus `fullpage` package margins and
   page-style options applied in source order;
-- common text font packages (`times`/`mathptmx`, `mathpazo`, `lmodern`,
-  `fourier`, `libertine`, `ebgaramond`, `charter`, `bookman` and others) plus
+- common text font packages (`times`/`mathptmx`, `mathpazo`/`newpxtext`/`palatino`,
+  `lmodern`, `fourier`, `libertine`, `ebgaramond`, `charter`, `bookman` and
+  others) plus
   fontspec `\setmainfont`/`\setsansfont`/`\setmonofont` and CJK variants;
   heading and title sizes and body baselineskip follow the standard class size tables;
+- class paragraph indentation and paragraph skip for standard
+  `article`/`report`/`book` classes, preamble `\setlength` overrides for
+  `\parindent`/`\parskip`, and `\noindent` handling that preserves the rest of
+  its line;
 - beamer `\begin{frame}`/`\frame`, `\frametitle`, `\titlepage` and
   `\tableofcontents`, with each frame starting a slide;
 - section, figure, table and equation numbering, document-local
@@ -135,7 +140,14 @@ files as diagnostics and are skipped; filenames are not macro-expanded,
 `\includeonly` is not evaluated and `\include` does not force page breaks.
 Text families come from selected font packages or fontspec family commands;
 per-command size declarations beyond standard headings are not modeled, and
-math fonts remain the bundled KaTeX set. `\today` uses the native clock in UTC
+math fonts remain the bundled KaTeX set. For `article`, `report`, and `book`,
+paragraph indentation follows the standard-class defaults (15pt/17pt/1.5em for
+10/11/12pt, or 1em in two-column mode); a preamble `\setlength` can override
+`\parindent` and `\parskip`, using only the base dimension of a value with
+`plus`/`minus` components. Indentation is suppressed after headings and most
+block boundaries, and `\noindent` is recognized at the start of a line;
+environment-specific indentation rules are approximated. `\today` uses the
+native clock in UTC
 with English month names on native targets and is unavailable on wasm32. Macros in verbatim blocks are not
 expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
 glyphs are skipped.
