@@ -22,10 +22,12 @@ macros or packages.
   `\parindent`/`\parskip`, and `\noindent` handling that preserves the rest of
   its line;
 - common `titlesec` package options for heading alignment, family, weight and
-  italic shape;
+  italic shape, plus `sectsty` per-heading styles and the style code of
+  `\titleformat`/`\titleformat*`;
 - standard inline font-size switches (`\tiny` through `\Huge`) and
   family/series/shape declarations (`\rm`, `\sf`, `\tt`, `\bf`, `\md`, `\it`,
-  `\sl`, `\up`, `\em`, `\normalfont`) within the enclosing brace group or
+  `\sl`, `\up`, `\em`, `\normalfont`), `\fontsize`/`\selectfont`, `\usefont`
+  and an approximate small-caps mode within the enclosing brace group or
   paragraph; sectioning commands invoked through TeX's `\begin` resolution
   (such as `\begin{section}{Title}`) are treated as numbered headings;
 - standard color commands: `\textcolor`, `\color` declarations and preamble
@@ -162,9 +164,11 @@ files as diagnostics and are skipped; filenames are not macro-expanded,
 `\includeonly` is not evaluated and `\include` does not force page breaks.
 Text families come from selected font packages or fontspec family commands;
 standard inline size switches and style declarations are applied within a
-brace group or paragraph, but declarations do not carry across paragraphs,
-inline size switches do not recompute the paragraph baselineskip, and explicit
-`\fontsize`/`\selectfont` and small caps are not modeled. Color support covers
+brace group or paragraph, but declarations do not carry across paragraphs.
+`\fontsize`/`\selectfont` sets the run size and `\usefont` maps common
+family/series/shape codes approximately, but neither recomputes the paragraph
+baselineskip; small caps are approximated by uppercasing lowercase letters at
+80% of the current size rather than using a font's real small-caps feature. Color support covers
 `\textcolor`, `\color`, preamble `\definecolor`, common base color names,
 two- or three-part `!` mixes and `RGB`/`rgb`/`HTML`/`gray`/`cmyk` models;
 `\colorlet`, package color-name sets, other models and colors on fields are not
@@ -176,8 +180,10 @@ paragraph indentation follows the standard-class defaults (15pt/17pt/1.5em for
 block boundaries, and `\noindent` is recognized at the start of a line;
 environment-specific indentation rules are approximated. Common `titlesec`
 package options configure heading alignment, family, weight and italic shape;
-explicit `\titleformat`/`\titlespacing` formats, small caps and titlesec
-size/spacing options are not modeled. `\today` uses the
+`sectsty` per-heading styles and the style code of `\titleformat`/
+`\titleformat*` are applied, but labels, separators, uppercase transforms,
+`\titlespacing` spacing and titlesec size/spacing package options are not
+modeled. `\today` uses the
 native clock in UTC
 with English month names on native targets and is unavailable on wasm32. Macros in verbatim blocks are not
 expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
