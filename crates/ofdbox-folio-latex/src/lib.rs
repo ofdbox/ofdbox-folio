@@ -16,8 +16,8 @@
 //! - standard document-class presets, common `geometry` options,
 //!   standard-class paragraph indentation and skip with preamble
 //!   `\parindent`/`\parskip` overrides and `\noindent`, text font
-//!   packages/fontspec families, class-scaled heading sizes and beamer frames
-//!   as pages;
+//!   packages/fontspec families, class-scaled heading sizes, common `titlesec`
+//!   heading options and beamer frames as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
 //!   `\eqref` resolution;
 //! - recursive `\input`/`\include` files with cycle, depth and size limits;
@@ -172,6 +172,14 @@ enum ClassProfile {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HeadingFamily {
+    #[default]
+    Body,
+    Sans,
+    Mono,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ListKind {
     Itemize,
@@ -261,6 +269,10 @@ struct Parser {
     paragraph_indent: Twips,
     paragraph_skip: Twips,
     suppress_next_indent: bool,
+    heading_alignment: Option<Align>,
+    heading_family: HeadingFamily,
+    heading_bold: bool,
+    heading_italic: bool,
     paper_size: (Twips, Twips),
     landscape: bool,
     is_beamer: bool,
@@ -323,6 +335,10 @@ impl Parser {
             paragraph_indent: Twips::ZERO,
             paragraph_skip: Twips::from_pt(6.0),
             suppress_next_indent: true,
+            heading_alignment: None,
+            heading_family: HeadingFamily::Body,
+            heading_bold: true,
+            heading_italic: false,
             paper_size,
             landscape,
             is_beamer: false,
@@ -517,6 +533,8 @@ impl Parser {
                                 self.apply_geometry(options.as_deref());
                             } else if package.eq_ignore_ascii_case("fullpage") {
                                 self.apply_fullpage(options.as_deref());
+                            } else if package.eq_ignore_ascii_case("titlesec") {
+                                self.apply_titlesec(options.as_deref());
                             }
                             self.apply_font_package(package);
                         }
@@ -700,6 +718,24 @@ impl Parser {
             } else {
                 length
             };
+        }
+    }
+
+    fn apply_titlesec(&mut self, options: Option<&str>) {
+        for option in option_values(options) {
+            match option.as_str() {
+                "rm" => self.heading_family = HeadingFamily::Body,
+                "sf" => self.heading_family = HeadingFamily::Sans,
+                "tt" => self.heading_family = HeadingFamily::Mono,
+                "md" => self.heading_bold = false,
+                "bf" => self.heading_bold = true,
+                "up" => self.heading_italic = false,
+                "it" | "sl" => self.heading_italic = true,
+                "center" => self.heading_alignment = Some(Align::Center),
+                "raggedright" => self.heading_alignment = Some(Align::Left),
+                "raggedleft" => self.heading_alignment = Some(Align::Right),
+                _ => {}
+            }
         }
     }
 
@@ -1785,9 +1821,20 @@ impl Parser {
 
     fn emit_heading(&mut self, level: u8, title: &str, number: Option<&str>, in_outline: bool) {
         let size = heading_size_pt(level, self.options.body.size.to_pt(), self.uses_chapters);
+        let family = match self.heading_family {
+            HeadingFamily::Body => self.options.body.family.clone(),
+            HeadingFamily::Sans => self
+                .sans_family
+                .clone()
+                .map(FontFamily::new)
+                .unwrap_or_else(|| FontFamily::new("Arial")),
+            HeadingFamily::Mono => self.options.code.family.clone(),
+        };
         let style = TextStyle {
             size: Twips::from_pt(size),
-            bold: true,
+            family,
+            bold: self.heading_bold,
+            italic: self.heading_italic,
             ..self.options.body.clone()
         };
         let display_title = match number {
@@ -1795,6 +1842,9 @@ impl Parser {
             None => title.to_owned(),
         };
         let mut paragraph = Paragraph::new(self.paragraph_style());
+        if let Some(alignment) = self.heading_alignment {
+            paragraph.style.align = alignment;
+        }
         paragraph.heading_level = in_outline.then_some(level);
         paragraph.style.keep_with_next = !self.is_beamer;
         paragraph.style.line_spacing = LineSpacing::MultipleEm(1.0);

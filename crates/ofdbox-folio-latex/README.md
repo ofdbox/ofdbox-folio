@@ -21,6 +21,8 @@ macros or packages.
   `article`/`report`/`book` classes, preamble `\setlength` overrides for
   `\parindent`/`\parskip`, and `\noindent` handling that preserves the rest of
   its line;
+- common `titlesec` package options for heading alignment, family, weight and
+  italic shape;
 - beamer `\begin{frame}`/`\frame`, `\frametitle`, `\titlepage` and
   `\tableofcontents`, with each frame starting a slide;
 - section, figure, table and equation numbering, document-local
@@ -146,7 +148,10 @@ paragraph indentation follows the standard-class defaults (15pt/17pt/1.5em for
 `\parindent` and `\parskip`, using only the base dimension of a value with
 `plus`/`minus` components. Indentation is suppressed after headings and most
 block boundaries, and `\noindent` is recognized at the start of a line;
-environment-specific indentation rules are approximated. `\today` uses the
+environment-specific indentation rules are approximated. Common `titlesec`
+package options configure heading alignment, family, weight and italic shape;
+explicit `\titleformat`/`\titlespacing` formats, small caps and titlesec
+size/spacing options are not modeled. `\today` uses the
 native clock in UTC
 with English month names on native targets and is unavailable on wasm32. Macros in verbatim blocks are not
 expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback

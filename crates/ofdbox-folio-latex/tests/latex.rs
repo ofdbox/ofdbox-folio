@@ -1417,6 +1417,74 @@ Second.
 }
 
 #[test]
+fn applies_titlesec_package_options_to_headings() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage[bf,sf,center]{titlesec}
+\begin{document}
+\section*{Centered heading}
+Body.
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let paragraphs = paragraphs(&document);
+    let heading = paragraphs
+        .iter()
+        .find(|paragraph| text(paragraph) == "Centered heading")
+        .expect("heading");
+    assert_eq!(text(heading), "Centered heading");
+    assert_eq!(heading.style.align, Align::Center);
+    let (family, bold) = heading
+        .runs
+        .iter()
+        .find_map(|inline| match inline {
+            Inline::Text(run) => Some((run.style.family.name.as_str(), run.style.bold)),
+            _ => None,
+        })
+        .expect("heading text run");
+    assert_eq!(family, "Arial");
+    assert!(bold);
+    let body = paragraphs
+        .iter()
+        .find(|paragraph| text(paragraph) == "Body.")
+        .expect("body paragraph");
+    assert_eq!(body.style.align, Align::Left);
+}
+
+#[test]
+fn applies_titlesec_family_series_shape_and_alignment_options() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage[sf,rm,md,raggedleft,it]{titlesec}
+\begin{document}
+\section*{Title}
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let heading = paragraphs(&document)
+        .into_iter()
+        .find(|paragraph| text(paragraph) == "Title")
+        .expect("heading");
+    assert_eq!(heading.style.align, Align::Right);
+    let run = heading
+        .runs
+        .iter()
+        .find_map(|inline| match inline {
+            Inline::Text(run) => Some(run),
+            _ => None,
+        })
+        .expect("heading text run");
+    assert_eq!(
+        run.style.family.name,
+        document.styles.default_character.family.name
+    );
+    assert!(!run.style.bold);
+    assert!(run.style.italic);
+}
+
+#[test]
 fn keeps_noindent_content_before_an_environment() {
     let document = read_latex(
         r#"\documentclass{article}
