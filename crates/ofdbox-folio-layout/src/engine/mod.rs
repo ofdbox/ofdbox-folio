@@ -31,7 +31,7 @@ use ofdbox_folio_ir::{
     Align, Block, Border, ColumnWidth, Diagnostic, DiagnosticCode, Element, FieldKind, FillRule,
     FixedDocument, FlowDocument, FontAsset, FontProvider, Group, HeaderFooter, HeaderFooterSet,
     ImageAsset, ImageBlock, ImageElement, Inline, LineCap, LineJoin, LineSpacing, LinkArea,
-    LinkTarget, Matrix, NoteKind, NoteRef, OutlineItem, Page, PageInfo, PageSetup, Paint,
+    LinkTarget, Matrix, NoteKind, NoteRef, OutlineItem, Page, PageInfo, PageMark, PageSetup, Paint,
     ParaStyle, Paragraph, Path, PathElement, Point, Rect, Rgba, Rotation, Row, Scene, Severity,
     Size, StrokePaint, StrokeStyle, TabAlign, TabLeader, TabStop, Table, TextElement, TextItem,
     TextLayer, TextLine, TextRun, TextStyle, Twips, VerticalAlign,
@@ -96,6 +96,17 @@ struct FloatPassResult {
     /// Whether a replay pass is required (an object was deferred or overlaps
     /// text that was already placed before its anchor).
     replay_needed: bool,
+    /// Running marks collected for every emitted page.
+    page_marks: Vec<PageMarks>,
+}
+
+/// Running marks observed on one page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PageMarks {
+    /// First mark emitted on the page.
+    first: Option<PageMark>,
+    /// Last mark emitted on the page.
+    last: Option<PageMark>,
 }
 
 /// A floating object deferred to the next page during a probe pass.
@@ -276,12 +287,13 @@ fn layout_with_callback_inner<'a>(
     let needs_toc = uses_toc(document);
     let needs_total = uses_total_pages(document);
     let needs_floats = uses_floating(document);
-    if !needs_toc && !needs_total && !needs_floats {
+    let needs_marks = uses_page_marks(document);
+    if !needs_toc && !needs_total && !needs_floats && !needs_marks {
         let mut engine = Engine::new_with_wrap(document, options, no_wrap);
         if let Some(callback) = on_page.take() {
             engine = engine.with_page_callback(callback);
         }
-        let (fixed, _, _) = engine.run(fonts, None, None, None);
+        let (fixed, _, _) = engine.run(fonts, None, None, None, None);
         return Ok(fixed);
     }
 
@@ -290,12 +302,20 @@ fn layout_with_callback_inner<'a>(
     let mut total_pages = None;
     let mut toc_entries: Option<Vec<TocEntry>> = None;
     let mut float_plan: Option<Vec<FloatPlan>> = None;
+    let mut page_marks_plan: Option<Vec<PageMarks>> = None;
     let mut last = None;
     let mut stable = false;
     for _ in 0..4 {
         let (fixed, headings, result) = Engine::new_with_wrap(document, options.clone(), no_wrap)
-            .run(fonts, total_pages, toc_entries.clone(), float_plan.clone());
+            .run(
+                fonts,
+                total_pages,
+                toc_entries.clone(),
+                float_plan.clone(),
+                page_marks_plan.clone(),
+            );
         let next_plan = result.plan;
+        let next_marks = needs_marks.then_some(result.page_marks);
         let next_entries: Option<Vec<TocEntry>> = needs_toc.then(|| {
             headings
                 .iter()
@@ -315,10 +335,14 @@ fn layout_with_callback_inner<'a>(
                     .as_ref()
                     .is_some_and(|previous| same_float_plan(previous, &next_plan))
         };
-        stable = next_entries == toc_entries && next_total == total_pages && floats_stable;
+        stable = next_entries == toc_entries
+            && next_total == total_pages
+            && floats_stable
+            && next_marks == page_marks_plan;
         total_pages = next_total;
         toc_entries = next_entries;
         float_plan = Some(next_plan);
+        page_marks_plan = next_marks;
         last = Some(fixed);
         if stable {
             break;
@@ -332,12 +356,24 @@ fn layout_with_callback_inner<'a>(
             "floating object placement did not stabilize after 4 passes",
         ));
     }
+    if needs_marks && !stable {
+        fixed.report.diagnostics.push(Diagnostic::new(
+            Severity::Warning,
+            DiagnosticCode::Geometry,
+            "page marks did not stabilize after 4 passes",
+        ));
+    }
     if stable {
         if let Some(callback) = on_page.take() {
             let engine =
                 Engine::new_with_wrap(document, options, no_wrap).with_page_callback(callback);
-            let (streamed, _, _) =
-                engine.run(fonts, total_pages, toc_entries.clone(), float_plan.clone());
+            let (streamed, _, _) = engine.run(
+                fonts,
+                total_pages,
+                toc_entries.clone(),
+                float_plan.clone(),
+                page_marks_plan.clone(),
+            );
             return Ok(streamed);
         }
     } else if let Some(callback) = on_page {
@@ -451,7 +487,47 @@ fn block_uses_total_pages(block: &Block) -> bool {
 fn inline_uses_total_pages(inline: &Inline) -> bool {
     match inline {
         Inline::Field(field) => matches!(field.kind, FieldKind::TotalPages),
+        Inline::Mark(_) => false,
         Inline::Link(link) => link.runs.iter().any(inline_uses_total_pages),
+        _ => false,
+    }
+}
+
+/// Whether the document references a running page mark.
+fn uses_page_marks(document: &FlowDocument) -> bool {
+    document.sections.iter().any(|section| {
+        let areas = [&section.headers, &section.footers]
+            .into_iter()
+            .flat_map(|set| [&set.default, &set.first, &set.even])
+            .flatten();
+        section.blocks.iter().any(block_uses_page_marks)
+            || areas
+                .into_iter()
+                .any(|area| area.blocks.iter().any(block_uses_page_marks))
+    })
+}
+
+fn block_uses_page_marks(block: &Block) -> bool {
+    match block {
+        Block::Paragraph(paragraph) => paragraph.runs.iter().any(inline_uses_page_marks),
+        Block::Table(table) => table.rows.iter().any(|row| {
+            row.cells
+                .iter()
+                .any(|cell| cell.blocks.iter().any(block_uses_page_marks))
+        }),
+        Block::Row(row) => row
+            .cells
+            .iter()
+            .any(|cell| cell.blocks.iter().any(block_uses_page_marks)),
+        Block::Columns(columns) => columns.blocks.iter().any(block_uses_page_marks),
+        _ => false,
+    }
+}
+
+fn inline_uses_page_marks(inline: &Inline) -> bool {
+    match inline {
+        Inline::Field(field) => matches!(field.kind, FieldKind::LeftMark | FieldKind::RightMark),
+        Inline::Link(link) => link.runs.iter().any(inline_uses_page_marks),
         _ => false,
     }
 }
@@ -595,6 +671,16 @@ struct Engine<'a> {
     total_pages: Option<usize>,
     /// TOC entries collected during the previous layout pass.
     toc_entries: Option<Vec<TocEntry>>,
+    /// Per-page marks collected during the previous layout pass.
+    page_marks_in: Option<Vec<PageMarks>>,
+    /// Per-page marks collected during this pass.
+    page_marks_out: Vec<PageMarks>,
+    /// Marks recorded on the current page.
+    current_page_marks: PageMarks,
+    /// Marks from the paragraph being placed, applied when its first line is emitted.
+    pending_page_marks: Vec<PageMark>,
+    /// Whether mark collection is suppressed (headers and footers).
+    marks_suppressed: bool,
     /// Note numbering: (kind, ID) → ordinal.
     note_numbers: HashMap<(NoteKind, u32), usize>,
     /// Footnote counter.
@@ -715,6 +801,11 @@ impl<'a> Engine<'a> {
             footers: HeaderFooterSet::default(),
             total_pages: None,
             toc_entries: None,
+            page_marks_in: None,
+            page_marks_out: Vec::new(),
+            current_page_marks: PageMarks::default(),
+            pending_page_marks: Vec::new(),
+            marks_suppressed: false,
             note_numbers: HashMap::new(),
             next_footnote: 0,
             next_endnote: 0,
@@ -752,11 +843,13 @@ impl<'a> Engine<'a> {
         total_pages: Option<usize>,
         toc_entries: Option<Vec<TocEntry>>,
         float_plan: Option<Vec<FloatPlan>>,
+        page_marks: Option<Vec<PageMarks>>,
     ) -> (FixedDocument, Vec<HeadingEntry>, FloatPassResult) {
         self.prepare_fonts(provider);
         self.total_pages = total_pages;
         self.toc_entries = toc_entries;
         self.float_plan_in = float_plan;
+        self.page_marks_in = page_marks;
         for section in &self.document.sections {
             self.begin_section(&section.setup, &section.headers, &section.footers);
             self.place_blocks(&section.blocks);
@@ -801,6 +894,7 @@ impl<'a> Engine<'a> {
             FloatPassResult {
                 plan: self.float_plan_out,
                 replay_needed: self.float_replay_needed,
+                page_marks: self.page_marks_out,
             },
         )
     }

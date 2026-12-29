@@ -130,8 +130,20 @@ All notable changes to this workspace are recorded here. The format follows
 - **LaTeX page-number footers**: article and report documents now get the
   standard centered page-number footer. A preamble `\pagestyle{plain}` enables
   it and `\pagestyle{empty}` suppresses it; other page styles are reported as
-  unsupported. Book heading pages and per-page `\thispagestyle` remain outside
-  the current model.
+  unsupported unless provided by the `fancyhdr` subset below. Book heading pages
+  and per-page `\thispagestyle` remain outside the current model.
+- **LaTeX fancyhdr headers, footers and marks**: support `fancyhdr` header and
+  footer slots (`\fancyhead`/`\fancyfoot`, `\lhead`/`\chead`/`\rhead`/
+  `\lfoot`/`\cfoot`/`\rfoot`, `\fancyhf`), `\thepage`, `\headrulewidth`/
+  `\footrulewidth`, `\pagestyle{fancy|fancyplain}` and named
+  `\fancypagestyle` definitions. Header and footer content is macro-expanded
+  and parsed through the inline parser. Page marks from `\markboth`/`\markright`/
+  `\markleft` feed `\leftmark`/`\rightmark` through a multi-pass layout, and the
+  `\fancyplain{plain}{fancy}` wrapper selects its fancy branch. Even/odd
+  position qualifiers, first/even page style sets, per-page `\thispagestyle`,
+  independent custom fancy styles, mark carry-over onto pages with no new marks
+  and field-specific character styling are approximated or unsupported. Adds
+  parser and layout coverage.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning
@@ -159,11 +171,17 @@ All notable changes to this workspace are recorded here. The format follows
   blank lines in verbatim no longer collapse into one block. Body-level
   `\setlength`/`\addtolength` configurations no longer leak their arguments
   into list or paragraph text.
-- **LaTeX metadata leakage**: `\markboth`/`\markright` page marks and
-  bibliography-print commands (`\printbibliography`, `\bibliography`,
-  `\bibliographystyle`, `\addbibresource`, `\nocite`) are now metadata no-ops
-  instead of dumping their arguments into body text. Citations and
-  bibliography entries remain unsupported.
+- **LaTeX zero-length overrides**: `\parindent`, `\parskip`, `\headrulewidth`
+  and `\footrulewidth` values of `0pt` are now honored instead of being treated
+  as missing lengths.
+- **Table pagination inside frames**: tables in headers, footers and cells no
+  longer start a new page flow when a row exceeds its frame; a tall header table
+  used to recurse through header layout until the stack overflowed.
+- **LaTeX metadata leakage**: bibliography-print commands
+  (`\printbibliography`, `\bibliography`, `\bibliographystyle`,
+  `\addbibresource`, `\nocite`) are now metadata no-ops instead of dumping
+  their arguments into body text. Citations and bibliography entries remain
+  unsupported.
 - **LaTeX display math grouping**: `\[...\]` and `$$...$$` now become separate
   centered display-math blocks instead of inline runs inside the surrounding
   text, and `eqnarray`/`eqnarray*` rows map to `align`/`align*` instead of

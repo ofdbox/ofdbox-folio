@@ -38,8 +38,8 @@ use ofdbox_folio_ir::{
     Align, Block, Border, Cell, Column, ColumnWidth, ColumnsBlock, Diagnostic, DiagnosticCode,
     Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageAsset, ImageBlock, Inline,
     InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata, Note, NoteKind,
-    NoteRef, ParaStyle, Paragraph, Rgba, Row, RowBlock, RowCell, Severity, Table, TableWidth,
-    TextRun, TextStyle, TocBlock, Twips, VMerge, VerticalAlign, detect_image_format,
+    NoteRef, PageMark, ParaStyle, Paragraph, Rgba, Row, RowBlock, RowCell, Severity, Table,
+    TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge, VerticalAlign, detect_image_format,
     image_dimensions,
 };
 
@@ -180,6 +180,30 @@ enum HeadingFamily {
     Mono,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FancySlot {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FancySlots {
+    left: Option<String>,
+    center: Option<String>,
+    right: Option<String>,
+}
+
+impl FancySlots {
+    fn set(&mut self, slot: FancySlot, content: String) {
+        match slot {
+            FancySlot::Left => self.left = Some(content),
+            FancySlot::Center => self.center = Some(content),
+            FancySlot::Right => self.right = Some(content),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ListKind {
     Itemize,
@@ -273,6 +297,13 @@ struct Parser {
     heading_family: HeadingFamily,
     heading_bold: bool,
     heading_italic: bool,
+    fancy_enabled: bool,
+    fancy_page_style: bool,
+    fancy_header: FancySlots,
+    fancy_footer: FancySlots,
+    fancy_head_rule: Twips,
+    fancy_foot_rule: Twips,
+    fancy_defined_styles: Vec<String>,
     paper_size: (Twips, Twips),
     landscape: bool,
     is_beamer: bool,
@@ -339,6 +370,13 @@ impl Parser {
             heading_family: HeadingFamily::Body,
             heading_bold: true,
             heading_italic: false,
+            fancy_enabled: false,
+            fancy_page_style: false,
+            fancy_header: FancySlots::default(),
+            fancy_footer: FancySlots::default(),
+            fancy_head_rule: Twips::from_pt(0.4),
+            fancy_foot_rule: Twips::ZERO,
+            fancy_defined_styles: Vec::new(),
             paper_size,
             landscape,
             is_beamer: false,
@@ -480,6 +518,9 @@ impl Parser {
                             self.sans_default = false;
                         }
                     }
+                    if definition_name == "headrulewidth" || definition_name == "footrulewidth" {
+                        self.apply_fancy_rule(&definition_name, &macro_definition.body);
+                    }
                     self.macros.insert(definition_name, macro_definition);
                 }
                 "title" => {
@@ -535,6 +576,8 @@ impl Parser {
                                 self.apply_fullpage(options.as_deref());
                             } else if package.eq_ignore_ascii_case("titlesec") {
                                 self.apply_titlesec(options.as_deref());
+                            } else if package.eq_ignore_ascii_case("fancyhdr") {
+                                self.fancy_enabled = true;
                             }
                             self.apply_font_package(package);
                         }
@@ -550,6 +593,57 @@ impl Parser {
                     let value = take_argument(&chars, &mut position);
                     if let (Some(target), Some(value)) = (target, value) {
                         self.apply_length_setting(&target, &value, name == "addtolength");
+                    }
+                }
+                "fancyhead" | "fancyfoot" => {
+                    skip_whitespace(&chars, &mut position);
+                    let positions = if chars.get(position) == Some(&'[') {
+                        take_optional(&chars, &mut position)
+                    } else {
+                        None
+                    };
+                    let content = take_argument(&chars, &mut position);
+                    self.apply_fancy_area(name == "fancyhead", positions.as_deref(), content);
+                }
+                "fancyhf" => {
+                    skip_whitespace(&chars, &mut position);
+                    let positions = if chars.get(position) == Some(&'[') {
+                        take_optional(&chars, &mut position)
+                    } else {
+                        None
+                    };
+                    let content = take_argument(&chars, &mut position);
+                    self.apply_fancy_hf(positions.as_deref(), content);
+                }
+                "lhead" | "chead" | "rhead" | "lfoot" | "cfoot" | "rfoot" => {
+                    skip_whitespace(&chars, &mut position);
+                    if chars.get(position) == Some(&'[') {
+                        let _ = take_optional(&chars, &mut position);
+                    }
+                    if let Some(content) = take_argument(&chars, &mut position) {
+                        let (header, slot) = match name.as_str() {
+                            "lhead" => (true, FancySlot::Left),
+                            "chead" => (true, FancySlot::Center),
+                            "rhead" => (true, FancySlot::Right),
+                            "lfoot" => (false, FancySlot::Left),
+                            "cfoot" => (false, FancySlot::Center),
+                            _ => (false, FancySlot::Right),
+                        };
+                        if header {
+                            self.fancy_header.set(slot, content);
+                        } else {
+                            self.fancy_footer.set(slot, content);
+                        }
+                    }
+                }
+                "fancypagestyle" => {
+                    skip_whitespace(&chars, &mut position);
+                    if let Some(style) = take_argument(&chars, &mut position) {
+                        let style = style.trim().to_ascii_lowercase();
+                        if !style.is_empty() && !self.fancy_defined_styles.contains(&style) {
+                            self.fancy_defined_styles.push(style);
+                        }
+                        self.fancy_enabled = true;
                     }
                 }
                 "setmainfont" | "setromanfont" | "setCJKmainfont" => {
@@ -611,7 +705,9 @@ impl Parser {
             self.options.body.family = FontFamily::new(family);
             self.sync_page_setup();
         }
-        if self.page_number_footer {
+        if self.fancy_page_style {
+            self.apply_fancy_page_style();
+        } else if self.page_number_footer {
             self.apply_default_page_footer();
         }
     }
@@ -630,11 +726,33 @@ impl Parser {
     }
 
     fn set_page_style(&mut self, style: &str) {
-        match style.trim().to_ascii_lowercase().as_str() {
-            "plain" => self.page_number_footer = true,
-            "empty" => self.page_number_footer = false,
+        let style = style.trim().to_ascii_lowercase();
+        match style.as_str() {
+            "plain" => {
+                self.page_number_footer = true;
+                self.fancy_page_style = false;
+            }
+            "empty" => {
+                self.page_number_footer = false;
+                self.fancy_page_style = false;
+            }
+            "fancy" | "fancyplain" => {
+                self.page_number_footer = false;
+                self.fancy_page_style = true;
+            }
+            other
+                if self.fancy_enabled
+                    && self
+                        .fancy_defined_styles
+                        .iter()
+                        .any(|defined| defined == other) =>
+            {
+                self.page_number_footer = false;
+                self.fancy_page_style = true;
+            }
             other => {
                 self.page_number_footer = false;
+                self.fancy_page_style = false;
                 self.warn(
                     DiagnosticCode::Unsupported,
                     format!("unsupported LaTeX page style: {other}"),
@@ -737,6 +855,154 @@ impl Parser {
                 _ => {}
             }
         }
+    }
+
+    fn apply_fancy_area(&mut self, header: bool, positions: Option<&str>, content: Option<String>) {
+        let Some(content) = content else {
+            return;
+        };
+        for slot in fancy_slots(positions) {
+            if header {
+                self.fancy_header.set(slot, content.clone());
+            } else {
+                self.fancy_footer.set(slot, content.clone());
+            }
+        }
+    }
+
+    fn apply_fancy_hf(&mut self, positions: Option<&str>, content: Option<String>) {
+        let Some(content) = content else {
+            return;
+        };
+        for slot in fancy_slots(positions) {
+            self.fancy_header.set(slot, content.clone());
+            self.fancy_footer.set(slot, content.clone());
+        }
+    }
+
+    fn apply_fancy_rule(&mut self, name: &str, value: &str) {
+        if name != "headrulewidth" && name != "footrulewidth" {
+            return;
+        }
+        let style = self.options.body.clone();
+        let context = self.image_context(&style);
+        let expanded = expand_macros(value, &self.macros).0;
+        let Some(length) = parse_length_prefix(expanded.trim(), &context) else {
+            return;
+        };
+        if name == "headrulewidth" {
+            self.fancy_head_rule = length;
+        } else {
+            self.fancy_foot_rule = length;
+        }
+    }
+
+    fn build_fancy_area(
+        &mut self,
+        slots: &FancySlots,
+        rule: Twips,
+        header: bool,
+    ) -> Option<HeaderFooter> {
+        let left = slots.left.as_deref();
+        let center = slots.center.as_deref();
+        let right = slots.right.as_deref();
+        let any_content = [left, center, right]
+            .into_iter()
+            .flatten()
+            .any(|content| !content.trim().is_empty());
+        if !any_content && rule.0 <= 0 {
+            return None;
+        }
+        let mut cells = Vec::with_capacity(3);
+        let slot_weight = |content: Option<&str>| -> u16 {
+            content
+                .map(|content| {
+                    content
+                        .chars()
+                        .map(|character| if character.is_ascii() { 1 } else { 2 })
+                        .sum::<usize>()
+                        .max(1)
+                })
+                .unwrap_or(1)
+                .min(u16::MAX as usize) as u16
+        };
+        // Left and right share the same weight so the center field stays
+        // centered on the page. Sizing the center from its content avoids
+        // wrapping a long centered header into two lines, which would in turn
+        // make the header overflow its area.
+        let side_weight = slot_weight(left).max(slot_weight(right));
+        let center_weight = slot_weight(center);
+        for (content, align) in [
+            (left, Align::Left),
+            (center, Align::Center),
+            (right, Align::Right),
+        ] {
+            let paragraph = self.fancy_cell_paragraph(content, align);
+            let mut cell = Cell::new(vec![Block::Paragraph(paragraph)]);
+            cell.padding = Some(Margins::uniform(Twips::ZERO));
+            if rule.0 > 0 {
+                let border = Border {
+                    width: rule,
+                    ..Border::default()
+                };
+                if header {
+                    cell.borders.bottom = Some(border);
+                } else {
+                    cell.borders.top = Some(border);
+                }
+            }
+            cells.push(cell);
+        }
+        let mut table = Table::new(vec![
+            Column {
+                width: ColumnWidth::Weight(side_weight),
+            },
+            Column {
+                width: ColumnWidth::Weight(center_weight),
+            },
+            Column {
+                width: ColumnWidth::Weight(side_weight),
+            },
+        ]);
+        table.rows.push(Row::new(cells));
+        table.cell_padding = Margins::uniform(Twips::ZERO);
+        table.width = TableWidth::Percent(100.0);
+        table.autofit = false;
+        Some(HeaderFooter {
+            blocks: vec![Block::Table(table)],
+        })
+    }
+
+    fn fancy_cell_paragraph(&mut self, content: Option<&str>, align: Align) -> Paragraph {
+        let mut style = self.paragraph_style();
+        style.align = align;
+        style.space_before = Twips::ZERO;
+        style.space_after = Twips::ZERO;
+        style.first_line_indent = Twips::ZERO;
+        let mut paragraph = Paragraph::new(style);
+        if let Some(content) = content.filter(|content| !content.trim().is_empty()) {
+            let body = self.options.body.clone();
+            let (expanded, truncated) = expand_macros(content, &self.macros);
+            if truncated {
+                self.warn(
+                    DiagnosticCode::LimitExceeded,
+                    "macro expansion in header or footer exceeded its output budget",
+                );
+            }
+            paragraph.runs = self.parse_inlines(&expanded, &body);
+        }
+        paragraph
+    }
+
+    fn apply_fancy_page_style(&mut self) {
+        let header = self.fancy_header.clone();
+        let footer = self.fancy_footer.clone();
+        let head_rule = self.fancy_head_rule;
+        let foot_rule = self.fancy_foot_rule;
+        let header_area = self.build_fancy_area(&header, head_rule, true);
+        let footer_area = self.build_fancy_area(&footer, foot_rule, false);
+        self.document.sections[0].headers.default = header_area;
+        self.document.sections[0].footers.default = footer_area;
     }
 
     fn apply_document_class(&mut self, class: &str, options: Option<&str>) {
@@ -2088,6 +2354,13 @@ impl Parser {
         runs
     }
 
+    fn mark_text(&mut self, text: &str) -> String {
+        let style = self.options.body.clone();
+        plain_text(&self.parse_inlines(text, &style))
+            .trim()
+            .to_owned()
+    }
+
     fn parse_inline_chars(&mut self, chars: &[char], style: &TextStyle) -> Vec<Inline> {
         let mut runs = Vec::new();
         let mut buffer = String::new();
@@ -2304,11 +2577,28 @@ impl Parser {
                             buffer.push(command.chars().next().unwrap())
                         }
                         "markboth" => {
-                            let _ = take_argument(chars, &mut index);
-                            let _ = take_argument(chars, &mut index);
+                            flush_text(&mut runs, &mut buffer, style);
+                            let left = take_argument(chars, &mut index)
+                                .map(|text| self.mark_text(&text))
+                                .filter(|text| !text.is_empty());
+                            let right = take_argument(chars, &mut index)
+                                .map(|text| self.mark_text(&text))
+                                .filter(|text| !text.is_empty());
+                            runs.push(Inline::Mark(PageMark { left, right }));
                         }
-                        "markright" | "markleft" => {
-                            let _ = take_argument(chars, &mut index);
+                        "markright" => {
+                            flush_text(&mut runs, &mut buffer, style);
+                            let right = take_argument(chars, &mut index)
+                                .map(|text| self.mark_text(&text))
+                                .filter(|text| !text.is_empty());
+                            runs.push(Inline::Mark(PageMark { left: None, right }));
+                        }
+                        "markleft" => {
+                            flush_text(&mut runs, &mut buffer, style);
+                            let left = take_argument(chars, &mut index)
+                                .map(|text| self.mark_text(&text))
+                                .filter(|text| !text.is_empty());
+                            runs.push(Inline::Mark(PageMark { left, right: None }));
                         }
                         "printbibliography" => {
                             while chars.get(index) == Some(&'[') {
@@ -2369,6 +2659,26 @@ impl Parser {
                                     format!("page references are not resolved: {label}"),
                                 );
                                 runs.push(Inline::Text(TextRun::new("??", style.clone())));
+                            }
+                        }
+                        "thepage" => {
+                            flush_text(&mut runs, &mut buffer, style);
+                            runs.push(Inline::Field(Field::new(FieldKind::PageNumber)));
+                        }
+                        "leftmark" => {
+                            flush_text(&mut runs, &mut buffer, style);
+                            runs.push(Inline::Field(Field::new(FieldKind::LeftMark)));
+                        }
+                        "rightmark" => {
+                            flush_text(&mut runs, &mut buffer, style);
+                            runs.push(Inline::Field(Field::new(FieldKind::RightMark)));
+                        }
+                        "fancyplain" => {
+                            let _ = take_argument(chars, &mut index);
+                            if let Some(fancy) = take_argument(chars, &mut index) {
+                                flush_text(&mut runs, &mut buffer, style);
+                                let inner_chars: Vec<char> = fancy.chars().collect();
+                                runs.extend(self.parse_inline_chars(&inner_chars, style));
                             }
                         }
                         "cite" | "vspace" | "hspace" | "pagebreak" | "begin" | "end" | "item"
@@ -3234,16 +3544,35 @@ fn parse_number_prefix(chars: &[char], position: &mut usize) -> Option<f64> {
         .ok()
 }
 
+fn fancy_slots(positions: Option<&str>) -> Vec<FancySlot> {
+    match positions {
+        Some(positions) => positions
+            .chars()
+            .filter_map(|character| match character.to_ascii_uppercase() {
+                'L' => Some(FancySlot::Left),
+                'C' => Some(FancySlot::Center),
+                'R' => Some(FancySlot::Right),
+                _ => None,
+            })
+            .collect(),
+        None => vec![FancySlot::Left, FancySlot::Center, FancySlot::Right],
+    }
+}
+
 fn parse_length_prefix(value: &str, context: &ImageContext) -> Option<Twips> {
     let value = value.trim();
-    if let Some(length) = parse_length(value, context) {
+    if let Some(length) = parse_length_allow_zero(value, context) {
         return Some(length);
     }
     let first = value.split_whitespace().next()?;
-    parse_length(first, context)
+    parse_length_allow_zero(first, context)
 }
 
 fn parse_length(value: &str, context: &ImageContext) -> Option<Twips> {
+    parse_length_allow_zero(value, context).filter(|length| length.0 > 0)
+}
+
+fn parse_length_allow_zero(value: &str, context: &ImageContext) -> Option<Twips> {
     let value = value.trim();
     if value.is_empty() {
         return None;
@@ -3273,7 +3602,7 @@ fn parse_length(value: &str, context: &ImageContext) -> Option<Twips> {
             _ => return None,
         };
         let length = (base.0 as f64 * factor).round() as i64;
-        return (length > 0).then_some(Twips(length));
+        return (length >= 0).then_some(Twips(length));
     }
 
     let chars: Vec<char> = value.chars().collect();
@@ -3294,7 +3623,7 @@ fn parse_length(value: &str, context: &ImageContext) -> Option<Twips> {
         _ => return None,
     };
     let length = (number * factor).round() as i64;
-    (length > 0).then_some(Twips(length))
+    (length >= 0).then_some(Twips(length))
 }
 
 fn parse_graphics_paths(value: &str) -> Vec<String> {
