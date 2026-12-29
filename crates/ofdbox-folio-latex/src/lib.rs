@@ -1337,11 +1337,15 @@ impl Parser {
         let style = self.options.body.clone();
         let context = self.image_context(&style);
         let mut table_width = TableWidth::Percent(100.0);
+        let mut autofit = false;
         if matches!(environment, "tabular*" | "tabularx")
             && let Some(width) = take_argument(&chars, &mut position)
             && let Some(width) = parse_length(width.trim(), &context)
         {
             table_width = TableWidth::Twips(width);
+        } else if matches!(environment, "tabular" | "longtable") {
+            table_width = TableWidth::Auto;
+            autofit = true;
         }
         let Some(spec) = take_argument(&chars, &mut position) else {
             self.warn(DiagnosticCode::Other, "tabular has no column specification");
@@ -1365,6 +1369,7 @@ impl Parser {
                 .collect(),
         );
         table.width = table_width;
+        table.autofit = autofit;
         table.alignment = Align::Center;
         table.cell_padding = Margins::uniform(Twips::from_mm(1.5));
         table.header_rows = table_data.header_rows;
@@ -1631,8 +1636,7 @@ impl Parser {
         style.space_after = Twips::from_pt(8.0);
         let mut paragraph = Paragraph::new(style);
         let caption_style = TextStyle {
-            size: Twips::from_pt(9.0),
-            italic: true,
+            size: Twips::from_pt((self.options.body.size.to_pt() - 1.0).max(1.0)),
             ..self.options.body.clone()
         };
         let (prefix, label_target) = match self.caption_kind {

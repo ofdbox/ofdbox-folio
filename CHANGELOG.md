@@ -83,6 +83,12 @@ All notable changes to this workspace are recorded here. The format follows
   single-row table, DOCX writes that table, and Markdown flattens the cells in
   order. The row is reusable for other horizontal block groups beyond LaTeX
   subfigures.
+- **LaTeX table sizing and captions**: plain `tabular`/`longtable` now use
+  content-driven natural widths (`Table::autofit`) while `tabular*`/`tabularx`
+  keep their declared widths. Autofit preserves fixed column widths and widens
+  flexible columns to fit spanning cells. Captions use upright, class-scaled
+  text instead of fixed 9pt italic. Vertical centering of `\multirow` cells
+  remains approximated.
 - **Math layout with RaTeX**: `Inline::Math` carries `MathRun` source, display
   mode and style through Flow IR. The new `ofdbox-folio-math` crate parses and
   lays out formulas with RaTeX 0.1.16 and the bundled KaTeX fonts, returning

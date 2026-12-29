@@ -99,9 +99,11 @@ are laid out in reading order. Subfigures with explicit widths are grouped into
 horizontal rows with an approximate inter-cell gap; `\hfill` spacing and other
 horizontal glue are not measured precisely. `\captionof` is handled for
 figure/table captions. Tables cover common column widths, horizontal
-rules, `\multicolumn` and `\multirow`; nested tables, partial `\cline` rules,
-full `tabularx` width distribution details and complete vertical-rule placement
-are approximated. Nested lists, optional item labels, enumitem-style
+rules, `\multicolumn` and `\multirow`; plain `tabular`/`longtable` use
+content-driven natural widths while `tabular*`/`tabularx` keep their declared
+widths. Captions are upright and class-scaled. Nested tables, partial `\cline`
+rules, full `tabularx` width distribution details, complete vertical-rule
+placement and vertical centering of `\multirow` cells are approximated. Nested lists, optional item labels, enumitem-style
 `label`/`start`/`resume` and preamble `\setlist` are handled; other enumitem
 options are ignored and label formatting is flattened. Includes read at most
 16 nested levels and 4,000,000 characters, report missing/cyclic/oversized

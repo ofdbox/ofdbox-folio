@@ -60,7 +60,7 @@ let fixed = layout_with(&flow, &mut fonts, options)?;
 - **Images**: block images use their declared size or a DPI conversion, are scaled proportionally with a diagnostic when oversized, and inline images are unbreakable units sitting on the baseline.
 - **Math**: `Inline::Math` formulas are parsed and laid out by the RaTeX-backed `ofdbox-folio-math` crate into vector paths. The layout uses the formula's width, height above the baseline and depth below it, so inline formulas participate correctly in line height and baseline alignment; an unparsable formula falls back to its `$...$` source text with a diagnostic.
 - **Outlines**: `heading_level` produces an `OutlineItem` tree, targeted at the page and y of the heading's first line.
-- **Tables**: fixed and weighted column widths, cell sub-boxes, row-wise page breaks with repeated header rows, continued rows and per-cell borders.
+- **Tables**: fixed and weighted column widths, content-driven autofit that preserves fixed columns and widens flexible columns for spanning entries, cell sub-boxes, row-wise page breaks with repeated header rows, continued rows and per-cell borders.
 - **Rows**: `Block::Row` lays fixed-width cells side by side with an explicit gap and per-cell vertical alignment, without borders or padding, keeping the row on one page.
 - **Headers and footers**: headers lay out downward from above the top margin, footers are measured and then pinned to the bottom, first-page and even-page variants are supported, and `PAGE`/`NUMPAGES` share the body's numbering.
 - **Floating objects**: `Block::Floating` is positioned in page coordinates and supports no-wrap, top-and-bottom and square wrapping.

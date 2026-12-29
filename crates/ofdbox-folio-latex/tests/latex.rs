@@ -395,6 +395,25 @@ A & B \\
     assert!(all_text.contains("Table 1: A table"), "{all_text}");
     assert!(!all_text.contains("htbp"), "{all_text}");
     assert!(!all_text.contains("[h]"), "{all_text}");
+    let caption = blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Paragraph(paragraph) if text(paragraph) == "Figure 1: A caption" => {
+                Some(paragraph)
+            }
+            _ => None,
+        })
+        .expect("figure caption");
+    let caption_style = caption
+        .runs
+        .iter()
+        .find_map(|inline| match inline {
+            Inline::Text(run) => Some(&run.style),
+            _ => None,
+        })
+        .expect("caption run");
+    assert!(!caption_style.italic);
+    assert_eq!(caption_style.size, Twips::from_pt(10.0));
     let _ = std::fs::remove_dir_all(&directory);
 }
 
@@ -682,6 +701,8 @@ fn parses_table_alignment_rules_spans_and_multirow() {
 "#;
     let document = read_latex(source, &LatexOptions::default());
     let table = tables(&document).into_iter().next().expect("table");
+    assert_eq!(table.width, TableWidth::Auto);
+    assert!(table.autofit);
     assert_eq!(table.columns.len(), 3);
     assert_eq!(
         table.columns[2].width,
@@ -752,6 +773,9 @@ C1 & C2 \\
     let tables = tables(&document);
     assert_eq!(tables.len(), 2);
     assert!(matches!(tables[0].width, TableWidth::Twips(_)));
+    assert!(!tables[0].autofit);
+    assert_eq!(tables[1].width, TableWidth::Auto);
+    assert!(tables[1].autofit);
     assert_eq!(tables[0].columns.len(), 2);
     assert_eq!(tables[1].columns.len(), 2);
     assert_eq!(tables[1].header_rows, 1);

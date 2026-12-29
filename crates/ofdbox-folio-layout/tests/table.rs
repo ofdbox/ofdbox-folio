@@ -777,6 +777,76 @@ fn autofit_columns_follow_content_width() {
 }
 
 #[test]
+fn autofit_keeps_declared_column_widths() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = FlowDocument::new(Metadata::default());
+    let mut table = table(vec![Row::new(vec![cell("A"), cell("B")])], 0);
+    table.columns = vec![
+        Column {
+            width: ColumnWidth::Twips(Twips::from_mm(20.0)),
+        },
+        Column {
+            width: ColumnWidth::Weight(1),
+        },
+    ];
+    table.autofit = true;
+    table.width = TableWidth::Auto;
+    flow.push(Block::Table(table));
+
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    let text = texts(&fixed.pages[0]);
+    let find = |needle: &str| {
+        text.iter()
+            .find(|(value, _, _)| value == needle)
+            .map(|(_, x, y)| (*x, *y))
+            .unwrap_or_else(|| panic!("did not find {needle}: {text:?}"))
+    };
+    let (first_x, _) = find("A");
+    let (second_x, _) = find("B");
+    assert!(
+        (second_x - first_x - 20.0).abs() < 0.2,
+        "fixed column width should be preserved: first={first_x}, second={second_x}"
+    );
+}
+
+#[test]
+fn autofit_widens_columns_for_spanning_cells() {
+    let Some(mut fonts) = fonts() else {
+        return;
+    };
+    let mut flow = FlowDocument::new(Metadata::default());
+    let mut table = table(
+        vec![
+            Row::new(vec![
+                Cell::new(vec![Block::Paragraph(paragraph("Header"))]).with_span(2),
+            ]),
+            Row::new(vec![cell("A"), cell("1")]),
+        ],
+        0,
+    );
+    table.columns = vec![
+        Column {
+            width: ColumnWidth::Weight(1),
+        },
+        Column {
+            width: ColumnWidth::Weight(1),
+        },
+    ];
+    table.autofit = true;
+    table.width = TableWidth::Auto;
+    flow.push(Block::Table(table));
+
+    let fixed = layout(&flow, &mut fonts).expect("layout");
+    let text = texts(&fixed.pages[0]);
+    assert!(
+        text.iter().any(|(value, _, _)| value == "Header"),
+        "spanning header should fit on one line: {text:?}"
+    );
+}
+
+#[test]
 fn vertical_merge_stretches_spanned_rows() {
     let Some(mut fonts) = fonts() else {
         return;
