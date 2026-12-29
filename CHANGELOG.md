@@ -143,6 +143,13 @@ All notable changes to this workspace are recorded here. The format follows
   unmodeled. Adds parser coverage for per-level heading styles, titleformat
   style code, font size/family switching, small caps scoping and chapter-class
   level mapping.
+- **LaTeX minipage rows and wrapped floats**: group adjacent `minipage`
+  environments into horizontal rows with `t`/`c`/`b` vertical alignment when
+  they fit, while standalone or tall minipages fall back to sequential flow so
+  content remains breakable; approximate `wrapfigure`/`wraptable` as
+  square-wrapping floats anchored to the following paragraph. Adds parser
+  coverage for side-by-side rows, standalone/tall fallback and wrapped float
+  placement.
 - **LaTeX table backgrounds and block boxes**: apply leading `\rowcolor` and
   `\cellcolor` commands as cell shading, recognize a few common SVG/dvips color
   names alongside the base palette, and render `tcolorbox`, `mdframed` and

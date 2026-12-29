@@ -19,7 +19,8 @@
 //!   packages/fontspec families, class-scaled heading sizes, per-heading
 //!   `sectsty` and `titleformat` style codes, NFSS font-size/family switches and
 //!   an approximate small-caps mode, standard color commands, table row/cell
-//!   backgrounds and block box environments, and inline font-size/style
+//!   backgrounds and block box environments, side-by-side `minipage` rows and
+//!   `wrapfigure`/`wraptable` approximations, and inline font-size/style
 //!   declarations and beamer frames as pages;
 //! - section/figure/table/equation numbering with local `\label`/`\ref`/
 //!   `\eqref` resolution;
@@ -39,11 +40,11 @@ use std::sync::Arc;
 
 use ofdbox_folio_ir::{
     Align, Block, Border, Cell, Column, ColumnWidth, ColumnsBlock, Diagnostic, DiagnosticCode,
-    Field, FieldKind, FlowDocument, FontFamily, HeaderFooter, ImageAsset, ImageBlock, Inline,
-    InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata, Note, NoteKind,
-    NoteRef, PageMark, ParaStyle, Paragraph, Rgba, Row, RowBlock, RowCell, Severity, Table,
-    TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge, VerticalAlign, detect_image_format,
-    image_dimensions,
+    Field, FieldKind, FloatingObject, FlowDocument, FontFamily, HeaderFooter, ImageAsset,
+    ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata,
+    Note, NoteKind, NoteRef, PageMark, ParaStyle, Paragraph, Point, PositionFrom, Rgba, Row,
+    RowBlock, RowCell, Severity, Table, TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge,
+    VerticalAlign, WrapMode, detect_image_format, image_dimensions,
 };
 
 /// Error returned when a LaTeX file cannot be read.
@@ -277,6 +278,7 @@ struct ParsedHeading {
 struct CaptureFrame {
     blocks: Vec<Block>,
     pending_row: Vec<RowCell>,
+    minipage_row_open: bool,
 }
 
 struct Parser {
@@ -284,6 +286,8 @@ struct Parser {
     document: FlowDocument,
     captures: Vec<CaptureFrame>,
     pending_row: Vec<RowCell>,
+    minipage_row_open: bool,
+    pending_wrap_floats: Vec<FloatingObject>,
     macros: HashMap<String, Macro>,
     graphics_paths: Vec<PathBuf>,
     lines: Vec<String>,
@@ -355,6 +359,8 @@ impl Parser {
             document,
             captures: Vec::new(),
             pending_row: Vec::new(),
+            minipage_row_open: false,
+            pending_wrap_floats: Vec::new(),
             macros: HashMap::new(),
             graphics_paths: Vec::new(),
             lines: Vec::new(),
@@ -425,13 +431,28 @@ impl Parser {
         self.index = 0;
         self.parse_block_lines();
         self.flush_pending_row();
+        self.flush_pending_wrap_floats();
         debug_assert!(self.captures.is_empty());
         (self.document, self.labels, self.unresolved_references)
     }
 
     fn push_block(&mut self, block: Block) {
+        let is_paragraph = matches!(&block, Block::Paragraph(_));
         self.flush_pending_row();
         self.push_block_raw(block);
+        if is_paragraph && self.captures.is_empty() {
+            self.flush_pending_wrap_floats();
+        }
+    }
+
+    fn flush_pending_wrap_floats(&mut self) {
+        if self.pending_wrap_floats.is_empty() || !self.captures.is_empty() {
+            return;
+        }
+        let floats = std::mem::take(&mut self.pending_wrap_floats);
+        for floating in floats {
+            self.push_block(Block::Floating(Box::new(floating)));
+        }
     }
 
     fn push_block_raw(&mut self, block: Block) {
@@ -475,12 +496,32 @@ impl Parser {
         Twips::from_pt(self.options.body.size.to_pt() * 0.3)
     }
 
-    fn flush_pending_row(&mut self) {
-        let cells = if let Some(frame) = self.captures.last_mut() {
+    fn minipage_row_is_open(&self) -> bool {
+        self.captures
+            .last()
+            .map_or(self.minipage_row_open, |frame| frame.minipage_row_open)
+    }
+
+    fn set_minipage_row_open(&mut self, open: bool) {
+        if let Some(frame) = self.captures.last_mut() {
+            frame.minipage_row_open = open;
+        } else {
+            self.minipage_row_open = open;
+        }
+    }
+
+    fn take_pending_row_cells(&mut self) -> Vec<RowCell> {
+        if let Some(frame) = self.captures.last_mut() {
+            frame.minipage_row_open = false;
             std::mem::take(&mut frame.pending_row)
         } else {
+            self.minipage_row_open = false;
             std::mem::take(&mut self.pending_row)
-        };
+        }
+    }
+
+    fn flush_pending_row(&mut self) {
+        let cells = self.take_pending_row_cells();
         if cells.is_empty() {
             return;
         }
@@ -1516,6 +1557,8 @@ impl Parser {
             "tcolorbox" | "mdframed" | "framed" => {
                 self.emit_box_environment(environment, content);
             }
+            "minipage" => self.emit_minipage(content),
+            "wrapfigure" | "wraptable" => self.emit_wrap_environment(content),
             "center" | "flushleft" | "flushright" => {
                 let align = match environment {
                     "center" => Align::Center,
@@ -2133,6 +2176,139 @@ impl Parser {
         let _ = take_optional(&chars, &mut position);
         let body: String = chars[position..].iter().collect();
         (columns, self.options.page_setup.column_gap, !starred, body)
+    }
+
+    fn emit_minipage(&mut self, content: &str) {
+        let chars: Vec<char> = content.chars().collect();
+        let mut position = 0usize;
+        let position_option = take_optional(&chars, &mut position);
+        let _height = take_optional(&chars, &mut position);
+        let _inner_position = take_optional(&chars, &mut position);
+        let Some(width_spec) = take_argument(&chars, &mut position) else {
+            self.warn(DiagnosticCode::Other, "minipage has no width");
+            return;
+        };
+        let outer_context = self.image_context(&self.options.body.clone());
+        let available_width = outer_context.text_width;
+        let width = parse_length(width_spec.trim(), &outer_context)
+            .unwrap_or_else(|| Twips::from_mm(available_width.to_mm() * 0.5));
+        if width.0 <= 0 {
+            self.warn(DiagnosticCode::Other, "minipage has no width");
+            return;
+        }
+        let vertical_align = match position_option.as_deref().map(str::trim) {
+            Some("t") => VerticalAlign::Top,
+            Some("b") => VerticalAlign::Bottom,
+            _ => VerticalAlign::Center,
+        };
+        let body: String = chars[position..].iter().collect();
+        let previous_width = self.line_width_override;
+        self.line_width_override = Some(width);
+        self.begin_capture();
+        self.parse_fragment(&body);
+        let blocks = self.end_capture();
+        let tall = minipage_body_is_tall(&body);
+        self.line_width_override = previous_width;
+        if blocks.is_empty() {
+            return;
+        }
+        if tall && self.minipage_row_is_open() {
+            for cell in self.take_pending_row_cells() {
+                for block in cell.blocks {
+                    self.push_block(block);
+                }
+            }
+            for block in blocks {
+                self.push_block(block);
+            }
+            return;
+        }
+        let join_row = !tall && (self.minipage_row_is_open() || self.next_line_is_minipage());
+        if join_row {
+            if !self.minipage_row_is_open() {
+                self.flush_pending_row();
+            }
+            self.push_row_cell(
+                RowCell {
+                    width,
+                    blocks,
+                    vertical_align,
+                },
+                available_width,
+            );
+            self.set_minipage_row_open(true);
+        } else {
+            for block in blocks {
+                self.push_block(block);
+            }
+        }
+    }
+
+    fn next_line_is_minipage(&self) -> bool {
+        let Some(lines) = self.lines.get(self.index..) else {
+            return false;
+        };
+        for line in lines {
+            let line = line.trim();
+            let candidate = line
+                .strip_prefix("\\noindent")
+                .map(str::trim_start)
+                .unwrap_or(line);
+            if candidate.is_empty() || candidate == "\\hfill" || candidate == "\\centering" {
+                continue;
+            }
+            return candidate.starts_with("\\begin{minipage}");
+        }
+        false
+    }
+
+    fn emit_wrap_environment(&mut self, content: &str) {
+        let chars: Vec<char> = content.chars().collect();
+        let mut position = 0usize;
+        let _line_count = take_optional(&chars, &mut position);
+        let Some(placement) = take_argument(&chars, &mut position) else {
+            self.warn(DiagnosticCode::Other, "wrapped float has no placement");
+            return;
+        };
+        let _overhang = take_optional(&chars, &mut position);
+        let Some(width_spec) = take_argument(&chars, &mut position) else {
+            self.warn(DiagnosticCode::Other, "wrapped float has no width");
+            return;
+        };
+        let context = self.image_context(&self.options.body.clone());
+        let width = parse_length(width_spec.trim(), &context)
+            .unwrap_or_else(|| Twips::from_mm(context.text_width.to_mm() * 0.4));
+        if width.0 <= 0 {
+            self.warn(DiagnosticCode::Other, "wrapped float has no width");
+            return;
+        }
+        let placement = placement.trim().to_ascii_lowercase();
+        let align = if placement.starts_with('r') || placement.starts_with('o') {
+            Align::Right
+        } else {
+            Align::Left
+        };
+        let body: String = chars[position..].iter().collect();
+        let previous_width = self.line_width_override;
+        self.line_width_override = Some(width);
+        self.begin_capture();
+        self.parse_fragment(&body);
+        let blocks = self.end_capture();
+        self.line_width_override = previous_width;
+        if blocks.is_empty() {
+            return;
+        }
+        let block = if blocks.len() == 1 {
+            blocks.into_iter().next().expect("one captured block")
+        } else {
+            Block::Row(RowBlock::new(vec![RowCell::new(width, blocks)]))
+        };
+        let mut floating = FloatingObject::new(Point::new(0.0, 0.0), block);
+        floating.position_from = (PositionFrom::Paragraph, PositionFrom::Paragraph);
+        floating.width = Some(width);
+        floating.wrap = WrapMode::Square;
+        floating.align = Some(align);
+        self.pending_wrap_floats.push(floating);
     }
 
     fn emit_box_environment(&mut self, environment: &str, content: &str) {
@@ -4305,6 +4481,10 @@ fn parse_box_options(options: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+fn minipage_body_is_tall(body: &str) -> bool {
+    body.lines().count() > 60 || body.chars().count() > 4000
+}
+
 fn parse_number_prefix(chars: &[char], position: &mut usize) -> Option<f64> {
     let start = *position;
     if matches!(chars.get(*position), Some('+' | '-')) {
@@ -4827,6 +5007,9 @@ fn find_next_list_environment(text: &str, from: usize) -> Option<(usize, String)
         "tcolorbox",
         "mdframed",
         "framed",
+        "minipage",
+        "wrapfigure",
+        "wraptable",
     ];
     let mut best: Option<(usize, String)> = None;
     for environment in ENVIRONMENTS {
