@@ -83,6 +83,12 @@ All notable changes to this workspace are recorded here. The format follows
   single-row table, DOCX writes that table, and Markdown flattens the cells in
   order. The row is reusable for other horizontal block groups beyond LaTeX
   subfigures.
+- **LaTeX typography defaults**: body paragraphs now use the class baseline skip
+  (12pt/13.6pt/14.5pt for 10/11/12pt) instead of a fixed 1.25× font-metric
+  multiple. Article/report/book title blocks use upright class-scaled `\LARGE`
+  titles with `\large` author/date text, and `\today` expands to the current
+  English date on native targets. Adds parser and unit coverage for baseline
+  spacing, title styles and date conversion.
 - **LaTeX table sizing and captions**: plain `tabular`/`longtable` now use
   content-driven natural widths (`Table::autofit`) while `tabular*`/`tabularx`
   keep their declared widths. Autofit preserves fixed column widths and widens

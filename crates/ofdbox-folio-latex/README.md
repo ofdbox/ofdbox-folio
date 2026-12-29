@@ -6,7 +6,7 @@ macros or packages.
 
 ## Supported subset
 
-- title, author, date and `\maketitle`; sectioning headings;
+- title, author, date, class-scaled `\maketitle` styles and `\today`; sectioning headings;
 - standard `article`/`report`/`book`/`letter`/`beamer` class presets (plus
   selected article-like aliases), with 10/11/12pt, paper, landscape and
   one/two-column options; `geometry` package margins, text width/height and
@@ -14,7 +14,7 @@ macros or packages.
 - common text font packages (`times`/`mathptmx`, `mathpazo`, `lmodern`,
   `fourier`, `libertine`, `ebgaramond`, `charter`, `bookman` and others) plus
   fontspec `\setmainfont`/`\setsansfont`/`\setmonofont` and CJK variants;
-  heading sizes follow the standard class size tables;
+  heading and title sizes and body baselineskip follow the standard class size tables;
 - beamer `\begin{frame}`/`\frame`, `\frametitle`, `\titlepage` and
   `\tableofcontents`, with each frame starting a slide;
 - section, figure, table and equation numbering, document-local
@@ -114,7 +114,8 @@ files as diagnostics and are skipped; filenames are not macro-expanded,
 `\includeonly` is not evaluated and `\include` does not force page breaks.
 Text families come from selected font packages or fontspec family commands;
 per-command size declarations beyond standard headings are not modeled, and
-math fonts remain the bundled KaTeX set. Macros in verbatim blocks are not
+math fonts remain the bundled KaTeX set. `\today` uses the native clock in UTC
+with English month names on native targets and is unavailable on wasm32. Macros in verbatim blocks are not
 expanded. Formula glyphs come from the bundled KaTeX fonts, so CJK fallback
 glyphs are skipped.
 

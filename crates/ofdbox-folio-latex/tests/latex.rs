@@ -1,8 +1,8 @@
 //! End-to-end tests for the restricted LaTeX reader.
 
 use ofdbox_folio_ir::{
-    Align, Block, ColumnWidth, FieldKind, Inline, MathRun, Paragraph, Table, TableWidth, Twips,
-    VMerge, VerticalAlign,
+    Align, Block, ColumnWidth, FieldKind, Inline, LineSpacing, MathRun, Paragraph, Table,
+    TableWidth, Twips, VMerge, VerticalAlign,
 };
 use ofdbox_folio_latex::{LatexOptions, read_latex, read_latex_path};
 
@@ -1240,6 +1240,118 @@ Body
             .diagnostics
             .iter()
             .any(|diagnostic| { diagnostic.message == "unsupported LaTeX page style: headings" })
+    );
+}
+
+#[test]
+fn uses_class_baseline_spacing_and_article_title_typography() {
+    for (options, title_pt, detail_pt, baseline_pt) in [
+        ("10pt", 17.28, 12.0, 12.0),
+        ("11pt", 17.28, 12.0, 13.6),
+        ("12pt", 20.74, 14.4, 14.5),
+    ] {
+        let source = format!(
+            "\\documentclass[{options}]{{article}}\n\
+             \\title{{Title}}\n\
+             \\author{{Author}}\n\
+             \\date{{2026}}\n\
+             \\begin{{document}}\n\
+             \\maketitle\n\
+             Hello world.\n\
+             \\section*{{Intro}}\n\
+             \\end{{document}}\n"
+        );
+        let document = read_latex(&source, &LatexOptions::default());
+        let paragraphs = paragraphs(&document);
+        let find = |needle: &str| {
+            paragraphs
+                .iter()
+                .find(|paragraph| text(paragraph) == needle)
+                .unwrap_or_else(|| panic!("missing paragraph {needle}"))
+        };
+        let style_of = |paragraph: &Paragraph| match paragraph.runs.first() {
+            Some(Inline::Text(run)) => run.style.clone(),
+            _ => panic!("paragraph has no text run: {}", text(paragraph)),
+        };
+        let title = style_of(find("Title"));
+        assert_eq!(title.size, Twips::from_pt(title_pt), "{options} title size");
+        assert!(!title.bold, "{options} title weight");
+        assert_eq!(
+            style_of(find("Author")).size,
+            Twips::from_pt(detail_pt),
+            "{options} author size"
+        );
+        assert_eq!(
+            style_of(find("2026")).size,
+            Twips::from_pt(detail_pt),
+            "{options} date size"
+        );
+        let body = find("Hello world.");
+        assert_eq!(
+            body.style.line_spacing,
+            LineSpacing::Exact(Twips::from_pt(baseline_pt)),
+            "{options} body line spacing"
+        );
+        let heading = find("Intro");
+        assert_eq!(
+            heading.style.line_spacing,
+            LineSpacing::MultipleEm(1.0),
+            "{options} heading line spacing"
+        );
+    }
+}
+
+#[test]
+fn expands_today_to_a_class_formatted_date() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\title{Title}
+\author{Author}
+\date{\today}
+\begin{document}
+\maketitle
+\end{document}
+"#,
+        &LatexOptions::default(),
+    );
+    let paragraphs = paragraphs(&document);
+    let date = paragraphs
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .find(|value| value != "Title" && value != "Author")
+        .expect("date paragraph");
+    assert!(
+        [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ]
+        .iter()
+        .any(|month| date.starts_with(&format!("{month} "))),
+        "unexpected date: {date}"
+    );
+    assert!(
+        date.rsplit(',')
+            .next()
+            .and_then(|year| year.trim().parse::<i32>().ok())
+            .is_some(),
+        "date should end with a year: {date}"
+    );
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("today"))
     );
 }
 

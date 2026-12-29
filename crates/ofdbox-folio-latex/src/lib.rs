@@ -1206,6 +1206,7 @@ impl Parser {
             ..self.options.body.clone()
         };
         let mut paragraph_style = self.paragraph_style();
+        paragraph_style.line_spacing = LineSpacing::MultipleEm(1.0);
         paragraph_style.space_after = Twips::from_pt(10.0);
         let mut paragraph = Paragraph::new(paragraph_style);
         paragraph.runs = self.parse_inlines(title, &style);
@@ -1219,6 +1220,7 @@ impl Parser {
             ..self.options.body.clone()
         };
         let mut paragraph_style = self.paragraph_style();
+        paragraph_style.line_spacing = LineSpacing::MultipleEm(1.0);
         paragraph_style.space_after = Twips::from_pt(8.0);
         let mut paragraph = Paragraph::new(paragraph_style);
         paragraph.runs = self.parse_inlines(subtitle, &style);
@@ -1613,6 +1615,7 @@ impl Parser {
         let mut paragraph = Paragraph::new(self.paragraph_style());
         paragraph.heading_level = in_outline.then_some(level);
         paragraph.style.keep_with_next = !self.is_beamer;
+        paragraph.style.line_spacing = LineSpacing::MultipleEm(1.0);
         paragraph.style.space_before = Twips::from_pt(if level == 1 { 12.0 } else { 8.0 });
         paragraph.style.space_after = Twips::from_pt(4.0);
         self.last_label_target = number.map(str::to_owned);
@@ -1716,14 +1719,20 @@ impl Parser {
     }
 
     fn emit_title(&mut self) {
+        let body_size = self.options.body.size.to_pt();
         if let Some(title) = self.title.clone() {
             let style = TextStyle {
-                size: Twips::from_pt(24.0),
-                bold: true,
+                size: Twips::from_pt(if self.is_beamer {
+                    24.0
+                } else {
+                    title_size_pt(body_size)
+                }),
+                bold: self.is_beamer,
                 ..self.options.body.clone()
             };
             let mut style_paragraph = self.paragraph_style();
             style_paragraph.align = Align::Center;
+            style_paragraph.line_spacing = LineSpacing::MultipleEm(1.0);
             style_paragraph.space_after = Twips::from_pt(8.0);
             let mut paragraph = Paragraph::new(style_paragraph);
             paragraph.runs = self.parse_inlines(&title, &style);
@@ -1732,24 +1741,34 @@ impl Parser {
             }
             self.push_block(Block::Paragraph(paragraph));
         }
+        let detail_style = TextStyle {
+            size: Twips::from_pt(if self.is_beamer {
+                body_size
+            } else {
+                title_detail_size_pt(body_size)
+            }),
+            ..self.options.body.clone()
+        };
         if let Some(author) = self.author.clone() {
             let mut style_paragraph = self.paragraph_style();
             style_paragraph.align = Align::Center;
+            style_paragraph.line_spacing = LineSpacing::MultipleEm(1.0);
             style_paragraph.space_after = Twips::from_pt(4.0);
             let mut paragraph = Paragraph::new(style_paragraph);
             paragraph
                 .runs
-                .extend(self.parse_inlines(&author, &self.options.body.clone()));
+                .extend(self.parse_inlines(&author, &detail_style));
             self.push_block(Block::Paragraph(paragraph));
         }
         if let Some(date) = self.date.clone() {
             let mut style_paragraph = self.paragraph_style();
             style_paragraph.align = Align::Center;
+            style_paragraph.line_spacing = LineSpacing::MultipleEm(1.0);
             style_paragraph.space_after = Twips::from_pt(12.0);
             let mut paragraph = Paragraph::new(style_paragraph);
             paragraph
                 .runs
-                .extend(self.parse_inlines(&date, &self.options.body.clone()));
+                .extend(self.parse_inlines(&date, &detail_style));
             self.push_block(Block::Paragraph(paragraph));
         }
     }
@@ -1791,7 +1810,9 @@ impl Parser {
     fn paragraph_style(&self) -> ParaStyle {
         ParaStyle {
             align: self.alignment_override.unwrap_or_default(),
-            line_spacing: LineSpacing::Multiple(1.25),
+            line_spacing: LineSpacing::Exact(Twips::from_pt(body_baseline_skip_pt(
+                self.options.body.size.to_pt(),
+            ))),
             space_after: Twips::from_pt(6.0),
             ..ParaStyle::default()
         }
@@ -2041,6 +2062,17 @@ impl Parser {
                                     }
                                 };
                                 runs.push(Inline::Text(TextRun::new(text, style.clone())));
+                            }
+                        }
+                        "today" => {
+                            flush_text(&mut runs, &mut buffer, style);
+                            if let Some(date) = current_latex_date() {
+                                runs.push(Inline::Text(TextRun::new(date, style.clone())));
+                            } else {
+                                self.warn(
+                                    DiagnosticCode::Unsupported,
+                                    "LaTeX \\today is unavailable on this target",
+                                );
                             }
                         }
                         "pageref" => {
@@ -4536,6 +4568,75 @@ fn heading_size_pt(level: u8, body_size: f64, uses_chapters: bool) -> f64 {
     }
 }
 
+fn body_baseline_skip_pt(body_size: f64) -> f64 {
+    if body_size <= 10.5 {
+        12.0
+    } else if body_size <= 11.5 {
+        13.6
+    } else {
+        14.5
+    }
+}
+
+fn title_size_pt(body_size: f64) -> f64 {
+    if body_size <= 11.5 { 17.28 } else { 20.74 }
+}
+
+fn title_detail_size_pt(body_size: f64) -> f64 {
+    if body_size <= 11.5 { 12.0 } else { 14.4 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn current_latex_date() -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let days = i64::try_from(seconds / 86_400).ok()?;
+    let (year, month, day) = civil_from_days(days);
+    let month_index = usize::try_from(month.saturating_sub(1)).ok()?;
+    Some(format!("{} {}, {}", MONTHS.get(month_index)?, day, year))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn current_latex_date() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+    let month = if month_part < 10 {
+        month_part + 3
+    } else {
+        month_part - 9
+    };
+    let year = year + i64::from(month <= 2);
+    (year as i32, month as u32, day as u32)
+}
+
 fn take_group(chars: &[char], position: &mut usize) -> Option<String> {
     if chars.get(*position) != Some(&'{') {
         return None;
@@ -4797,4 +4898,17 @@ fn plain_text(runs: &[Inline]) -> String {
         }
     }
     text
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::civil_from_days;
+
+    #[test]
+    fn converts_epoch_days_to_civil_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(59), (1970, 3, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(20_453), (2025, 12, 31));
+    }
 }
