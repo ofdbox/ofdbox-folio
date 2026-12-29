@@ -749,6 +749,7 @@ fn parses_table_alignment_rules_spans_and_multirow() {
         .expect("right paragraph");
     assert_eq!(right.style.align, Align::Right);
     assert_eq!(table.rows[1].cells[0].v_merge, VMerge::Restart);
+    assert_eq!(table.rows[1].cells[0].vertical_align, VerticalAlign::Center);
     assert_eq!(table.rows[2].cells[0].v_merge, VMerge::Continue);
     assert!(table.rows[2].cells[0].blocks.is_empty());
 }

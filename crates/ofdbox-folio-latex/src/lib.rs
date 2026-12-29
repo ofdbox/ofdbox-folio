@@ -1434,7 +1434,7 @@ impl Parser {
                     cells.push(self.make_table_cell(
                         &raw.text,
                         raw.align.unwrap_or(spec.align),
-                        spec.vertical,
+                        VerticalAlign::Center,
                         1,
                         VMerge::Restart,
                     ));
