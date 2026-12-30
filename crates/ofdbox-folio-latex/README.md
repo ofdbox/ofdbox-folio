@@ -50,8 +50,10 @@ macros or packages.
 - section, figure, table and equation numbering, document-local
   `\label`/`\ref`/`\eqref` (including forward references), and numbered
   table-of-contents entries;
-- paragraphs, line breaks, inline emphasis, monospace, underline and
-  super/subscript;
+- paragraphs, line breaks, inline emphasis, monospace, underline,
+  super/subscript, and common text symbols and logos (`\LaTeX`, `\TeX`,
+  `\textbackslash`, ellipses, bullets, quotes and currency marks); line-break
+  optional spacing and `*` variants are consumed without leaking text;
 - nested `itemize`, `enumerate` and `description` lists with optional item
   labels, enumitem-style `label`/`start`/`resume` options and preamble
   `\setlist`; `multicols`/`multicols*` local column regions with a column
@@ -75,7 +77,8 @@ macros or packages.
   flow; `wrapfigure`/`wraptable` become square-wrapping floats anchored to the
   following paragraph;
 - `\tableofcontents`, page breaks and the common displayed-math environments
-  (including `eqnarray`/`eqnarray*`);
+  (including `eqnarray`/`eqnarray*`), including environments that begin after
+  paragraph text; text following their `\end` is preserved;
 - recursive `\input`/`\include` file inclusion relative to the including file,
   with extension probing, cycle/depth/total-size limits and relative images
   inside included files resolved against the included file's directory;
@@ -135,7 +138,9 @@ arbitrary rotation angles are reported and ignored.
 ## Limits
 
 Unsupported commands and environments are reported through Flow IR diagnostics
-and their readable argument text is kept where possible. Package loading, TeX
+and their readable argument text is kept where possible. Optional spacing after
+`\\` is consumed but not applied to layout, and text after a non-math
+environment's `\end` on the same line is discarded. Package loading, TeX
 programming, citations/BibTeX, custom document classes, nested floats, and page
 references are outside the current scope;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather

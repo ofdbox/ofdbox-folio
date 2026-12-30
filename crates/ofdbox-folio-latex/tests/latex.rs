@@ -325,14 +325,81 @@ Fourth.
         .map(|paragraph| text(paragraph))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(all_text.contains('\n'), "{all_text:?}");
-    assert_eq!(
-        all_text.split_whitespace().collect::<Vec<_>>(),
-        ["First", "Second", "Third", "Fourth."],
-        "{all_text:?}"
-    );
+    assert_eq!(all_text, "First\nSecond\nThird\nFourth.");
     assert!(!all_text.contains("3pt"), "{all_text:?}");
     assert!(!all_text.contains("10pt"), "{all_text:?}");
+}
+
+#[test]
+fn parses_display_math_after_text_and_preserves_trailing_text() {
+    let source = r#"
+\begin{document}
+Before \begin{eqnarray*}
+a &=& \frac{1}{2} \\
+b &=& c
+\end{eqnarray*} after.
+
+\begin{equation*}
+x^2 + y^2
+\end{equation*} tail.
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    assert!(
+        document
+            .report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("unsupported LaTeX command")),
+        "{:?}",
+        document.report.diagnostics
+    );
+    let paragraph_list = paragraphs(&document);
+    let all_text = paragraph_list
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("Before"), "{all_text:?}");
+    assert!(all_text.contains("after."), "{all_text:?}");
+    assert!(all_text.contains("tail."), "{all_text:?}");
+    let math = paragraph_list
+        .iter()
+        .flat_map(|paragraph| paragraph.runs.iter())
+        .filter_map(|inline| match inline {
+            Inline::Math(math) => Some(math),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(math.len(), 2);
+    assert!(math.iter().all(|math| math.display));
+    assert!(
+        math[0].source.contains("\\begin{align*}"),
+        "{:?}",
+        math[0].source
+    );
+    assert!(math[1].source.contains("x^2 + y^2"), "{:?}", math[1].source);
+}
+
+#[test]
+fn maps_common_latex_text_symbols() {
+    let source = r#"
+\begin{document}
+\LaTeX{} and \TeX{} use \textbackslash, \ldots, \dots, \textbullet, \textasciitilde\ and \copyright{}.
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    assert!(
+        document.report.diagnostics.is_empty(),
+        "{:?}",
+        document.report.diagnostics
+    );
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(all_text, "LaTeX and TeX use \\, …, …, •, ~ and ©.");
 }
 
 #[test]
