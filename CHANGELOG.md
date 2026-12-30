@@ -219,6 +219,12 @@ All notable changes to this workspace are recorded here. The format follows
   `\parbox`, `\fbox`, `\colorbox` and `\fcolorbox`, consume their dimension,
   optional and color arguments, and preserve the boxed text. Box widths,
   raised baselines, frames and background colors are not applied.
+- **LaTeX diacritics and special letters**: compose common accent commands
+  (acute, grave, circumflex, diaeresis, tilde, cedilla, caron, breve, double
+  acute, ring, ogonek, dot, dot below and macron below) into precomposed
+  Unicode, and map `\i`, `\j`, `\o`, `\aa`, `\ae`, `\oe`, `\ss` and `\l` text
+  letters. Adds parser coverage for accented words, formatted accents and
+  special letters.
 
 ### Changed
 

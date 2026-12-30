@@ -3,9 +3,9 @@
 //! This is a document-level adapter, not a TeX engine. It handles a practical
 //! subset of article-like LaTeX and maps it to Flow IR:
 //!
-//! - sections and headings, paragraphs, emphasis, common text symbols, inline
-//!   box commands and inline/display math, including display-math environments
-//!   that follow paragraph text;
+//! - sections and headings, paragraphs, emphasis, common text symbols and
+//!   diacritics, inline box commands and inline/display math, including
+//!   display-math environments that follow paragraph text;
 //! - nested itemize/enumerate/description lists with optional labels and
 //!   enumitem-style label/start/resume defaults, quotes, verbatim blocks and
 //!   tables with column widths, rules, `\multicolumn`/`\multirow`, `tabularx`
@@ -42,6 +42,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use unicode_normalization::UnicodeNormalization;
 
 use ofdbox_folio_ir::{
     Align, Block, Border, Cell, Column, ColumnWidth, ColumnsBlock, Diagnostic, DiagnosticCode,
@@ -4066,6 +4068,18 @@ impl Parser {
                         | "hfill" | "vfill" | "columnbreak" | "hline" | "toprule" | "midrule"
                         | "bottomrule" => {}
                         _ => {
+                            if let Some(combining) = accent_combining_mark(&command) {
+                                self.parse_accented_argument(
+                                    chars,
+                                    &mut index,
+                                    combining,
+                                    &current_style,
+                                    &mut runs,
+                                    &mut buffer,
+                                    current_small_caps,
+                                );
+                                continue;
+                            }
                             if let Some(symbol) = latex_text_symbol(&command) {
                                 buffer.push_str(symbol);
                                 continue;
@@ -4157,6 +4171,36 @@ impl Parser {
         }
         flush_text(&mut runs, &mut buffer, &current_style, current_small_caps);
         runs
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_accented_argument(
+        &mut self,
+        chars: &[char],
+        index: &mut usize,
+        combining: char,
+        style: &TextStyle,
+        runs: &mut Vec<Inline>,
+        buffer: &mut String,
+        small_caps: bool,
+    ) {
+        let Some(argument) = take_argument(chars, index) else {
+            return;
+        };
+        let argument = replace_latex_command(&argument, "i", "i");
+        let argument = replace_latex_command(&argument, "j", "j");
+        let inner_chars: Vec<char> = argument.chars().collect();
+        let mut inner_runs = self.parse_inline_chars_styled(&inner_chars, style, small_caps);
+        if let Some(run) = inner_runs.iter_mut().find_map(|inline| match inline {
+            Inline::Text(run) => Some(run),
+            _ => None,
+        }) && let Some(first) = run.text.chars().next()
+        {
+            let rest = run.text.chars().skip(1).collect::<String>();
+            run.text = format!("{first}{combining}{rest}").nfc().collect();
+        }
+        flush_text(runs, buffer, style, small_caps);
+        runs.extend(inner_runs);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5529,6 +5573,43 @@ fn latex_text_symbol(command: &str) -> Option<&'static str> {
         "textdaggerdbl" => Some("‡"),
         "textquestiondown" => Some("¿"),
         "textexclamdown" => Some("¡"),
+        "i" => Some("ı"),
+        "j" => Some("ȷ"),
+        "o" => Some("ø"),
+        "O" => Some("Ø"),
+        "aa" => Some("å"),
+        "AA" => Some("Å"),
+        "ae" => Some("æ"),
+        "AE" => Some("Æ"),
+        "oe" => Some("œ"),
+        "OE" => Some("Œ"),
+        "ss" => Some("ß"),
+        "l" => Some("ł"),
+        "L" => Some("Ł"),
+        "dh" => Some("ð"),
+        "DH" => Some("Ð"),
+        "th" => Some("þ"),
+        "TH" => Some("Þ"),
+        _ => None,
+    }
+}
+
+fn accent_combining_mark(command: &str) -> Option<char> {
+    match command {
+        "'" => Some('\u{0301}'),
+        "`" => Some('\u{0300}'),
+        "^" => Some('\u{0302}'),
+        "\"" => Some('\u{0308}'),
+        "~" => Some('\u{0303}'),
+        "." => Some('\u{0307}'),
+        "c" => Some('\u{0327}'),
+        "v" => Some('\u{030c}'),
+        "u" => Some('\u{0306}'),
+        "H" => Some('\u{030b}'),
+        "r" => Some('\u{030a}'),
+        "k" => Some('\u{0328}'),
+        "d" => Some('\u{0323}'),
+        "b" => Some('\u{0331}'),
         _ => None,
     }
 }

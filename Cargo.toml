@@ -32,6 +32,7 @@ missing_docs = "warn"
 
 [workspace.dependencies]
 thiserror = "2"
+unicode-normalization = "0.1"
 memmap2 = "0.9"
 ofdbox-core = ">=0.0.2, <0.1"
 ofdbox-crypto = ">=0.0.2, <0.1"
