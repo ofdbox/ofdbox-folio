@@ -66,6 +66,19 @@ pub enum LatexError {
     Utf8(#[from] std::str::Utf8Error),
 }
 
+const LATIN_FALLBACK_FAMILIES: &[&str] =
+    &["Times New Roman", "Arial", "DejaVu Sans", "DejaVu Serif"];
+
+fn text_font_family(name: impl Into<String>) -> FontFamily {
+    FontFamily {
+        name: name.into(),
+        fallback: LATIN_FALLBACK_FAMILIES
+            .iter()
+            .map(|family| (*family).to_owned())
+            .collect(),
+    }
+}
+
 /// LaTeX parsing options.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LatexOptions {
@@ -82,12 +95,12 @@ pub struct LatexOptions {
 impl Default for LatexOptions {
     fn default() -> Self {
         let body = TextStyle {
-            family: ofdbox_folio_ir::FontFamily::new("SimSun"),
+            family: text_font_family("SimSun"),
             size: Twips::from_pt(11.0),
             ..TextStyle::default()
         };
         let code = TextStyle {
-            family: ofdbox_folio_ir::FontFamily::new("Courier New"),
+            family: text_font_family("Courier New"),
             size: Twips::from_pt(9.5),
             ..TextStyle::default()
         };
@@ -848,7 +861,7 @@ impl Parser {
                 }
                 "setmainfont" | "setromanfont" | "setCJKmainfont" => {
                     if let Some(font) = take_font_spec(&chars, &mut position) {
-                        self.options.body.family = FontFamily::new(font);
+                        self.options.body.family = text_font_family(font);
                         self.sync_page_setup();
                     }
                 }
@@ -859,7 +872,7 @@ impl Parser {
                 }
                 "setmonofont" | "setCJKmonofont" => {
                     if let Some(font) = take_font_spec(&chars, &mut position) {
-                        self.options.code.family = FontFamily::new(font);
+                        self.options.code.family = text_font_family(font);
                     }
                 }
                 "setlist" => {
@@ -902,7 +915,7 @@ impl Parser {
                 .sans_family
                 .clone()
                 .unwrap_or_else(|| "Arial".to_owned());
-            self.options.body.family = FontFamily::new(family);
+            self.options.body.family = text_font_family(family);
             self.sync_page_setup();
         }
     }
@@ -996,14 +1009,14 @@ impl Parser {
             "opensans" => Some("Open Sans"),
             _ => None,
         } {
-            self.options.body.family = FontFamily::new(family);
+            self.options.body.family = text_font_family(family);
             self.sync_page_setup();
         }
         match package.as_str() {
             "helvet" => self.sans_family = Some("Arial".to_owned()),
-            "courier" => self.options.code.family = FontFamily::new("Courier New"),
-            "inconsolata" => self.options.code.family = FontFamily::new("Inconsolata"),
-            "sourcecodepro" => self.options.code.family = FontFamily::new("Source Code Pro"),
+            "courier" => self.options.code.family = text_font_family("Courier New"),
+            "inconsolata" => self.options.code.family = text_font_family("Inconsolata"),
+            "sourcecodepro" => self.options.code.family = text_font_family("Source Code Pro"),
             _ => {}
         }
     }
@@ -2953,8 +2966,8 @@ impl Parser {
             HeadingFamily::Sans => self
                 .sans_family
                 .clone()
-                .map(FontFamily::new)
-                .unwrap_or_else(|| FontFamily::new("Arial")),
+                .map(text_font_family)
+                .unwrap_or_else(|| text_font_family("Arial")),
             HeadingFamily::Mono => self.options.code.family.clone(),
         };
         let mut style = TextStyle {
@@ -3297,8 +3310,8 @@ impl Parser {
             {
                 self.sans_family
                     .clone()
-                    .map(FontFamily::new)
-                    .unwrap_or_else(|| FontFamily::new("Arial"))
+                    .map(text_font_family)
+                    .unwrap_or_else(|| text_font_family("Arial"))
             } else if family.contains("tt")
                 || matches!(family.as_str(), "pcr" | "cmtt" | "lmtt" | "qcr")
             {
@@ -3402,8 +3415,8 @@ impl Parser {
                     style.family = self
                         .sans_family
                         .clone()
-                        .map(FontFamily::new)
-                        .unwrap_or_else(|| FontFamily::new("Arial"));
+                        .map(text_font_family)
+                        .unwrap_or_else(|| text_font_family("Arial"));
                 }
                 "tt" | "ttfamily" => {
                     style.family = self.options.code.family.clone();
@@ -3573,7 +3586,7 @@ impl Parser {
                             current_style.family = self
                                 .sans_family
                                 .clone()
-                                .map(FontFamily::new)
+                                .map(text_font_family)
                                 .unwrap_or_else(|| self.options.body.family.clone());
                         }
                         "tt" | "ttfamily" => {
@@ -3710,7 +3723,7 @@ impl Parser {
                             let family = self
                                 .sans_family
                                 .clone()
-                                .map(FontFamily::new)
+                                .map(text_font_family)
                                 .unwrap_or_else(|| self.options.body.family.clone());
                             self.parse_styled_argument(
                                 chars,

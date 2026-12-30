@@ -2972,6 +2972,32 @@ fn strips_utf8_bom_from_main_and_included_files() {
 }
 
 #[test]
+fn text_font_styles_declare_latin_fallbacks() {
+    let options = LatexOptions::default();
+    let expected = ["Times New Roman", "Arial", "DejaVu Sans", "DejaVu Serif"]
+        .map(str::to_owned)
+        .to_vec();
+    assert_eq!(options.body.family.name, "SimSun");
+    assert_eq!(options.code.family.name, "Courier New");
+    assert_eq!(options.body.family.fallback, expected);
+    assert_eq!(options.code.family.fallback, expected);
+
+    let document = read_latex(
+        r#"\documentclass{article}
+\usepackage{fontspec}
+\setmainfont{Liberation Serif}
+\begin{document}
+main
+\end{document}
+"#,
+        &options,
+    );
+    let run = text_run(paragraphs(&document)[0], "main");
+    assert_eq!(run.style.family.name, "Liberation Serif");
+    assert_eq!(run.style.family.fallback, expected);
+}
+
+#[test]
 fn applies_font_packages_fontspec_and_heading_sizes() {
     for (package, expected) in [
         ("times", "Times New Roman"),

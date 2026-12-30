@@ -225,6 +225,11 @@ All notable changes to this workspace are recorded here. The format follows
   Unicode, and map `\i`, `\j`, `\o`, `\aa`, `\ae`, `\oe`, `\ss` and `\l` text
   letters. Adds parser coverage for accented words, formatted accents and
   special letters.
+- **LaTeX text font fallbacks**: declare Latin fallback families (`Times New
+  Roman`, `Arial`, `DejaVu Sans` and `DejaVu Serif`) on text and code styles so
+  glyphs missing from the primary font resolve through available fallbacks.
+  This clears missing-glyph layout warnings for accented and extended-Latin
+  samples while keeping page counts unchanged.
 
 ### Changed
 
