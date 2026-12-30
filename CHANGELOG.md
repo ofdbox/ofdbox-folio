@@ -215,6 +215,10 @@ All notable changes to this workspace are recorded here. The format follows
 - **LaTeX text symbol coverage**: map common text symbols and logos such as
   `\LaTeX`, `\TeX`, `\textbackslash`, ellipses, bullets, quotes, currency
   marks and punctuation symbols instead of reporting them as unsupported.
+- **LaTeX inline box text**: recognize `\makebox`, `\framebox`, `\raisebox`,
+  `\parbox`, `\fbox`, `\colorbox` and `\fcolorbox`, consume their dimension,
+  optional and color arguments, and preserve the boxed text. Box widths,
+  raised baselines, frames and background colors are not applied.
 
 ### Changed
 

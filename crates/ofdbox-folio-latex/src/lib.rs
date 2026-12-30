@@ -3,9 +3,9 @@
 //! This is a document-level adapter, not a TeX engine. It handles a practical
 //! subset of article-like LaTeX and maps it to Flow IR:
 //!
-//! - sections and headings, paragraphs, emphasis, common text symbols and
-//!   inline/display math, including display-math environments that follow
-//!   paragraph text;
+//! - sections and headings, paragraphs, emphasis, common text symbols, inline
+//!   box commands and inline/display math, including display-math environments
+//!   that follow paragraph text;
 //! - nested itemize/enumerate/description lists with optional labels and
 //!   enumitem-style label/start/resume defaults, quotes, verbatim blocks and
 //!   tables with column widths, rules, `\multicolumn`/`\multirow`, `tabularx`
@@ -3723,6 +3723,86 @@ impl Parser {
                             );
                         }
                         "textnormal" | "mbox" | "text" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                &current_style,
+                                &mut runs,
+                                &mut buffer,
+                                current_small_caps,
+                                |_| {},
+                            );
+                        }
+                        "makebox" | "framebox" => {
+                            let _ = take_optional(chars, &mut index);
+                            let _ = take_optional(chars, &mut index);
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                &current_style,
+                                &mut runs,
+                                &mut buffer,
+                                current_small_caps,
+                                |_| {},
+                            );
+                        }
+                        "raisebox" => {
+                            let _ = take_argument(chars, &mut index);
+                            let _ = take_optional(chars, &mut index);
+                            let _ = take_optional(chars, &mut index);
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                &current_style,
+                                &mut runs,
+                                &mut buffer,
+                                current_small_caps,
+                                |_| {},
+                            );
+                        }
+                        "parbox" => {
+                            let _ = take_optional(chars, &mut index);
+                            let _ = take_optional(chars, &mut index);
+                            let _ = take_optional(chars, &mut index);
+                            let _ = take_argument(chars, &mut index);
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                &current_style,
+                                &mut runs,
+                                &mut buffer,
+                                current_small_caps,
+                                |_| {},
+                            );
+                        }
+                        "fbox" => {
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                &current_style,
+                                &mut runs,
+                                &mut buffer,
+                                current_small_caps,
+                                |_| {},
+                            );
+                        }
+                        "colorbox" => {
+                            let _ = take_optional(chars, &mut index);
+                            let _ = take_argument(chars, &mut index);
+                            self.parse_styled_argument(
+                                chars,
+                                &mut index,
+                                &current_style,
+                                &mut runs,
+                                &mut buffer,
+                                current_small_caps,
+                                |_| {},
+                            );
+                        }
+                        "fcolorbox" => {
+                            let _ = take_optional(chars, &mut index);
+                            let _ = take_argument(chars, &mut index);
+                            let _ = take_argument(chars, &mut index);
                             self.parse_styled_argument(
                                 chars,
                                 &mut index,
