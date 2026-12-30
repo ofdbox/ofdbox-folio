@@ -15,7 +15,8 @@ macros or packages.
 - common text font packages (`times`/`mathptmx`, `mathpazo`/`newpxtext`/`palatino`,
   `lmodern`, `fourier`, `libertine`, `ebgaramond`, `charter`, `bookman` and
   others) plus
-  fontspec `\setmainfont`/`\setsansfont`/`\setmonofont` and CJK variants;
+  fontspec `\setmainfont`/`\setsansfont`/`\setmonofont` and CJK variants, with
+  Latin fallback chains for missing glyphs;
   heading and title sizes and body baselineskip follow the standard class size tables;
 - class paragraph indentation and paragraph skip for standard
   `article`/`report`/`book` classes, preamble `\setlength` overrides for
@@ -148,9 +149,11 @@ Unsupported commands and environments are reported through Flow IR diagnostics
 and their readable argument text is kept where possible. Optional spacing after
 `\\` is consumed but not applied to layout, and text after a non-math
 environment's `\end` on the same line is discarded. Tabbing commands such as
-`\=` and `\>`, and the `\t` tie accent, remain unsupported. Composed diacritic
-characters depend on the active font's glyph coverage; missing glyphs are
-reported by layout. Package loading, TeX
+`\=` and `\>`, and the `\t` tie accent, remain unsupported. Text styles declare
+Latin fallback families (`Times New Roman`, `Arial`, `DejaVu Sans` and
+`DejaVu Serif`) and resolve missing glyphs through those fallbacks when
+available; if no available font covers a character, layout reports a missing
+glyph. Package loading, TeX
 programming, citations/BibTeX, custom document classes, nested floats, and page
 references are outside the current scope;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather
