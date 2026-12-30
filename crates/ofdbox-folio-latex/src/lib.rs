@@ -3,7 +3,9 @@
 //! This is a document-level adapter, not a TeX engine. It handles a practical
 //! subset of article-like LaTeX and maps it to Flow IR:
 //!
-//! - sections and headings, paragraphs, emphasis, inline and display math;
+//! - sections and headings, paragraphs, emphasis, common text symbols and
+//!   inline/display math, including display-math environments that follow
+//!   paragraph text;
 //! - nested itemize/enumerate/description lists with optional labels and
 //!   enumitem-style label/start/resume defaults, quotes, verbatim blocks and
 //!   tables with column widths, rules, `\multicolumn`/`\multirow`, `tabularx`
@@ -1535,8 +1537,11 @@ impl Parser {
             }
             if let Some((environment, rest)) = parse_environment_start(&line) {
                 self.flush_paragraph(&mut paragraph);
-                let content = self.collect_environment(&environment, &rest);
+                let (content, trailing) = self.collect_environment(&environment, &rest);
                 self.handle_environment(&environment, &content);
+                if is_display_math_environment(&environment) {
+                    self.insert_trailing_environment_text(trailing);
+                }
                 continue;
             }
             if line.starts_with("\\end{") {
@@ -1678,6 +1683,23 @@ impl Parser {
                     _ => {}
                 }
             }
+            if let Some((position, environment, rest)) = inline_display_math_environment(&line) {
+                let prefix = line[..position].trim_end().to_owned();
+                if !prefix.is_empty()
+                    && !has_unclosed_brace_group(&prefix)
+                    && !has_unclosed_brace_group(&paragraph)
+                {
+                    if !paragraph.is_empty() {
+                        paragraph.push('\n');
+                    }
+                    paragraph.push_str(&prefix);
+                    self.flush_paragraph(&mut paragraph);
+                    let (content, trailing) = self.collect_environment(&environment, &rest);
+                    self.handle_environment(&environment, &content);
+                    self.insert_trailing_environment_text(trailing);
+                    continue;
+                }
+            }
             if !paragraph.is_empty() {
                 paragraph.push('\n');
             }
@@ -1686,15 +1708,23 @@ impl Parser {
         self.flush_paragraph(&mut paragraph);
     }
 
-    fn collect_environment(&mut self, environment: &str, rest: &str) -> String {
+    fn insert_trailing_environment_text(&mut self, trailing: String) {
+        let trailing = trailing.trim_start();
+        if !trailing.is_empty() {
+            self.lines.insert(self.index, trailing.to_owned());
+        }
+    }
+
+    fn collect_environment(&mut self, environment: &str, rest: &str) -> (String, String) {
         let start_token = format!("\\begin{{{environment}}}");
         let end_token = format!("\\end{{{environment}}}");
         let mut content = String::new();
         let mut depth = 1usize;
         if !rest.is_empty()
-            && scan_environment_segment(rest, &start_token, &end_token, &mut depth, &mut content)
+            && let Some(trailing) =
+                scan_environment_segment(rest, &start_token, &end_token, &mut depth, &mut content)
         {
-            return content;
+            return (content, trailing);
         }
         let mut started = !rest.is_empty();
         while self.index < self.lines.len() {
@@ -1703,18 +1733,18 @@ impl Parser {
             if started {
                 content.push('\n');
             }
-            let ended =
+            let trailing =
                 scan_environment_segment(&line, &start_token, &end_token, &mut depth, &mut content);
             started = true;
-            if ended {
-                return content;
+            if let Some(trailing) = trailing {
+                return (content, trailing);
             }
         }
         self.warn(
             DiagnosticCode::Other,
             format!("environment {environment} has no matching \\end"),
         );
-        content
+        (content, String::new())
     }
 
     fn handle_environment(&mut self, environment: &str, content: &str) {
@@ -3956,6 +3986,10 @@ impl Parser {
                         | "hfill" | "vfill" | "columnbreak" | "hline" | "toprule" | "midrule"
                         | "bottomrule" => {}
                         _ => {
+                            if let Some(symbol) = latex_text_symbol(&command) {
+                                buffer.push_str(symbol);
+                                continue;
+                            }
                             let mut lookahead = index;
                             skip_whitespace(chars, &mut lookahead);
                             if chars.get(lookahead) == Some(&'{')
@@ -4023,7 +4057,11 @@ impl Parser {
                 }
                 ch if ch.is_whitespace() => {
                     if buffer.is_empty() {
-                        if !runs.is_empty() {
+                        let after_line_break = matches!(
+                            runs.last(),
+                            Some(Inline::Text(run)) if run.text.ends_with('\n')
+                        );
+                        if !runs.is_empty() && !after_line_break {
                             buffer.push(' ');
                         }
                     } else if !buffer.ends_with(' ') {
@@ -5164,6 +5202,48 @@ fn parse_environment_start(line: &str) -> Option<(String, String)> {
     ))
 }
 
+fn is_display_math_environment(name: &str) -> bool {
+    matches!(
+        name,
+        "equation"
+            | "equation*"
+            | "align"
+            | "align*"
+            | "gather"
+            | "gather*"
+            | "multline"
+            | "multline*"
+            | "eqnarray"
+            | "eqnarray*"
+            | "displaymath"
+    )
+}
+
+fn inline_display_math_environment(line: &str) -> Option<(usize, String, String)> {
+    let token = "\\begin{";
+    let mut search = 0usize;
+    while let Some(relative) = line[search..].find(token) {
+        let position = search + relative;
+        let name_start = position + token.len();
+        let rest = &line[name_start..];
+        let Some(end) = rest.find('}') else {
+            break;
+        };
+        let name = &rest[..end];
+        let body_start = name_start + end + 1;
+        let preceded_by_backslash =
+            position > 0 && line.as_bytes().get(position - 1) == Some(&b'\\');
+        if !preceded_by_backslash
+            && !line[..position].trim().is_empty()
+            && is_display_math_environment(name)
+        {
+            return Some((position, name.to_owned(), line[body_start..].to_owned()));
+        }
+        search = body_start;
+    }
+    None
+}
+
 /// LaTeX's `\begin` resolves its argument as a control sequence.  The
 /// sectioning commands are therefore callable as fake environments, e.g.
 /// `\begin{section}{Title}`, and TeX produces a numbered section heading.
@@ -5330,6 +5410,49 @@ fn has_unclosed_brace_group(text: &str) -> bool {
     depth > 0
 }
 
+fn latex_text_symbol(command: &str) -> Option<&'static str> {
+    match command {
+        "LaTeX" => Some("LaTeX"),
+        "TeX" => Some("TeX"),
+        "textbackslash" => Some("\\"),
+        "textasciitilde" => Some("~"),
+        "textasciicircum" => Some("^"),
+        "textbar" => Some("|"),
+        "textless" => Some("<"),
+        "textgreater" => Some(">"),
+        "textendash" => Some("–"),
+        "textemdash" => Some("—"),
+        "textellipsis" | "ldots" | "dots" => Some("…"),
+        "textbullet" => Some("•"),
+        "textasteriskcentered" => Some("*"),
+        "textperiodcentered" => Some("·"),
+        "textquotesingle" => Some("'"),
+        "textquotedbl" => Some("\""),
+        "textquotedblleft" => Some("“"),
+        "textquotedblright" => Some("”"),
+        "textquoteleft" => Some("‘"),
+        "textquoteright" => Some("’"),
+        "textunderscore" => Some("_"),
+        "textbraceleft" => Some("{"),
+        "textbraceright" => Some("}"),
+        "textdollar" => Some("$"),
+        "textsection" => Some("§"),
+        "textparagraph" => Some("¶"),
+        "textpounds" | "pounds" => Some("£"),
+        "texteuro" => Some("€"),
+        "textyen" => Some("¥"),
+        "copyright" => Some("©"),
+        "textregistered" => Some("®"),
+        "texttrademark" => Some("™"),
+        "textdegree" => Some("°"),
+        "textdagger" => Some("†"),
+        "textdaggerdbl" => Some("‡"),
+        "textquestiondown" => Some("¿"),
+        "textexclamdown" => Some("¡"),
+        _ => None,
+    }
+}
+
 fn replace_latex_command(text: &str, command: &str, replacement: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut output = String::with_capacity(text.len());
@@ -5358,7 +5481,7 @@ fn scan_environment_segment(
     end: &str,
     depth: &mut usize,
     output: &mut String,
-) -> bool {
+) -> Option<String> {
     let mut cursor = 0usize;
     while cursor < segment.len() {
         let start_position = segment[cursor..]
@@ -5377,7 +5500,7 @@ fn scan_environment_segment(
             (_, Some(end_position)) => {
                 output.push_str(&segment[cursor..end_position]);
                 if *depth == 1 {
-                    return true;
+                    return Some(segment[end_position + end.len()..].to_owned());
                 }
                 output.push_str(end);
                 *depth -= 1;
@@ -5395,7 +5518,7 @@ fn scan_environment_segment(
             }
         }
     }
-    false
+    None
 }
 
 fn split_items(content: &str) -> Vec<ListItem> {

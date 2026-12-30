@@ -212,6 +212,9 @@ All notable changes to this workspace are recorded here. The format follows
   `\finishCalendar` to a seven-column Flow IR table with weekday headers,
   per-day dates and scriptsize activities. `\daysep` is rendered as an em dash;
   the package's double header rules and date-header minipages are approximated.
+- **LaTeX text symbol coverage**: map common text symbols and logos such as
+  `\LaTeX`, `\TeX`, `\textbackslash`, ellipses, bullets, quotes, currency
+  marks and punctuation symbols instead of reporting them as unsupported.
 
 ### Changed
 
@@ -255,6 +258,12 @@ All notable changes to this workspace are recorded here. The format follows
   next token when it has no braced argument. Adds parser coverage for optional
   line-break spacing, comment-only group continuation, assignments and
   unsupported commands.
+- **LaTeX embedded display math and line-break whitespace**: displayed-math
+  environments that begin after paragraph text are now parsed as display math,
+  trailing text after their `\end` is kept, and whitespace immediately after a
+  `\\` line break no longer adds a leading space to the next line. Adds parser
+  coverage for mid-paragraph math environments, preserved trailing text,
+  common text symbols and line-break whitespace.
 
 ## [0.6.0] - 2026-12-28
 
