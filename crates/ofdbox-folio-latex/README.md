@@ -51,8 +51,12 @@ macros or packages.
   `\label`/`\ref`/`\eqref` (including forward references), and numbered
   table-of-contents entries;
 - paragraphs, line breaks, inline emphasis, monospace, underline,
-  super/subscript, and common text symbols and logos (`\LaTeX`, `\TeX`,
-  `\textbackslash`, ellipses, bullets, quotes and currency marks); line-break
+  super/subscript, common text symbols and logos (`\LaTeX`, `\TeX`,
+  `\textbackslash`, ellipses, bullets, quotes and currency marks), common
+  diacritic commands (acute, grave, circumflex, diaeresis, tilde, cedilla,
+  caron, breve, double acute, ring, ogonek, dot, dot below and macron below),
+  and special letters (`\i`, `\j`, `\o`, `\aa`, `\ae`, `\oe`, `\ss`, `\l`);
+  accents are composed to precomposed Unicode where possible; line-break
   optional spacing and `*` variants are consumed without leaking text;
 - common inline box commands (`\makebox`, `\framebox`, `\raisebox`, `\parbox`,
   `\fbox`, `\colorbox`, `\fcolorbox`) consume their dimension, optional and
@@ -143,7 +147,10 @@ arbitrary rotation angles are reported and ignored.
 Unsupported commands and environments are reported through Flow IR diagnostics
 and their readable argument text is kept where possible. Optional spacing after
 `\\` is consumed but not applied to layout, and text after a non-math
-environment's `\end` on the same line is discarded. Package loading, TeX
+environment's `\end` on the same line is discarded. Tabbing commands such as
+`\=` and `\>`, and the `\t` tie accent, remain unsupported. Composed diacritic
+characters depend on the active font's glyph coverage; missing glyphs are
+reported by layout. Package loading, TeX
 programming, citations/BibTeX, custom document classes, nested floats, and page
 references are outside the current scope;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather

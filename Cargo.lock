@@ -1648,6 +1648,7 @@ dependencies = [
  "png 0.18.1",
  "ratex-katex-fonts",
  "thiserror 2.0.21",
+ "unicode-normalization",
 ]
 
 [[package]]

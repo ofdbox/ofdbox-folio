@@ -438,6 +438,41 @@ fn preserves_text_inside_common_inline_boxes() {
 }
 
 #[test]
+fn composes_latex_accents_and_special_letters() {
+    let source = r#"
+\begin{document}
+M\'{e}rida, Yucat\'{a}n, Acad\'{e}mico, Secci\'{o}n, Ra\'{u}l, Secretar\'{\i}a.
+\"Uber, \~n, \^o, \c{c}, \v{s}, \u{a}, \H{o}, \r{a}, \k{e}, \.{z}.
+\textbf{\'e} and \'{\textbf{e}}.
+\i{} and \j{}; \o, \O, \aa, \AA, \ae, \AE, \oe, \OE, \ss, \l, \L.
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    assert!(
+        document.report.diagnostics.is_empty(),
+        "{:?}",
+        document.report.diagnostics
+    );
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let normalized = all_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        normalized,
+        "Mérida, Yucatán, Académico, Sección, Raúl, Secretaría. Über, ñ, ô, ç, š, ă, ő, å, ę, ż. é and é. ı and ȷ; ø, Ø, å, Å, æ, Æ, œ, Œ, ß, ł, Ł."
+    );
+    let paragraph = paragraphs(&document)[0];
+    let bold_accented = paragraph
+        .runs
+        .iter()
+        .filter(|inline| matches!(inline, Inline::Text(run) if run.text == "é" && run.style.bold))
+        .count();
+    assert_eq!(bold_accented, 2);
+}
+
+#[test]
 fn continues_brace_groups_across_comment_only_lines() {
     let source = r#"
 \begin{document}

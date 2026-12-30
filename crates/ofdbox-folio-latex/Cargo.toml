@@ -32,6 +32,7 @@ image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 ratex-katex-fonts = { workspace = true, optional = true }
 thiserror.workspace = true
+unicode-normalization.workspace = true
 
 [lints]
 workspace = true
