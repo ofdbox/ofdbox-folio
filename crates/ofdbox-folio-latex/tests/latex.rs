@@ -403,6 +403,41 @@ fn maps_common_latex_text_symbols() {
 }
 
 #[test]
+fn preserves_text_inside_common_inline_boxes() {
+    let source = r#"
+\begin{document}
+\makebox[\textwidth-2\fboxsep][l]{made}
+\framebox[4cm][r]{framed}
+\raisebox{-0.2ex}[0pt][0pt]{raised}
+\parbox[t][3cm][t]{0.5\linewidth}{parboxed}
+\fbox{fboxed}
+\colorbox[HTML]{CCFFFF}{colored}
+\fcolorbox{red}{blue}{double framed}
+\colorbox[HTML]{CCFFFF}{\makebox[\textwidth-2\fboxsep][l]{nested}}
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    assert!(
+        document.report.diagnostics.is_empty(),
+        "{:?}",
+        document.report.diagnostics
+    );
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        all_text.split_whitespace().collect::<Vec<_>>(),
+        [
+            "made", "framed", "raised", "parboxed", "fboxed", "colored", "double", "framed",
+            "nested"
+        ],
+        "{all_text:?}"
+    );
+}
+
+#[test]
 fn continues_brace_groups_across_comment_only_lines() {
     let source = r#"
 \begin{document}

@@ -54,6 +54,9 @@ macros or packages.
   super/subscript, and common text symbols and logos (`\LaTeX`, `\TeX`,
   `\textbackslash`, ellipses, bullets, quotes and currency marks); line-break
   optional spacing and `*` variants are consumed without leaking text;
+- common inline box commands (`\makebox`, `\framebox`, `\raisebox`, `\parbox`,
+  `\fbox`, `\colorbox`, `\fcolorbox`) consume their dimension, optional and
+  color arguments and preserve the box text;
 - nested `itemize`, `enumerate` and `description` lists with optional item
   labels, enumitem-style `label`/`start`/`resume` options and preamble
   `\setlist`; `multicols`/`multicols*` local column regions with a column
@@ -199,9 +202,10 @@ few common SVG/dvips names, two- or three-part `!` mixes and
 color-name sets, other models and colors on fields are not modeled. Table
 `\rowcolor` and leading `\cellcolor` commands apply cell shading; `tcolorbox`,
 `mdframed` and `framed` environments become square bordered blocks with common
-background, title and border options, while inline `\colorbox`/`\fcolorbox`/
-`\fbox`, page background colors, rounded corners, gradients, shadows and
-advanced box options are not modeled. Math fonts remain the bundled KaTeX set. For `article`, `report`, and `book`,
+background, title and border options. Inline box commands preserve their text
+but ignore widths, raised baselines, frames and background colors. Page
+background colors, rounded corners, gradients, shadows and advanced box
+options are not modeled. Math fonts remain the bundled KaTeX set. For `article`, `report`, and `book`,
 paragraph indentation follows the standard-class defaults (15pt/17pt/1.5em for
 10/11/12pt, or 1em in two-column mode); a preamble `\setlength` can override
 `\parindent` and `\parskip`, using only the base dimension of a value with
