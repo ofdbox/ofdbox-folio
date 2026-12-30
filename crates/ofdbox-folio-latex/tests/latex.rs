@@ -310,6 +310,160 @@ Inside.
 }
 
 #[test]
+fn consumes_line_break_optional_spacing() {
+    let source = r#"
+\begin{document}
+First\\[3pt]
+Second\\*[10pt]
+Third\\
+Fourth.
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains('\n'), "{all_text:?}");
+    assert_eq!(
+        all_text.split_whitespace().collect::<Vec<_>>(),
+        ["First", "Second", "Third", "Fourth."],
+        "{all_text:?}"
+    );
+    assert!(!all_text.contains("3pt"), "{all_text:?}");
+    assert!(!all_text.contains("10pt"), "{all_text:?}");
+}
+
+#[test]
+fn continues_brace_groups_across_comment_only_lines() {
+    let source = r#"
+\begin{document}
+Before \textbf{one
+% comment
+two} after.
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let paragraph_list = paragraphs(&document);
+    assert_eq!(paragraph_list.len(), 1);
+    let combined = text(paragraph_list[0]);
+    assert!(!combined.contains('{'), "{combined:?}");
+    assert!(!combined.contains('}'), "{combined:?}");
+    assert!(combined.contains("Before one two after."), "{combined:?}");
+}
+
+#[test]
+fn ignores_simple_command_assignments() {
+    let source = r#"
+\begin{document}
+\StartingDayNumber=1
+Visible.
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("Visible."), "{all_text:?}");
+    assert!(!all_text.contains("=1"), "{all_text:?}");
+}
+
+#[test]
+fn unsupported_commands_do_not_consume_following_text() {
+    let source = r#"
+\begin{document}
+A \unknown word.
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let paragraph = paragraphs(&document)[0];
+    assert_eq!(text(paragraph), "A word.");
+    assert_eq!(paragraph.runs.len(), 1);
+}
+
+#[test]
+fn renders_calendar_environment_as_seven_column_table() {
+    let source = r#"
+\documentclass[landscape,a4paper]{article}
+\usepackage{calendar}
+\begin{document}
+\pagestyle{empty}
+\noindent
+\StartingDayNumber=2
+\begin{center}
+\textsc{\LARGE Week work}
+\end{center}
+\begin{calendar}{\hsize}
+\day{}{\textbf{9am-5pm} \daysep Work at Max fiesta \\[3pt]}
+\day{}{\textbf{7:00am-8:00} \daysep Athletics \\[3pt]
+% commented event
+\textbf{9am-11am} \daysep Class \\[3pt]}
+\day{}{\textbf{7am-9am} \daysep English \\[3pt]}
+\day{}{\textbf{9am-11am} \daysep Database \\[3pt]}
+\day{}{\textbf{11:30am-13:30pm} \daysep Networks \\[3pt]}
+\day{}{\textbf{13:00pm-17:00pm} \daysep Lab \\[3pt]}
+\day{}{\textbf{16:00pm-18:00pm} \daysep Gym \\[3pt]}
+\finishCalendar
+\end{calendar}
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    assert!(
+        document.report.diagnostics.is_empty(),
+        "{:?}",
+        document.report.diagnostics
+    );
+
+    let table_list = tables(&document);
+    let table = table_list.first().expect("calendar table");
+    assert_eq!(table.columns.len(), 7);
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.header_rows, 1);
+    assert!(table.borders.outer.is_some());
+    assert!(table.borders.vertical.is_some());
+    assert!(table.borders.horizontal.is_some());
+
+    let header_names = table.rows[0]
+        .cells
+        .iter()
+        .map(|cell| text(cell_paragraph(cell)).to_lowercase())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        header_names,
+        [
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday"
+        ]
+    );
+
+    assert_eq!(table.rows[1].cells.len(), 7);
+    let first_cell = &table.rows[1].cells[0];
+    assert_eq!(text(cell_paragraph(first_cell)), "1");
+    let events = first_cell
+        .blocks
+        .iter()
+        .skip(1)
+        .filter_map(|block| match block {
+            Block::Paragraph(paragraph) => Some(text(paragraph)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(events.contains("9am-5pm"), "{events:?}");
+    assert!(events.contains('—'), "{events:?}");
+    assert!(!events.contains("[3pt]"), "{events:?}");
+    assert!(!events.contains("daysep"), "{events:?}");
+}
+
+#[test]
 fn reads_images_and_computes_width_from_pixel_ratio() {
     let directory = image_test_dir("width");
     std::fs::write(directory.join("image.png"), TINY_PNG).expect("write image");

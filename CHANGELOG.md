@@ -207,6 +207,11 @@ All notable changes to this workspace are recorded here. The format follows
   default set), and Markdown output that preserves `$...$`/`$$...$$` source.
   DOCX writes formula source as text with a diagnostic because native OMML is
   not implemented.
+- **LaTeX calendar tables**: recognize the common `calendar.sty` `calendar`
+  environment and map `\StartingDayNumber`, `\day`, `\BlankDay`, `\daysep` and
+  `\finishCalendar` to a seven-column Flow IR table with weekday headers,
+  per-day dates and scriptsize activities. `\daysep` is rendered as an em dash;
+  the package's double header rules and date-header minipages are approximated.
 
 ### Changed
 
@@ -242,6 +247,14 @@ All notable changes to this workspace are recorded here. The format follows
   or an included file is now stripped before parsing, so BOM-prefixed files do
   not break environment detection or consume the first character of
   `\item` content.
+- **LaTeX line-break, group and assignment parsing**: `\\[len]` and `\\*[len]`
+  now consume their optional spacing instead of leaking it as text, paragraph
+  splitting keeps brace groups open across comment-only lines, simple
+  `\command=value` TeX register assignments are ignored instead of leaking
+  their right-hand side, and an unsupported command no longer consumes the
+  next token when it has no braced argument. Adds parser coverage for optional
+  line-break spacing, comment-only group continuation, assignments and
+  unsupported commands.
 
 ## [0.6.0] - 2026-12-28
 

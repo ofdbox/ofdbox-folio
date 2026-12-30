@@ -12,6 +12,8 @@
 //!   `keepaspectratio`, `\graphicspath`, `angle`/`trim`/`viewport`, PDF page
 //!   selection, `\caption` (numbered inside `figure`/`table`), subfigures and
 //!   `\captionof`, `\footnote`, `\url` and `\href`;
+//! - `calendar.sty`-style `calendar` environments as seven-column day tables
+//!   with weekday/date headers and scriptsize activities;
 //! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
 //! - standard document-class presets, common `geometry` options,
 //!   standard-class paragraph indentation and skip with preamble
@@ -244,6 +246,13 @@ struct BoxStyle {
     font_title: Option<String>,
 }
 
+/// One day cell parsed from a `calendar` environment.
+struct CalendarDay {
+    header: String,
+    events: String,
+    blank: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ListKind {
     Itemize,
@@ -365,6 +374,7 @@ struct Parser {
     section_counters: [u32; 6],
     equation_count: u32,
     uses_chapters: bool,
+    calendar_start_day: u8,
 }
 
 impl Parser {
@@ -447,6 +457,7 @@ impl Parser {
             section_counters: [0; 6],
             equation_count: 0,
             uses_chapters: false,
+            calendar_start_day: 1,
         }
     }
 
@@ -1501,8 +1512,22 @@ impl Parser {
                     continue;
                 }
             }
+            if let Some((name, value, remainder)) = split_simple_assignment(&line) {
+                if name == "StartingDayNumber"
+                    && let Ok(day) = value.trim().parse::<u8>()
+                    && (1..=7).contains(&day)
+                {
+                    self.calendar_start_day = day;
+                }
+                if remainder.is_empty() {
+                    continue;
+                }
+                line = remainder;
+            }
             if line.is_empty() {
-                self.flush_paragraph(&mut paragraph);
+                if !has_unclosed_brace_group(&paragraph) {
+                    self.flush_paragraph(&mut paragraph);
+                }
                 continue;
             }
             if let Some(heading_line) = environment_heading_line(&line) {
@@ -1716,6 +1741,7 @@ impl Parser {
             }
             "minipage" => self.emit_minipage(content),
             "wrapfigure" | "wraptable" => self.emit_wrap_environment(content),
+            "calendar" => self.emit_calendar(content),
             "center" | "flushleft" | "flushright" => {
                 let align = match environment {
                     "center" => Align::Center,
@@ -2253,6 +2279,186 @@ impl Parser {
         if !table.rows.is_empty() {
             self.push_block(Block::Table(table));
         }
+    }
+
+    /// Render the small, commonly used `calendar.sty` environment as a
+    /// seven-column grid. The package builds a tabularx with one cell per day,
+    /// so this maps its day cells to a Flow IR table instead of requiring a
+    /// package parser.
+    fn emit_calendar(&mut self, content: &str) {
+        let chars: Vec<char> = content.chars().collect();
+        let mut index = 0usize;
+        let mut table_width = TableWidth::Percent(100.0);
+        let mut argument_position = index;
+        skip_whitespace(&chars, &mut argument_position);
+        if chars.get(argument_position) == Some(&'{')
+            && let Some(width_spec) = take_group(&chars, &mut argument_position)
+        {
+            index = argument_position;
+            if let Some(width) = parse_length(
+                width_spec.trim(),
+                &self.image_context(&self.options.body.clone()),
+            ) {
+                table_width = TableWidth::Twips(width);
+            }
+        }
+
+        let mut days = Vec::new();
+        while index < chars.len() {
+            if chars[index] != '\\' {
+                index += 1;
+                continue;
+            }
+            index += 1;
+            let command = parse_command_name(&chars, &mut index);
+            match command.as_str() {
+                "day" => {
+                    let header = take_argument(&chars, &mut index).unwrap_or_default();
+                    let events = take_argument(&chars, &mut index).unwrap_or_default();
+                    days.push(CalendarDay {
+                        header,
+                        events,
+                        blank: false,
+                    });
+                }
+                "BlankDay" => days.push(CalendarDay {
+                    header: String::new(),
+                    events: String::new(),
+                    blank: true,
+                }),
+                "finishCalendar" => break,
+                _ => {}
+            }
+        }
+
+        let day_names = [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ];
+        let mut header_cells = Vec::with_capacity(day_names.len());
+        for (offset, _) in day_names.iter().enumerate() {
+            let start = usize::from(self.calendar_start_day).saturating_sub(1);
+            let day_index = (start + offset) % day_names.len();
+            let mut paragraph_style = self.paragraph_style();
+            paragraph_style.align = Align::Center;
+            paragraph_style.first_line_indent = Twips::ZERO;
+            paragraph_style.line_spacing = LineSpacing::Single;
+            paragraph_style.space_after = Twips::ZERO;
+            let mut paragraph = Paragraph::new(paragraph_style);
+            paragraph.runs = self.parse_inlines(
+                &format!("\\textsc{{{}}}", day_names[day_index]),
+                &self.options.body.clone(),
+            );
+            let mut cell = Cell::new(vec![Block::Paragraph(paragraph)]);
+            cell.vertical_align = VerticalAlign::Center;
+            header_cells.push(cell);
+        }
+        let mut header_row = Row::new(header_cells);
+        header_row.is_header = true;
+        header_row.cant_split = true;
+
+        let mut table = Table::new(
+            day_names
+                .iter()
+                .map(|_| Column {
+                    width: ColumnWidth::Weight(1),
+                })
+                .collect(),
+        );
+        table.width = table_width;
+        table.alignment = Align::Center;
+        table.cell_padding = Margins::uniform(Twips::from_pt(3.0));
+        table.borders.outer = Some(Border::default());
+        table.borders.vertical = Some(Border::default());
+        table.borders.horizontal = Some(Border::default());
+        table.header_rows = 1;
+        table.rows.push(header_row);
+
+        let mut row_cells = Vec::with_capacity(day_names.len());
+        for (date, day) in (1usize..).zip(days) {
+            let cell = if day.blank {
+                Cell::new(Vec::new())
+            } else {
+                self.make_calendar_day_cell(day, date)
+            };
+            row_cells.push(cell);
+            if row_cells.len() == day_names.len() {
+                let mut row = Row::new(std::mem::take(&mut row_cells));
+                row.cant_split = true;
+                table.rows.push(row);
+            }
+        }
+        if !row_cells.is_empty() {
+            while row_cells.len() < day_names.len() {
+                row_cells.push(Cell::new(Vec::new()));
+            }
+            let mut row = Row::new(row_cells);
+            row.cant_split = true;
+            table.rows.push(row);
+        }
+        self.push_block(Block::Table(table));
+    }
+
+    fn make_calendar_day_cell(&mut self, day: CalendarDay, date: usize) -> Cell {
+        let mut blocks = Vec::new();
+
+        if !day.header.trim().is_empty() {
+            let mut paragraph_style = self.paragraph_style();
+            paragraph_style.align = Align::Left;
+            paragraph_style.first_line_indent = Twips::ZERO;
+            paragraph_style.line_spacing = LineSpacing::Single;
+            paragraph_style.space_after = Twips::ZERO;
+            let mut text_style = self.options.body.clone();
+            text_style.italic = true;
+            let mut paragraph = Paragraph::new(paragraph_style);
+            paragraph.runs = self.parse_inlines(day.header.trim(), &text_style);
+            if !paragraph.runs.is_empty() {
+                blocks.push(Block::Paragraph(paragraph));
+            }
+        }
+
+        let mut date_style = self.paragraph_style();
+        date_style.align = Align::Right;
+        date_style.first_line_indent = Twips::ZERO;
+        date_style.line_spacing = LineSpacing::Single;
+        date_style.space_after = Twips::ZERO;
+        let mut date_text_style = self.options.body.clone();
+        date_text_style.italic = true;
+        let mut date_paragraph = Paragraph::new(date_style);
+        date_paragraph.runs.push(Inline::Text(TextRun::new(
+            date.to_string(),
+            date_text_style,
+        )));
+        blocks.push(Block::Paragraph(date_paragraph));
+
+        if !day.events.trim().is_empty() {
+            let events = replace_latex_command(&day.events, "daysep", " — ");
+            let mut event_style = self.options.body.clone();
+            if let Some(size) = font_size_command_pt("scriptsize", event_style.size.to_pt()) {
+                event_style.size = Twips::from_pt(size);
+            }
+            let mut paragraph_style = self.paragraph_style();
+            paragraph_style.align = Align::Left;
+            paragraph_style.first_line_indent = Twips::ZERO;
+            paragraph_style.line_spacing = LineSpacing::Single;
+            paragraph_style.space_after = Twips::ZERO;
+            let mut runs = self.parse_inlines(&events, &event_style);
+            trim_inlines(&mut runs);
+            if !runs.is_empty() {
+                let mut paragraph = Paragraph::new(paragraph_style);
+                paragraph.runs = runs;
+                blocks.push(Block::Paragraph(paragraph));
+            }
+        }
+
+        let mut cell = Cell::new(blocks);
+        cell.vertical_align = VerticalAlign::Top;
+        cell
     }
 
     fn make_table_cell(
@@ -3219,6 +3425,10 @@ impl Parser {
                     }
                     match command.as_str() {
                         "\\" => {
+                            if chars.get(index) == Some(&'*') {
+                                index += 1;
+                            }
+                            let _ = take_optional(chars, &mut index);
                             flush_text(&mut runs, &mut buffer, &current_style, current_small_caps);
                             runs.push(Inline::Text(TextRun::new("\n", current_style.clone())));
                         }
@@ -3746,7 +3956,12 @@ impl Parser {
                         | "hfill" | "vfill" | "columnbreak" | "hline" | "toprule" | "midrule"
                         | "bottomrule" => {}
                         _ => {
-                            if let Some(argument) = take_argument(chars, &mut index) {
+                            let mut lookahead = index;
+                            skip_whitespace(chars, &mut lookahead);
+                            if chars.get(lookahead) == Some(&'{')
+                                && let Some(argument) = take_group(chars, &mut lookahead)
+                            {
+                                index = lookahead;
                                 flush_text(
                                     &mut runs,
                                     &mut buffer,
@@ -5052,6 +5267,89 @@ fn leading_command(line: &str) -> Option<(String, usize)> {
     let mut position = 1usize;
     let name = parse_command_name(&chars, &mut position);
     (!name.is_empty()).then_some((name, position))
+}
+
+/// Split a leading TeX-style `<command> = <value>` assignment from a line.
+///
+/// Only simple assignments are recognized here: the value is a brace group,
+/// one control sequence, or one whitespace-delimited token. The remainder is
+/// returned so any following document text is not lost.
+fn split_simple_assignment(line: &str) -> Option<(String, String, String)> {
+    let (name, position) = leading_command(line)?;
+    let chars: Vec<char> = line.chars().collect();
+    let mut index = position;
+    skip_whitespace(&chars, &mut index);
+    if chars.get(index) != Some(&'=') {
+        return None;
+    }
+    index += 1;
+    skip_whitespace(&chars, &mut index);
+    if index >= chars.len() {
+        return None;
+    }
+    let value = if chars[index] == '{' {
+        take_group(&chars, &mut index)?
+    } else if chars[index] == '\\' {
+        let start = index;
+        index += 1;
+        let _ = parse_command_name(&chars, &mut index);
+        chars[start..index].iter().collect::<String>()
+    } else {
+        let start = index;
+        while index < chars.len() && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        chars[start..index].iter().collect::<String>()
+    };
+    if value.is_empty() {
+        return None;
+    }
+    let remainder = chars[index..]
+        .iter()
+        .collect::<String>()
+        .trim_start()
+        .to_owned();
+    Some((name, value, remainder))
+}
+
+fn has_unclosed_brace_group(text: &str) -> bool {
+    let mut depth = 0i32;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
+fn replace_latex_command(text: &str, command: &str, replacement: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut output = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            output.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        let start = index;
+        index += 1;
+        let name = parse_command_name(&chars, &mut index);
+        if name == command {
+            output.push_str(replacement);
+        } else {
+            output.extend(chars[start..index].iter());
+        }
+    }
+    output
 }
 
 fn scan_environment_segment(

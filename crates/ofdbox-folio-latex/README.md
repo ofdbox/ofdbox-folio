@@ -62,6 +62,8 @@ macros or packages.
   and `p`/`m`/`b` column specifications, column widths, horizontal rules
   (`\hline`, `\toprule`, `\midrule`, `\bottomrule`), `\multicolumn` and
   `\multirow`;
+- `calendar.sty`-style `calendar` environments rendered as a seven-column day
+  grid with weekday headers, per-day date cells and scriptsize activities;
 - `\includegraphics` for local raster and PDF images with `width`, `height`,
   `scale`, `keepaspectratio`, `angle`, `trim`, `viewport`, PDF `page`
   selection, `\graphicspath`, extension probing, captions, footnotes, `\url`
@@ -169,7 +171,11 @@ content-driven natural widths while `tabular*`/`tabularx` keep their declared
 widths. Captions are upright and class-scaled; `\multirow` cells vertically
 center across their spanned rows when the merge fits on one page. Nested
 tables, partial `\cline` rules, full `tabularx` width distribution details and
-complete vertical-rule placement are approximated. Nested lists, optional item labels, enumitem-style
+complete vertical-rule placement are approximated. The `calendar` environment
+supports `\StartingDayNumber`, `\day`, `\BlankDay`, `\daysep` and
+`\finishCalendar`; `\daysep` is approximated as an em dash, and the package's
+double header rules and date-header minipages are not reproduced exactly.
+Nested lists, optional item labels, enumitem-style
 `label`/`start`/`resume` and preamble `\setlist` are handled; other enumitem
 options are ignored and label formatting is flattened. Includes read at most
 16 nested levels and 4,000,000 characters, report missing/cyclic/oversized
