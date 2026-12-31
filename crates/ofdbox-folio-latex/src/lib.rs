@@ -8,8 +8,8 @@
 //!   display-math environments that follow paragraph text;
 //! - nested itemize/enumerate/description lists with optional labels and
 //!   enumitem-style label/start/resume defaults, quotes, verbatim blocks and
-//!   tables with column widths, rules, `\multicolumn`/`\multirow`, `tabularx`
-//!   and `longtable`;
+//!   tables with column widths, rules, `\multicolumn`/`\multirow` (including
+//!   natural-width overrides), `tabularx` and `longtable`;
 //! - local raster and PDF `\includegraphics` with `width`/`height`/`scale`,
 //!   `keepaspectratio`, `\graphicspath`, `angle`/`trim`/`viewport`, PDF page
 //!   selection, `\caption` (numbered inside `figure`/`table`), subfigures and
@@ -1515,6 +1515,9 @@ impl Parser {
         while self.index < self.lines.len() {
             let mut line = self.lines[self.index].trim().to_owned();
             self.index += 1;
+            if is_layout_setup_line(&line) {
+                continue;
+            }
             if let Some((name, position)) = leading_command(&line)
                 && name == "noindent"
             {
@@ -2004,7 +2007,8 @@ impl Parser {
     fn parse_list(&mut self, content: &str, kind: ListKind) {
         let depth = self.list_depth;
         let counter_depth = depth.min(self.list_counters.len() - 1);
-        let (local_spec, body) = split_list_options(content, kind);
+        let content = strip_layout_setup_lines(content);
+        let (local_spec, body) = split_list_options(&content, kind);
         let mut spec = self.list_specs[kind.index()].clone();
         if local_spec.label.is_some() {
             spec.label = local_spec.label;
@@ -2231,6 +2235,22 @@ impl Parser {
                 .into_iter()
                 .map(|cell| parse_raw_table_cell(&cell))
                 .collect::<Vec<_>>();
+            if table.autofit {
+                let mut natural_column = 0usize;
+                for raw in &raw_cells {
+                    if raw.natural_width
+                        && raw.span == 1
+                        && natural_column < columns
+                        && matches!(table.columns[natural_column].width, ColumnWidth::Twips(_))
+                    {
+                        table.columns[natural_column].width = ColumnWidth::Weight(1);
+                    }
+                    natural_column += raw.span.max(1);
+                    if natural_column >= columns {
+                        break;
+                    }
+                }
+            }
             let mut cells = Vec::new();
             let mut column = 0usize;
             for raw in raw_cells {
@@ -5529,6 +5549,143 @@ fn split_simple_assignment(line: &str) -> Option<(String, String, String)> {
     Some((name, value, remainder))
 }
 
+/// Check whether a block line consists only of local layout setup that this
+/// reader consumes without applying, such as table row spacing, column
+/// separation and list indentation assignments.
+fn strip_layout_setup_lines(text: &str) -> String {
+    if !text.lines().any(is_layout_setup_line) {
+        return text.to_owned();
+    }
+    text.lines()
+        .filter(|line| !is_layout_setup_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_layout_setup_line(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    let mut position = 0usize;
+    skip_whitespace(&chars, &mut position);
+    if position >= chars.len() {
+        return false;
+    }
+    if chars[position] == '{' {
+        position += 1;
+    }
+    let mut consumed = false;
+    loop {
+        skip_whitespace(&chars, &mut position);
+        if position >= chars.len() || chars[position] == '}' {
+            break;
+        }
+        if !consume_layout_setup_item(&chars, &mut position) {
+            return false;
+        }
+        consumed = true;
+    }
+    if !consumed {
+        return false;
+    }
+    while position < chars.len() {
+        skip_whitespace(&chars, &mut position);
+        if chars.get(position) != Some(&'}') {
+            return false;
+        }
+        position += 1;
+    }
+    true
+}
+
+fn consume_layout_setup_item(chars: &[char], position: &mut usize) -> bool {
+    let start = *position;
+    if chars.get(*position) != Some(&'\\') {
+        return false;
+    }
+    *position += 1;
+    let command = parse_command_name(chars, position);
+    match command.as_str() {
+        "def" => {
+            skip_whitespace(chars, position);
+            if chars.get(*position) != Some(&'\\') {
+                *position = start;
+                return false;
+            }
+            *position += 1;
+            let target = parse_command_name(chars, position);
+            if target != "arraystretch" {
+                *position = start;
+                return false;
+            }
+            skip_whitespace(chars, position);
+            if chars.get(*position) != Some(&'{') || take_group(chars, position).is_none() {
+                *position = start;
+                return false;
+            }
+            true
+        }
+        "tabcolsep" | "arrayrulewidth" | "doublerulesep" | "leftskip" | "rightskip"
+        | "parindent" | "parskip" | "baselineskip" | "fboxsep" | "fboxrule" => {
+            skip_whitespace(chars, position);
+            if chars.get(*position) == Some(&'=') {
+                *position += 1;
+            }
+            skip_whitespace(chars, position);
+            if consume_tex_dimension(chars, position) {
+                true
+            } else {
+                *position = start;
+                false
+            }
+        }
+        _ => {
+            *position = start;
+            false
+        }
+    }
+}
+
+fn consume_tex_dimension(chars: &[char], position: &mut usize) -> bool {
+    let saved = *position;
+    skip_whitespace(chars, position);
+    if matches!(chars.get(*position), Some('+' | '-')) {
+        *position += 1;
+    }
+    skip_whitespace(chars, position);
+    let mut has_digit = false;
+    let mut has_dot = false;
+    while let Some(character) = chars.get(*position) {
+        if character.is_ascii_digit() {
+            has_digit = true;
+            *position += 1;
+        } else if *character == '.' && !has_dot {
+            has_dot = true;
+            *position += 1;
+        } else {
+            break;
+        }
+    }
+    skip_whitespace(chars, position);
+    if chars.get(*position) == Some(&'\\') {
+        *position += 1;
+        let _ = parse_command_name(chars, position);
+        return true;
+    }
+    if has_digit {
+        let unit_start = *position;
+        while chars
+            .get(*position)
+            .is_some_and(|character| character.is_ascii_alphabetic())
+        {
+            *position += 1;
+        }
+        if *position > unit_start {
+            return true;
+        }
+    }
+    *position = saved;
+    false
+}
+
 fn has_unclosed_brace_group(text: &str) -> bool {
     let mut depth = 0i32;
     let mut escaped = false;
@@ -6442,6 +6599,7 @@ struct TableRawCell {
     span: usize,
     multirow: usize,
     align: Option<Align>,
+    natural_width: bool,
 }
 
 struct TableData {
@@ -6560,6 +6718,26 @@ fn parse_table_alignment(spec: &str) -> Align {
         }
     }
     Align::Left
+}
+
+fn is_natural_table_spec(spec: &str) -> bool {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut position = 0usize;
+    while position < chars.len() {
+        match chars[position] {
+            '@' | '!' | '>' | '<' => {
+                position += 1;
+                skip_whitespace(&chars, &mut position);
+                if chars.get(position) == Some(&'{') {
+                    let _ = take_group(&chars, &mut position);
+                }
+            }
+            'l' | 'c' | 'r' => return true,
+            'p' | 'm' | 'b' | 'X' => return false,
+            _ => position += 1,
+        }
+    }
+    false
 }
 
 fn is_table_rule_command(name: &str) -> bool {
@@ -6727,25 +6905,31 @@ fn parse_raw_table_cell(text: &str) -> TableRawCell {
             .ok()
             .filter(|span| *span > 0)
             .unwrap_or(1);
+        let text = strip_table_commands(&arguments[2]);
         return TableRawCell {
-            text: strip_table_commands(&arguments[2]),
+            natural_width: span == 1
+                && !text.trim().is_empty()
+                && is_natural_table_spec(&arguments[1]),
+            text,
             span,
             multirow: 0,
             align: Some(parse_table_alignment(&arguments[1])),
         };
     }
     if let Some(arguments) = parse_table_command(text, "multirow", 3) {
-        let multirow = arguments[0]
+        let rows = arguments[0]
             .trim()
             .parse::<i32>()
             .ok()
             .map(i32::unsigned_abs)
             .filter(|rows| *rows > 0)
-            .unwrap_or(1) as usize;
+            .unwrap_or(1);
+        let text = strip_table_commands(&arguments[2]);
         return TableRawCell {
-            text: strip_table_commands(&arguments[2]),
+            natural_width: rows > 1 && arguments[1].trim() == "*" && !text.trim().is_empty(),
+            text,
             span: 1,
-            multirow,
+            multirow: rows as usize,
             align: None,
         };
     }
@@ -6754,6 +6938,7 @@ fn parse_raw_table_cell(text: &str) -> TableRawCell {
         span: 1,
         multirow: 0,
         align: None,
+        natural_width: false,
     }
 }
 

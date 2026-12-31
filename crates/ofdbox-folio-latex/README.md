@@ -71,7 +71,11 @@ macros or packages.
 - `tabular`, `tabular*`, `tabularx` and `longtable` with `l`/`c`/`r`/`X`
   and `p`/`m`/`b` column specifications, column widths, horizontal rules
   (`\hline`, `\toprule`, `\midrule`, `\bottomrule`), `\multicolumn` and
-  `\multirow`;
+  `\multirow`; natural-width single-column `\multicolumn` and `\multirow`
+  `*`-width cells content-size their fixed-width column in auto-width tables
+  (promoted columns still take part in width fitting); local table/paragraph
+  setup lines such as `\def\arraystretch`, `\tabcolsep` and `\leftskip` are
+  consumed without leaking text;
 - `calendar.sty`-style `calendar` environments rendered as a seven-column day
   grid with weekday headers, per-day date cells and scriptsize activities;
 - `\includegraphics` for local raster and PDF images with `width`, `height`,
@@ -189,7 +193,13 @@ content-driven natural widths while `tabular*`/`tabularx` keep their declared
 widths. Captions are upright and class-scaled; `\multirow` cells vertically
 center across their spanned rows when the merge fits on one page. Nested
 tables, partial `\cline` rules, full `tabularx` width distribution details and
-complete vertical-rule placement are approximated. The `calendar` environment
+complete vertical-rule placement are approximated. A natural-width
+single-column `\multicolumn` or `\multirow` `*`-width cell promotes its
+fixed-width column to a content-sized column in auto-width tables; promoted
+columns still take part in width fitting, and mixed fixed and natural cells in
+one column are approximated. Local table and paragraph
+setup lines such as `\def\arraystretch`, `\tabcolsep` and `\leftskip` are
+consumed but not applied. The `calendar` environment
 supports `\StartingDayNumber`, `\day`, `\BlankDay`, `\daysep` and
 `\finishCalendar`; `\daysep` is approximated as an em dash, and the package's
 double header rules and date-header minipages are not reproduced exactly.

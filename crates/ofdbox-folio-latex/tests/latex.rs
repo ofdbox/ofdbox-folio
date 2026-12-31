@@ -1091,6 +1091,73 @@ fn parses_table_alignment_rules_spans_and_multirow() {
 }
 
 #[test]
+fn promotes_fixed_columns_holding_natural_width_cells() {
+    let source = r#"\documentclass{article}
+\begin{document}
+\begin{tabular}{p{2cm}p{1cm}p{3cm}}
+\multirow{1}{*}{CV} & \multicolumn{1}{l}{Label} & \multicolumn{1}{r}{Value} \\
+A & \multicolumn{1}{c}{Center} & B \\
+\end{tabular}
+
+\begin{tabular}{p{2cm}p{3cm}}
+\multirow{2}{*}{2014--2018} & Thesis \\
+ & Continuation \\
+\end{tabular}
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    let tables = tables(&document);
+    assert_eq!(tables.len(), 2);
+    assert_eq!(
+        tables[0].columns[0].width,
+        ColumnWidth::Twips(Twips::from_mm(20.0))
+    );
+    assert_eq!(tables[0].columns[1].width, ColumnWidth::Weight(1));
+    assert_eq!(tables[0].columns[2].width, ColumnWidth::Weight(1));
+    assert_eq!(tables[1].columns[0].width, ColumnWidth::Weight(1));
+    assert_eq!(
+        tables[1].columns[1].width,
+        ColumnWidth::Twips(Twips::from_mm(30.0))
+    );
+}
+
+#[test]
+fn consumes_local_table_and_paragraph_setup_lines() {
+    let source = r#"\documentclass{article}
+\begin{document}
+{\def\arraystretch{1.5}\tabcolsep=0pt
+\begin{tabular}{p{2cm}p{2cm}}
+A & B \\
+\end{tabular}%
+}
+\leftskip-0.13in
+\begin{enumerate}
+  \leftskip-0.13in
+  \item First
+\end{enumerate}
+After.
+\end{document}
+"#;
+    let document = read_latex(source, &LatexOptions::default());
+    assert!(
+        document.report.diagnostics.is_empty(),
+        "{:?}",
+        document.report.diagnostics
+    );
+    assert_eq!(tables(&document).len(), 1);
+    let all_text = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("After."), "{all_text:?}");
+    assert!(all_text.contains("First"), "{all_text:?}");
+    assert!(!all_text.contains("1.5"), "{all_text:?}");
+    assert!(!all_text.contains("0pt"), "{all_text:?}");
+    assert!(!all_text.contains("-0.13in"), "{all_text:?}");
+}
+
+#[test]
 fn applies_table_row_and_cell_backgrounds() {
     let document = read_latex(
         r#"\documentclass{article}
