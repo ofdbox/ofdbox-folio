@@ -241,6 +241,12 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Fixed
 
+- **LaTeX table cell widths and setup leakage**: natural-width single-column
+  `\multicolumn` and `\multirow` `*`-width cells now promote their fixed-width
+  column to a content-sized column in auto-width tables, fixing label columns
+  that wrapped one character per line. Local table/paragraph setup lines such
+  as `{\def\arraystretch{...}\tabcolsep=...}` and `\leftskip` assignments are
+  consumed instead of being emitted as body text.
 - **LaTeX environment paragraph boundaries**: blank lines inside captured
   environment bodies are preserved, so paragraph splits in `multicols` and
   blank lines in verbatim no longer collapse into one block. Body-level
