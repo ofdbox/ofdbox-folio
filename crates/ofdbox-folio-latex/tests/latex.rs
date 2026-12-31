@@ -3242,6 +3242,72 @@ Chapter is \ref{chap:one}.
 }
 
 #[test]
+fn respects_secnumdepth_for_heading_numbers() {
+    let article = read_latex(
+        r#"\documentclass{article}
+\setcounter{secnumdepth}{1}
+\begin{document}
+\section{One}\label{sec:one}
+\subsection{Two}\label{sec:two}
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert!(
+        article.report.diagnostics.is_empty(),
+        "{:?}",
+        article.report.diagnostics
+    );
+    let texts = paragraphs(&article)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["1 One", "Two"]);
+
+    let report = read_latex(
+        r#"\documentclass{report}
+\setcounter{secnumdepth}{0}
+\begin{document}
+\chapter{Chapter}
+\section{Section}
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert!(
+        report.report.diagnostics.is_empty(),
+        "{:?}",
+        report.report.diagnostics
+    );
+    let texts = paragraphs(&report)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["1 Chapter", "Section"]);
+}
+
+#[test]
+fn parses_heading_titles_spanning_lines() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\begin{document}
+\subsection{Selected Honours and
+Awards}\label{selected-honours-and-awards}
+After.
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert!(
+        document.report.diagnostics.is_empty(),
+        "{:?}",
+        document.report.diagnostics
+    );
+    let texts = paragraphs(&document)
+        .iter()
+        .map(|paragraph| text(paragraph))
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["0.1 Selected Honours and Awards", "After."]);
+}
+
+#[test]
 fn numbers_sections_equations_and_resolves_forward_references() {
     let document = read_latex(
         r#"\documentclass{article}
