@@ -3,7 +3,8 @@
 //! This is a document-level adapter, not a TeX engine. It handles a practical
 //! subset of article-like LaTeX and maps it to Flow IR:
 //!
-//! - sections and headings, paragraphs, emphasis, common text symbols and
+//! - sections and headings (with preamble secnumdepth limits and multiline
+//!   title arguments), paragraphs, emphasis, common text symbols and
 //!   diacritics, inline box commands and inline/display math, including
 //!   display-math environments that follow paragraph text;
 //! - nested itemize/enumerate/description lists with optional labels and
@@ -389,6 +390,7 @@ struct Parser {
     unresolved_references: bool,
     last_label_target: Option<String>,
     section_counters: [u32; 6],
+    secnumdepth: Option<i32>,
     equation_count: u32,
     uses_chapters: bool,
     calendar_start_day: u8,
@@ -472,6 +474,7 @@ impl Parser {
             unresolved_references: false,
             last_label_target: None,
             section_counters: [0; 6],
+            secnumdepth: None,
             equation_count: 0,
             uses_chapters: false,
             calendar_start_day: 1,
@@ -665,6 +668,16 @@ impl Parser {
                     if let Some(value) = take_argument(&chars, &mut position) {
                         let expanded = expand_macros(&value, &self.macros).0;
                         self.date = Some(expanded.trim().to_owned());
+                    }
+                }
+                "setcounter" => {
+                    let counter = take_argument(&chars, &mut position);
+                    let value = take_argument(&chars, &mut position);
+                    if let (Some(counter), Some(value)) = (counter, value)
+                        && counter.trim() == "secnumdepth"
+                        && let Ok(depth) = value.trim().parse::<i32>()
+                    {
+                        self.secnumdepth = Some(depth);
                     }
                 }
                 "graphicspath" => {
@@ -1566,17 +1579,27 @@ impl Parser {
                 self.flush_paragraph(&mut paragraph);
                 continue;
             }
-            if let Some(heading) = parse_heading_line(&line, self.uses_chapters) {
+            let heading = parse_heading_line(&line, self.uses_chapters)
+                .or_else(|| self.collect_multiline_heading(&line));
+            if let Some(heading) = heading {
                 self.flush_paragraph(&mut paragraph);
-                let number = if heading.starred {
+                // Suppressed heading levels still advance counters so labels on
+                // those headings resolve; only the displayed number is hidden.
+                let counter_number = if heading.starred {
                     None
                 } else {
                     Some(self.next_heading_number(heading.level))
                 };
-                self.last_label_target = number.clone();
+                let display_number =
+                    if heading.starred || !self.heading_number_visible(heading.level) {
+                        None
+                    } else {
+                        counter_number.clone()
+                    };
+                self.last_label_target = counter_number;
                 self.register_labels(&heading.labels);
                 if self.is_beamer {
-                    if let Some(number) = number {
+                    if let Some(number) = display_number {
                         self.pending_beamer_headings.push((
                             heading.level,
                             format!("{number} {}", heading.title),
@@ -1587,7 +1610,7 @@ impl Parser {
                     self.emit_heading(
                         heading.level,
                         &heading.title,
-                        number.as_deref(),
+                        display_number.as_deref(),
                         !heading.starred,
                     );
                 }
@@ -1944,6 +1967,41 @@ impl Parser {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(".")
+    }
+
+    fn heading_number_visible(&self, level: u8) -> bool {
+        let Some(secnumdepth) = self.secnumdepth else {
+            return true;
+        };
+        let depth = i32::from(level) - if self.uses_chapters { 1 } else { 0 };
+        depth <= secnumdepth
+    }
+
+    fn collect_multiline_heading(&mut self, line: &str) -> Option<ParsedHeading> {
+        if !has_unclosed_brace_group(line) {
+            return None;
+        }
+        let mut combined = line.to_owned();
+        let mut end = self.index;
+        for _ in 0..64 {
+            if end >= self.lines.len() {
+                return None;
+            }
+            let next = self.lines[end].trim();
+            if next.is_empty() {
+                return None;
+            }
+            combined.push('\n');
+            combined.push_str(next);
+            end += 1;
+            if !has_unclosed_brace_group(&combined) {
+                let mut heading = parse_heading_line(&combined, self.uses_chapters)?;
+                heading.title = heading.title.replace('\n', " ");
+                self.index = end;
+                return Some(heading);
+            }
+        }
+        None
     }
 
     fn register_labels(&mut self, labels: &[String]) {

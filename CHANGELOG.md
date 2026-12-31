@@ -241,6 +241,11 @@ All notable changes to this workspace are recorded here. The format follows
 
 ### Fixed
 
+- **LaTeX heading numbering and multiline titles**: preamble
+  `\setcounter{secnumdepth}{...}` now hides heading numbers for levels deeper
+  than the requested depth, and heading commands whose title group continues on
+  later lines are collected instead of falling back to unsupported text. Labels
+  on suppressed and multiline headings continue to resolve.
 - **LaTeX table cell widths and setup leakage**: natural-width single-column
   `\multicolumn` and `\multirow` `*`-width cells now promote their fixed-width
   column to a content-sized column in auto-width tables, fixing label columns

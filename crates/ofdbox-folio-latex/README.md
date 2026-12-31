@@ -50,7 +50,8 @@ macros or packages.
   `\tableofcontents`, with each frame starting a slide;
 - section, figure, table and equation numbering, document-local
   `\label`/`\ref`/`\eqref` (including forward references), and numbered
-  table-of-contents entries;
+  table-of-contents entries; preamble `\setcounter{secnumdepth}` limits which
+  heading levels display numbers, and heading title arguments may span lines;
 - paragraphs, line breaks, inline emphasis, monospace, underline,
   super/subscript, common text symbols and logos (`\LaTeX`, `\TeX`,
   `\textbackslash`, ellipses, bullets, quotes and currency marks), common
