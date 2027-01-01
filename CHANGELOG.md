@@ -15,6 +15,13 @@ All notable changes to this workspace are recorded here. The format follows
   `\tableofcontents`, page breaks, simple `\newcommand`/`\renewcommand` macros,
   and inline/display math environments. Unsupported commands and environments
   are reported through diagnostics instead of failing the document.
+- **LaTeX hyperref colors and PDF metadata**: `\hypersetup` and `hyperref`
+  package options now apply `colorlinks`/`urlcolor` colors to external `\url`
+  and `\href` text, using hyperref's default URL color when no color is given,
+  and `pdfinfo` plus common `pdftitle`/`pdfauthor`/`pdfsubject`/`pdfkeywords`/
+  `pdfcreator` keys populate Flow IR document metadata. Link borders, bookmarks,
+  `pdfusetitle`, producer metadata and internal or citation link colors remain
+  unmodeled.
 - **LaTeX image handling**: `ofdbox-folio-latex` now resolves `\graphicspath`
   and extensionless image names, supports `width`/`height` lengths relative to
   page text dimensions and `scale`/`keepaspectratio`, centers images from

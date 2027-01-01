@@ -15,6 +15,8 @@
 //!   `keepaspectratio`, `\graphicspath`, `angle`/`trim`/`viewport`, PDF page
 //!   selection, `\caption` (numbered inside `figure`/`table`), subfigures and
 //!   `\captionof`, `\footnote`, `\url` and `\href`;
+//! - hyperref external link colors and PDF metadata from `\hypersetup` and
+//!   hyperref package options;
 //! - `calendar.sty`-style `calendar` environments as seven-column day tables
 //!   with weekday/date headers and scriptsize activities;
 //! - title/author/date and `\maketitle`, `\tableofcontents`, page breaks;
@@ -47,12 +49,12 @@ use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 use ofdbox_folio_ir::{
-    Align, Block, Border, Cell, Column, ColumnWidth, ColumnsBlock, Diagnostic, DiagnosticCode,
-    Field, FieldKind, FloatingObject, FlowDocument, FontFamily, HeaderFooter, ImageAsset,
-    ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun, Metadata,
-    Note, NoteKind, NoteRef, PageMark, ParaStyle, Paragraph, Point, PositionFrom, Rgba, Row,
-    RowBlock, RowCell, Severity, Table, TableWidth, TextRun, TextStyle, TocBlock, Twips, VMerge,
-    VerticalAlign, WrapMode, detect_image_format, image_dimensions,
+    Align, Block, Border, Cell, Column, ColumnWidth, ColumnsBlock, DateTime, Diagnostic,
+    DiagnosticCode, Field, FieldKind, FloatingObject, FlowDocument, FontFamily, HeaderFooter,
+    ImageAsset, ImageBlock, Inline, InlineImage, LineSpacing, Link, LinkTarget, Margins, MathRun,
+    Metadata, Note, NoteKind, NoteRef, PageMark, ParaStyle, Paragraph, Point, PositionFrom, Rgba,
+    Row, RowBlock, RowCell, Severity, Table, TableWidth, TextRun, TextStyle, TocBlock, Twips,
+    VMerge, VerticalAlign, WrapMode, detect_image_format, image_dimensions,
 };
 
 /// Error returned when a LaTeX file cannot be read.
@@ -381,6 +383,9 @@ struct Parser {
     body_content_started: bool,
     emitting_title: bool,
     colors: HashMap<String, Rgba>,
+    hyper_colorlinks: bool,
+    hyper_hidelinks: bool,
+    hyper_url_color: Option<String>,
     paper_size: (Twips, Twips),
     landscape: bool,
     is_beamer: bool,
@@ -465,6 +470,9 @@ impl Parser {
             body_content_started: false,
             emitting_title: false,
             colors: HashMap::new(),
+            hyper_colorlinks: false,
+            hyper_hidelinks: false,
+            hyper_url_color: None,
             paper_size,
             landscape,
             is_beamer: false,
@@ -680,6 +688,11 @@ impl Parser {
                         self.secnumdepth = Some(depth);
                     }
                 }
+                "hypersetup" => {
+                    if let Some(options) = take_argument(&chars, &mut position) {
+                        self.apply_hypersetup(&options);
+                    }
+                }
                 "graphicspath" => {
                     if let Some(value) = take_argument(&chars, &mut position) {
                         self.graphics_paths
@@ -722,6 +735,10 @@ impl Parser {
                                 self.apply_titlesec(options.as_deref());
                             } else if package.eq_ignore_ascii_case("fancyhdr") {
                                 self.fancy_enabled = true;
+                            } else if package.eq_ignore_ascii_case("hyperref")
+                                && let Some(options) = options.as_deref()
+                            {
+                                self.apply_hypersetup(options);
                             }
                             self.apply_font_package(package);
                         }
@@ -1474,6 +1491,127 @@ impl Parser {
             }
         }
         self.sync_page_setup();
+    }
+
+    fn apply_hypersetup(&mut self, options: &str) {
+        for part in split_box_option_parts(options) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (key, value) = match split_list_option(part) {
+                Some((key, value)) => (
+                    key.trim().to_ascii_lowercase(),
+                    Some(strip_outer_braces(value)),
+                ),
+                None => (part.to_ascii_lowercase(), None),
+            };
+            match key.as_str() {
+                "colorlinks" => {
+                    let enabled = option_flag_enabled(value.as_deref());
+                    self.hyper_colorlinks = enabled;
+                    if enabled {
+                        self.hyper_hidelinks = false;
+                    }
+                }
+                "hidelinks" => {
+                    let enabled = option_flag_enabled(value.as_deref());
+                    self.hyper_hidelinks = enabled;
+                    if enabled {
+                        self.hyper_colorlinks = false;
+                    }
+                }
+                "urlcolor" => {
+                    if let Some(value) = value {
+                        let value = value.trim();
+                        self.hyper_url_color = (!value.is_empty()).then(|| value.to_owned());
+                    }
+                }
+                "pdfinfo" => {
+                    if let Some(value) = value {
+                        self.apply_pdfinfo(&value);
+                    }
+                }
+                "pdftitle" | "pdfauthor" | "pdfsubject" | "pdfkeywords" | "pdfcreator"
+                | "pdfcreationdate" | "pdfmoddate" => {
+                    if let Some(value) = value {
+                        let metadata_key = key.trim_start_matches("pdf");
+                        self.apply_pdf_metadata(metadata_key, &value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_pdfinfo(&mut self, options: &str) {
+        for part in split_box_option_parts(options) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((key, value)) = split_list_option(part) {
+                let key = key.trim().to_ascii_lowercase();
+                let value = strip_outer_braces(value);
+                self.apply_pdf_metadata(&key, &value);
+            }
+        }
+    }
+
+    fn apply_pdf_metadata(&mut self, key: &str, value: &str) {
+        let expanded = expand_macros(value, &self.macros).0;
+        let expanded = expanded.trim();
+        match key {
+            "title" if !expanded.is_empty() => {
+                self.document.metadata.title = Some(expanded.to_owned());
+            }
+            "author" if !expanded.is_empty() => {
+                self.document.metadata.author = Some(expanded.to_owned());
+            }
+            "subject" if !expanded.is_empty() => {
+                self.document.metadata.subject = Some(expanded.to_owned());
+            }
+            "creator" if !expanded.is_empty() => {
+                self.document.metadata.creator = Some(expanded.to_owned());
+            }
+            "keywords" => {
+                let keywords = expanded
+                    .split([',', ';'])
+                    .map(str::trim)
+                    .filter(|keyword| !keyword.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if !keywords.is_empty() {
+                    self.document.metadata.keywords = keywords;
+                }
+            }
+            "creationdate" => {
+                if let Some(created) = parse_pdf_date(expanded) {
+                    self.document.metadata.created = Some(created);
+                }
+            }
+            "moddate" => {
+                if let Some(modified) = parse_pdf_date(expanded) {
+                    self.document.metadata.modified = Some(modified);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn external_link_style(&self, base: &TextStyle) -> TextStyle {
+        let mut style = base.clone();
+        if !self.hyper_colorlinks || self.hyper_hidelinks {
+            return style;
+        }
+        let color = match self.hyper_url_color.as_deref() {
+            Some(specification) => resolve_color_expression(&self.colors, specification),
+            None => named_color("magenta"),
+        };
+        if let Some(color) = color {
+            style.color = color;
+        }
+        style
     }
 
     fn apply_class_margins(&mut self, profile: ClassProfile, font_size: f64, columns: bool) {
@@ -3596,6 +3734,11 @@ impl Parser {
                                 ),
                             }
                         }
+                        "hypersetup" => {
+                            if let Some(options) = take_argument(chars, &mut index) {
+                                self.apply_hypersetup(&options);
+                            }
+                        }
                         "textcolor" => {
                             let model = take_optional(chars, &mut index);
                             let Some(specification) = take_argument(chars, &mut index) else {
@@ -3953,9 +4096,10 @@ impl Parser {
                                     &current_style,
                                     current_small_caps,
                                 );
+                                let link_style = self.external_link_style(&current_style);
                                 runs.push(Inline::Link(Link::new(
                                     LinkTarget::Uri(url.clone()),
-                                    vec![Inline::Text(TextRun::new(url, current_style.clone()))],
+                                    vec![Inline::Text(TextRun::new(url, link_style))],
                                 )));
                             }
                         }
@@ -3969,10 +4113,11 @@ impl Parser {
                                     &current_style,
                                     current_small_caps,
                                 );
+                                let link_style = self.external_link_style(&current_style);
                                 let chars: Vec<char> = text.chars().collect();
                                 let inner = self.parse_inline_chars_styled(
                                     &chars,
-                                    &current_style,
+                                    &link_style,
                                     current_small_caps,
                                 );
                                 runs.push(Inline::Link(Link::new(LinkTarget::Uri(url), inner)));
@@ -5104,6 +5249,76 @@ fn parse_box_options(options: &str) -> Vec<(String, Option<String>)> {
             }
         })
         .collect()
+}
+
+fn option_flag_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("false" | "0" | "no" | "off")
+    )
+}
+
+fn parse_pdf_date(value: &str) -> Option<DateTime> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix("D:")
+        .or_else(|| value.strip_prefix("d:"))
+        .unwrap_or(value);
+    let bytes = value.as_bytes();
+    if bytes.len() < 14 || !bytes[..14].iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let year = value[0..4].parse::<i32>().ok()?;
+    let month = value[4..6].parse::<u8>().ok()?;
+    let day = value[6..8].parse::<u8>().ok()?;
+    let hour = value[8..10].parse::<u8>().ok()?;
+    let minute = value[10..12].parse::<u8>().ok()?;
+    let second = value[12..14].parse::<u8>().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut utc_offset_minutes = 0i16;
+    let remainder = value[14..].trim();
+    if let Some(sign) = remainder.chars().next()
+        && matches!(sign, '+' | '-')
+    {
+        let digits = remainder[1..]
+            .chars()
+            .filter_map(|character| character.to_digit(10))
+            .map(|digit| digit as i16)
+            .collect::<Vec<_>>();
+        let hours = if digits.len() >= 2 {
+            digits[0] * 10 + digits[1]
+        } else {
+            0
+        };
+        let minutes = if digits.len() >= 4 {
+            digits[2] * 10 + digits[3]
+        } else {
+            0
+        };
+        utc_offset_minutes = if sign == '-' {
+            -(hours * 60 + minutes)
+        } else {
+            hours * 60 + minutes
+        };
+    }
+    Some(DateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        utc_offset_minutes,
+    })
 }
 
 fn minipage_body_is_tall(body: &str) -> bool {

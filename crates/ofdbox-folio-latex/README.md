@@ -89,6 +89,9 @@ macros or packages.
   they fit, while standalone or tall minipages are flattened to sequential
   flow; `wrapfigure`/`wraptable` become square-wrapping floats anchored to the
   following paragraph;
+- hyperref external `\url`/`\href` colors from package options and
+  `\hypersetup`, plus `pdfinfo`/common `pdf...` metadata keys for title, author,
+  subject, keywords, creator and creation/modification dates;
 - `\tableofcontents`, page breaks and the common displayed-math environments
   (including `eqnarray`/`eqnarray*`), including environments that begin after
   paragraph text; text following their `\end` is preserved;
@@ -160,7 +163,9 @@ Latin fallback families (`Times New Roman`, `Arial`, `DejaVu Sans` and
 available; if no available font covers a character, layout reports a missing
 glyph. Package loading, TeX
 programming, citations/BibTeX, custom document classes, nested floats, and page
-references are outside the current scope;
+references are outside the current scope; hyperref support covers external link
+text colors and PDF metadata, while link borders, bookmarks, `pdfusetitle`,
+producer metadata and internal or citation link colors are not modeled;
 unknown classes produce a diagnostic and keep only generic paper/font options. Class and `geometry` handling covers common options rather
 than full package semantics, and beamer themes, overlays, columns and vertical
 centering are approximated. Article/report classes get a centered page-number
