@@ -1,8 +1,8 @@
 //! End-to-end tests for the restricted LaTeX reader.
 
 use ofdbox_folio_ir::{
-    Align, Block, ColumnWidth, FieldKind, Inline, LineSpacing, Margins, MathRun, Paragraph, Rgba,
-    Table, TableWidth, Twips, VMerge, VerticalAlign,
+    Align, Block, ColumnWidth, DateTime, FieldKind, Inline, LineSpacing, Margins, MathRun,
+    Paragraph, Rgba, Table, TableWidth, Twips, VMerge, VerticalAlign,
 };
 use ofdbox_folio_latex::{LatexOptions, read_latex, read_latex_path};
 
@@ -109,6 +109,22 @@ fn tables(document: &ofdbox_folio_ir::FlowDocument) -> Vec<&Table> {
         .collect()
 }
 
+fn link_colors(document: &ofdbox_folio_ir::FlowDocument) -> Vec<Rgba> {
+    paragraphs(document)
+        .iter()
+        .flat_map(|paragraph| paragraph.runs.iter())
+        .filter_map(|inline| match inline {
+            Inline::Link(link) => Some(link),
+            _ => None,
+        })
+        .flat_map(|link| link.runs.iter())
+        .filter_map(|inline| match inline {
+            Inline::Text(run) => Some(run.style.color.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn first_image_size(document: &ofdbox_folio_ir::FlowDocument) -> Option<(Twips, Twips)> {
     for block in document
         .sections
@@ -194,6 +210,120 @@ C & D \\
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].rows.len(), 2);
     assert_eq!(tables[0].columns.len(), 2);
+}
+
+#[test]
+fn applies_hyperref_colors_and_pdf_metadata() {
+    let document = read_latex(
+        r#"\documentclass{article}
+\definecolor{cvlinkcolor}{RGB}{6,125,233}
+\hypersetup{colorlinks,linkcolor=cvlinkcolor,citecolor=cvlinkcolor,urlcolor=cvlinkcolor,pdfinfo={Title={Curriculum Vitae},Author={Lighton Phiri},Creator={Lighton Phiri},Subject={Curriculum Vitae},Keywords={Curriculum Vitae},CreationDate={D:20150513232724}}}
+\begin{document}
+\url{https://example.org/url} and \href{https://example.org/href}{href link}.
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert!(
+        document.report.diagnostics.is_empty(),
+        "{:?}",
+        document.report.diagnostics
+    );
+    assert_eq!(document.metadata.title.as_deref(), Some("Curriculum Vitae"));
+    assert_eq!(document.metadata.author.as_deref(), Some("Lighton Phiri"));
+    assert_eq!(
+        document.metadata.subject.as_deref(),
+        Some("Curriculum Vitae")
+    );
+    assert_eq!(document.metadata.creator.as_deref(), Some("Lighton Phiri"));
+    assert_eq!(
+        document.metadata.keywords,
+        vec!["Curriculum Vitae".to_owned()]
+    );
+    assert_eq!(
+        document.metadata.created,
+        Some(DateTime {
+            year: 2015,
+            month: 5,
+            day: 13,
+            hour: 23,
+            minute: 27,
+            second: 24,
+            utc_offset_minutes: 0,
+        })
+    );
+    assert_eq!(
+        link_colors(&document),
+        vec![rgb(6, 125, 233), rgb(6, 125, 233)]
+    );
+}
+
+#[test]
+fn applies_hyperref_package_options_and_body_toggles() {
+    let colored = read_latex(
+        r#"\documentclass{article}
+\usepackage[colorlinks,urlcolor=blue]{hyperref}
+\begin{document}
+\url{https://example.org}
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(link_colors(&colored), vec![rgb(0, 0, 255)]);
+
+    let default_color = read_latex(
+        r#"\documentclass{article}
+\usepackage[colorlinks]{hyperref}
+\begin{document}
+\url{https://example.org}
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(link_colors(&default_color), vec![rgb(255, 0, 255)]);
+
+    let direct_metadata = read_latex(
+        r#"\documentclass{article}
+\usepackage[colorlinks,urlcolor=blue,pdftitle={Direct Title},pdfauthor={Direct Author},pdfsubject={Direct Subject},pdfkeywords={one, two},pdfcreator={Direct Creator}]{hyperref}
+\begin{document}
+\url{https://example.org}
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert_eq!(
+        direct_metadata.metadata.title.as_deref(),
+        Some("Direct Title")
+    );
+    assert_eq!(
+        direct_metadata.metadata.author.as_deref(),
+        Some("Direct Author")
+    );
+    assert_eq!(
+        direct_metadata.metadata.subject.as_deref(),
+        Some("Direct Subject")
+    );
+    assert_eq!(
+        direct_metadata.metadata.creator.as_deref(),
+        Some("Direct Creator")
+    );
+    assert_eq!(
+        direct_metadata.metadata.keywords,
+        vec!["one".to_owned(), "two".to_owned()]
+    );
+
+    let hidden = read_latex(
+        r#"\documentclass{article}
+\usepackage[colorlinks,urlcolor=blue]{hyperref}
+\begin{document}
+\url{https://example.org/first}
+\hypersetup{hidelinks}
+\url{https://example.org/second}
+\end{document}"#,
+        &LatexOptions::default(),
+    );
+    assert!(
+        hidden.report.diagnostics.is_empty(),
+        "{:?}",
+        hidden.report.diagnostics
+    );
+    assert_eq!(link_colors(&hidden), vec![rgb(0, 0, 255), Rgba::BLACK]);
 }
 
 #[test]
